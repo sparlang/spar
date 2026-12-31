@@ -1,0 +1,63 @@
+# Step 1: Arrow-compatible columnar tables, null bitmaps, and CSV quarantine
+# Run with: `./bin/spar run --sandbox examples/ai_data/01_data_table_and_quarantine.spar`
+allow stdout
+allow alloc
+
+use std/table allow alloc
+
+run {
+    print("=== Step 1: Data Tables & Two-Tier CSV Quarantine ===")
+
+    # Real telemetry batches contain missing values (Tier 1 -> Arrow null bitmap)
+    # and broken rows (Tier 2 -> quarantined into a dead-letter table, never crashing).
+    csv_data = "region,latency_ms\nus-east,110\neu-west,null\nus-east,185\nap-south,240\nmalformed_no_comma\neu-west,145\nus-east,NaN\nap-south,not_a_number\neu-west,99999\nap-south,170\n"
+
+    q = CsvQuarantine(
+        clean_keys: table_empty_strs(),
+        clean_vals: table_empty_ints(),
+        valid_bm: table_empty_ints(),
+        bad_rows: table_empty_strs(),
+        bad_reasons: table_empty_strs()
+    )
+    q.ingest_kv_csv(csv_data, true, 0, 5000)
+
+    print("Ingest summary: total={q.total_rows} clean={q.clean_rows} nulls={q.null_cells} quarantined={q.quarantined_rows}")
+
+    # Inspect the dead-letter quarantine table
+    print("Quarantined rows:")
+    for i in 0..q.quarantined_rows {
+        row_txt = q.bad_rows[i]
+        reason = q.bad_reasons[i]
+        print("  [{i}] '{row_txt}' -> {reason}")
+    }
+
+    # Single-pass column statistics + fused filter over valid (non-null) rows
+    stats = IntColStats()
+    stats.compute(q.clean_vals, q.valid_bm, q.clean_rows)
+    slow_cnt = table_filter_gt_count(q.clean_vals, q.valid_bm, q.clean_rows, 150)
+    slow_sum = table_filter_gt_sum(q.clean_vals, q.valid_bm, q.clean_rows, 150)
+    print("Column stats: valid={stats.valid_count} null={stats.null_count} min={stats.min_val}ms max={stats.max_val}ms sum={stats.sum_val}ms")
+    print("Fused filter (> 150ms): count={slow_cnt} total={slow_sum}ms")
+
+    # Single-pass null-skipping group-by aggregations per region
+    reg_sums: {str: int} = {}
+    reg_cnts: {str: int} = {}
+    n_groups = table_group_sum(q.clean_keys, q.clean_vals, q.valid_bm, q.clean_rows, reg_sums)
+    _ = table_group_count(q.clean_keys, q.valid_bm, q.clean_rows, reg_cnts)
+
+    print("Group-by region ({n_groups} regions):")
+    regions: [str] = ["us-east", "eu-west", "ap-south"]
+    for reg in regions {
+        s = reg_sums[reg] or 0
+        c = reg_cnts[reg] or 0
+        avg = 0
+        if c > 0 { avg = s / c }
+        print("  {reg}: count={c} sum={s}ms avg={avg}ms")
+    }
+
+    # Apache Arrow C-Data compatible metadata + quarantine summary JSON
+    arrow_meta = table_arrow_schema_json("edge_telemetry", "latency_ms", q.clean_rows, q.null_cells)
+    q_json = table_quarantine_summary_json(q.total_rows, q.clean_rows, q.quarantined_rows, q.null_cells)
+    print("Quarantine JSON: {q_json}")
+    print("Arrow metadata:  {arrow_meta}")
+}

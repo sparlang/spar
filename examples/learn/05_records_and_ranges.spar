@@ -1,0 +1,39 @@
+# Step 5: Records, semantic ranges, invariants, and methods
+allow stdout
+
+# Fields with ranges are checked and tightly packed automatically by the compiler.
+record Thermostat {
+    room: str = "living_room"
+    target_f: 50..90 = 70
+    current_f: 32..120 = 68
+    fan_speed: 0..3 = 1
+    eco_mode: bool = false
+    check fan_speed <= 3
+
+    fn set_target(temp: 50..90) {
+        target_f = temp
+    }
+
+    fn enable_eco() {
+        eco_mode = true
+        target_f = 66
+        fan_speed = 1
+    }
+}
+
+pure fn status_label(t: Thermostat) str {
+    if t.current_f < t.target_f { return "heating" }
+    if t.current_f > t.target_f { return "cooling" }
+    return "idle"
+}
+
+run {
+    t = Thermostat(room: "office", target_f: 72, current_f: 68, fan_speed: 2)
+    print("{t.room}: current={t.current_f}F target={t.target_f}F mode={status_label(t)}")
+
+    t.set_target(68)
+    print("Adjusted: target={t.target_f}F mode={status_label(t)}")
+
+    t.enable_eco()
+    print("Eco mode: eco={t.eco_mode} target={t.target_f}F fan={t.fan_speed} mode={status_label(t)}")
+}

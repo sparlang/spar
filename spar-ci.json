@@ -1,0 +1,152 @@
+{
+  "schema": "spar.ci.manifest/v1",
+  "repo": "sparlang/spar",
+  "allowed_owners": ["sparlang"],
+  "profiles": [
+    {
+      "name": "linux-arm64",
+      "steps": [
+        {
+          "name": "principles",
+          "bin": "/usr/bin/make",
+          "argv": ["make", "-C", "${repo}", "check-principles"],
+          "mem_mb": 2048,
+          "cpu_sec": 60,
+          "cache_paths": ["bin/spar", "scripts/check_principles.sh"]
+        },
+        {
+          "name": "llm-context",
+          "bin": "/usr/bin/make",
+          "argv": ["make", "-C", "${repo}", "llm-context-check"],
+          "mem_mb": 1024,
+          "cpu_sec": 30,
+          "cache_paths": ["bin/spar", "llms.txt", "llms-full.txt", "skills/sparlang/SKILL.md", "editors/cursor/sparlang.mdc", "tools/spar_llm_context.spar", "Makefile"]
+        },
+        {
+          "name": "win-pe64-static",
+          "bin": "/usr/bin/python3",
+          "argv": ["python3", "${repo}/tests/test_windows_wide_appcontainer.py", "--no-live"],
+          "mem_mb": 1024,
+          "cpu_sec": 60,
+          "cache_paths": ["bin/spar", "tests/test_windows_wide_appcontainer.py"]
+        },
+        {
+          "name": "test-quick",
+          "bin": "/usr/bin/make",
+          "argv": ["make", "-C", "${repo}", "test-quick"],
+          "mem_mb": 4096,
+          "cpu_sec": 180,
+          "cache_paths": ["bin/spar", "tests/run_tests.py"]
+        }
+      ]
+    },
+    {
+      "name": "linux-arm64-full",
+      "steps": [
+        {
+          "name": "verify-bootstrap",
+          "bin": "/usr/bin/make",
+          "argv": ["make", "-C", "${repo}", "verify-bootstrap"],
+          "mem_mb": 4096,
+          "cpu_sec": 180,
+          "cache_paths": ["bin/spar", "stage1/spar1.spar"]
+        },
+        {
+          "name": "principles",
+          "bin": "/usr/bin/make",
+          "argv": ["make", "-C", "${repo}", "check-principles"],
+          "mem_mb": 2048,
+          "cpu_sec": 60,
+          "cache_paths": ["bin/spar", "scripts/check_principles.sh"]
+        },
+        {
+          "name": "llm-context",
+          "bin": "/usr/bin/make",
+          "argv": ["make", "-C", "${repo}", "llm-context-check"],
+          "mem_mb": 1024,
+          "cpu_sec": 30,
+          "cache_paths": ["bin/spar", "llms.txt", "llms-full.txt", "skills/sparlang/SKILL.md", "editors/cursor/sparlang.mdc", "tools/spar_llm_context.spar", "Makefile"]
+        },
+        {
+          "name": "test-all",
+          "bin": "/usr/bin/make",
+          "argv": ["make", "-C", "${repo}", "test"],
+          "mem_mb": 4096,
+          "cpu_sec": 300,
+          "cache_paths": ["bin/spar", "tests/run_all_comprehensive.py"]
+        }
+      ]
+    },
+    {
+      "name": "macos-arm64",
+      "steps": [
+        {
+          "name": "bootstrap-macos",
+          "bin": "/bin/bash",
+          "argv": ["bash", "${repo}/scripts/bootstrap_macos_arm64.sh", "${spar}", "/tmp/spar-ci-macos-stage3"],
+          "mem_mb": 4096,
+          "cpu_sec": 240,
+          "cache_paths": ["stage1/spar1.spar", "stage1/macho.spar", "tools/spar_bootstrap_verify.spar", "tools/spar_principles_core.spar", "std/path_safe.spar", "scripts/bootstrap_macos_arm64.sh"]
+        },
+        {
+          "name": "principles",
+          "bin": "/usr/bin/make",
+          "argv": ["make", "-C", "${repo}", "check-principles"],
+          "mem_mb": 2048,
+          "cpu_sec": 60,
+          "cache_paths": ["scripts/check_principles.sh"]
+        }
+      ]
+    },
+    {
+      "name": "windows-x86_64",
+      "steps": [
+        {
+          "name": "win-pe64",
+          "bin": "${python}",
+          "argv": ["python.exe", "${repo}\\tests\\test_windows_pe64.py"],
+          "mem_mb": 2048,
+          "cpu_sec": 120,
+          "cache_paths": ["stage1/pe64.spar", "tests/test_windows_pe64.py"]
+        },
+        {
+          "name": "win-wide-live",
+          "bin": "${python}",
+          "argv": ["python.exe", "${repo}\\tests\\test_windows_wide_appcontainer.py"],
+          "mem_mb": 2048,
+          "cpu_sec": 180,
+          "cache_paths": ["stage1/pe64.spar", "tests/test_windows_wide_appcontainer.py"]
+        }
+      ]
+    },
+    {
+      "name": "linux-x86_64",
+      "steps": [
+        {
+          "name": "bootstrap-x64",
+          "bin": "/bin/bash",
+          "argv": ["bash", "${repo}/scripts/bootstrap_x86_64.sh", "${spar}"],
+          "mem_mb": 4096,
+          "cpu_sec": 240,
+          "cache_paths": ["stage1/spar1.spar", "stage1/codegen_x64.spar", "tools/spar_bootstrap_verify.spar", "tools/spar_principles_core.spar", "std/path_safe.spar", "scripts/bootstrap_x86_64.sh"]
+        },
+        {
+          "name": "principles",
+          "bin": "/usr/bin/make",
+          "argv": ["make", "-C", "${repo}", "check-principles"],
+          "mem_mb": 2048,
+          "cpu_sec": 60,
+          "cache_paths": ["scripts/check_principles.sh"]
+        },
+        {
+          "name": "test-quick",
+          "bin": "/usr/bin/make",
+          "argv": ["make", "-C", "${repo}", "test-quick"],
+          "mem_mb": 4096,
+          "cpu_sec": 180,
+          "cache_paths": ["tests/run_tests.py"]
+        }
+      ]
+    }
+  ]
+}

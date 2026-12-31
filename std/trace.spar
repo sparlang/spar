@@ -1,0 +1,1430 @@
+# std/trace.spar — Zero-C `.spartrace` v1.0 Binary Flight Recorder & Verifier
+# Implements the `.spartrace` v1.0 wire protocol:
+#   - 16-byte File Header: "SPTR", u16 version=1, u16 flags=1 (HAS_INDEX), u64 index_offset
+#   - Fixed 32-byte little-endian Frame Header + variable payload
+#   - Trailing Seek Index at index_offset (every SpanEnter or every 32 frames)
+#
+# Import with: `use std/trace allow clock, alloc, fs.read, fs.write`
+
+allow clock
+allow alloc
+allow fs.read
+allow fs.write
+
+use std/crypto allow alloc
+
+# -----------------------------------------------------------------------------
+# 1. Wire Protocol Constants (.spartrace v1.0)
+# -----------------------------------------------------------------------------
+
+pure fn TRACE_VERSION() int { return 1 }
+
+pure fn TRACE_FLAG_HAS_INDEX() int { return 1 }
+
+# Frame kinds (0x14 u16 LE)
+pure fn TRACE_KIND_LOG() int { return 1 }
+
+pure fn TRACE_KIND_SPAN_ENTER() int { return 2 }
+
+pure fn TRACE_KIND_SPAN_EXIT() int { return 3 }
+
+pure fn TRACE_KIND_METRIC() int { return 4 }
+
+pure fn TRACE_KIND_VIEW() int { return 16 }
+
+pure fn TRACE_KIND_INFER() int { return 32 }
+
+pure fn TRACE_KIND_VERIFIED() int { return 48 }
+
+# Severity levels (0x16 u8)
+pure fn TRACE_LVL_TRACE() int { return 0 }
+
+pure fn TRACE_LVL_DEBUG() int { return 1 }
+
+pure fn TRACE_LVL_INFO() int { return 2 }
+
+pure fn TRACE_LVL_WARN() int { return 3 }
+
+pure fn TRACE_LVL_ERROR() int { return 4 }
+
+pure fn TRACE_LVL_FATAL() int { return 5 }
+
+# Post-Quantum Signature Algorithms for VerifiedState / AuthorityKey (Phase PQC-2)
+const TRACE_SIG_ML_DSA_65: int = 1
+const TRACE_SIG_ML_DSA_87: int = 2
+
+# -----------------------------------------------------------------------------
+# 2. Little-Endian Wire Encoding & Decoding Helpers
+# -----------------------------------------------------------------------------
+
+priv pure fn _tr_lsr64(x: int, n: int) int {
+    if n <= 0 { return x }
+    if n >= 64 { return 0 }
+    mask = 0x7FFFFFFFFFFFFFFF >> (n - 1)
+    return (x >> n) & mask
+}
+
+priv pure fn _tr_u64_le(a: int, b: int) bool {
+    sign_bit = -9223372036854775807 - 1
+    return (a ^ sign_bit) <= (b ^ sign_bit)
+}
+
+priv fn _tr_push_u16(out: bytes, v: int) {
+    bytes_push(out, v & 255)
+    bytes_push(out, (v >> 8) & 255)
+}
+
+priv fn _tr_push_u32(out: bytes, v: int) {
+    bytes_push(out, v & 255)
+    bytes_push(out, (v >> 8) & 255)
+    bytes_push(out, (v >> 16) & 255)
+    bytes_push(out, (v >> 24) & 255)
+}
+
+priv fn _tr_push_u64(out: bytes, v: int) {
+    _tr_push_u32(out, v & 0xFFFFFFFF)
+    _tr_push_u32(out, _tr_lsr64(v, 32) & 0xFFFFFFFF)
+}
+
+priv fn _tr_set_u32(out: bytes, off: int, v: int) {
+    bytes_set(out, off, v & 255)
+    bytes_set(out, off + 1, (v >> 8) & 255)
+    bytes_set(out, off + 2, (v >> 16) & 255)
+    bytes_set(out, off + 3, (v >> 24) & 255)
+}
+
+priv fn _tr_set_u64(out: bytes, off: int, v: int) {
+    _tr_set_u32(out, off, v & 0xFFFFFFFF)
+    _tr_set_u32(out, off + 4, _tr_lsr64(v, 32) & 0xFFFFFFFF)
+}
+
+priv fn _tr_push_str(out: bytes, s: str) {
+    n = len(s)
+    for i in 0..n {
+        bytes_push(out, str_byte(s, i))
+    }
+}
+
+priv pure fn _tr_load_u16(b: bytes, off: int) int {
+    return bytes_get(b, off) | (bytes_get(b, off + 1) << 8)
+}
+
+priv pure fn _tr_load_u32(b: bytes, off: int) int {
+    lo = bytes_get(b, off) | (bytes_get(b, off + 1) << 8)
+    hi = (bytes_get(b, off + 2) << 16) | (bytes_get(b, off + 3) << 24)
+    return lo | hi
+}
+
+priv pure fn _tr_load_u64(b: bytes, off: int) int {
+    lo = _tr_load_u32(b, off) & 0xFFFFFFFF
+    hi = _tr_load_u32(b, off + 4) & 0xFFFFFFFF
+    return (hi << 32) | lo
+}
+
+# -----------------------------------------------------------------------------
+# 3. Internal Frame Append & Finalize Helpers
+#    meta layout (72 ints):
+#      [0] = active_span_id (0 = root)
+#      [1] = next_span_id (starts at 1)
+#      [2] = frame_count
+#      [3] = idx_count
+#      [4] = last_span_start_ns
+#      [5] = buf_cap
+#      [6] = idx_cap
+#      [7] = span_depth
+#      [8..71] = parent span stack (max 64 nested spans)
+# -----------------------------------------------------------------------------
+
+priv fn _tr_append_frame(buf: bytes, meta: [int], idx_ts: [int], idx_off: [int], kind_lvl: int, payload: bytes) int {
+    if len(meta) < 72 { return clock_ns() }
+    kind = (kind_lvl >> 8) & 65535
+    level = kind_lvl & 255
+    plen = len(payload)
+    off = len(buf)
+    cap = meta[5]
+    if (plen < 0) or ((plen > 0x7FFFFFFF) or (cap < 32)) {
+        return clock_ns()
+    }
+    if (off > (cap - 32)) or (plen > ((cap - off) - 32)) {
+        return clock_ns()
+    }
+
+    ts = clock_ns()
+    sid = meta[0]
+    fc = meta[2]
+
+    # Record seek index entry on every SpanEnter (kind == 2) or every 32 frames
+    if (kind == 2) or ((fc & 31) == 0) {
+        ic = meta[3]
+        if ic < meta[6] {
+            ints_set(idx_ts, ic, ts)
+            ints_set(idx_off, ic, off)
+            ints_set(meta, 3, ic + 1)
+        }
+    }
+
+    # Fixed 32-byte little-endian frame header
+    _tr_push_u64(buf, ts)
+    _tr_push_u64(buf, sid)
+    _tr_push_u32(buf, 0)
+    _tr_push_u16(buf, kind)
+    bytes_push(buf, level)
+    bytes_push(buf, 0)
+    _tr_push_u32(buf, plen)
+    _tr_push_u32(buf, 0)
+
+    # Frame payload
+    for i in 0..plen {
+        bytes_push(buf, bytes_get(payload, i))
+    }
+
+    ints_set(meta, 2, fc + 1)
+    return ts
+}
+
+priv fn _tr_build_final(buf: bytes, meta: [int], idx_ts: [int], idx_off: [int]) bytes {
+    data_len = len(buf)
+    ic = meta[3]
+    total_len = (data_len + 8) + (ic * 16)
+    out = bytes_new(total_len + 16)
+    for i in 0..data_len {
+        bytes_push(out, bytes_get(buf, i))
+    }
+    # Patch u64 LE index_offset at file header bytes [8..15]
+    _tr_set_u64(out, 8, data_len)
+
+    # Trailing Seek Index: [4B u32 LE entry_count][4B u32 LE 0]
+    _tr_push_u32(out, ic)
+    _tr_push_u32(out, 0)
+    for j in 0..ic {
+        _tr_push_u64(out, idx_ts[j])
+        _tr_push_u64(out, idx_off[j])
+    }
+    return out
+}
+
+# -----------------------------------------------------------------------------
+# 4. TraceRecorder — Non-Mutating Handle Over Heap Buffers (Zero E0501)
+# -----------------------------------------------------------------------------
+
+record TraceRecorder {
+    buf: bytes
+    meta: [int]
+    idx_ts: [int]
+    idx_off: [int]
+
+    fn init(cap_bytes: int) {
+        cap = cap_bytes
+        if cap < 4096 { cap = 4096 }
+        idx_cap = 4096
+
+        b = bytes_new(cap)
+        # 16-byte .spartrace v1.0 File Header
+        # [0..3] ASCII "SPTR"
+        bytes_push(b, 83)
+        bytes_push(b, 80)
+        bytes_push(b, 84)
+        bytes_push(b, 82)
+        # [4..5] u16 LE version = 1
+        _tr_push_u16(b, 1)
+        # [6..7] u16 LE flags = 1 (HAS_INDEX)
+        _tr_push_u16(b, 1)
+        # [8..15] u64 LE index_offset (patched on finalize)
+        _tr_push_u64(b, 0)
+
+        m = ints_new(72)
+        ints_set(m, 0, 0)
+        ints_set(m, 1, 1)
+        ints_set(m, 2, 0)
+        ints_set(m, 3, 0)
+        ints_set(m, 4, 0)
+        ints_set(m, 5, cap)
+        ints_set(m, 6, idx_cap)
+        ints_set(m, 7, 0)
+
+        buf = b
+        meta = m
+        idx_ts = ints_new(idx_cap)
+        idx_off = ints_new(idx_cap)
+    }
+
+    fn emit_frame(kind: int, level: int, payload: bytes) {
+        kl = ((kind & 65535) << 8) | (level & 255)
+        _ts = _tr_append_frame(buf, meta, idx_ts, idx_off, kl, payload)
+    }
+
+    fn log(level: int, msg: str) {
+        p = bytes_new(len(msg) + 1)
+        _tr_push_str(p, msg)
+        kl = (1 << 8) | (level & 255)
+        _ts = _tr_append_frame(buf, meta, idx_ts, idx_off, kl, p)
+    }
+
+    fn span_enter(title: str) int {
+        prev_sid = meta[0]
+        sid = meta[1]
+        depth = meta[7]
+        if depth < 64 {
+            ints_set(meta, 8 + depth, prev_sid)
+        }
+        ints_set(meta, 7, depth + 1)
+        ints_set(meta, 0, sid)
+        ints_set(meta, 1, sid + 1)
+
+        p = bytes_new(len(title) + 1)
+        _tr_push_str(p, title)
+        kl = (2 << 8) | 2
+        ts = _tr_append_frame(buf, meta, idx_ts, idx_off, kl, p)
+        ints_set(meta, 4, ts)
+        return sid
+    }
+
+    fn span_exit(sid: int, start_ns: int, title: str) {
+        now_ns = clock_ns()
+        elapsed = now_ns - start_ns
+        if elapsed < 0 { elapsed = 0 }
+
+        p = bytes_new(len(title) + 16)
+        _tr_push_u64(p, elapsed)
+        _tr_push_str(p, title)
+
+        ints_set(meta, 0, sid)
+        kl = (3 << 8) | 2
+        _ts = _tr_append_frame(buf, meta, idx_ts, idx_off, kl, p)
+
+        depth = meta[7]
+        if depth > 0 {
+            nd = depth - 1
+            ints_set(meta, 7, nd)
+            if nd < 64 {
+                ints_set(meta, 0, meta[8 + nd])
+            }
+        } else {
+            ints_set(meta, 0, 0)
+        }
+    }
+
+    fn metric(name: str, val: float) {
+        p = bytes_new(len(name) + 16)
+        bytes_push_f64(p, val)
+        _tr_push_str(p, name)
+        kl = (4 << 8) | 2
+        _ts = _tr_append_frame(buf, meta, idx_ts, idx_off, kl, p)
+    }
+
+    fn emit_verified(vs: VerifiedState) bool {
+        wire = verified_encode(vs) catch _e { bytes_new(0) }
+        if len(wire) == 0 { return false }
+        prev_fc = meta[2]
+        kl = (48 << 8) | 2
+        _ts = _tr_append_frame(buf, meta, idx_ts, idx_off, kl, wire)
+        return meta[2] == (prev_fc + 1)
+    }
+
+    fn finalize() bytes {
+        return _tr_build_final(buf, meta, idx_ts, idx_off)
+    }
+
+    fn save(path: str) int {
+        if (len(path) == 0) or _tr_str_has_nul(path) { return -1 }
+        data = _tr_build_final(buf, meta, idx_ts, idx_off)
+        rc = fs_write_nofollow(path, data)
+        if rc < 0 { return rc }
+        return len(data)
+    }
+
+    fn frame_count() int {
+        return meta[2]
+    }
+
+    fn active_span_id() int {
+        return meta[0]
+    }
+
+    fn span_start_ns() int {
+        return meta[4]
+    }
+
+    fn index_count() int {
+        return meta[3]
+    }
+}
+
+# -----------------------------------------------------------------------------
+# 5. Top-Level File I/O & Structural Wire Verification
+# -----------------------------------------------------------------------------
+
+pure fn trace_verify_header(data: bytes) bool {
+    n = len(data)
+    if n < 24 { return false }
+
+    # Verify "SPTR" magic
+    if bytes_get(data, 0) != 83 { return false }
+    if bytes_get(data, 1) != 80 { return false }
+    if bytes_get(data, 2) != 84 { return false }
+    if bytes_get(data, 3) != 82 { return false }
+
+    # Verify version == 1 and exact HAS_INDEX flag (no unknown bits)
+    ver = _tr_load_u16(data, 4)
+    flags = _tr_load_u16(data, 6)
+    if ver != 1 { return false }
+    if flags != 1 { return false }
+
+    # Verify index_offset and trailing seek index geometry (overflow-safe)
+    idx_off = _tr_load_u64(data, 8)
+    if (idx_off < 16) or (idx_off > (n - 8)) { return false }
+
+    entry_cnt = _tr_load_u32(data, idx_off)
+    reserved = _tr_load_u32(data, idx_off + 4)
+    if reserved != 0 { return false }
+    if entry_cnt < 0 { return false }
+    rem = (n - idx_off) - 8
+    if (entry_cnt > (rem / 16)) or ((entry_cnt * 16) != rem) { return false }
+
+    # Verify every seek index offset points within the frame stream and is strictly increasing
+    prev_foff = 0
+    for i in 0..entry_cnt {
+        eoff = (idx_off + 8) + (i * 16)
+        foff = _tr_load_u64(data, eoff + 8)
+        if (foff < 16) or (foff > (idx_off - 32)) { return false }
+        if (i > 0) and (foff <= prev_foff) { return false }
+        prev_foff = foff
+    }
+
+    # Walk frame stream from offset 16 to idx_off to verify exact framing and that every
+    # seek-index foff matches a distinct observed frame start offset (overflow-safe)
+    pos = 16
+    idx_i = 0
+    for pos < idx_off {
+        if pos > (idx_off - 32) { return false }
+        if idx_i < entry_cnt {
+            eoff = (idx_off + 8) + (idx_i * 16)
+            foff = _tr_load_u64(data, eoff + 8)
+            if foff < pos { return false }
+            if foff == pos {
+                idx_i += 1
+            }
+        }
+        plen = _tr_load_u32(data, pos + 24)
+        if (plen < 0) or (plen > ((idx_off - pos) - 32)) { return false }
+        pos = (pos + 32) + plen
+    }
+    return (pos == idx_off) and (idx_i == entry_cnt)
+}
+
+fn trace_save_file(path: str, data: bytes) int ! str {
+    if (len(path) == 0) or _tr_str_has_nul(path) {
+        fail "trace_save_file: invalid path"
+    }
+    if not trace_verify_header(data) {
+        fail "trace_save_file: invalid .spartrace header or seek index"
+    }
+    rc = fs_write_nofollow(path, data)
+    if rc == -2 {
+        fail "trace_save_file: refused symlink or reparse point"
+    }
+    if rc == -3 {
+        fail "trace_save_file: refused non-regular file"
+    }
+    if rc < 0 {
+        fail "trace_save_file: failed to write " + path
+    }
+    return len(data)
+}
+
+# -----------------------------------------------------------------------------
+# 6. Canonical `.spartrace` v1.0 Binary Reader & Seek Index Lookup
+# -----------------------------------------------------------------------------
+
+record TraceFrame {
+    timestamp_ns: int
+    span_id: int
+    kind: int
+    level: int
+    offset: int
+    payload: bytes
+}
+
+priv pure fn _tr_str_has_nul(s: str) bool {
+    n = len(s)
+    for i in 0..n {
+        if str_byte(s, i) == 0 { return true }
+    }
+    return false
+}
+
+priv pure fn _tr_bytes_has_nul_range(b: bytes, lo: int, hi: int) bool {
+    for i in lo..hi {
+        if bytes_get(b, i) == 0 { return true }
+    }
+    return false
+}
+
+priv fn _tr_clone_bytes(src: bytes) bytes {
+    n = len(src)
+    out = bytes_new(n + 8)
+    if n > 0 { bytes_copy_slice(out, src, 0, n) }
+    return out
+}
+
+priv fn _tr_clone_slice(src: bytes, lo: int, hi: int) bytes {
+    n = hi - lo
+    if n <= 0 { return bytes_new(0) }
+    out = bytes_new(n + 8)
+    bytes_copy_slice(out, src, lo, hi)
+    return out
+}
+
+pure fn trace_frame_count(data: bytes) int {
+    if not trace_verify_header(data) { return -1 }
+    idx_off = _tr_load_u64(data, 8)
+    pos = 16
+    cnt = 0
+    for pos < idx_off {
+        plen = _tr_load_u32(data, pos + 24)
+        pos = (pos + 32) + plen
+        cnt += 1
+    }
+    return cnt
+}
+
+fn trace_read_frame_at(data: bytes, offset: int) TraceFrame ! str {
+    if not trace_verify_header(data) {
+        fail "trace_read_frame_at: invalid .spartrace data"
+    }
+    idx_off = _tr_load_u64(data, 8)
+    if (offset < 16) or (offset > (idx_off - 32)) {
+        fail "trace_read_frame_at: offset out of range"
+    }
+    # Walk from header start so arbitrary mid-payload offsets are rejected
+    pos = 16
+    for pos < idx_off {
+        plen = _tr_load_u32(data, pos + 24)
+        if pos == offset {
+            ts = _tr_load_u64(data, pos)
+            sid = _tr_load_u64(data, pos + 8)
+            kind = _tr_load_u16(data, pos + 20)
+            lvl = bytes_get(data, pos + 22)
+            pay = _tr_clone_slice(data, pos + 32, (pos + 32) + plen)
+            return TraceFrame(timestamp_ns: ts, span_id: sid, kind: kind, level: lvl, offset: pos, payload: pay)
+        }
+        if pos > offset {
+            fail "trace_read_frame_at: offset is not a valid frame boundary"
+        }
+        pos = (pos + 32) + plen
+    }
+    fail "trace_read_frame_at: offset not found"
+}
+
+fn trace_read_frame(data: bytes, index: int) TraceFrame ! str {
+    if index < 0 {
+        fail "trace_read_frame: negative index"
+    }
+    if not trace_verify_header(data) {
+        fail "trace_read_frame: invalid .spartrace data"
+    }
+    idx_off = _tr_load_u64(data, 8)
+    pos = 16
+    cur = 0
+    for pos < idx_off {
+        plen = _tr_load_u32(data, pos + 24)
+        if cur == index {
+            ts = _tr_load_u64(data, pos)
+            sid = _tr_load_u64(data, pos + 8)
+            kind = _tr_load_u16(data, pos + 20)
+            lvl = bytes_get(data, pos + 22)
+            pay = _tr_clone_slice(data, pos + 32, (pos + 32) + plen)
+            return TraceFrame(timestamp_ns: ts, span_id: sid, kind: kind, level: lvl, offset: pos, payload: pay)
+        }
+        pos = (pos + 32) + plen
+        cur += 1
+    }
+    fail "trace_read_frame: index out of bounds"
+}
+
+pure fn trace_seek_ts(data: bytes, target_ts_ns: int) int {
+    if not trace_verify_header(data) { return -1 }
+    idx_off = _tr_load_u64(data, 8)
+    if idx_off <= 16 { return -1 }
+    entry_cnt = _tr_load_u32(data, idx_off)
+    if entry_cnt <= 0 { return 16 }
+    # Full O(N/32) scan with unsigned 64-bit timestamps handles non-monotonic wall clocks
+    # and never skips leading frames prior to the first seek-index entry.
+    best_off = 16
+    found = 0
+    best_ts = 0
+    for i in 0..entry_cnt {
+        eoff = (idx_off + 8) + (i * 16)
+        ets = _tr_load_u64(data, eoff)
+        if _tr_u64_le(ets, target_ts_ns) {
+            if (found == 0) or _tr_u64_le(best_ts, ets) {
+                found = 1
+                best_ts = ets
+                best_off = _tr_load_u64(data, eoff + 8)
+            }
+        }
+    }
+    return best_off
+}
+
+# Loads and validates a `.spartrace` container via `fs_read_nofollow` + `trace_verify_header`.
+# Note: `sanitize(raw)` validates container framing & seek-index integrity; callers under
+# `--strict-taint` should still verify signatures/payloads before forwarding frame bytes to OS sinks.
+fn trace_load_file(path: str, max_bytes: int) bytes ! str {
+    if (len(path) == 0) or _tr_str_has_nul(path) {
+        fail "trace_load_file: invalid path"
+    }
+    if max_bytes < 24 {
+        fail "trace_load_file: max_bytes must be >= 24"
+    }
+    raw = fs_read_nofollow(path, max_bytes)
+    n = len(raw)
+    if n == -2 { fail "trace_load_file: refused symlink or reparse point" }
+    if n == -3 { fail "trace_load_file: refused non-regular file" }
+    if n == -4 { fail "trace_load_file: file exceeds max_bytes limit" }
+    if n < 0 { fail "trace_load_file: failed to read " + path }
+    clean = sanitize(raw)
+    if not trace_verify_header(clean) {
+        fail "trace_load_file: invalid .spartrace header or seek index"
+    }
+    return clean
+}
+
+# -----------------------------------------------------------------------------
+# 7. L1 `priv`-Encapsulated `AuthorityKey` (Opaque FIPS 204 ML-DSA-65 / ML-DSA-87)
+#    External callers cannot read, construct, or mutate secret key bytes (E0504).
+# -----------------------------------------------------------------------------
+
+record AuthorityKey {
+    priv key_id: str
+    priv pk: bytes
+    priv sk: bytes
+    priv destroyed: [int]
+}
+
+priv pure fn _tr_valid_label(s: str) bool {
+    n = len(s)
+    if (n <= 0) or (n > 255) { return false }
+    if _tr_str_has_nul(s) { return false }
+    return true
+}
+
+priv pure fn _tr_valid_mldsa_pk(pk: bytes) bool {
+    if len(pk) != 1952 { return false }
+    t1_or = 0
+    for i in 32..1952 {
+        t1_or = t1_or | bytes_get(pk, i)
+    }
+    return t1_or != 0
+}
+
+priv pure fn _tr_valid_mldsa87_pk(pk: bytes) bool {
+    if len(pk) != 2592 { return false }
+    t1_or = 0
+    for i in 32..2592 {
+        t1_or = t1_or | bytes_get(pk, i)
+    }
+    return t1_or != 0
+}
+
+priv pure fn _tr_valid_any_mldsa_pk(pk: bytes) bool {
+    return _tr_valid_mldsa_pk(pk) or _tr_valid_mldsa87_pk(pk)
+}
+
+fn authority_keygen(key_id: str, seed32: bytes) AuthorityKey ! str {
+    if not _tr_valid_label(key_id) {
+        fail "authority_keygen: key_id must be 1..255 NUL-free bytes"
+    }
+    if len(seed32) != 32 {
+        fail "authority_keygen: seed32 must be 32 bytes"
+    }
+    if bytes_is_all_zero(seed32) {
+        fail "authority_keygen: seed32 must not be all-zero"
+    }
+    pk_buf = bytes_new(1968)
+    sk_buf = bytes_new(4048)
+    rc = ml_dsa_65_keygen(seed32, pk_buf, sk_buf)
+    if (rc != 0) or ((not _tr_valid_mldsa_pk(pk_buf)) or (len(sk_buf) != 4032)) {
+        _tr_zeroize_bytes(sk_buf)
+        fail "authority_keygen: ML-DSA-65 key generation failed"
+    }
+    st_cell = ints_new(1)
+    ints_set(st_cell, 0, 0)
+    return AuthorityKey(key_id: key_id, pk: pk_buf, sk: sk_buf, destroyed: st_cell)
+}
+
+fn trace_auth_mldsa87_new(key_id: str, seed32: bytes) AuthorityKey ! str {
+    if not _tr_valid_label(key_id) {
+        fail "trace_auth_mldsa87_new: key_id must be 1..255 NUL-free bytes"
+    }
+    if len(seed32) != 32 {
+        fail "trace_auth_mldsa87_new: seed32 must be 32 bytes"
+    }
+    if bytes_is_all_zero(seed32) {
+        fail "trace_auth_mldsa87_new: seed32 must not be all-zero"
+    }
+    pk_buf = bytes_new(2608)
+    sk_buf = bytes_new(4912)
+    rc = ml_dsa_87_keygen(seed32, pk_buf, sk_buf)
+    if (rc != 0) or ((not _tr_valid_mldsa87_pk(pk_buf)) or (len(sk_buf) != 4896)) {
+        _tr_zeroize_bytes(sk_buf)
+        fail "trace_auth_mldsa87_new: ML-DSA-87 key generation failed"
+    }
+    st_cell = ints_new(1)
+    ints_set(st_cell, 0, 0)
+    return AuthorityKey(key_id: key_id, pk: pk_buf, sk: sk_buf, destroyed: st_cell)
+}
+
+fn trace_auth_mldsa87_from_secret(key_id: str, pk2592: bytes, sk4896: bytes) AuthorityKey ! str {
+    if not _tr_valid_label(key_id) {
+        fail "trace_auth_mldsa87_from_secret: key_id must be 1..255 NUL-free bytes"
+    }
+    if (not _tr_valid_mldsa87_pk(pk2592)) or (len(sk4896) != 4896) {
+        fail "trace_auth_mldsa87_from_secret: invalid or degenerate ML-DSA-87 key material"
+    }
+    if bytes_is_all_zero(sk4896) {
+        fail "trace_auth_mldsa87_from_secret: secret key must not be all-zero"
+    }
+    pk_c = _tr_clone_bytes(pk2592)
+    sk_c = _tr_clone_bytes(sk4896)
+    rho_pk = _tr_clone_slice(pk_c, 0, 32)
+    rho_sk = _tr_clone_slice(sk_c, 0, 32)
+    if not ct_eq_bytes(rho_pk, rho_sk) {
+        _tr_zeroize_bytes(sk_c)
+        fail "trace_auth_mldsa87_from_secret: pk/sk rho mismatch"
+    }
+    tr_pk = shake256_bytes(pk_c, 64)
+    tr_sk = _tr_clone_slice(sk_c, 64, 128)
+    if not ct_eq_bytes(tr_pk, tr_sk) {
+        _tr_zeroize_bytes(sk_c)
+        fail "trace_auth_mldsa87_from_secret: pk/sk tr binding mismatch"
+    }
+    pct_msg = bytes_new(32)
+    _tr_push_str(pct_msg, "SPAR.AUTHORITY.PCT.V1")
+    pct_ctx = bytes_new(24)
+    _tr_push_str(pct_ctx, "SPAR.VERIFIED.V1")
+    pct_rnd = _tr_zero32()
+    pct_sig = ml_dsa_87_sign(sk_c, pct_msg, pct_ctx, pct_rnd) catch _e { bytes_new(0) }
+    if (len(pct_sig) != 4627) or (not ml_dsa_87_verify(pk_c, pct_msg, pct_ctx, pct_sig)) {
+        _tr_zeroize_bytes(sk_c)
+        fail "trace_auth_mldsa87_from_secret: FIPS 204 ML-DSA-87 pairwise consistency test failed"
+    }
+    st_cell = ints_new(1)
+    ints_set(st_cell, 0, 0)
+    return AuthorityKey(key_id: key_id, pk: pk_c, sk: sk_c, destroyed: st_cell)
+}
+
+fn authority_from_secret(key_id: str, pk: bytes, sk: bytes) AuthorityKey ! str {
+    if not _tr_valid_label(key_id) {
+        fail "authority_from_secret: key_id must be 1..255 NUL-free bytes"
+    }
+    if (not _tr_valid_mldsa_pk(pk)) or (len(sk) != 4032) {
+        fail "authority_from_secret: invalid or degenerate ML-DSA-65 key material"
+    }
+    if bytes_is_all_zero(sk) {
+        fail "authority_from_secret: secret key must not be all-zero"
+    }
+    # Defensive copy before cryptographic cross-check (prevents caller mutation / aliasing)
+    pk_c = _tr_clone_bytes(pk)
+    sk_c = _tr_clone_bytes(sk)
+    rho_pk = _tr_clone_slice(pk_c, 0, 32)
+    rho_sk = _tr_clone_slice(sk_c, 0, 32)
+    if not ct_eq_bytes(rho_pk, rho_sk) {
+        _tr_zeroize_bytes(sk_c)
+        fail "authority_from_secret: pk/sk rho mismatch"
+    }
+    tr_pk = shake256_bytes(pk_c, 64)
+    tr_sk = _tr_clone_slice(sk_c, 64, 128)
+    if not ct_eq_bytes(tr_pk, tr_sk) {
+        _tr_zeroize_bytes(sk_c)
+        fail "authority_from_secret: pk/sk tr binding mismatch"
+    }
+    # FIPS 204 Pairwise Consistency Test (PCT): ensures secret polynomials (s1, s2, t0)
+    # actually correspond to pk rather than matching only public rho/tr headers.
+    pct_msg = bytes_new(32)
+    _tr_push_str(pct_msg, "SPAR.AUTHORITY.PCT.V1")
+    pct_ctx = bytes_new(24)
+    _tr_push_str(pct_ctx, "SPAR.VERIFIED.V1")
+    pct_rnd = _tr_zero32()
+    pct_sig = ml_dsa_65_sign(sk_c, pct_msg, pct_ctx, pct_rnd) catch _e { bytes_new(0) }
+    if (len(pct_sig) != 3309) or (not ml_dsa_65_verify(pk_c, pct_msg, pct_ctx, pct_sig)) {
+        _tr_zeroize_bytes(sk_c)
+        fail "authority_from_secret: FIPS 204 pairwise consistency test failed"
+    }
+    st_cell = ints_new(1)
+    ints_set(st_cell, 0, 0)
+    return AuthorityKey(key_id: key_id, pk: pk_c, sk: sk_c, destroyed: st_cell)
+}
+
+pure fn authority_key_id(auth: AuthorityKey) str {
+    return auth.key_id
+}
+
+fn authority_public_key(auth: AuthorityKey) bytes {
+    return _tr_clone_bytes(auth.pk)
+}
+
+fn authority_public_key_hex(auth: AuthorityKey) str {
+    return bytes_to_hex(auth.pk)
+}
+
+pure fn authority_is_active(auth: AuthorityKey) bool {
+    if len(auth.destroyed) < 1 { return false }
+    if auth.destroyed[0] != 0 { return false }
+    ok65 = (len(auth.pk) == 1952) and (len(auth.sk) == 4032)
+    ok87 = (len(auth.pk) == 2592) and (len(auth.sk) == 4896)
+    return ok65 or ok87
+}
+
+pure fn authority_sig_alg(auth: AuthorityKey) int {
+    if not authority_is_active(auth) { return 0 }
+    if (len(auth.pk) == 1952) and (len(auth.sk) == 4032) { return TRACE_SIG_ML_DSA_65 }
+    if (len(auth.pk) == 2592) and (len(auth.sk) == 4896) { return TRACE_SIG_ML_DSA_87 }
+    return 0
+}
+
+priv pure fn _tr_zeroize_bytes(b: bytes) {
+    n = len(b)
+    for i in 0..n {
+        bytes_set(b, i, 0)
+    }
+}
+
+fn authority_destroy(auth: AuthorityKey) {
+    if len(auth.destroyed) >= 1 {
+        ints_set(auth.destroyed, 0, 1)
+    }
+    _tr_zeroize_bytes(auth.sk)
+}
+
+# -----------------------------------------------------------------------------
+# 8. L1 `priv`-Encapsulated `VerifiedState` (Non-Malleable BLAKE3 + ML-DSA-65)
+#    All fields are `priv`: external code CANNOT construct, mutate, or `with`-copy
+#    a `VerifiedState` (compile-time E0504). Every input/output buffer is cloned.
+# -----------------------------------------------------------------------------
+
+record VerifiedState {
+    priv seq: int
+    priv signed: int
+    priv domain: str
+    priv auth_id: str
+    priv prev_hash: bytes
+    priv state_hash: bytes
+    priv payload: bytes
+    priv pk: bytes
+    priv sig: bytes
+}
+
+priv fn _tr_verified_ctx() bytes {
+    out = bytes_new(24)
+    _tr_push_str(out, "SPAR.VERIFIED.V1")
+    return out
+}
+
+priv fn _tr_zero32() bytes {
+    z = bytes_new(32)
+    for i in 0..32 { bytes_push(z, 0) }
+    return z
+}
+
+priv fn _tr_compute_state_hash(seq: int, signed: int, prev_hash: bytes, domain: str, auth_id: str, pk: bytes, payload: bytes) bytes {
+    dlen = len(domain)
+    alen = len(auth_id)
+    klen = len(pk)
+    plen = len(payload)
+    total = (((16 + 8) + 32) + 1) + ((((4 + dlen) + (4 + alen)) + (4 + klen)) + (4 + plen))
+    pre = bytes_new(total + 16)
+    _tr_push_str(pre, "SPAR.VERIFIED.V1")
+    _tr_push_u64(pre, seq)
+    bytes_copy_slice(pre, prev_hash, 0, 32)
+    bytes_push(pre, signed & 255)
+    _tr_push_u32(pre, dlen)
+    _tr_push_str(pre, domain)
+    _tr_push_u32(pre, alen)
+    _tr_push_str(pre, auth_id)
+    _tr_push_u32(pre, klen)
+    if klen > 0 { bytes_copy_slice(pre, pk, 0, klen) }
+    _tr_push_u32(pre, plen)
+    if plen > 0 { bytes_copy_slice(pre, payload, 0, plen) }
+    return blake3_bytes(pre)
+}
+
+priv fn _tr_verified_check_shape(vs: VerifiedState) bool {
+    if vs.seq < 0 { return false }
+    if (vs.signed != 0) and ((vs.signed != 1) and (vs.signed != 2)) { return false }
+    if not _tr_valid_label(vs.domain) { return false }
+    if (len(vs.prev_hash) != 32) or (len(vs.state_hash) != 32) { return false }
+    if vs.seq == 0 {
+        if not bytes_is_all_zero(vs.prev_hash) { return false }
+    } else {
+        if bytes_is_all_zero(vs.prev_hash) { return false }
+    }
+    if len(vs.payload) > 16777216 { return false }
+    if vs.signed == 0 {
+        if (len(vs.auth_id) != 0) or ((len(vs.pk) != 0) or (len(vs.sig) != 0)) { return false }
+    } elif vs.signed == 1 {
+        if not _tr_valid_label(vs.auth_id) { return false }
+        if (not _tr_valid_mldsa_pk(vs.pk)) or (len(vs.sig) != 3309) { return false }
+    } else {
+        if not _tr_valid_label(vs.auth_id) { return false }
+        if (not _tr_valid_mldsa87_pk(vs.pk)) or (len(vs.sig) != 4627) { return false }
+    }
+    return true
+}
+
+fn verified_verify(vs: VerifiedState) bool {
+    if not _tr_verified_check_shape(vs) { return false }
+    expect_h = _tr_compute_state_hash(vs.seq, vs.signed, vs.prev_hash, vs.domain, vs.auth_id, vs.pk, vs.payload)
+    if not ct_eq_bytes(expect_h, vs.state_hash) { return false }
+    if vs.signed == 1 {
+        ctx = _tr_verified_ctx()
+        return ml_dsa_65_verify(vs.pk, vs.state_hash, ctx, vs.sig)
+    }
+    if vs.signed == 2 {
+        ctx = _tr_verified_ctx()
+        return ml_dsa_87_verify(vs.pk, vs.state_hash, ctx, vs.sig)
+    }
+    return true
+}
+
+fn verified_verify_signed(vs: VerifiedState, expected_pk: bytes) bool {
+    if (vs.signed != 1) and (vs.signed != 2) { return false }
+    if (vs.signed == 1) and (not _tr_valid_mldsa_pk(expected_pk)) { return false }
+    if (vs.signed == 2) and (not _tr_valid_mldsa87_pk(expected_pk)) { return false }
+    if not ct_eq_bytes(vs.pk, expected_pk) { return false }
+    return verified_verify(vs)
+}
+
+fn verified_verify_mldsa87(vs: VerifiedState, expected_pk2592: bytes) bool {
+    if vs.signed != 2 { return false }
+    if not _tr_valid_mldsa87_pk(expected_pk2592) { return false }
+    if not ct_eq_bytes(vs.pk, expected_pk2592) { return false }
+    return verified_verify(vs)
+}
+
+fn verified_verify_link(prev: VerifiedState, next_vs: VerifiedState) bool {
+    if prev.seq == 0x7FFFFFFFFFFFFFFF { return false }
+    if next_vs.seq != (prev.seq + 1) { return false }
+    if next_vs.domain != prev.domain { return false }
+    # Prevent silent signed->unsigned downgrade or unpinned signer / algorithm switching
+    if prev.signed != next_vs.signed { return false }
+    if (prev.signed != 0) and (not ct_eq_bytes(prev.pk, next_vs.pk)) { return false }
+    if not ct_eq_bytes(next_vs.prev_hash, prev.state_hash) { return false }
+    if not verified_verify(prev) { return false }
+    return verified_verify(next_vs)
+}
+
+fn verified_verify_link_signed(prev: VerifiedState, next_vs: VerifiedState, expected_pk: bytes) bool {
+    if prev.seq == 0x7FFFFFFFFFFFFFFF { return false }
+    if next_vs.seq != (prev.seq + 1) { return false }
+    if next_vs.domain != prev.domain { return false }
+    if not _tr_valid_any_mldsa_pk(expected_pk) { return false }
+    if not ct_eq_bytes(next_vs.prev_hash, prev.state_hash) { return false }
+    if not verified_verify_signed(prev, expected_pk) { return false }
+    return verified_verify_signed(next_vs, expected_pk)
+}
+
+fn verified_genesis(domain: str, payload: bytes) VerifiedState ! str {
+    if not _tr_valid_label(domain) {
+        fail "verified_genesis: domain must be 1..255 NUL-free bytes"
+    }
+    if len(payload) > 16777216 {
+        fail "verified_genesis: payload exceeds 16 MiB limit"
+    }
+    pay_c = _tr_clone_bytes(payload)
+    prev_h = _tr_zero32()
+    empty_b = bytes_new(0)
+    sh = _tr_compute_state_hash(0, 0, prev_h, domain, "", empty_b, pay_c)
+    return VerifiedState(seq: 0, signed: 0, domain: domain, auth_id: "", prev_hash: prev_h, state_hash: sh, payload: pay_c, pk: bytes_new(0), sig: bytes_new(0))
+}
+
+fn verified_advance(prev: VerifiedState, payload: bytes) VerifiedState ! str {
+    if prev.signed != 0 {
+        fail "verified_advance: cannot downgrade signed state to unsigned; use verified_advance_signed"
+    }
+    if not verified_verify(prev) {
+        fail "verified_advance: previous state failed verification"
+    }
+    if prev.seq == 0x7FFFFFFFFFFFFFFF {
+        fail "verified_advance: sequence overflow"
+    }
+    if len(payload) > 16777216 {
+        fail "verified_advance: payload exceeds 16 MiB limit"
+    }
+    pay_c = _tr_clone_bytes(payload)
+    prev_h = _tr_clone_bytes(prev.state_hash)
+    empty_b = bytes_new(0)
+    nseq = prev.seq + 1
+    sh = _tr_compute_state_hash(nseq, 0, prev_h, prev.domain, "", empty_b, pay_c)
+    return VerifiedState(seq: nseq, signed: 0, domain: prev.domain, auth_id: "", prev_hash: prev_h, state_hash: sh, payload: pay_c, pk: bytes_new(0), sig: bytes_new(0))
+}
+
+fn verified_genesis_signed(auth: AuthorityKey, domain: str, payload: bytes, rnd32: bytes) VerifiedState ! str {
+    if not authority_is_active(auth) {
+        fail "verified_genesis_signed: authority key is destroyed or invalid"
+    }
+    if not _tr_valid_label(domain) {
+        fail "verified_genesis_signed: domain must be 1..255 NUL-free bytes"
+    }
+    if len(payload) > 16777216 {
+        fail "verified_genesis_signed: payload exceeds 16 MiB limit"
+    }
+    if len(rnd32) != 32 {
+        fail "verified_genesis_signed: rnd32 must be 32 bytes"
+    }
+    alg = authority_sig_alg(auth)
+    pay_c = _tr_clone_bytes(payload)
+    prev_h = _tr_zero32()
+    pk_c = _tr_clone_bytes(auth.pk)
+    sh = _tr_compute_state_hash(0, alg, prev_h, domain, auth.key_id, pk_c, pay_c)
+    ctx = _tr_verified_ctx()
+    sig_b = bytes_new(0)
+    if alg == TRACE_SIG_ML_DSA_87 {
+        sig_b = try ml_dsa_87_sign(auth.sk, sh, ctx, rnd32)
+    } else {
+        sig_b = try ml_dsa_65_sign(auth.sk, sh, ctx, rnd32)
+    }
+    return VerifiedState(seq: 0, signed: alg, domain: domain, auth_id: auth.key_id, prev_hash: prev_h, state_hash: sh, payload: pay_c, pk: pk_c, sig: sig_b)
+}
+
+fn verified_advance_signed(prev: VerifiedState, auth: AuthorityKey, payload: bytes, rnd32: bytes) VerifiedState ! str {
+    if not authority_is_active(auth) {
+        fail "verified_advance_signed: authority key is destroyed or invalid"
+    }
+    if not verified_verify(prev) {
+        fail "verified_advance_signed: previous state failed verification"
+    }
+    if prev.seq == 0x7FFFFFFFFFFFFFFF {
+        fail "verified_advance_signed: sequence overflow"
+    }
+    if len(payload) > 16777216 {
+        fail "verified_advance_signed: payload exceeds 16 MiB limit"
+    }
+    if len(rnd32) != 32 {
+        fail "verified_advance_signed: rnd32 must be 32 bytes"
+    }
+    alg = authority_sig_alg(auth)
+    pay_c = _tr_clone_bytes(payload)
+    prev_h = _tr_clone_bytes(prev.state_hash)
+    pk_c = _tr_clone_bytes(auth.pk)
+    nseq = prev.seq + 1
+    sh = _tr_compute_state_hash(nseq, alg, prev_h, prev.domain, auth.key_id, pk_c, pay_c)
+    ctx = _tr_verified_ctx()
+    sig_b = bytes_new(0)
+    if alg == TRACE_SIG_ML_DSA_87 {
+        sig_b = try ml_dsa_87_sign(auth.sk, sh, ctx, rnd32)
+    } else {
+        sig_b = try ml_dsa_65_sign(auth.sk, sh, ctx, rnd32)
+    }
+    return VerifiedState(seq: nseq, signed: alg, domain: prev.domain, auth_id: auth.key_id, prev_hash: prev_h, state_hash: sh, payload: pay_c, pk: pk_c, sig: sig_b)
+}
+
+# Typed convenience constructors (`str` and 8-byte LE `int`)
+
+fn verified_genesis_str(domain: str, payload: str) VerifiedState ! str {
+    if len(payload) > 16777216 {
+        fail "verified_genesis_str: payload exceeds 16 MiB limit"
+    }
+    b = bytes_new(len(payload) + 8)
+    _tr_push_str(b, payload)
+    return try verified_genesis(domain, b)
+}
+
+fn verified_advance_str(prev: VerifiedState, payload: str) VerifiedState ! str {
+    if len(payload) > 16777216 {
+        fail "verified_advance_str: payload exceeds 16 MiB limit"
+    }
+    b = bytes_new(len(payload) + 8)
+    _tr_push_str(b, payload)
+    return try verified_advance(prev, b)
+}
+
+fn verified_genesis_int(domain: str, val: int) VerifiedState ! str {
+    b = bytes_new(8)
+    _tr_push_u64(b, val)
+    return try verified_genesis(domain, b)
+}
+
+fn verified_advance_int(prev: VerifiedState, val: int) VerifiedState ! str {
+    b = bytes_new(8)
+    _tr_push_u64(b, val)
+    return try verified_advance(prev, b)
+}
+
+fn verified_genesis_signed_str(auth: AuthorityKey, domain: str, payload: str, rnd32: bytes) VerifiedState ! str {
+    if len(payload) > 16777216 {
+        fail "verified_genesis_signed_str: payload exceeds 16 MiB limit"
+    }
+    b = bytes_new(len(payload) + 8)
+    _tr_push_str(b, payload)
+    return try verified_genesis_signed(auth, domain, b, rnd32)
+}
+
+fn verified_advance_signed_str(prev: VerifiedState, auth: AuthorityKey, payload: str, rnd32: bytes) VerifiedState ! str {
+    if len(payload) > 16777216 {
+        fail "verified_advance_signed_str: payload exceeds 16 MiB limit"
+    }
+    b = bytes_new(len(payload) + 8)
+    _tr_push_str(b, payload)
+    return try verified_advance_signed(prev, auth, b, rnd32)
+}
+
+# Read-only defensive-cloning accessors
+
+pure fn verified_seq(vs: VerifiedState) int { return vs.seq }
+
+pure fn verified_is_signed(vs: VerifiedState) bool { return (vs.signed == 1) or (vs.signed == 2) }
+
+pure fn verified_sig_alg(vs: VerifiedState) int { return vs.signed }
+
+pure fn verified_domain(vs: VerifiedState) str { return vs.domain }
+
+pure fn verified_authority_id(vs: VerifiedState) str { return vs.auth_id }
+
+fn verified_payload_bytes(vs: VerifiedState) bytes {
+    return _tr_clone_bytes(vs.payload)
+}
+
+fn verified_payload_str(vs: VerifiedState) str {
+    return str_slice(vs.payload, 0, len(vs.payload))
+}
+
+pure fn verified_payload_int(vs: VerifiedState) int ! str {
+    if len(vs.payload) != 8 {
+        fail "verified_payload_int: payload length is not 8 bytes"
+    }
+    return _tr_load_u64(vs.payload, 0)
+}
+
+fn verified_hash(vs: VerifiedState) bytes {
+    return _tr_clone_bytes(vs.state_hash)
+}
+
+fn verified_hash_hex(vs: VerifiedState) str {
+    return bytes_to_hex(vs.state_hash)
+}
+
+fn verified_prev_hash(vs: VerifiedState) bytes {
+    return _tr_clone_bytes(vs.prev_hash)
+}
+
+fn verified_pubkey(vs: VerifiedState) bytes {
+    return _tr_clone_bytes(vs.pk)
+}
+
+fn verified_signature(vs: VerifiedState) bytes {
+    return _tr_clone_bytes(vs.sig)
+}
+
+# -----------------------------------------------------------------------------
+# 9. Canonical `"SPVS"` v1 Wire Codec & `.spartrace` Verified Chain Bridge
+# -----------------------------------------------------------------------------
+
+fn verified_encode(vs: VerifiedState) bytes ! str {
+    if not verified_verify(vs) {
+        fail "verified_encode: state failed integrity verification"
+    }
+    dlen = len(vs.domain)
+    alen = len(vs.auth_id)
+    plen = len(vs.payload)
+    klen = len(vs.pk)
+    slen = len(vs.sig)
+    total = 80 + (((4 + dlen) + (4 + alen)) + (((4 + plen) + (4 + klen)) + (4 + slen)))
+    out = bytes_new(total + 16)
+    # 8-byte header: "SPVS", u16 version=1, u8 flags=signed, u8 reserved=0
+    bytes_push(out, 83)
+    bytes_push(out, 80)
+    bytes_push(out, 86)
+    bytes_push(out, 83)
+    _tr_push_u16(out, 1)
+    bytes_push(out, vs.signed & 255)
+    bytes_push(out, 0)
+    # seq (8B) + prev_hash (32B) + state_hash (32B)
+    _tr_push_u64(out, vs.seq)
+    bytes_copy_slice(out, vs.prev_hash, 0, 32)
+    bytes_copy_slice(out, vs.state_hash, 0, 32)
+    # length-prefixed domain, auth_id, payload, pk, sig
+    _tr_push_u32(out, dlen)
+    _tr_push_str(out, vs.domain)
+    _tr_push_u32(out, alen)
+    _tr_push_str(out, vs.auth_id)
+    _tr_push_u32(out, plen)
+    if plen > 0 { bytes_copy_slice(out, vs.payload, 0, plen) }
+    _tr_push_u32(out, klen)
+    if klen > 0 { bytes_copy_slice(out, vs.pk, 0, klen) }
+    _tr_push_u32(out, slen)
+    if slen > 0 { bytes_copy_slice(out, vs.sig, 0, slen) }
+    return out
+}
+
+priv fn _tr_verified_decode_raw(raw: bytes) VerifiedState ! str {
+    n = len(raw)
+    if n < 100 {
+        fail "verified_decode: truncated SPVS header"
+    }
+    if ((bytes_get(raw, 0) != 83) or (bytes_get(raw, 1) != 80)) or ((bytes_get(raw, 2) != 86) or (bytes_get(raw, 3) != 83)) {
+        fail "verified_decode: invalid SPVS magic"
+    }
+    ver = _tr_load_u16(raw, 4)
+    flags = bytes_get(raw, 6)
+    rsv = bytes_get(raw, 7)
+    if (ver != 1) or (((flags != 0) and ((flags != 1) and (flags != 2))) or (rsv != 0)) {
+        fail "verified_decode: unsupported version or flags"
+    }
+    seq = _tr_load_u64(raw, 8)
+    if seq < 0 {
+        fail "verified_decode: negative sequence"
+    }
+    prev_h = _tr_clone_slice(raw, 16, 48)
+    state_h = _tr_clone_slice(raw, 48, 80)
+
+    pos = 80
+    # domain
+    if (n - pos) < 4 { fail "verified_decode: truncated domain length" }
+    dlen = _tr_load_u32(raw, pos)
+    pos += 4
+    if (dlen <= 0) or ((dlen > 255) or (dlen > (n - pos))) {
+        fail "verified_decode: invalid domain length"
+    }
+    if _tr_bytes_has_nul_range(raw, pos, pos + dlen) {
+        fail "verified_decode: NUL byte in domain"
+    }
+    dom = str_slice(raw, pos, pos + dlen)
+    pos += dlen
+
+    # auth_id
+    if (n - pos) < 4 { fail "verified_decode: truncated auth_id length" }
+    alen = _tr_load_u32(raw, pos)
+    pos += 4
+    if (alen < 0) or ((alen > 255) or (alen > (n - pos))) {
+        fail "verified_decode: invalid auth_id length"
+    }
+    if (flags == 0) and (alen != 0) {
+        fail "verified_decode: unsigned state must have empty auth_id"
+    }
+    if (flags != 0) and (alen == 0) {
+        fail "verified_decode: signed state requires non-empty auth_id"
+    }
+    if _tr_bytes_has_nul_range(raw, pos, pos + alen) {
+        fail "verified_decode: NUL byte in auth_id"
+    }
+    aid = str_slice(raw, pos, pos + alen)
+    pos += alen
+
+    # payload
+    if (n - pos) < 4 { fail "verified_decode: truncated payload length" }
+    plen = _tr_load_u32(raw, pos)
+    pos += 4
+    if (plen < 0) or ((plen > 16777216) or (plen > (n - pos))) {
+        fail "verified_decode: invalid payload length"
+    }
+    pay = _tr_clone_slice(raw, pos, pos + plen)
+    pos += plen
+
+    # pk
+    if (n - pos) < 4 { fail "verified_decode: truncated pk length" }
+    klen = _tr_load_u32(raw, pos)
+    pos += 4
+    if (flags == 0) and (klen != 0) {
+        fail "verified_decode: unsigned state must have empty pk"
+    }
+    if (flags == 1) and (klen != 1952) {
+        fail "verified_decode: signed state requires 1952-byte ML-DSA-65 pk"
+    }
+    if (flags == 2) and (klen != 2592) {
+        fail "verified_decode: signed state requires 2592-byte ML-DSA-87 pk"
+    }
+    if klen > (n - pos) { fail "verified_decode: truncated pk bytes" }
+    pk_b = _tr_clone_slice(raw, pos, pos + klen)
+    pos += klen
+
+    # sig
+    if (n - pos) < 4 { fail "verified_decode: truncated sig length" }
+    slen = _tr_load_u32(raw, pos)
+    pos += 4
+    if (flags == 0) and (slen != 0) {
+        fail "verified_decode: unsigned state must have empty sig"
+    }
+    if (flags == 1) and (slen != 3309) {
+        fail "verified_decode: signed state requires 3309-byte ML-DSA-65 sig"
+    }
+    if (flags == 2) and (slen != 4627) {
+        fail "verified_decode: signed state requires 4627-byte ML-DSA-87 sig"
+    }
+    if slen > (n - pos) { fail "verified_decode: truncated sig bytes" }
+    sig_b = _tr_clone_slice(raw, pos, pos + slen)
+    pos += slen
+
+    if pos != n {
+        fail "verified_decode: trailing garbage bytes"
+    }
+    vs = VerifiedState(seq: seq, signed: flags, domain: dom, auth_id: aid, prev_hash: prev_h, state_hash: state_h, payload: pay, pk: pk_b, sig: sig_b)
+    if not _tr_verified_check_shape(vs) {
+        fail "verified_decode: invalid state shape or degenerate public key"
+    }
+    return vs
+}
+
+fn verified_decode(raw: bytes) VerifiedState ! str {
+    vs = try _tr_verified_decode_raw(raw)
+    if not verified_verify(vs) {
+        fail "verified_decode: cryptographic verification failed"
+    }
+    return vs
+}
+
+fn verified_decode_signed(raw: bytes, expected_pk: bytes) VerifiedState ! str {
+    if not _tr_valid_any_mldsa_pk(expected_pk) {
+        fail "verified_decode_signed: expected_pk must be a valid non-degenerate ML-DSA-65 (1952B) or ML-DSA-87 (2592B) pk"
+    }
+    # Check signed flag and expected_pk BEFORE running expensive ML-DSA verification
+    vs = try _tr_verified_decode_raw(raw)
+    want_alg = 1
+    if len(expected_pk) == 2592 { want_alg = 2 }
+    if (vs.signed != want_alg) or (not ct_eq_bytes(vs.pk, expected_pk)) {
+        fail "verified_decode_signed: signature missing or public key mismatch"
+    }
+    if not verified_verify(vs) {
+        fail "verified_decode_signed: cryptographic verification failed"
+    }
+    return vs
+}
+
+fn trace_extract_verified(data: bytes, frame_index: int) VerifiedState ! str {
+    fr = try trace_read_frame(data, frame_index)
+    if fr.kind != 48 {
+        fail "trace_extract_verified: frame is not TRACE_KIND_VERIFIED"
+    }
+    return try verified_decode(fr.payload)
+}
+
+priv fn _tr_copy_into(dst: bytes, src: bytes) {
+    bytes_clear(dst)
+    n = len(src)
+    if n > 0 { bytes_copy_slice(dst, src, 0, n) }
+}
+
+priv fn _tr_copy_str_into(dst: bytes, s: str) {
+    bytes_clear(dst)
+    n = len(s)
+    for i in 0..n { bytes_push(dst, str_byte(s, i)) }
+}
+
+priv pure fn _tr_bytes_eq_str(b: bytes, s: str) bool {
+    n = len(b)
+    if n != len(s) { return false }
+    for i in 0..n {
+        if bytes_get(b, i) != str_byte(s, i) { return false }
+    }
+    return true
+}
+
+priv fn _tr_verify_chain_frame(
+    data: bytes,
+    fstart: int,
+    plen: int,
+    require_sig: bool,
+    expected_pk: bytes,
+    chain_cnt: int,
+    chain_meta: [int],
+    chain_dom_buf: bytes,
+    chain_pk: bytes,
+    last_hash: bytes
+) int {
+    # Returns 0 on success, or error code 1..7 so caller can run this inside a
+    # fixed-size scoped `arena` without escaping arena pointers or unwinding across arena exit.
+    raw = _tr_clone_slice(data, fstart, fstart + plen)
+    vs = _tr_verified_decode_raw(raw) catch _e {
+        return 1
+    }
+    if require_sig {
+        want_alg = 1
+        if len(expected_pk) == 2592 { want_alg = 2 }
+        if (vs.signed != want_alg) or (not ct_eq_bytes(vs.pk, expected_pk)) {
+            return 2
+        }
+    }
+    if vs.seq != chain_cnt {
+        return 3
+    }
+    if chain_cnt == 0 {
+        _tr_copy_str_into(chain_dom_buf, vs.domain)
+        ints_set(chain_meta, 0, vs.signed)
+        if vs.signed != 0 { _tr_copy_into(chain_pk, vs.pk) }
+    } else {
+        if not _tr_bytes_eq_str(chain_dom_buf, vs.domain) {
+            return 4
+        }
+        if vs.signed != chain_meta[0] {
+            return 5
+        }
+        if (chain_meta[0] != 0) and (not ct_eq_bytes(vs.pk, chain_pk)) {
+            return 6
+        }
+        if not ct_eq_bytes(vs.prev_hash, last_hash) {
+            return 7
+        }
+    }
+    if not verified_verify(vs) {
+        return 8
+    }
+    _tr_copy_into(last_hash, vs.state_hash)
+    return 0
+}
+
+fn trace_verify_verified_chain(data: bytes, expected_pk: bytes) int ! str {
+    if not trace_verify_header(data) {
+        fail "trace_verify_verified_chain: invalid .spartrace data"
+    }
+    require_sig = len(expected_pk) > 0
+    if require_sig and (not _tr_valid_any_mldsa_pk(expected_pk)) {
+        fail "trace_verify_verified_chain: expected_pk must be empty or a valid non-degenerate ML-DSA-65 (1952B) or ML-DSA-87 (2592B) pk"
+    }
+    idx_off = _tr_load_u64(data, 8)
+    pos = 16
+    chain_cnt = 0
+    chain_meta = ints_new(2)
+    ints_set(chain_meta, 0, 0)
+    chain_dom_buf = bytes_new(280)
+    chain_pk = bytes_new(2608)
+    last_hash = bytes_new(48)
+    for _ in 0..32 { bytes_push(last_hash, 0) }
+    for pos < idx_off {
+        kind = _tr_load_u16(data, pos + 20)
+        plen = _tr_load_u32(data, pos + 24)
+        if kind == 48 {
+            rc = 0
+            # Run per-frame decode + BLAKE3 + ML-DSA-65/87 verify in a scoped 2 MiB arena for
+            # flat O(1) heap memory across thousands of frames; fall back for >256 KiB payloads.
+            if plen <= 262144 {
+                arena 2097152 {
+                    rc = _tr_verify_chain_frame(data, pos + 32, plen, require_sig, expected_pk, chain_cnt, chain_meta, chain_dom_buf, chain_pk, last_hash)
+                }
+            } else {
+                rc = _tr_verify_chain_frame(data, pos + 32, plen, require_sig, expected_pk, chain_cnt, chain_meta, chain_dom_buf, chain_pk, last_hash)
+            }
+            if rc == 1 { fail "trace_verify_verified_chain: malformed SPVS frame" }
+            if rc == 2 { fail "trace_verify_verified_chain: frame signature or public key mismatch" }
+            if rc == 3 { fail "trace_verify_verified_chain: non-contiguous sequence number" }
+            if rc == 4 { fail "trace_verify_verified_chain: domain mismatch across chain" }
+            if rc == 5 { fail "trace_verify_verified_chain: mixed signed/unsigned mode across chain" }
+            if rc == 6 { fail "trace_verify_verified_chain: signer key changed mid-chain" }
+            if rc == 7 { fail "trace_verify_verified_chain: broken BLAKE3 prev_hash link" }
+            if rc != 0 { fail "trace_verify_verified_chain: cryptographic verification failed" }
+            chain_cnt += 1
+        }
+        pos = (pos + 32) + plen
+    }
+    if chain_cnt == 0 {
+        fail "trace_verify_verified_chain: no TRACE_KIND_VERIFIED frames found"
+    }
+    return chain_cnt
+}
+
+# CNSA 2.0 Level 5 `.spartrace` verified chain verifier (strictly requires 2592B ML-DSA-87 key).
+fn trace_verify_mldsa87(data: bytes, expected_pk2592: bytes) int ! str {
+    if not _tr_valid_mldsa87_pk(expected_pk2592) {
+        fail "trace_verify_mldsa87: expected_pk2592 must be a valid non-degenerate 2592-byte ML-DSA-87 pk"
+    }
+    return try trace_verify_verified_chain(data, expected_pk2592)
+}

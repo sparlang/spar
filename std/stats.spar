@@ -1,0 +1,1503 @@
+# std/stats.spar — Numerically Stable Descriptive Statistics, OLS & Vector Metrics
+# Zero C, Zero I/O — import with: `use std/stats allow alloc`
+
+allow alloc
+
+use std/math
+
+# -----------------------------------------------------------------------------
+# 0. Exact Power-of-2 Scale Normalization Helpers (Zero Rounding Error)
+# -----------------------------------------------------------------------------
+
+pure fn _stats_exp2_floor(x: float) int {
+    v = x
+    e = 0
+    p32 = 4294967296.0
+    p64 = p32 * p32
+    p128 = p64 * p64
+    p256 = p128 * p128
+    p512 = p256 * p256
+    n32 = 1.0 / p32
+    n64 = n32 * n32
+    n128 = n64 * n64
+    n256 = n128 * n128
+    n512 = n256 * n256
+    if v >= p512 {
+        v = v * n512
+        e += 512
+    }
+    if v >= p256 {
+        v = v * n256
+        e += 256
+    }
+    if v >= p128 {
+        v = v * n128
+        e += 128
+    }
+    if v >= p64 {
+        v = v * n64
+        e += 64
+    }
+    if v >= p32 {
+        v = v * n32
+        e += 32
+    }
+    if v < n512 {
+        v = v * p512
+        e -= 512
+    }
+    if v < n512 {
+        v = v * p512
+        e -= 512
+    }
+    if v < n256 {
+        v = v * p256
+        e -= 256
+    }
+    if v < n128 {
+        v = v * p128
+        e -= 128
+    }
+    if v < n64 {
+        v = v * p64
+        e -= 64
+    }
+    if v < n32 {
+        v = v * p32
+        e -= 32
+    }
+    p16 = 65536.0
+    n16 = 1.0 / p16
+    if v >= p16 {
+        v = v * n16
+        e += 16
+    }
+    if v < n16 {
+        v = v * p16
+        e -= 16
+    }
+    if v >= 256.0 {
+        v = v * 0.00390625
+        e += 8
+    }
+    if v < 0.00390625 {
+        v = v * 256.0
+        e -= 8
+    }
+    if v >= 16.0 {
+        v = v * 0.0625
+        e += 4
+    }
+    if v < 0.0625 {
+        v = v * 16.0
+        e -= 4
+    }
+    if v >= 4.0 {
+        v = v * 0.25
+        e += 2
+    }
+    if v < 0.25 {
+        v = v * 4.0
+        e -= 2
+    }
+    if v >= 2.0 {
+        v = v * 0.5
+        e += 1
+    }
+    if v < 0.5 {
+        v = v * 2.0
+        e -= 1
+    }
+    if v < 1.0 {
+        e -= 1
+    }
+    return e
+}
+
+pure fn _stats_ldexp(x: float, exp2: int) float {
+    if (((x - x) != 0.0) or (x == 0.0)) or (exp2 == 0) {
+        return x
+    }
+    if exp2 > 2200 {
+        if x < 0.0 {
+            return 0.0 - math_inf()
+        }
+        return math_inf()
+    }
+    if exp2 < -2200 {
+        return 0.0
+    }
+    v = x
+    k = exp2
+    if k > 0 {
+        if k >= 16 {
+            p32 = 4294967296.0
+            if k >= 512 {
+                p64 = p32 * p32
+                p256 = (p64 * p64) * (p64 * p64)
+                p512 = p256 * p256
+                for k >= 512 {
+                    v = v * p512
+                    k -= 512
+                }
+            }
+            if (k & 256) != 0 {
+                p64 = p32 * p32
+                v = v * ((p64 * p64) * (p64 * p64))
+            }
+            if (k & 128) != 0 {
+                p64 = p32 * p32
+                v = v * (p64 * p64)
+            }
+            if (k & 64) != 0 {
+                v = v * (p32 * p32)
+            }
+            if (k & 32) != 0 {
+                v = v * p32
+            }
+            if (k & 16) != 0 {
+                v = v * 65536.0
+            }
+        }
+        if (k & 8) != 0 {
+            v = v * 256.0
+        }
+        if (k & 4) != 0 {
+            v = v * 16.0
+        }
+        if (k & 2) != 0 {
+            v = v * 4.0
+        }
+        if (k & 1) != 0 {
+            v = v * 2.0
+        }
+        return v
+    }
+    nk = 0 - k
+    if nk >= 16 {
+        n32 = 1.0 / 4294967296.0
+        if nk >= 512 {
+            n64 = n32 * n32
+            n256 = (n64 * n64) * (n64 * n64)
+            n512 = n256 * n256
+            for nk >= 512 {
+                v = v * n512
+                nk -= 512
+            }
+        }
+        if (nk & 256) != 0 {
+            n64 = n32 * n32
+            v = v * ((n64 * n64) * (n64 * n64))
+        }
+        if (nk & 128) != 0 {
+            n64 = n32 * n32
+            v = v * (n64 * n64)
+        }
+        if (nk & 64) != 0 {
+            v = v * (n32 * n32)
+        }
+        if (nk & 32) != 0 {
+            v = v * n32
+        }
+        if (nk & 16) != 0 {
+            v = v * 0.0000152587890625
+        }
+    }
+    if (nk & 8) != 0 {
+        v = v * 0.00390625
+    }
+    if (nk & 4) != 0 {
+        v = v * 0.0625
+    }
+    if (nk & 2) != 0 {
+        v = v * 0.25
+    }
+    if (nk & 1) != 0 {
+        v = v * 0.5
+    }
+    return v
+}
+
+pure fn _stats_max_abs_finite(xs: [float]) float {
+    # Returns max(|xs[i]|) if all elements are finite, or -1.0 if any element is non-finite.
+    n = len(xs)
+    max_abs = 0.0
+    for i in 0..n {
+        v = xs[i]
+        if (v - v) != 0.0 {
+            return -1.0
+        }
+        av = abs(v)
+        if av > max_abs {
+            max_abs = av
+        }
+    }
+    return max_abs
+}
+
+pure fn _stats_scaled_mean(xs: [float], shift: int) float {
+    n = len(xs)
+    s = 0.0
+    c = 0.0
+    if shift == 0 {
+        for i in 0..n {
+            v = xs[i]
+            t = s + v
+            if abs(s) >= abs(v) {
+                c = c + ((s - t) + v)
+            } else {
+                c = c + ((v - t) + s)
+            }
+            s = t
+        }
+        return (s + c) / (n as float)
+    }
+    if (shift >= -1020) and (shift <= 1020) {
+        sc = _stats_ldexp(1.0, shift)
+        for i in 0..n {
+            v = xs[i] * sc
+            t = s + v
+            if abs(s) >= abs(v) {
+                c = c + ((s - t) + v)
+            } else {
+                c = c + ((v - t) + s)
+            }
+            s = t
+        }
+        return (s + c) / (n as float)
+    }
+    h1 = shift / 2
+    h2 = shift - h1
+    s1 = _stats_ldexp(1.0, h1)
+    s2 = _stats_ldexp(1.0, h2)
+    for i in 0..n {
+        v = (xs[i] * s1) * s2
+        t = s + v
+        if abs(s) >= abs(v) {
+            c = c + ((s - t) + v)
+        } else {
+            c = c + ((v - t) + s)
+        }
+        s = t
+    }
+    return (s + c) / (n as float)
+}
+
+# -----------------------------------------------------------------------------
+# 1. Summation, Central Tendency & Welford Dispersion
+# -----------------------------------------------------------------------------
+
+pure fn stats_sum(xs: [float]) float {
+    n = len(xs)
+    s = 0.0
+    c = 0.0
+    for i in 0..n {
+        v = xs[i]
+        t = s + v
+        if abs(s) >= abs(v) {
+            c = c + ((s - t) + v)
+        } else {
+            c = c + ((v - t) + s)
+        }
+        s = t
+    }
+    res = s + c
+    if (res - res) == 0.0 {
+        return res
+    }
+    # Fallback for non-finite elements or intermediate sum overflow (preserves +-Inf / NaN)
+    s = 0.0
+    c = 0.0
+    for i in 0..n {
+        v = xs[i]
+        if (v - v) != 0.0 {
+            s = s + v
+            c = 0.0
+            continue
+        }
+        if (s - s) != 0.0 {
+            s = s + v
+            continue
+        }
+        t = s + v
+        if (t - t) != 0.0 {
+            s = t
+            c = 0.0
+            continue
+        }
+        if abs(s) >= abs(v) {
+            c = c + ((s - t) + v)
+        } else {
+            c = c + ((v - t) + s)
+        }
+        s = t
+    }
+    return s + c
+}
+
+pure fn stats_mean(xs: [float]) float ! str {
+    n = len(xs)
+    if n == 0 {
+        fail "stats_mean: empty input"
+    }
+    s = stats_sum(xs)
+    if (s - s) == 0.0 {
+        return s / (n as float)
+    }
+    max_abs = _stats_max_abs_finite(xs)
+    if max_abs < 0.0 {
+        return s / (n as float)
+    }
+    if max_abs == 0.0 {
+        return 0.0
+    }
+    e = _stats_exp2_floor(max_abs)
+    return _stats_ldexp(_stats_scaled_mean(xs, 0 - e), e)
+}
+
+pure fn _stats_scaled_welford_m2(xs: [float], shift: int) float {
+    n = len(xs)
+    mean = 0.0
+    m2 = 0.0
+    if shift == 0 {
+        for i in 0..n {
+            v = xs[i]
+            k = (i + 1) as float
+            delta = v - mean
+            mean = mean + (delta / k)
+            delta2 = v - mean
+            m2 = m2 + (delta * delta2)
+        }
+    } elif (shift >= -1020) and (shift <= 1020) {
+        sc = _stats_ldexp(1.0, shift)
+        for i in 0..n {
+            v = xs[i] * sc
+            k = (i + 1) as float
+            delta = v - mean
+            mean = mean + (delta / k)
+            delta2 = v - mean
+            m2 = m2 + (delta * delta2)
+        }
+    } else {
+        h1 = shift / 2
+        h2 = shift - h1
+        s1 = _stats_ldexp(1.0, h1)
+        s2 = _stats_ldexp(1.0, h2)
+        for i in 0..n {
+            v = (xs[i] * s1) * s2
+            k = (i + 1) as float
+            delta = v - mean
+            mean = mean + (delta / k)
+            delta2 = v - mean
+            m2 = m2 + (delta * delta2)
+        }
+    }
+    if m2 < 0.0 {
+        return 0.0
+    }
+    return m2
+}
+
+pure fn _stats_fast_m2(xs: [float]) float {
+    # Fast two-pass compensated sum of squared deviations for normal-scale floats [2^-256, 2^256].
+    # Returns -1.0 if scaling or non-finite handling is needed.
+    n = len(xs)
+    s = 0.0
+    c = 0.0
+    max_abs = 0.0
+    for i in 0..n {
+        v = xs[i]
+        av = abs(v)
+        if av > max_abs {
+            max_abs = av
+        }
+        t = s + v
+        if abs(s) >= av {
+            c = c + ((s - t) + v)
+        } else {
+            c = c + ((v - t) + s)
+        }
+        s = t
+    }
+    total = s + c
+    if (total - total) != 0.0 {
+        return -1.0
+    }
+    if max_abs == 0.0 {
+        return 0.0
+    }
+    p32 = 4294967296.0
+    p64 = p32 * p32
+    p128 = p64 * p64
+    p256 = p128 * p128
+    n256 = 1.0 / p256
+    if (max_abs < n256) or (max_abs > p256) {
+        return -1.0
+    }
+    nf = n as float
+    mean = total / nf
+    m2 = 0.0
+    corr = 0.0
+    for i in 0..n {
+        d = xs[i] - mean
+        m2 = m2 + (d * d)
+        corr = corr + d
+    }
+    m2 = m2 - ((corr * corr) / nf)
+    if m2 < 0.0 {
+        return 0.0
+    }
+    return m2
+}
+
+pure fn stats_variance(xs: [float]) float ! str {
+    n = len(xs)
+    if n == 0 {
+        fail "stats_variance: empty input"
+    }
+    fast = _stats_fast_m2(xs)
+    if fast >= 0.0 {
+        return fast / (n as float)
+    }
+    max_abs = _stats_max_abs_finite(xs)
+    if max_abs < 0.0 {
+        return math_nan()
+    }
+    if max_abs == 0.0 {
+        return 0.0
+    }
+    e = _stats_exp2_floor(max_abs)
+    m2_s = _stats_scaled_welford_m2(xs, 0 - e)
+    return _stats_ldexp(m2_s / (n as float), 2 * e)
+}
+
+pure fn stats_sample_variance(xs: [float]) float ! str {
+    n = len(xs)
+    if n < 2 {
+        fail "stats_sample_variance: requires at least 2 elements"
+    }
+    fast = _stats_fast_m2(xs)
+    if fast >= 0.0 {
+        return fast / ((n - 1) as float)
+    }
+    max_abs = _stats_max_abs_finite(xs)
+    if max_abs < 0.0 {
+        return math_nan()
+    }
+    if max_abs == 0.0 {
+        return 0.0
+    }
+    e = _stats_exp2_floor(max_abs)
+    m2_s = _stats_scaled_welford_m2(xs, 0 - e)
+    return _stats_ldexp(m2_s / ((n - 1) as float), 2 * e)
+}
+
+pure fn stats_stddev(xs: [float]) float ! str {
+    n = len(xs)
+    if n == 0 {
+        fail "stats_stddev: empty input"
+    }
+    fast = _stats_fast_m2(xs)
+    if fast >= 0.0 {
+        return f64_sqrt(fast / (n as float))
+    }
+    max_abs = _stats_max_abs_finite(xs)
+    if max_abs < 0.0 {
+        return math_nan()
+    }
+    if max_abs == 0.0 {
+        return 0.0
+    }
+    e = _stats_exp2_floor(max_abs)
+    m2_s = _stats_scaled_welford_m2(xs, 0 - e)
+    return _stats_ldexp(f64_sqrt(m2_s / (n as float)), e)
+}
+
+pure fn stats_sample_stddev(xs: [float]) float ! str {
+    n = len(xs)
+    if n < 2 {
+        fail "stats_sample_stddev: requires at least 2 elements"
+    }
+    fast = _stats_fast_m2(xs)
+    if fast >= 0.0 {
+        return f64_sqrt(fast / ((n - 1) as float))
+    }
+    max_abs = _stats_max_abs_finite(xs)
+    if max_abs < 0.0 {
+        return math_nan()
+    }
+    if max_abs == 0.0 {
+        return 0.0
+    }
+    e = _stats_exp2_floor(max_abs)
+    m2_s = _stats_scaled_welford_m2(xs, 0 - e)
+    return _stats_ldexp(f64_sqrt(m2_s / ((n - 1) as float)), e)
+}
+
+pure fn stats_min(xs: [float]) float ! str {
+    n = len(xs)
+    if n == 0 {
+        fail "stats_min: empty input"
+    }
+    best = xs[0]
+    if best != best {
+        return math_nan()
+    }
+    for i in 1..n {
+        v = xs[i]
+        if v != v {
+            return math_nan()
+        }
+        if v < best {
+            best = v
+        } elif (v == 0.0) and (best == 0.0) {
+            if (1.0 / v) < 0.0 {
+                best = v
+            }
+        }
+    }
+    return best
+}
+
+pure fn stats_max(xs: [float]) float ! str {
+    n = len(xs)
+    if n == 0 {
+        fail "stats_max: empty input"
+    }
+    best = xs[0]
+    if best != best {
+        return math_nan()
+    }
+    for i in 1..n {
+        v = xs[i]
+        if v != v {
+            return math_nan()
+        }
+        if v > best {
+            best = v
+        } elif (v == 0.0) and (best == 0.0) {
+            if (1.0 / v) > 0.0 {
+                best = v
+            }
+        }
+    }
+    return best
+}
+
+# -----------------------------------------------------------------------------
+# 2. Order Statistics (Non-Mutating Copy + O(n) 3-Way Introselect)
+# -----------------------------------------------------------------------------
+
+fn _stats_sift_down_range(a: [float], base: int, start: int, end_i: int) {
+    root = start
+    for ((root * 2) + 1) <= end_i {
+        child = (root * 2) + 1
+        swap_i = root
+        if a[base + swap_i] < a[base + child] {
+            swap_i = child
+        }
+        if ((child + 1) <= end_i) and (a[base + swap_i] < a[(base + child) + 1]) {
+            swap_i = child + 1
+        }
+        if swap_i == root {
+            return
+        }
+        tmp = a[base + root]
+        a[base + root] = a[base + swap_i]
+        a[base + swap_i] = tmp
+        root = swap_i
+    }
+}
+
+fn _stats_heapsort_range(a: [float], lo: int, hi: int) {
+    m = (hi - lo) + 1
+    if m <= 1 {
+        return
+    }
+    start = (m / 2) - 1
+    for start >= 0 {
+        _stats_sift_down_range(a, lo, start, m - 1)
+        start -= 1
+    }
+    end_i = m - 1
+    for end_i > 0 {
+        tmp = a[lo + end_i]
+        a[lo + end_i] = a[lo]
+        a[lo] = tmp
+        end_i -= 1
+        _stats_sift_down_range(a, lo, 0, end_i)
+    }
+}
+
+fn _stats_select_kth(a: [float], lo_in: int, hi_in: int, k: int) {
+    # 3-way Introselect: O(n) expected time, O(n log n) guaranteed worst-case via heapsort fallback.
+    # Guarantees a[lo_in..k-1] <= a[k] <= a[k+1..hi_in].
+    lo = lo_in
+    hi = hi_in
+    depth = 64
+    for lo < hi {
+        if (hi - lo) <= 16 {
+            i = lo + 1
+            for i <= hi {
+                key = a[i]
+                j = i - 1
+                for (j >= lo) and (a[j] > key) {
+                    a[j + 1] = a[j]
+                    j -= 1
+                }
+                a[j + 1] = key
+                i += 1
+            }
+            return
+        }
+        if depth <= 0 {
+            _stats_heapsort_range(a, lo, hi)
+            return
+        }
+        depth -= 1
+        mid = lo + ((hi - lo) / 2)
+        va = a[lo]
+        vb = a[mid]
+        vc = a[hi]
+        p = vb
+        if va < vb {
+            if vb < vc {
+                p = vb
+            } elif va < vc {
+                p = vc
+            } else {
+                p = va
+            }
+        } else {
+            if va < vc {
+                p = va
+            } elif vb < vc {
+                p = vc
+            } else {
+                p = vb
+            }
+        }
+        lt = lo
+        i = lo
+        gt = hi
+        for i <= gt {
+            v = a[i]
+            if v < p {
+                a[i] = a[lt]
+                a[lt] = v
+                lt += 1
+                i += 1
+            } elif v > p {
+                a[i] = a[gt]
+                a[gt] = v
+                gt -= 1
+            } else {
+                i += 1
+            }
+        }
+        if k < lt {
+            hi = lt - 1
+        } elif k > gt {
+            lo = gt + 1
+        } else {
+            return
+        }
+    }
+}
+
+fn stats_median(xs: [float]) float ! str {
+    n = len(xs)
+    if n == 0 {
+        fail "stats_median: empty input"
+    }
+    out: [float] = seq_new(n)
+    for i in 0..n {
+        v = xs[i]
+        if v != v {
+            return math_nan()
+        }
+        push(out, v)
+    }
+    if n == 1 {
+        return out[0]
+    }
+    mid = n / 2
+    _stats_select_kth(out, 0, n - 1, mid)
+    hi_v = out[mid]
+    if (n & 1) == 1 {
+        return hi_v
+    }
+    lo_v = out[0]
+    for i in 1..mid {
+        if out[i] > lo_v {
+            lo_v = out[i]
+        }
+    }
+    return (lo_v * 0.5) + (hi_v * 0.5)
+}
+
+fn stats_quantile(xs: [float], q: float) float ! str {
+    n = len(xs)
+    if n == 0 {
+        fail "stats_quantile: empty input"
+    }
+    if (q != q) or ((q < 0.0) or (q > 1.0)) {
+        fail "stats_quantile: q must be in [0.0, 1.0]"
+    }
+    if q == 0.0 {
+        return try stats_min(xs)
+    }
+    if q == 1.0 {
+        return try stats_max(xs)
+    }
+    out: [float] = seq_new(n)
+    for i in 0..n {
+        v = xs[i]
+        if v != v {
+            return math_nan()
+        }
+        push(out, v)
+    }
+    if n == 1 {
+        return out[0]
+    }
+    pos = q * ((n - 1) as float)
+    lo = math_floor(pos) as int
+    hi = lo + 1
+    if hi >= n {
+        _stats_select_kth(out, 0, n - 1, n - 1)
+        return out[n - 1]
+    }
+    frac = pos - (lo as float)
+    _stats_select_kth(out, 0, n - 1, lo)
+    v_lo = out[lo]
+    if frac == 0.0 {
+        return v_lo
+    }
+    v_hi = out[hi]
+    for i in (hi + 1)..n {
+        if out[i] < v_hi {
+            v_hi = out[i]
+        }
+    }
+    if v_lo == v_hi {
+        return v_lo
+    }
+    return ((1.0 - frac) * v_lo) + (frac * v_hi)
+}
+
+fn stats_iqr(xs: [float]) float ! str {
+    n = len(xs)
+    if n == 0 {
+        fail "stats_iqr: empty input"
+    }
+    out: [float] = seq_new(n)
+    for i in 0..n {
+        v = xs[i]
+        if v != v {
+            return math_nan()
+        }
+        push(out, v)
+    }
+    if n == 1 {
+        return 0.0
+    }
+    nm1 = (n - 1) as float
+    pos25 = 0.25 * nm1
+    lo25 = math_floor(pos25) as int
+    hi25 = lo25 + 1
+    frac25 = pos25 - (lo25 as float)
+    _stats_select_kth(out, 0, n - 1, lo25)
+    v_lo25 = out[lo25]
+    q25 = v_lo25
+    if (frac25 != 0.0) and (hi25 < n) {
+        v_hi25 = out[hi25]
+        for i in (hi25 + 1)..n {
+            if out[i] < v_hi25 {
+                v_hi25 = out[i]
+            }
+        }
+        if v_lo25 != v_hi25 {
+            q25 = ((1.0 - frac25) * v_lo25) + (frac25 * v_hi25)
+        }
+    }
+    pos75 = 0.75 * nm1
+    lo75 = math_floor(pos75) as int
+    hi75 = lo75 + 1
+    frac75 = pos75 - (lo75 as float)
+    if lo75 > lo25 {
+        _stats_select_kth(out, lo25 + 1, n - 1, lo75)
+    }
+    v_lo75 = out[lo75]
+    q75 = v_lo75
+    if (frac75 != 0.0) and (hi75 < n) {
+        v_hi75 = out[hi75]
+        for i in (hi75 + 1)..n {
+            if out[i] < v_hi75 {
+                v_hi75 = out[i]
+            }
+        }
+        if v_lo75 != v_hi75 {
+            q75 = ((1.0 - frac75) * v_lo75) + (frac75 * v_hi75)
+        }
+    }
+    return q75 - q25
+}
+
+# -----------------------------------------------------------------------------
+# 3. Bivariate Statistics & Simple Ordinary Least Squares (OLS)
+# -----------------------------------------------------------------------------
+
+pure fn stats_covariance(xs: [float], ys: [float]) float ! str {
+    n = len(xs)
+    if n != len(ys) {
+        fail "stats_covariance: mismatched lengths"
+    }
+    if n < 2 {
+        fail "stats_covariance: requires at least 2 elements"
+    }
+    # Fast 2-pass unscaled path for normal-range finite arrays [2^-256, 2^256]
+    sx = 0.0
+    cx = 0.0
+    sy = 0.0
+    cy = 0.0
+    max_x = 0.0
+    max_y = 0.0
+    for i in 0..n {
+        vx = xs[i]
+        vy = ys[i]
+        ax = abs(vx)
+        ay = abs(vy)
+        if ax > max_x {
+            max_x = ax
+        }
+        if ay > max_y {
+            max_y = ay
+        }
+        tx = sx + vx
+        if abs(sx) >= ax {
+            cx = cx + ((sx - tx) + vx)
+        } else {
+            cx = cx + ((vx - tx) + sx)
+        }
+        sx = tx
+        ty = sy + vy
+        if abs(sy) >= ay {
+            cy = cy + ((sy - ty) + vy)
+        } else {
+            cy = cy + ((vy - ty) + sy)
+        }
+        sy = ty
+    }
+    tot_x = sx + cx
+    tot_y = sy + cy
+    if ((tot_x - tot_x) == 0.0) and ((tot_y - tot_y) == 0.0) {
+        if (max_x == 0.0) or (max_y == 0.0) {
+            return 0.0
+        }
+        p32 = 4294967296.0
+        p64 = p32 * p32
+        p128 = p64 * p64
+        p256 = p128 * p128
+        n256 = 1.0 / p256
+        if ((max_x >= n256) and (max_x <= p256)) and ((max_y >= n256) and (max_y <= p256)) {
+            nf = n as float
+            mx = tot_x / nf
+            my = tot_y / nf
+            acc = 0.0
+            for i in 0..n {
+                acc = acc + ((xs[i] - mx) * (ys[i] - my))
+            }
+            return acc / ((n - 1) as float)
+        }
+    }
+    # Extreme-scale / non-finite fallback with precomputed power-of-2 factors
+    max_x = _stats_max_abs_finite(xs)
+    max_y = _stats_max_abs_finite(ys)
+    if (max_x < 0.0) or (max_y < 0.0) {
+        return math_nan()
+    }
+    if (max_x == 0.0) or (max_y == 0.0) {
+        return 0.0
+    }
+    ex = _stats_exp2_floor(max_x)
+    ey = _stats_exp2_floor(max_y)
+    mx = _stats_scaled_mean(xs, 0 - ex)
+    my = _stats_scaled_mean(ys, 0 - ey)
+    hx1 = (0 - ex) / 2
+    hx2 = (0 - ex) - hx1
+    sx1 = _stats_ldexp(1.0, hx1)
+    sx2 = _stats_ldexp(1.0, hx2)
+    hy1 = (0 - ey) / 2
+    hy2 = (0 - ey) - hy1
+    sy1 = _stats_ldexp(1.0, hy1)
+    sy2 = _stats_ldexp(1.0, hy2)
+    acc = 0.0
+    for i in 0..n {
+        dx = ((xs[i] * sx1) * sx2) - mx
+        dy = ((ys[i] * sy1) * sy2) - my
+        acc = acc + (dx * dy)
+    }
+    return _stats_ldexp(acc / ((n - 1) as float), ex + ey)
+}
+
+pure fn stats_pearson(xs: [float], ys: [float]) float ! str {
+    n = len(xs)
+    if n != len(ys) {
+        fail "stats_pearson: mismatched lengths"
+    }
+    if n < 2 {
+        fail "stats_pearson: requires at least 2 elements"
+    }
+    # Fast 2-pass unscaled path for normal-range finite arrays [2^-256, 2^256]
+    sx = 0.0
+    cx = 0.0
+    sy = 0.0
+    cy = 0.0
+    max_x = 0.0
+    max_y = 0.0
+    for i in 0..n {
+        vx = xs[i]
+        vy = ys[i]
+        ax = abs(vx)
+        ay = abs(vy)
+        if ax > max_x {
+            max_x = ax
+        }
+        if ay > max_y {
+            max_y = ay
+        }
+        tx = sx + vx
+        if abs(sx) >= ax {
+            cx = cx + ((sx - tx) + vx)
+        } else {
+            cx = cx + ((vx - tx) + sx)
+        }
+        sx = tx
+        ty = sy + vy
+        if abs(sy) >= ay {
+            cy = cy + ((sy - ty) + vy)
+        } else {
+            cy = cy + ((vy - ty) + sy)
+        }
+        sy = ty
+    }
+    tot_x = sx + cx
+    tot_y = sy + cy
+    if ((tot_x - tot_x) == 0.0) and ((tot_y - tot_y) == 0.0) {
+        if (max_x == 0.0) or (max_y == 0.0) {
+            fail "stats_pearson: zero variance"
+        }
+        p32 = 4294967296.0
+        p64 = p32 * p32
+        p128 = p64 * p64
+        p256 = p128 * p128
+        n256 = 1.0 / p256
+        if ((max_x >= n256) and (max_x <= p256)) and ((max_y >= n256) and (max_y <= p256)) {
+            nf = n as float
+            mx = tot_x / nf
+            my = tot_y / nf
+            sxy = 0.0
+            sxx = 0.0
+            syy = 0.0
+            for i in 0..n {
+                dx = xs[i] - mx
+                dy = ys[i] - my
+                sxy = sxy + (dx * dy)
+                sxx = sxx + (dx * dx)
+                syy = syy + (dy * dy)
+            }
+            if (sxx == 0.0) or (syy == 0.0) {
+                fail "stats_pearson: zero variance"
+            }
+            r = sxy / (f64_sqrt(sxx) * f64_sqrt(syy))
+            if r != r {
+                return r
+            }
+            if r < -1.0 {
+                return -1.0
+            }
+            if r > 1.0 {
+                return 1.0
+            }
+            return r
+        }
+    }
+    # Extreme-scale / non-finite fallback with precomputed power-of-2 factors
+    max_x = _stats_max_abs_finite(xs)
+    max_y = _stats_max_abs_finite(ys)
+    if (max_x < 0.0) or (max_y < 0.0) {
+        return math_nan()
+    }
+    if (max_x == 0.0) or (max_y == 0.0) {
+        fail "stats_pearson: zero variance"
+    }
+    ex = _stats_exp2_floor(max_x)
+    ey = _stats_exp2_floor(max_y)
+    mx = _stats_scaled_mean(xs, 0 - ex)
+    my = _stats_scaled_mean(ys, 0 - ey)
+    hx1 = (0 - ex) / 2
+    hx2 = (0 - ex) - hx1
+    sx1 = _stats_ldexp(1.0, hx1)
+    sx2 = _stats_ldexp(1.0, hx2)
+    hy1 = (0 - ey) / 2
+    hy2 = (0 - ey) - hy1
+    sy1 = _stats_ldexp(1.0, hy1)
+    sy2 = _stats_ldexp(1.0, hy2)
+    max_dx = 0.0
+    max_dy = 0.0
+    for i in 0..n {
+        adx = abs(((xs[i] * sx1) * sx2) - mx)
+        ady = abs(((ys[i] * sy1) * sy2) - my)
+        if adx > max_dx {
+            max_dx = adx
+        }
+        if ady > max_dy {
+            max_dy = ady
+        }
+    }
+    if (max_dx == 0.0) or (max_dy == 0.0) {
+        fail "stats_pearson: zero variance"
+    }
+    edx = _stats_exp2_floor(max_dx)
+    edy = _stats_exp2_floor(max_dy)
+    sdx = _stats_ldexp(1.0, 0 - edx)
+    sdy = _stats_ldexp(1.0, 0 - edy)
+    sxy = 0.0
+    sxx = 0.0
+    syy = 0.0
+    for i in 0..n {
+        vx = (((xs[i] * sx1) * sx2) - mx) * sdx
+        vy = (((ys[i] * sy1) * sy2) - my) * sdy
+        sxy = sxy + (vx * vy)
+        sxx = sxx + (vx * vx)
+        syy = syy + (vy * vy)
+    }
+    r = sxy / (f64_sqrt(sxx) * f64_sqrt(syy))
+    if r != r {
+        return r
+    }
+    return math_clamp(r, -1.0, 1.0)
+}
+
+pure fn stats_ols_slope(xs: [float], ys: [float]) float ! str {
+    n = len(xs)
+    if n != len(ys) {
+        fail "stats_ols_slope: mismatched lengths"
+    }
+    if n < 2 {
+        fail "stats_ols_slope: requires at least 2 elements"
+    }
+    # Fast 2-pass unscaled path for normal-range finite arrays [2^-256, 2^256]
+    sx = 0.0
+    cx = 0.0
+    sy = 0.0
+    cy = 0.0
+    max_x = 0.0
+    max_y = 0.0
+    for i in 0..n {
+        vx = xs[i]
+        vy = ys[i]
+        ax = abs(vx)
+        ay = abs(vy)
+        if ax > max_x {
+            max_x = ax
+        }
+        if ay > max_y {
+            max_y = ay
+        }
+        tx = sx + vx
+        if abs(sx) >= ax {
+            cx = cx + ((sx - tx) + vx)
+        } else {
+            cx = cx + ((vx - tx) + sx)
+        }
+        sx = tx
+        ty = sy + vy
+        if abs(sy) >= ay {
+            cy = cy + ((sy - ty) + vy)
+        } else {
+            cy = cy + ((vy - ty) + sy)
+        }
+        sy = ty
+    }
+    tot_x = sx + cx
+    tot_y = sy + cy
+    if ((tot_x - tot_x) == 0.0) and ((tot_y - tot_y) == 0.0) {
+        if max_x == 0.0 {
+            fail "stats_ols_slope: zero variance in x"
+        }
+        p32 = 4294967296.0
+        p64 = p32 * p32
+        p128 = p64 * p64
+        p256 = p128 * p128
+        n256 = 1.0 / p256
+        if ((max_x >= n256) and (max_x <= p256)) and ((max_y == 0.0) or ((max_y >= n256) and (max_y <= p256))) {
+            nf = n as float
+            mx = tot_x / nf
+            my = tot_y / nf
+            sxy = 0.0
+            sxx = 0.0
+            for i in 0..n {
+                dx = xs[i] - mx
+                dy = ys[i] - my
+                sxy = sxy + (dx * dy)
+                sxx = sxx + (dx * dx)
+            }
+            if sxx == 0.0 {
+                fail "stats_ols_slope: zero variance in x"
+            }
+            return sxy / sxx
+        }
+    }
+    # Extreme-scale / non-finite fallback with precomputed power-of-2 factors
+    max_x = _stats_max_abs_finite(xs)
+    max_y = _stats_max_abs_finite(ys)
+    if (max_x < 0.0) or (max_y < 0.0) {
+        return math_nan()
+    }
+    if max_x == 0.0 {
+        fail "stats_ols_slope: zero variance in x"
+    }
+    ex = _stats_exp2_floor(max_x)
+    mx = _stats_scaled_mean(xs, 0 - ex)
+    hx1 = (0 - ex) / 2
+    hx2 = (0 - ex) - hx1
+    sx1 = _stats_ldexp(1.0, hx1)
+    sx2 = _stats_ldexp(1.0, hx2)
+    max_dx = 0.0
+    for i in 0..n {
+        adx = abs(((xs[i] * sx1) * sx2) - mx)
+        if adx > max_dx {
+            max_dx = adx
+        }
+    }
+    if max_dx == 0.0 {
+        fail "stats_ols_slope: zero variance in x"
+    }
+    if max_y == 0.0 {
+        return 0.0
+    }
+    ey = _stats_exp2_floor(max_y)
+    my = _stats_scaled_mean(ys, 0 - ey)
+    hy1 = (0 - ey) / 2
+    hy2 = (0 - ey) - hy1
+    sy1 = _stats_ldexp(1.0, hy1)
+    sy2 = _stats_ldexp(1.0, hy2)
+    max_dy = 0.0
+    for i in 0..n {
+        ady = abs(((ys[i] * sy1) * sy2) - my)
+        if ady > max_dy {
+            max_dy = ady
+        }
+    }
+    if max_dy == 0.0 {
+        return 0.0
+    }
+    edx = _stats_exp2_floor(max_dx)
+    edy = _stats_exp2_floor(max_dy)
+    sdx = _stats_ldexp(1.0, 0 - edx)
+    sdy = _stats_ldexp(1.0, 0 - edy)
+    sxy = 0.0
+    sxx = 0.0
+    for i in 0..n {
+        vx = (((xs[i] * sx1) * sx2) - mx) * sdx
+        vy = (((ys[i] * sy1) * sy2) - my) * sdy
+        sxy = sxy + (vx * vy)
+        sxx = sxx + (vx * vx)
+    }
+    return _stats_ldexp(sxy / sxx, (ey + edy) - (ex + edx))
+}
+
+pure fn stats_ols_intercept(xs: [float], ys: [float]) float ! str {
+    n = len(xs)
+    if n != len(ys) {
+        fail "stats_ols_slope: mismatched lengths"
+    }
+    if n < 2 {
+        fail "stats_ols_slope: requires at least 2 elements"
+    }
+    # Fast 2-pass path computing mx, my, and slope together
+    sx = 0.0
+    cx = 0.0
+    sy = 0.0
+    cy = 0.0
+    max_x = 0.0
+    max_y = 0.0
+    for i in 0..n {
+        vx = xs[i]
+        vy = ys[i]
+        ax = abs(vx)
+        ay = abs(vy)
+        if ax > max_x {
+            max_x = ax
+        }
+        if ay > max_y {
+            max_y = ay
+        }
+        tx = sx + vx
+        if abs(sx) >= ax {
+            cx = cx + ((sx - tx) + vx)
+        } else {
+            cx = cx + ((vx - tx) + sx)
+        }
+        sx = tx
+        ty = sy + vy
+        if abs(sy) >= ay {
+            cy = cy + ((sy - ty) + vy)
+        } else {
+            cy = cy + ((vy - ty) + sy)
+        }
+        sy = ty
+    }
+    tot_x = sx + cx
+    tot_y = sy + cy
+    if ((tot_x - tot_x) == 0.0) and ((tot_y - tot_y) == 0.0) {
+        if max_x == 0.0 {
+            fail "stats_ols_slope: zero variance in x"
+        }
+        p32 = 4294967296.0
+        p64 = p32 * p32
+        p128 = p64 * p64
+        p256 = p128 * p128
+        n256 = 1.0 / p256
+        if ((max_x >= n256) and (max_x <= p256)) and ((max_y == 0.0) or ((max_y >= n256) and (max_y <= p256))) {
+            nf = n as float
+            mx = tot_x / nf
+            my = tot_y / nf
+            sxy = 0.0
+            sxx = 0.0
+            for i in 0..n {
+                dx = xs[i] - mx
+                dy = ys[i] - my
+                sxy = sxy + (dx * dy)
+                sxx = sxx + (dx * dx)
+            }
+            if sxx == 0.0 {
+                fail "stats_ols_slope: zero variance in x"
+            }
+            slope = sxy / sxx
+            return my - (slope * mx)
+        }
+    }
+    slope = try stats_ols_slope(xs, ys)
+    mx = try stats_mean(xs)
+    my = try stats_mean(ys)
+    return my - (slope * mx)
+}
+
+pure fn stats_ols_r2(xs: [float], ys: [float]) float ! str {
+    r = try stats_pearson(xs, ys)
+    return r * r
+}
+
+# -----------------------------------------------------------------------------
+# 4. Normalization, Vector Metrics & ML Activations
+# -----------------------------------------------------------------------------
+
+fn stats_zscore(xs: [float])[float] ! str {
+    n = len(xs)
+    if n == 0 {
+        fail "stats_zscore: empty input"
+    }
+    max_abs = _stats_max_abs_finite(xs)
+    if (max_abs < 0.0) or (max_abs == 0.0) {
+        fail "stats_zscore: zero or non-finite standard deviation"
+    }
+    e = _stats_exp2_floor(max_abs)
+    h1 = (0 - e) / 2
+    h2 = (0 - e) - h1
+    s1 = _stats_ldexp(1.0, h1)
+    s2 = _stats_ldexp(1.0, h2)
+    mean_s = 0.0
+    m2_s = 0.0
+    for i in 0..n {
+        v = (xs[i] * s1) * s2
+        k = (i + 1) as float
+        delta = v - mean_s
+        mean_s = mean_s + (delta / k)
+        delta2 = v - mean_s
+        m2_s = m2_s + (delta * delta2)
+    }
+    if m2_s <= 0.0 {
+        fail "stats_zscore: zero or non-finite standard deviation"
+    }
+    sd_s = f64_sqrt(m2_s / (n as float))
+    if (sd_s == 0.0) or ((sd_s - sd_s) != 0.0) {
+        fail "stats_zscore: zero or non-finite standard deviation"
+    }
+    out: [float] = seq_new(n)
+    for i in 0..n {
+        push(out, (((xs[i] * s1) * s2) - mean_s) / sd_s)
+    }
+    return out
+}
+
+pure fn stats_l2_norm(xs: [float]) float {
+    n = len(xs)
+    if n == 0 {
+        return 0.0
+    }
+    ss0 = f64_dot(xs, 0, xs, 0, n)
+    if ((ss0 - ss0) == 0.0) and (ss0 > 0.000000000000001) {
+        return f64_sqrt(ss0)
+    }
+    max_abs = 0.0
+    has_nan = false
+    for i in 0..n {
+        v = xs[i]
+        if (v == v) and ((v - v) != 0.0) {
+            return math_inf()
+        }
+        if v != v {
+            has_nan = true
+            continue
+        }
+        av = abs(v)
+        if av > max_abs {
+            max_abs = av
+        }
+    }
+    if has_nan {
+        return math_nan()
+    }
+    if max_abs == 0.0 {
+        return 0.0
+    }
+    inv_max = 1.0 / max_abs
+    ss = 0.0
+    if (inv_max > 0.0) and ((inv_max - inv_max) == 0.0) {
+        for i in 0..n {
+            sv = xs[i] * inv_max
+            ss = ss + (sv * sv)
+        }
+    } else {
+        for i in 0..n {
+            sv = xs[i] / max_abs
+            ss = ss + (sv * sv)
+        }
+    }
+    return max_abs * f64_sqrt(ss)
+}
+
+pure fn stats_cosine(xs: [float], ys: [float]) float ! str {
+    n = len(xs)
+    if n != len(ys) {
+        fail "stats_cosine: mismatched lengths"
+    }
+    if n == 0 {
+        fail "stats_cosine: empty input"
+    }
+    dot0 = f64_dot(xs, 0, ys, 0, n)
+    nx0 = f64_dot(xs, 0, xs, 0, n)
+    ny0 = f64_dot(ys, 0, ys, 0, n)
+    if ((((dot0 - dot0) == 0.0) and ((nx0 - nx0) == 0.0)) and ((ny0 - ny0) == 0.0)) and ((nx0 > 0.000000000000001) and (ny0 > 0.000000000000001)) {
+        denom0 = f64_sqrt(nx0) * f64_sqrt(ny0)
+        if (denom0 > 0.0) and ((denom0 - denom0) == 0.0) {
+            r0 = dot0 / denom0
+            if r0 < -1.0 {
+                return -1.0
+            }
+            if r0 > 1.0 {
+                return 1.0
+            }
+            return r0
+        }
+    }
+    max_x = 0.0
+    max_y = 0.0
+    for i in 0..n {
+        vx = xs[i]
+        vy = ys[i]
+        if ((vx - vx) != 0.0) or ((vy - vy) != 0.0) {
+            return math_nan()
+        }
+        ax = abs(vx)
+        ay = abs(vy)
+        if ax > max_x {
+            max_x = ax
+        }
+        if ay > max_y {
+            max_y = ay
+        }
+    }
+    if (max_x == 0.0) or (max_y == 0.0) {
+        fail "stats_cosine: zero-norm vector"
+    }
+    inv_x = 1.0 / max_x
+    inv_y = 1.0 / max_y
+    dot = 0.0
+    nx = 0.0
+    ny = 0.0
+    if ((inv_x > 0.0) and ((inv_x - inv_x) == 0.0)) and ((inv_y > 0.0) and ((inv_y - inv_y) == 0.0)) {
+        for i in 0..n {
+            sx = xs[i] * inv_x
+            sy = ys[i] * inv_y
+            dot = dot + (sx * sy)
+            nx = nx + (sx * sx)
+            ny = ny + (sy * sy)
+        }
+    } else {
+        for i in 0..n {
+            sx = xs[i] / max_x
+            sy = ys[i] / max_y
+            dot = dot + (sx * sy)
+            nx = nx + (sx * sx)
+            ny = ny + (sy * sy)
+        }
+    }
+    r = dot / (f64_sqrt(nx) * f64_sqrt(ny))
+    if r != r {
+        return r
+    }
+    return math_clamp(r, -1.0, 1.0)
+}
+
+fn stats_softmax(xs: [float])[float] ! str {
+    n = len(xs)
+    if n == 0 {
+        fail "stats_softmax: empty input"
+    }
+    max_v = try stats_max(xs)
+    if (max_v - max_v) != 0.0 {
+        fail "stats_softmax: non-finite input"
+    }
+    exps: [float] = seq_new(n)
+    sum_e = 0.0
+    for i in 0..n {
+        ev = math_exp(xs[i] - max_v)
+        push(exps, ev)
+        sum_e = sum_e + ev
+    }
+    if (sum_e <= 0.0) or ((sum_e - sum_e) != 0.0) {
+        fail "stats_softmax: invalid partition sum"
+    }
+    inv_sum = 1.0 / sum_e
+    for i in 0..n {
+        exps[i] = exps[i] * inv_sum
+    }
+    return exps
+}
+
+pure fn stats_argmax(xs: [float]) int ! str {
+    n = len(xs)
+    if n == 0 {
+        fail "stats_argmax: empty input"
+    }
+    best_i = 0
+    best_v = xs[0]
+    if best_v != best_v {
+        fail "stats_argmax: NaN element"
+    }
+    for i in 1..n {
+        v = xs[i]
+        if v != v {
+            fail "stats_argmax: NaN element"
+        }
+        if v > best_v {
+            best_v = v
+            best_i = i
+        }
+    }
+    return best_i
+}

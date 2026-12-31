@@ -1,0 +1,140 @@
+allow stdout
+allow alloc
+allow clock
+
+record TelemetryEvent {
+    id: int
+    latency_us: int
+    status: int
+    payload_bytes: int
+}
+
+pure fn mod_pow_item(x: int) int {
+    base = (x % 65521) + 3
+    exp = 65537
+    res = 1
+    for k in 0..17 {
+        if (exp & 1) == 1 {
+            res = (res * base) % 65521
+        }
+        base = (base * base) % 65521
+        exp = exp >> 1
+    }
+    return res
+}
+
+fn stage1_sieve(limit: int) int {
+    flags = bytes_new(limit + 1)
+    for k in 0..(limit + 1) {
+        bytes_push(flags, 0)
+    }
+    i = 2
+    for (i * i) <= limit {
+        if bytes_get(flags, i) == 0 {
+            j = i * i
+            for j <= limit {
+                bytes_set(flags, j, 1)
+                j = j + i
+            }
+        }
+        i = i + 1
+    }
+    count = 0
+    prev = 0
+    gap_hash = 17
+    for p in 2..(limit + 1) {
+        if bytes_get(flags, p) == 0 {
+            count = count + 1
+            if prev > 0 {
+                gap = p - prev
+                gap_hash = ((gap_hash *% 31) +% gap) & 0x7FFFFFFFFFFFFFFF
+            }
+            prev = p
+        }
+    }
+    return (count * 1000000) + (gap_hash % 1000000)
+}
+
+fn stage2_parallel_crypto(n: int) int {
+    xs = ints_new(n)
+    for i in 0..n {
+        ints_set(xs, i, i + 1)
+    }
+    out = par_map(xs, mod_pow_item)
+    return sum(out)
+}
+
+fn stage3_matmul(dim: int, rounds: int) int {
+    a = tensor_zeros(dim, dim)
+    b = tensor_zeros(dim, dim)
+    for i in 0..dim {
+        for j in 0..dim {
+            va = (((i * 131) + (j * 17)) % 97) as float
+            vb = (((i * 37) + (j * 101)) % 89) as float
+            tensor_set(a, i, j, va * 0.01)
+            tensor_set(b, i, j, vb * 0.01)
+        }
+    }
+    diag_sum = 0.0
+    for r in 0..rounds {
+        c = a @ b
+        for i in 0..dim {
+            diag_sum = diag_sum + tensor_get(c, i, i)
+        }
+        tensor_free(c)
+    }
+    tensor_free(a)
+    tensor_free(b)
+    return (diag_sum * 1000.0) as int
+}
+
+pure fn fnv_mix(h: int, v: int) int {
+    x = (h ^ v) & 0x7FFFFFFFFFFFFFFF
+    return (x *% 1099511628211) & 0x7FFFFFFFFFFFFFFF
+}
+
+fn stage4_telemetry(n: int) int {
+    h = 1469598103934665603
+    anomalies = 0
+    max_lat = 0
+    for i in 0..n {
+        lat = ((i * 73) + 19) % 400
+        st = 200
+        if (i % 19) == 0 { st = 503 }
+        if (i % 37) == 0 { st = 429 }
+        plen = 64 + ((i * 11) % 4096)
+        ev = TelemetryEvent(id: i, latency_us: lat, status: st, payload_bytes: plen)
+        if (ev.latency_us > 250) or (ev.status >= 500) {
+            anomalies = anomalies + 1
+        }
+        if ev.latency_us > max_lat {
+            max_lat = ev.latency_us
+        }
+        h = fnv_mix(h, ev.id)
+        h = fnv_mix(h, ev.latency_us)
+        h = fnv_mix(h, ev.status)
+        h = fnv_mix(h, ev.payload_bytes)
+    }
+    return ((anomalies * 10000) + max_lat) ^ (h & 0xFFFFFFFF)
+}
+
+run {
+    t0 = clock_ns()
+    c1 = stage1_sieve(2000000)
+    t1 = clock_ns()
+    c2 = stage2_parallel_crypto(500000)
+    t2 = clock_ns()
+    c3 = stage3_matmul(256, 3)
+    t3 = clock_ns()
+    c4 = stage4_telemetry(100000)
+    t4 = clock_ns()
+
+    d1 = (t1 - t0) / 1000
+    d2 = (t2 - t1) / 1000
+    d3 = (t3 - t2) / 1000
+    d4 = (t4 - t3) / 1000
+    dt = (t4 - t0) / 1000
+
+    print("CHECKSUMS {c1} {c2} {c3} {c4}")
+    print("TIMINGS_US {d1} {d2} {d3} {d4} {dt}")
+}

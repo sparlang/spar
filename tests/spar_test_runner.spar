@@ -1,0 +1,1009 @@
+# tests/spar_test_runner.spar — Pure-SparLang Unified Test Suite Runner (Dogfooding Phase 3)
+# Zero C, Zero Bash, Zero Python orchestrator overhead.
+# Runs native pure-SparLang test suites (`tests/test_*.spar`, compiled & executed directly
+# via `bin/spar` with zero Python) alongside all 102 legacy Python regression suites.
+#
+# Usage:
+#   spar-test-runner [--all|--spar-only] [--filter=<substr>] [--list] [--quiet]
+#                    [--fail-fast] [--sandbox-spar|--no-sandbox-spar] [--json-out=<path>]
+#                    [--spar=<bin>] [--python=<bin>] [--root=<dir>]
+
+allow stdout
+allow fs.read
+allow fs.write
+allow alloc
+allow env
+allow proc
+allow rand
+allow clock
+
+use std/json
+
+# ============================================================================
+# Shared Helpers (Taint-Safe)
+# ============================================================================
+
+pure fn tr_str_eq(a: str, b: str) bool {
+    if len(a) != len(b) { return false }
+    for i in 0..len(a) {
+        if str_byte(a, i) != str_byte(b, i) { return false }
+    }
+    return true
+}
+
+pure fn tr_starts_with(s: str, pre: str) bool {
+    if len(pre) > len(s) { return false }
+    for i in 0..len(pre) {
+        if str_byte(s, i) != str_byte(pre, i) { return false }
+    }
+    return true
+}
+
+pure fn tr_contains(hay: str, needle: str) bool {
+    hn = len(hay)
+    nn = len(needle)
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    c0 = str_byte(needle, 0)
+    lim = hn - nn + 1
+    for i in 0..lim {
+        if str_byte(hay, i) == c0 {
+            ok = true
+            for j in 1..nn {
+                if str_byte(hay, i + j) != str_byte(needle, j) {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return true }
+        }
+    }
+    return false
+}
+
+pure fn tr_trim(s: str) str {
+    lo = 0
+    hi = len(s)
+    for lo < hi {
+        c = str_byte(s, lo)
+        if c == 32 or c == 9 or c == 10 or c == 13 { lo += 1 }
+        else { break }
+    }
+    for hi > lo {
+        c = str_byte(s, hi - 1)
+        if c == 32 or c == 9 or c == 10 or c == 13 { hi -= 1 }
+        else { break }
+    }
+    return str_slice(s, lo, hi)
+}
+
+pure fn tr_valid_path(p: str) bool {
+    n = len(p)
+    if n == 0 or n > 4095 { return false }
+    for i in 0..n {
+        c = str_byte(p, i)
+        if c < 32 or c == 127 { return false }
+    }
+    return true
+}
+
+pure fn tr_strip_slash(p: str) str {
+    n = len(p)
+    for n > 1 and (str_byte(p, n - 1) == 47 or str_byte(p, n - 1) == 92) {
+        n -= 1
+    }
+    return str_slice(p, 0, n)
+}
+
+pure fn tr_join(base: str, rel: str) str {
+    b = tr_strip_slash(base)
+    if len(b) == 1 and (str_byte(b, 0) == 47 or str_byte(b, 0) == 92) {
+        return b + rel
+    }
+    return b + "/" + rel
+}
+
+fn tr_sanitize_arg(t: Tainted<str>) str {
+    raw = sanitize(t)
+    if not tr_valid_path(raw) { return "" }
+    return raw
+}
+
+fn tr_bytes_to_str(tb: Tainted<bytes>) str {
+    b = sanitize(tb)
+    n = len(b)
+    if n <= 0 { return "" }
+    if bytes_find_byte(b, 0, 0) < 0 {
+        return bytes_take_str(b)
+    }
+    cp = bytes_new(n)
+    for i in 0..n {
+        c = bytes_get(b, i)
+        if c == 0 { bytes_push(cp, 32) } else { bytes_push(cp, c) }
+    }
+    return bytes_take_str(cp)
+}
+
+fn tr_rand_hex16() str {
+    rb = bytes_new(16)
+    got = rand_bytes(rb, 16)
+    if got != 16 or len(rb) != 16 { return "" }
+    out = bytes_new(32)
+    for i in 0..16 {
+        v = bytes_get(rb, i)
+        hi = (v >> 4) & 15
+        lo = v & 15
+        if hi < 10 { bytes_push(out, 48 + hi) } else { bytes_push(out, 87 + hi) }
+        if lo < 10 { bytes_push(out, 48 + lo) } else { bytes_push(out, 87 + lo) }
+    }
+    return bytes_take_str(out)
+}
+
+fn tr_temp_base() str {
+    t1 = tr_sanitize_arg(env_get("TMPDIR") or taint(""))
+    if len(t1) > 0 and str_byte(t1, 0) == 47 and fs_is_dir(t1) { return t1 }
+    t2 = tr_sanitize_arg(env_get("TEMP") or taint(""))
+    if len(t2) > 0 and str_byte(t2, 0) == 47 and fs_is_dir(t2) { return t2 }
+    t3 = tr_sanitize_arg(env_get("TMP") or taint(""))
+    if len(t3) > 0 and str_byte(t3, 0) == 47 and fs_is_dir(t3) { return t3 }
+    return "/tmp"
+}
+
+fn tr_mktemp_dir(prefix: str) str {
+    root = tr_strip_slash(tr_temp_base())
+    tag = tr_rand_hex16()
+    if len(tag) != 32 { return "" }
+    p = root + "/" + prefix + "_" + tag
+    if len(root) == 1 and str_byte(root, 0) == 47 { p = root + prefix + "_" + tag }
+    if fs_mkdir(p) != 0 { return "" }
+    if fs_chmod(p, 448) != 0 {
+        _ = fs_rmdir(p)
+        return ""
+    }
+    return p
+}
+
+fn _tr_rmtree_rec(path: str, depth: int) int {
+    if depth <= 0 { return -40 }
+    if fs_is_symlink(path) { return fs_unlink(path) }
+    if not fs_is_dir(path) { return fs_unlink(path) }
+    entries = fs_list_dir(path)
+    first_err = 0
+    for i in 0..len(entries) {
+        nm = entries[i]
+        if len(nm) == 0 or tr_str_eq(nm, ".") or tr_str_eq(nm, "..") { continue }
+        child = path + "/" + nm
+        rc = 0
+        if fs_is_symlink(child) { rc = fs_unlink(child) }
+        elif fs_is_dir(child) { rc = _tr_rmtree_rec(child, depth - 1) }
+        else { rc = fs_unlink(child) }
+        if rc < 0 and first_err == 0 { first_err = rc }
+    }
+    rm_rc = fs_rmdir(path)
+    if rm_rc < 0 and first_err == 0 { return rm_rc }
+    return first_err
+}
+
+fn tr_rmtree(path: str) {
+    clean = tr_strip_slash(path)
+    if len(clean) <= 1 { return }
+    _ = _tr_rmtree_rec(clean, 32)
+}
+
+fn tr_write_atomic(path: str, content: str) bool {
+    if len(path) == 0 or fs_is_symlink(path) or fs_is_dir(path) { return false }
+    tag = tr_rand_hex16()
+    if len(tag) != 32 { return false }
+    tmp_p = path + ".tmp." + tag
+    if len(tmp_p) > 4095 { return false }
+    b = bytes_new(len(content))
+    bytes_push_str(b, content)
+    wr = fs_create_excl_nofollow(tmp_p, b)
+    if wr != len(b) {
+        if wr >= 0 { _ = fs_unlink(tmp_p) }
+        return false
+    }
+    if fs_rename(tmp_p, path) != 0 {
+        _ = fs_unlink(tmp_p)
+        return false
+    }
+    return true
+}
+
+record ExecOut {
+    rc: int
+    stdout: str
+    stderr: str
+}
+
+fn tr_exec(bin: str, argv: [str], env_kv: [str], cwd: str) ExecOut {
+    in_b = bytes_new(0)
+    out_b = taint(bytes_new(32768))
+    err_b = taint(bytes_new(16384))
+    rc = proc_exec_io(bin, argv, env_kv, cwd, in_b, out_b, err_b)
+    return ExecOut(rc: rc, stdout: tr_bytes_to_str(out_b), stderr: tr_bytes_to_str(err_b))
+}
+
+pure fn tr_valid_env_val(v: str) bool {
+    n = len(v)
+    if n == 0 or n > 8192 { return false }
+    for i in 0..n {
+        c = str_byte(v, i)
+        if c == 0 or c == 10 or c == 13 { return false }
+    }
+    return true
+}
+
+fn tr_build_child_env(repo_root: str, spar_bin: str) [str] {
+    env_kv: [str] = []
+    tot_bytes = 0
+    allow_keys = [
+        "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "USER", "LOGNAME",
+        "LANG", "LC_ALL", "TERM", "PYTHONPATH", "VIRTUAL_ENV",
+        "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "SPAR_KERNEL_BIN", "PYTHON"
+    ]
+    for i in 0..len(allow_keys) {
+        k = allow_keys[i]
+        v = sanitize(env_get(k) or taint(""))
+        if tr_valid_env_val(v) {
+            entry = k + "=" + v
+            if tot_bytes + len(entry) + 1 <= 13500 {
+                push(env_kv, entry)
+                tot_bytes += len(entry) + 1
+            }
+        }
+    }
+    if len(repo_root) > 0 and str_byte(repo_root, 0) == 47 {
+        e_home = "SPAR_HOME=" + repo_root
+        if tot_bytes + len(e_home) + 1 <= 14800 {
+            push(env_kv, e_home)
+            tot_bytes += len(e_home) + 1
+        }
+    }
+    if len(spar_bin) > 0 and str_byte(spar_bin, 0) == 47 {
+        e_bin = "SPAR_BIN=" + spar_bin
+        if tot_bytes + len(e_bin) + 1 <= 15000 {
+            push(env_kv, e_bin)
+        }
+    }
+    return env_kv
+}
+
+fn tr_path_is_exec_candidate(p: str, probe_ver: bool) bool {
+    if len(p) == 0 or len(p) > 4095 { return false }
+    if fs_is_dir(p) { return false }
+    st = fs_lstat(p)
+    if len(st) < 5 { return false }
+    if st[0] == 1 {
+        return (st[4] & 73) != 0
+    }
+    if st[0] == 3 {
+        if not probe_ver { return true }
+        empty_env: [str] = []
+        pr = tr_exec(p, [p, "--version"], empty_env, "")
+        return pr.rc == 0
+    }
+    return false
+}
+
+fn tr_find_in_path(exe_name: str) str {
+    path_env = sanitize(env_get("PATH") or taint(""))
+    n = len(path_env)
+    if n == 0 or n > 65536 { return "" }
+    start = 0
+    for i in 0..(n + 1) {
+        at_sep = false
+        if i == n { at_sep = true }
+        elif str_byte(path_env, i) == 58 { at_sep = true }
+        if at_sep {
+            if i > start {
+                raw_dir = str_slice(path_env, start, i)
+                if tr_valid_path(raw_dir) and str_byte(raw_dir, 0) == 47 {
+                    cand = tr_join(raw_dir, exe_name)
+                    if tr_path_is_exec_candidate(cand, true) {
+                        return cand
+                    }
+                }
+            }
+            start = i + 1
+        }
+    }
+    return ""
+}
+
+fn tr_resolve_python(explicit_py: str) str {
+    if len(explicit_py) > 0 { return explicit_py }
+    env_py = tr_sanitize_arg(env_get("PYTHON") or taint(""))
+    if len(env_py) > 0 and tr_path_is_exec_candidate(env_py, true) { return env_py }
+    found = tr_find_in_path("python3")
+    if len(found) > 0 { return found }
+    if tr_path_is_exec_candidate("/usr/bin/python3", true) { return "/usr/bin/python3" }
+    return ""
+}
+
+pure fn tr_fmt_secs2(ms: int) str {
+    m = ms
+    if m < 0 { m = 0 }
+    cs = (m / 10) + (((m % 10) + 5) / 10)
+    whole = cs / 100
+    frac = cs - (whole * 100)
+    if frac < 10 { return int_to_str(whole) + ".0" + int_to_str(frac) }
+    return int_to_str(whole) + "." + int_to_str(frac)
+}
+
+# ============================================================================
+# Result Parsers (JSON Summary + Text Fallback `(\d+) passed, (\d+) failed`)
+# ============================================================================
+
+record SuiteCounts {
+    passed: int
+    failed: int
+    holes: int
+    parsed_ok: bool
+}
+
+pure fn tr_parse_json_counts(doc: str) SuiteCounts ! str {
+    v_ok = try json_validate_obj(doc) with "validating suite json"
+    if not v_ok { return SuiteCounts(passed: 0, failed: 0, holes: 0, parsed_ok: false) }
+    pos = try json_obj_begin(doc) with "begin suite json"
+    p = 0
+    f = 0
+    h = 0
+    seen = 0
+    for not (try json_obj_end(doc, pos) with "end suite json") {
+        k = try json_obj_next_key(doc, pos) with "next suite key"
+        if try json_key_is(doc, k, "passed") with "key passed" {
+            if (seen & 1) != 0 { return SuiteCounts(passed: 0, failed: 0, holes: 0, parsed_ok: false) }
+            seen = seen | 1
+            iv = try json_read_int(doc, k.val_pos) with "read passed"
+            p = iv.val
+            pos = iv.next_pos
+        } elif try json_key_is(doc, k, "failed") with "key failed" {
+            if (seen & 2) != 0 { return SuiteCounts(passed: 0, failed: 0, holes: 0, parsed_ok: false) }
+            seen = seen | 2
+            iv = try json_read_int(doc, k.val_pos) with "read failed"
+            f = iv.val
+            pos = iv.next_pos
+        } elif try json_key_is(doc, k, "audit_holes") with "key audit_holes" {
+            if (seen & 4) != 0 { return SuiteCounts(passed: 0, failed: 0, holes: 0, parsed_ok: false) }
+            seen = seen | 4
+            iv = try json_read_int(doc, k.val_pos) with "read audit_holes"
+            h = iv.val
+            pos = iv.next_pos
+        } else {
+            pos = try json_skip_field(doc, k.val_pos) with "skip suite field"
+        }
+    }
+    if p < 0 or f < 0 or h < 0 or p > 1000000000 or f > 1000000000 or h > 1000000000 {
+        return SuiteCounts(passed: 0, failed: 0, holes: 0, parsed_ok: false)
+    }
+    return SuiteCounts(passed: p, failed: f, holes: h, parsed_ok: (seen & 3) == 3)
+}
+
+pure fn _tr_is_digit(c: int) bool {
+    return c >= 48 and c <= 57
+}
+
+pure fn _tr_is_word_char(c: int) bool {
+    return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+}
+
+pure fn _tr_is_ws(c: int) bool {
+    return c == 32 or c == 9 or c == 10 or c == 13
+}
+
+pure fn _tr_match_at(s: str, pos: int, pat: str) bool {
+    pn = len(pat)
+    if pos < 0 or pos + pn > len(s) { return false }
+    for i in 0..pn {
+        if str_byte(s, pos + i) != str_byte(pat, i) { return false }
+    }
+    return true
+}
+
+# Scan stdout for the LAST word-bounded match of `(\d+)\s+(passed|PASS)\s*[,/]\s*(\d+)\s+(failed|FAIL)`.
+pure fn tr_parse_text_counts(out: str, rc: int) SuiteCounts {
+    n = len(out)
+    best_p = 0
+    best_f = 0
+    found = false
+    i = 0
+    for i < n {
+        if _tr_is_digit(str_byte(out, i)) {
+            lead_ok = true
+            if i > 0 and _tr_is_word_char(str_byte(out, i - 1)) { lead_ok = false }
+            p_val = 0
+            p_ovf = false
+            j = i
+            for j < n and _tr_is_digit(str_byte(out, j)) {
+                d = str_byte(out, j) - 48
+                if p_val > 100000000 { p_ovf = true }
+                else { p_val = p_val * 10 + d }
+                j += 1
+            }
+            if lead_ok and not p_ovf {
+                k = j
+                ws1 = 0
+                for k < n and _tr_is_ws(str_byte(out, k)) { k += 1; ws1 += 1 }
+                tok1_ok = false
+                if ws1 > 0 and _tr_match_at(out, k, "passed") { k += 6; tok1_ok = true }
+                elif ws1 > 0 and _tr_match_at(out, k, "PASS") { k += 4; tok1_ok = true }
+                if tok1_ok {
+                    for k < n and _tr_is_ws(str_byte(out, k)) { k += 1 }
+                    if k < n and (str_byte(out, k) == 44 or str_byte(out, k) == 47) {
+                        k += 1
+                        for k < n and _tr_is_ws(str_byte(out, k)) { k += 1 }
+                        if k < n and _tr_is_digit(str_byte(out, k)) {
+                            f_val = 0
+                            f_ovf = false
+                            for k < n and _tr_is_digit(str_byte(out, k)) {
+                                d2 = str_byte(out, k) - 48
+                                if f_val > 100000000 { f_ovf = true }
+                                else { f_val = f_val * 10 + d2 }
+                                k += 1
+                            }
+                            if not f_ovf {
+                                ws2 = 0
+                                for k < n and _tr_is_ws(str_byte(out, k)) { k += 1; ws2 += 1 }
+                                tok2_end = -1
+                                if ws2 > 0 and _tr_match_at(out, k, "failed") { tok2_end = k + 6 }
+                                elif ws2 > 0 and _tr_match_at(out, k, "FAIL") { tok2_end = k + 4 }
+                                if tok2_end > 0 {
+                                    trail_ok = true
+                                    if tok2_end < n and _tr_is_word_char(str_byte(out, tok2_end)) { trail_ok = false }
+                                    if trail_ok {
+                                        best_p = p_val
+                                        best_f = f_val
+                                        found = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    if found {
+        if rc != 0 and best_f == 0 { best_f = 1 }
+        return SuiteCounts(passed: best_p, failed: best_f, holes: 0, parsed_ok: true)
+    }
+    f_fb = 0
+    if rc != 0 { f_fb = 1 }
+    return SuiteCounts(passed: 0, failed: f_fb, holes: 0, parsed_ok: false)
+}
+
+# ============================================================================
+# Suite Registry (Native Pure-SparLang Suites + All 102 Legacy Suites)
+# ============================================================================
+
+# kind: 1 = pure-SparLang (.spar), 0 = legacy Python (.py)
+# flags: bit 0 = supports --json-out (Python suites), bit 1 = also run --sandbox (Spar suites)
+record SuiteRegistry {
+    names: [str]
+    paths: [str]
+    kinds: [int]
+    flags: [int]
+}
+
+fn tr_register_all() SuiteRegistry {
+    names: [str] = []
+    paths: [str] = []
+    kinds: [int] = []
+    flags: [int] = []
+    # Native Pure-SparLang Suites (0 Python!)
+    push(names, "spar_phase0_primitives"); push(paths, "tests/test_phase0_primitives.spar"); push(kinds, 1); push(flags, 2)
+    push(names, "spar_principles_unit"); push(paths, "tests/test_spar_principles.spar"); push(kinds, 1); push(flags, 0)
+    push(names, "spar_formal_rings1_5"); push(paths, "tests/test_formal_rings1_5.spar"); push(kinds, 1); push(flags, 0)
+    push(names, "spar_bootstrap_verify"); push(paths, "tests/test_spar_bootstrap_verify.spar"); push(kinds, 1); push(flags, 0)
+    push(names, "spar_ios_targets"); push(paths, "tests/test_ios_targets.spar"); push(kinds, 1); push(flags, 2)
+    push(names, "spar_gen_arena"); push(paths, "tests/test_gen_arena.spar"); push(kinds, 1); push(flags, 2)
+
+    # All 102 Legacy Regression & Audit Suites (exact parity with tests/run_all_comprehensive.py)
+    push(names, "core_regression_81"); push(paths, "tests/run_tests.py"); push(kinds, 0); push(flags, 0)
+    push(names, "stdlib_all_packages"); push(paths, "tests/test_stdlib_all_packages.py"); push(kinds, 0); push(flags, 1)
+    push(names, "stress_and_pressure"); push(paths, "tests/test_stress_and_pressure.py"); push(kinds, 0); push(flags, 1)
+    push(names, "security_adversarial"); push(paths, "tests/test_security_adversarial.py"); push(kinds, 0); push(flags, 1)
+    push(names, "compiler_cli_x64"); push(paths, "tests/test_compiler_cli_x64.py"); push(kinds, 0); push(flags, 1)
+    push(names, "interlinked_pipelines"); push(paths, "tests/test_interlinked_pipelines.py"); push(kinds, 0); push(flags, 1)
+    push(names, "cross_package_interop"); push(paths, "tests/test_cross_package_interop.py"); push(kinds, 0); push(flags, 1)
+    push(names, "track2_net_crypto_pki"); push(paths, "tests/test_track2_net_crypto_pki.py"); push(kinds, 0); push(flags, 1)
+    push(names, "track3_arena_perf"); push(paths, "tests/test_track3_arena_perf.py"); push(kinds, 0); push(flags, 1)
+    push(names, "track4_macos_check_guide"); push(paths, "tests/test_track4_macos_check_guide.py"); push(kinds, 0); push(flags, 1)
+    push(names, "horizon_pqc_prover_sim"); push(paths, "tests/test_horizon_pqc_prover_sim.py"); push(kinds, 0); push(flags, 1)
+    push(names, "cross_platform_matrix"); push(paths, "tests/test_cross_platform_matrix.py"); push(kinds, 0); push(flags, 1)
+    push(names, "standalone_lsp_editors"); push(paths, "tests/test_spar_lsp.py"); push(kinds, 0); push(flags, 0)
+    push(names, "zero_authority_pkg_mgr"); push(paths, "tests/test_spar_pkg.py"); push(kinds, 0); push(flags, 0)
+    push(names, "mcp_v2_llm_enablement"); push(paths, "tests/test_spar_mcp_llm.py"); push(kinds, 0); push(flags, 0)
+    push(names, "core_systems_v05"); push(paths, "tests/test_core_v05.py"); push(kinds, 0); push(flags, 0)
+    push(names, "stdlib_math_stats_time"); push(paths, "tests/test_stdlib_math_stats_time.py"); push(kinds, 0); push(flags, 0)
+    push(names, "stdlib_regex_csv_router"); push(paths, "tests/test_stdlib_regex_csv_router.py"); push(kinds, 0); push(flags, 0)
+    push(names, "core_ergonomics_v06"); push(paths, "tests/test_core_v06.py"); push(kinds, 0); push(flags, 0)
+    push(names, "stdlib_ml_engine"); push(paths, "tests/test_std_ml.py"); push(kinds, 0); push(flags, 0)
+    push(names, "showcases_v06"); push(paths, "tests/test_showcases_v06.py"); push(kinds, 0); push(flags, 0)
+    push(names, "simd_f64_kernels"); push(paths, "tests/test_simd_f64.py"); push(kinds, 0); push(flags, 0)
+    push(names, "compute_primitives_v07"); push(paths, "tests/test_compute_primitives.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v06_dce_and_infra"); push(paths, "tests/test_v06_dce_and_infra.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v06_step3a_p0_fixes"); push(paths, "tests/test_v06_step3a_p0_fixes.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v06_step3b_arena_and_stdlib"); push(paths, "tests/test_v06_step3b_arena_and_stdlib.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v06_core_speed"); push(paths, "tests/test_v06_core_speed.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v06_step4_fs_stderr"); push(paths, "tests/test_v06_step4_fs_stderr.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v06_step5_bugfixes"); push(paths, "tests/test_v06_step5_bugfixes.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v06_turbo_perf"); push(paths, "tests/test_v06_turbo_perf.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v06_turbo_concurrency"); push(paths, "tests/test_v06_turbo_concurrency.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v06_canonical_fmt"); push(paths, "tests/test_v06_canonical_fmt.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v061_fixes"); push(paths, "tests/test_v061_fixes.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v062_features"); push(paths, "tests/test_v062_features.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v063_features"); push(paths, "tests/test_v063_features.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v064_perf_wave"); push(paths, "tests/test_v064_perf_wave.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v065_flagship_fixes"); push(paths, "tests/test_v065_flagship_fixes.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v066_parallel_alloc_win_ratchet"); push(paths, "tests/test_v066_parallel_alloc_win_ratchet.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v067_perf_wave2_and_fixes"); push(paths, "tests/test_v067_perf_wave2_and_fixes.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v068_perf_wave3"); push(paths, "tests/test_v068_perf_wave3.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v069_perf_wave4"); push(paths, "tests/test_v069_perf_wave4.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v0610_perf_wave5"); push(paths, "tests/test_v0610_perf_wave5.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v0611_perf_wave6"); push(paths, "tests/test_v0611_perf_wave6.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v0612_perf_wave7"); push(paths, "tests/test_v0612_perf_wave7.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v0613_deflate_dirtyped_wave8"); push(paths, "tests/test_v0613_deflate_dirtyped_wave8.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v0614_nofollow_stdin_crc32_patches"); push(paths, "tests/test_v0614_nofollow_stdin_crc32_patches.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v0616_macho_q4k_macos_ratchet_dx"); push(paths, "tests/test_v0616_macho_q4k_macos_ratchet_dx.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v070_formal_models"); push(paths, "tests/test_formal_models.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v070_net_scalability"); push(paths, "tests/test_v070_net_scalability.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v070_wasm32_emitter"); push(paths, "tests/test_wasm32.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v072_perf_jump_map_csel_hardening"); push(paths, "tests/test_v072_perf_jump_map_csel_hardening.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v080_wave1"); push(paths, "tests/test_v080_wave1.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v080_wave2"); push(paths, "tests/test_v080_wave2.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v080_wave3"); push(paths, "tests/test_v080_wave3.py"); push(kinds, 0); push(flags, 0)
+    push(names, "spar_ci_runner"); push(paths, "tests/test_spar_ci.py"); push(kinds, 0); push(flags, 0)
+    push(names, "phase_a_v082"); push(paths, "tests/test_phase_a_v082.py"); push(kinds, 0); push(flags, 0)
+    push(names, "phase_b_wave1"); push(paths, "tests/test_phase_b_wave1.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v090_v4_diff_opt_fuzz"); push(paths, "tests/test_v4_diff_opt_fuzz.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v090_v2b_refines_twins"); push(paths, "tests/test_v2b_refines_twins.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v090_wave2_opt_v3"); push(paths, "tests/test_v090_wave2_opt_v3.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v090_o4_autovec"); push(paths, "tests/test_v090_o4_autovec.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v090_quic_pqc_transport"); push(paths, "tests/test_v090_quic.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v090_io_uring_async"); push(paths, "tests/test_v090_io_uring.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v090_i1_cpp_interop"); push(paths, "tests/test_v090_i1_interop.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v090_o5_stack_arrays"); push(paths, "tests/test_v090_o5_stack_arrays.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v091_p1_unix_shm"); push(paths, "tests/test_v091_p1_unix_shm.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v091_p2_pty_inotify"); push(paths, "tests/test_v091_p2_pty_inotify.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v091_p2b_fd_io_waitpid"); push(paths, "tests/test_v091_p2b_fd_io_waitpid.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v091_wave2_c1_p1_m1_a1"); push(paths, "tests/test_v091_wave2_c1_p1_m1_a1.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v091_wave3_t1_taint"); push(paths, "tests/test_v091_wave3_t1_taint.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v091_std_codec"); push(paths, "tests/test_v091_std_codec.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v091_std_trace_verified"); push(paths, "tests/test_v091_std_trace_verified.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v091_std_mesh_pqc"); push(paths, "tests/test_v091_std_mesh_pqc.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v092_wave1_generics_alias"); push(paths, "tests/test_v092_wave1_generics_alias.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v092_wave2_cpu_opt"); push(paths, "tests/test_v092_wave2_cpu_opt.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v092_wave3_cpu_opt"); push(paths, "tests/test_v092_wave3_cpu_opt.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v092_wave4_zero_alloc_slices"); push(paths, "tests/test_v092_wave4_zero_alloc_slices.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v092_wave5_security_fs"); push(paths, "tests/test_v092_wave5_security_fs.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v092_wave6_opt_prover"); push(paths, "tests/test_v092_wave6_opt_prover.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v092_rings1_4_formal_verify"); push(paths, "tests/test_v092_rings1_4_formal_verify.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v092_ring5a_machine_code_tv"); push(paths, "tests/test_v092_ring5a_machine_code_tv.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v092_ring5b_x64_tv"); push(paths, "tests/test_v092_ring5b_x64_tv.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v092_wave7_cpu_opt"); push(paths, "tests/test_v092_wave7_cpu_opt.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v092_wave8_crypto_lstat_wasm"); push(paths, "tests/test_v092_wave8_crypto_lstat_wasm.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v092_wave9a_arena_atomic"); push(paths, "tests/test_v092_wave9a_arena_atomic.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v092_wave9b_crypto_5limb_wycheproof"); push(paths, "tests/test_v092_wave9b_crypto_5limb_wycheproof.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v092_wave10a_core_security"); push(paths, "tests/test_v092_wave10a_core_security.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v092_wave10c_issue116_ergonomics"); push(paths, "tests/test_v092_wave10c_issue116_ergonomics.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v092_wave11ab_path_safe_export_pce"); push(paths, "tests/test_v092_wave11ab_path_safe_export_pce.py"); push(kinds, 0); push(flags, 0)
+    push(names, "v092_wave11c_issue117_118_secret_fs"); push(paths, "tests/test_v092_wave11c_issue117_118_secret_fs.py"); push(kinds, 0); push(flags, 0)
+    push(names, "conformance_rfc8259_wycheproof_stdlib_simd"); push(paths, "tests/test_conformance_rfc_wycheproof.py"); push(kinds, 0); push(flags, 0)
+    push(names, "stage2_proto_typed_ssa_experiment1a"); push(paths, "stage2_proto/test_stage2_proto.py"); push(kinds, 0); push(flags, 0)
+    push(names, "wave13b_debug_traps_backtraces"); push(paths, "tests/test_debug_traps_backtraces.py"); push(kinds, 0); push(flags, 0)
+    push(names, "wave13c_sparmith_4way_diff_fuzzer"); push(paths, "tests/test_sparmith_fuzz.py"); push(kinds, 0); push(flags, 0)
+    push(names, "wave13d_sys_geteuid_fs_lstat_uid"); push(paths, "tests/test_uid_lstat_uid.py"); push(kinds, 0); push(flags, 0)
+    push(names, "wave16a_signalfd_fexecve"); push(paths, "tests/test_signalfd_fexecve.py"); push(kinds, 0); push(flags, 0)
+    push(names, "wave16c_spar_lock_e0414"); push(paths, "tests/test_spar_lock_e0414.py"); push(kinds, 0); push(flags, 0)
+    push(names, "wave17b_domain_taint_sinks"); push(paths, "tests/test_domain_taint_sinks.py"); push(kinds, 0); push(flags, 0)
+    push(names, "wave17c_os_primitives"); push(paths, "tests/test_wave17c_os_primitives.py"); push(kinds, 0); push(flags, 0)
+    push(names, "wave21b_dpor_model_checker"); push(paths, "tests/test_wave21b_dpor.py"); push(kinds, 0); push(flags, 0)
+    return SuiteRegistry(names: names, paths: paths, kinds: kinds, flags: flags)
+}
+
+# ============================================================================
+# Suite Execution Engine
+# ============================================================================
+
+record SuiteRunRes {
+    passed: int
+    failed: int
+    holes: int
+    rc: int
+    ms: int
+}
+
+fn tr_run_spar_suite(name: str, rel_path: str, flags: int, repo_root: str, spar_bin: str, child_env: [str], td: str, quiet: bool, sandbox_also: bool) SuiteRunRes {
+    t0 = clock_ns()
+    src = tr_join(repo_root, rel_path)
+    exe = td + "/" + name
+    rb = tr_exec(spar_bin, [spar_bin, "build", src, "-o", exe], child_env, "")
+    if rb.rc != 0 {
+        dt_fail = (clock_ns() - t0) / 1000000
+        if dt_fail < 0 { dt_fail = 0 }
+        print("[FAIL] build " + rel_path + " (rc=" + int_to_str(rb.rc) + "):")
+        if len(rb.stdout) > 0 { print(tr_trim(rb.stdout)) }
+        if len(rb.stderr) > 0 { print(tr_trim(rb.stderr)) }
+        return SuiteRunRes(passed: 0, failed: 1, holes: 0, rc: rb.rc, ms: dt_fail)
+    }
+    re = tr_exec(exe, [exe], child_env, repo_root)
+    c1 = tr_parse_text_counts(re.stdout, re.rc)
+    p = c1.passed
+    f = c1.failed
+    rc = re.rc
+    if not quiet or f > 0 or rc != 0 {
+        if len(re.stdout) > 0 { print(tr_trim(re.stdout)) }
+        if len(re.stderr) > 0 { print("[stderr] " + tr_trim(re.stderr)) }
+    }
+
+    # If suite supports --sandbox verification and flag is enabled, build & run --sandbox too!
+    if rc == 0 and f == 0 and sandbox_also and ((flags & 2) != 0) {
+        exe_sb = td + "/" + name + "_sb"
+        rsb = tr_exec(spar_bin, [spar_bin, "build", "--sandbox", src, "-o", exe_sb], child_env, "")
+        if rsb.rc != 0 {
+            rc = rsb.rc
+            f += 1
+            print("[FAIL] --sandbox build " + rel_path + " (rc=" + int_to_str(rsb.rc) + "): " + tr_trim(rsb.stdout + rsb.stderr))
+        } else {
+            resb = tr_exec(exe_sb, [exe_sb], child_env, repo_root)
+            c2 = tr_parse_text_counts(resb.stdout, resb.rc)
+            p += c2.passed
+            f += c2.failed
+            if resb.rc != 0 { rc = resb.rc }
+            if not quiet or c2.failed > 0 or resb.rc != 0 {
+                if len(resb.stdout) > 0 { print("[sandbox] " + tr_trim(resb.stdout)) }
+                if len(resb.stderr) > 0 { print("[sandbox stderr] " + tr_trim(resb.stderr)) }
+            }
+        }
+    }
+    dt = (clock_ns() - t0) / 1000000
+    if dt < 0 { dt = 0 }
+    return SuiteRunRes(passed: p, failed: f, holes: 0, rc: rc, ms: dt)
+}
+
+fn tr_run_py_suite(name: str, rel_path: str, flags: int, repo_root: str, py_bin: str, child_env: [str], td: str, quiet: bool) SuiteRunRes {
+    t0 = clock_ns()
+    jpath = td + "/" + name + ".json"
+    supports_json = (flags & 1) != 0
+    re = ExecOut(rc: -1, stdout: "", stderr: "")
+    if supports_json {
+        re = tr_exec(py_bin, [py_bin, rel_path, "--json-out=" + jpath], child_env, repo_root)
+    } else {
+        re = tr_exec(py_bin, [py_bin, rel_path], child_env, repo_root)
+    }
+    dt = (clock_ns() - t0) / 1000000
+    if dt < 0 { dt = 0 }
+
+    p = 0
+    f = 0
+    h = 0
+    got_json = false
+    if supports_json {
+        raw_j = sanitize(fs_read_nofollow(jpath, 4194304))
+        if len(raw_j) > 0 {
+            if bytes_find_byte(raw_j, 0, 0) < 0 {
+                jdoc = bytes_take_str(raw_j)
+                jc = tr_parse_json_counts(jdoc) or SuiteCounts(passed: 0, failed: 0, holes: 0, parsed_ok: false)
+                if jc.parsed_ok {
+                    p = jc.passed
+                    f = jc.failed
+                    h = jc.holes
+                    if re.rc != 0 and f == 0 { f = 1 }
+                    got_json = true
+                } else {
+                    print("[WARN] " + name + ": invalid JSON summary in " + jpath + "; falling back to text parser")
+                }
+            } else {
+                print("[WARN] " + name + ": NUL byte in JSON summary " + jpath + "; falling back to text parser")
+            }
+        } elif len(raw_j) == -4 {
+            print("[WARN] " + name + ": JSON summary exceeded 4 MiB cap; falling back to text parser")
+        }
+    }
+    if not got_json {
+        tc = tr_parse_text_counts(re.stdout, re.rc)
+        p = tc.passed
+        f = tc.failed
+        h = tc.holes
+    }
+    if not quiet or f > 0 or re.rc != 0 {
+        if len(re.stdout) > 0 { print(tr_trim(re.stdout)) }
+        if len(re.stderr) > 0 { print("[stderr] " + tr_trim(re.stderr)) }
+    }
+    return SuiteRunRes(passed: p, failed: f, holes: h, rc: re.rc, ms: dt)
+}
+
+# ============================================================================
+# CLI Entrypoint
+# ============================================================================
+
+run {
+    t_all0 = clock_ns()
+    argc = arg_count()
+    spar_only = false
+    list_only = false
+    quiet = false
+    fail_fast = false
+    sandbox_spar = true
+    filter_opt = ""
+    json_out_opt = ""
+    root_opt = "."
+    spar_opt = ""
+    py_opt = ""
+
+    i = 1
+    for i < argc {
+        raw = tr_sanitize_arg(arg_at(i))
+        if len(raw) == 0 {
+            print("error: invalid empty/control CLI argument")
+            return 2
+        }
+        if tr_str_eq(raw, "--help") or tr_str_eq(raw, "-h") {
+            print("Usage: spar-test-runner [--all|--spar-only] [--filter=<substr>] [--list] [--quiet] [--fail-fast] [--sandbox-spar|--no-sandbox-spar] [--json-out=<path>] [--spar=<bin>] [--python=<bin>] [--root=<dir>]")
+            return 0
+        } elif tr_str_eq(raw, "--all") {
+            spar_only = false
+        } elif tr_str_eq(raw, "--spar-only") {
+            spar_only = true
+        } elif tr_str_eq(raw, "--list") {
+            list_only = true
+        } elif tr_str_eq(raw, "--quiet") or tr_str_eq(raw, "-q") {
+            quiet = true
+        } elif tr_str_eq(raw, "--fail-fast") {
+            fail_fast = true
+        } elif tr_str_eq(raw, "--sandbox-spar") {
+            sandbox_spar = true
+        } elif tr_str_eq(raw, "--no-sandbox-spar") {
+            sandbox_spar = false
+        } elif tr_starts_with(raw, "--filter=") {
+            filter_opt = str_slice(raw, 9, len(raw))
+            if len(filter_opt) == 0 { print("error: empty --filter"); return 2 }
+        } elif tr_str_eq(raw, "--filter") {
+            if (i + 1) >= argc { print("error: missing value for --filter"); return 2 }
+            i += 1
+            filter_opt = tr_sanitize_arg(arg_at(i))
+            if len(filter_opt) == 0 or tr_starts_with(filter_opt, "--") { print("error: invalid --filter"); return 2 }
+        } elif tr_starts_with(raw, "--json-out=") {
+            json_out_opt = str_slice(raw, 11, len(raw))
+            if len(json_out_opt) == 0 or tr_starts_with(json_out_opt, "--") { print("error: invalid --json-out"); return 2 }
+        } elif tr_str_eq(raw, "--json-out") {
+            if (i + 1) >= argc { print("error: missing value for --json-out"); return 2 }
+            i += 1
+            json_out_opt = tr_sanitize_arg(arg_at(i))
+            if len(json_out_opt) == 0 or tr_starts_with(json_out_opt, "--") { print("error: invalid --json-out"); return 2 }
+        } elif tr_starts_with(raw, "--root=") {
+            root_opt = str_slice(raw, 7, len(raw))
+            if len(root_opt) == 0 or tr_starts_with(root_opt, "--") { print("error: invalid --root"); return 2 }
+        } elif tr_str_eq(raw, "--root") {
+            if (i + 1) >= argc { print("error: missing value for --root"); return 2 }
+            i += 1
+            root_opt = tr_sanitize_arg(arg_at(i))
+            if len(root_opt) == 0 or tr_starts_with(root_opt, "--") { print("error: invalid --root"); return 2 }
+        } elif tr_starts_with(raw, "--spar=") {
+            spar_opt = str_slice(raw, 7, len(raw))
+            if len(spar_opt) == 0 or tr_starts_with(spar_opt, "--") { print("error: invalid --spar"); return 2 }
+        } elif tr_str_eq(raw, "--spar") {
+            if (i + 1) >= argc { print("error: missing value for --spar"); return 2 }
+            i += 1
+            spar_opt = tr_sanitize_arg(arg_at(i))
+            if len(spar_opt) == 0 or tr_starts_with(spar_opt, "--") { print("error: invalid --spar"); return 2 }
+        } elif tr_starts_with(raw, "--python=") {
+            py_opt = str_slice(raw, 9, len(raw))
+            if len(py_opt) == 0 or tr_starts_with(py_opt, "--") { print("error: invalid --python"); return 2 }
+        } elif tr_str_eq(raw, "--python") {
+            if (i + 1) >= argc { print("error: missing value for --python"); return 2 }
+            i += 1
+            py_opt = tr_sanitize_arg(arg_at(i))
+            if len(py_opt) == 0 or tr_starts_with(py_opt, "--") { print("error: invalid --python"); return 2 }
+        } else {
+            print("error: unknown argument: " + raw)
+            return 2
+        }
+        i += 1
+    }
+
+    root_opt = tr_strip_slash(root_opt)
+    if len(spar_opt) == 0 {
+        env_s = tr_sanitize_arg(env_get("SPAR_BIN") or taint(""))
+        if len(env_s) > 0 { spar_opt = env_s }
+        else { spar_opt = tr_join(root_opt, "bin/spar") }
+    }
+
+    reg = tr_register_all()
+    names = reg.names
+    paths = reg.paths
+    kinds = reg.kinds
+    flags = reg.flags
+
+    sel_idx: [int] = []
+    need_python = false
+    for idx in 0..len(names) {
+        if spar_only and kinds[idx] != 1 { continue }
+        if len(filter_opt) > 0 and not tr_contains(names[idx], filter_opt) and not tr_contains(paths[idx], filter_opt) {
+            continue
+        }
+        push(sel_idx, idx)
+        if kinds[idx] == 0 { need_python = true }
+    }
+
+    if list_only {
+        for si in 0..len(sel_idx) {
+            idx = sel_idx[si]
+            k_lbl = "python"
+            if kinds[idx] == 1 { k_lbl = "spar" }
+            print(k_lbl + "\t" + names[idx] + "\t" + paths[idx])
+        }
+        print("Total listed: " + int_to_str(len(sel_idx)) + " suite(s)")
+        return 0
+    }
+
+    if len(sel_idx) == 0 {
+        print("error: no test suites matched filter '" + filter_opt + "'")
+        return 2
+    }
+
+    r_st = fs_lstat(root_opt)
+    if len(r_st) < 1 or (r_st[0] != 2 and r_st[0] != 3) {
+        print("error: --root directory not found at " + root_opt)
+        return 2
+    }
+
+    if not tr_path_is_exec_candidate(spar_opt, true) {
+        print("error: executable spar compiler binary not found at " + spar_opt)
+        return 2
+    }
+
+    py_bin = ""
+    if need_python {
+        py_bin = tr_resolve_python(py_opt)
+        if len(py_bin) == 0 or not tr_path_is_exec_candidate(py_bin, true) {
+            print("error: executable python3 interpreter required for legacy .py suites (use --spar-only for 0-Python native suites)")
+            return 2
+        }
+        if not tr_str_eq(root_opt, ".") and str_byte(py_bin, 0) != 47 {
+            print("error: relative --python path cannot be used with non-'.' --root")
+            return 2
+        }
+    }
+
+    child_env = tr_build_child_env(root_opt, spar_opt)
+
+    td = tr_mktemp_dir("spar_test_runner")
+    if len(td) == 0 {
+        print("error: failed to create secure temporary directory")
+        return 1
+    }
+
+    n_sel = len(sel_idx)
+    res_p = ints_new(n_sel)
+    res_f = ints_new(n_sel)
+    res_h = ints_new(n_sel)
+    res_rc = ints_new(n_sel)
+    res_ms = ints_new(n_sel)
+    ran_cnt = 0
+
+    tot_p = 0
+    tot_f = 0
+    tot_h = 0
+
+    for si in 0..n_sel {
+        idx = sel_idx[si]
+        nm = names[idx]
+        rel = paths[idx]
+        kd = kinds[idx]
+        fl = flags[idx]
+        if not quiet {
+            print("\n========================================================================")
+            print(">>> Running Suite: " + nm + " (" + rel + ")")
+            print("========================================================================")
+        }
+        r = SuiteRunRes(passed: 0, failed: 1, holes: 0, rc: -1, ms: 0)
+        if kd == 1 {
+            r = tr_run_spar_suite(nm, rel, fl, root_opt, spar_opt, child_env, td, quiet, sandbox_spar)
+        } else {
+            r = tr_run_py_suite(nm, rel, fl, root_opt, py_bin, child_env, td, quiet)
+        }
+        ints_set(res_p, si, r.passed)
+        ints_set(res_f, si, r.failed)
+        ints_set(res_h, si, r.holes)
+        ints_set(res_rc, si, r.rc)
+        ints_set(res_ms, si, r.ms)
+        tot_p += r.passed
+        tot_f += r.failed
+        tot_h += r.holes
+        ran_cnt += 1
+        if quiet {
+            tag = "PASS"
+            if r.failed > 0 or r.rc != 0 { tag = "FAIL" }
+            print("  [" + tag + "] " + nm + " (" + int_to_str(r.passed) + " passed, " + int_to_str(r.failed) + " failed, " + tr_fmt_secs2(r.ms) + "s)")
+        }
+        if fail_fast and (r.failed > 0 or r.rc != 0) {
+            break
+        }
+    }
+
+    tot_ms = (clock_ns() - t_all0) / 1000000
+    if tot_ms < 0 { tot_ms = 0 }
+
+    print("\n========================================================================")
+    print("SPAR COMPREHENSIVE TEST SUMMARY (Pure-SparLang Runner)")
+    print("========================================================================")
+    print("| Suite | Kind | File | Passed | Confirmed Audit Holes | Failed | Total | Time (s) |")
+    print("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |")
+    saw_spar = false
+    saw_py = false
+    for si in 0..ran_cnt {
+        idx = sel_idx[si]
+        kd_s = "py"
+        if kinds[idx] == 1 { kd_s = "spar"; saw_spar = true } else { saw_py = true }
+        p = res_p[si]
+        h = res_h[si]
+        f = res_f[si]
+        t = p + h + f
+        print("| `" + names[idx] + "` | `" + kd_s + "` | `" + paths[idx] + "` | " + int_to_str(p) + " | " + int_to_str(h) + " | " + int_to_str(f) + " | " + int_to_str(t) + " | " + tr_fmt_secs2(res_ms[si]) + " |")
+    }
+    tot_kd = "mixed"
+    if saw_spar and not saw_py { tot_kd = "spar" }
+    elif saw_py and not saw_spar { tot_kd = "py" }
+    print("| **TOTAL** | **" + tot_kd + "** | **" + int_to_str(ran_cnt) + " suites** | **" + int_to_str(tot_p) + "** | **" + int_to_str(tot_h) + "** | **" + int_to_str(tot_f) + "** | **" + int_to_str(tot_p + tot_h + tot_f) + "** | **" + tr_fmt_secs2(tot_ms) + "** |")
+
+    if len(json_out_opt) > 0 {
+        jb = bytes_new(16384)
+        bytes_push_str(jb, "\{\n  \"total_passed\": ")
+        _ = bytes_push_int(jb, tot_p)
+        bytes_push_str(jb, ",\n  \"total_audit_holes\": ")
+        _ = bytes_push_int(jb, tot_h)
+        bytes_push_str(jb, ",\n  \"total_failed\": ")
+        _ = bytes_push_int(jb, tot_f)
+        bytes_push_str(jb, ",\n  \"total_cases\": ")
+        _ = bytes_push_int(jb, tot_p + tot_h + tot_f)
+        bytes_push_str(jb, ",\n  \"total_ms\": ")
+        _ = bytes_push_int(jb, tot_ms)
+        bytes_push_str(jb, ",\n  \"total_seconds\": ")
+        bytes_push_str(jb, tr_fmt_secs2(tot_ms))
+        bytes_push_str(jb, ",\n  \"suites\": [\n")
+        for si in 0..ran_cnt {
+            idx = sel_idx[si]
+            kd_s = "python"
+            if kinds[idx] == 1 { kd_s = "spar" }
+            if si > 0 { bytes_push_str(jb, ",\n") }
+            bytes_push_str(jb, "    \{\"suite\":")
+            bytes_push_str(jb, json_str(names[idx]))
+            bytes_push_str(jb, ",\"kind\":")
+            bytes_push_str(jb, json_str(kd_s))
+            bytes_push_str(jb, ",\"file\":")
+            bytes_push_str(jb, json_str(paths[idx]))
+            bytes_push_str(jb, ",\"passed\":")
+            _ = bytes_push_int(jb, res_p[si])
+            bytes_push_str(jb, ",\"audit_holes\":")
+            _ = bytes_push_int(jb, res_h[si])
+            bytes_push_str(jb, ",\"failed\":")
+            _ = bytes_push_int(jb, res_f[si])
+            bytes_push_str(jb, ",\"total\":")
+            _ = bytes_push_int(jb, res_p[si] + res_h[si] + res_f[si])
+            bytes_push_str(jb, ",\"rc\":")
+            _ = bytes_push_int(jb, res_rc[si])
+            bytes_push_str(jb, ",\"ms\":")
+            _ = bytes_push_int(jb, res_ms[si])
+            bytes_push_str(jb, ",\"seconds\":")
+            bytes_push_str(jb, tr_fmt_secs2(res_ms[si]))
+            bytes_push_str(jb, "\}")
+        }
+        bytes_push_str(jb, "\n  ]\n\}\n")
+        if not tr_write_atomic(json_out_opt, bytes_take_str(jb)) {
+            tr_rmtree(td)
+            print("error: failed to write --json-out=" + json_out_opt)
+            return 1
+        }
+        print("\nSaved aggregated JSON results to " + json_out_opt)
+    }
+
+    tr_rmtree(td)
+    if tot_f > 0 { return 1 }
+    return 0
+}

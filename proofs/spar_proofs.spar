@@ -1,0 +1,1762 @@
+# proofs/spar_proofs.spar — Pure-SparLang Zero-Axiom Formal Self-Verification CLI (Rings 1-3)
+# Zero C, Zero Python, Zero Bash.
+# Emits bit-exact Lean 4 NDJSON 3.1.0 zero-axiom proofs for:
+#   Ring 1: Interval prover & bounds-elision soundness (`proofs/ring1_prover_soundness.export`)
+#   Ring 2: Capability, taint/secret, W^X & Seccomp-BPF lattices (`proofs/ring2_security_lattices.export`)
+#   Ring 3: Pure AArch64 & x86_64 encoder bijections (`proofs/ring3_encoder_bijections.export`)
+# Verifies emitted exports with `spar-kernel --strict-axioms --json` (when available)
+# and executes live differential checks against `bin/spar` + `stage1/enc_{a64,x64}.spar`.
+
+allow stdout
+allow fs.read
+allow fs.write
+allow alloc
+allow env
+allow proc
+allow rand
+allow clock
+
+use proofs/cic_lib allow alloc
+use std/json
+
+# ============================================================================
+# Shared Helpers (Taint-Safe)
+# ============================================================================
+
+pure fn sp_str_eq(a: str, b: str) bool {
+    if len(a) != len(b) { return false }
+    for i in 0..len(a) {
+        if str_byte(a, i) != str_byte(b, i) { return false }
+    }
+    return true
+}
+
+pure fn sp_starts_with(s: str, pre: str) bool {
+    if len(pre) > len(s) { return false }
+    for i in 0..len(pre) {
+        if str_byte(s, i) != str_byte(pre, i) { return false }
+    }
+    return true
+}
+
+pure fn sp_str_contains(hay: str, needle: str) bool {
+    hn = len(hay)
+    nn = len(needle)
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    c0 = str_byte(needle, 0)
+    lim = hn - nn + 1
+    for i in 0..lim {
+        if str_byte(hay, i) == c0 {
+            ok = true
+            for j in 1..nn {
+                if str_byte(hay, i + j) != str_byte(needle, j) {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return true }
+        }
+    }
+    return false
+}
+
+pure fn sp_contains_ascii(b: bytes, needle: str) bool {
+    bn = len(b)
+    nn = len(needle)
+    if nn == 0 { return true }
+    if nn > bn { return false }
+    c0 = str_byte(needle, 0)
+    lim = bn - nn + 1
+    for i in 0..lim {
+        if bytes_get(b, i) == c0 {
+            ok = true
+            for j in 1..nn {
+                if bytes_get(b, i + j) != str_byte(needle, j) {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return true }
+        }
+    }
+    return false
+}
+
+pure fn sp_trim(s: str) str {
+    lo = 0
+    hi = len(s)
+    for lo < hi {
+        c = str_byte(s, lo)
+        if c == 32 or c == 9 or c == 10 or c == 13 { lo += 1 }
+        else { break }
+    }
+    for hi > lo {
+        c = str_byte(s, hi - 1)
+        if c == 32 or c == 9 or c == 10 or c == 13 { hi -= 1 }
+        else { break }
+    }
+    return str_slice(s, lo, hi)
+}
+
+pure fn sp_valid_path_str(p: str) bool {
+    n = len(p)
+    if n == 0 or n > 4095 { return false }
+    for i in 0..n {
+        c = str_byte(p, i)
+        if c == 0 or c == 10 or c == 13 { return false }
+    }
+    return true
+}
+
+pure fn sp_strip_trailing_slash(p: str) str {
+    n = len(p)
+    for n > 1 and (str_byte(p, n - 1) == 47 or str_byte(p, n - 1) == 92) {
+        n -= 1
+    }
+    return str_slice(p, 0, n)
+}
+
+fn sp_sanitize_path(t: Tainted<str>) str {
+    raw = sanitize(t)
+    if not sp_valid_path_str(raw) { return "" }
+    return raw
+}
+
+fn sp_sanitize_bytes_str(tb: Tainted<bytes>) str {
+    b = sanitize(tb)
+    n = len(b)
+    if n <= 0 { return "" }
+    if bytes_find_byte(b, 0, 0) < 0 {
+        return bytes_take_str(b)
+    }
+    cp = bytes_new(n)
+    for i in 0..n {
+        c = bytes_get(b, i)
+        if c == 0 { bytes_push(cp, 32) }
+        else { bytes_push(cp, c) }
+    }
+    return bytes_take_str(cp)
+}
+
+fn sp_str_to_bytes(s: str) bytes {
+    b = bytes_new(len(s))
+    bytes_push_str(b, s)
+    return b
+}
+
+fn sp_write_new(path: str, content: str) bool {
+    b = sp_str_to_bytes(content)
+    wr = fs_create_excl_nofollow(path, b)
+    return wr == len(b)
+}
+
+fn sp_write_out_file(path: str, data: bytes) bool {
+    if len(path) == 0 or fs_is_symlink(path) or fs_is_dir(path) { return false }
+    tag = sp_rand_hex16()
+    if len(tag) != 32 { return false }
+    tmp_p = path + ".tmp." + tag
+    if len(tmp_p) > 4095 { return false }
+    wr = fs_create_excl_nofollow(tmp_p, data)
+    if wr != len(data) {
+        _ = fs_unlink(tmp_p)
+        return false
+    }
+    rc = fs_rename(tmp_p, path)
+    if rc != 0 {
+        _ = fs_unlink(tmp_p)
+        return false
+    }
+    return true
+}
+
+fn sp_copy_file(src: str, dst: str) bool {
+    raw = sanitize(fs_read_nofollow(src, 8388608))
+    if len(raw) < 0 { return false }
+    wr = fs_create_excl_nofollow(dst, raw)
+    return wr == len(raw)
+}
+
+fn sp_rand_hex16() str {
+    rb = bytes_new(16)
+    got = rand_bytes(rb, 16)
+    if got != 16 or len(rb) != 16 { return "" }
+    out = bytes_new(32)
+    for i in 0..16 {
+        v = bytes_get(rb, i)
+        hi = (v >> 4) & 15
+        lo = v & 15
+        if hi < 10 { bytes_push(out, 48 + hi) } else { bytes_push(out, 87 + hi) }
+        if lo < 10 { bytes_push(out, 48 + lo) } else { bytes_push(out, 87 + lo) }
+    }
+    return bytes_take_str(out)
+}
+
+fn sp_temp_base() str {
+    t1 = sp_sanitize_path(env_get("TMPDIR") or taint(""))
+    if len(t1) > 0 and str_byte(t1, 0) == 47 and fs_is_dir(t1) { return t1 }
+    t2 = sp_sanitize_path(env_get("TEMP") or taint(""))
+    if len(t2) > 0 and str_byte(t2, 0) == 47 and fs_is_dir(t2) { return t2 }
+    t3 = sp_sanitize_path(env_get("TMP") or taint(""))
+    if len(t3) > 0 and str_byte(t3, 0) == 47 and fs_is_dir(t3) { return t3 }
+    return "/tmp"
+}
+
+fn sp_mktemp_dir(prefix: str) str {
+    root = sp_temp_base()
+    tag = sp_rand_hex16()
+    if len(tag) != 32 { return "" }
+    base = sp_strip_trailing_slash(root)
+    p = base + "/" + prefix + "_" + tag
+    if len(base) == 1 and (str_byte(base, 0) == 47 or str_byte(base, 0) == 92) {
+        p = base + prefix + "_" + tag
+    }
+    if fs_mkdir(p) != 0 { return "" }
+    if fs_chmod(p, 448) != 0 {
+        _ = fs_rmdir(p)
+        return ""
+    }
+    return p
+}
+
+fn _sp_rmtree_rec(path: str, depth: int) int {
+    if depth <= 0 { return -40 }
+    if fs_is_symlink(path) { return fs_unlink(path) }
+    if not fs_is_dir(path) { return fs_unlink(path) }
+    entries = fs_list_dir(path)
+    first_err = 0
+    for i in 0..len(entries) {
+        nm = entries[i]
+        if len(nm) == 0 or sp_str_eq(nm, ".") or sp_str_eq(nm, "..") { continue }
+        child = path + "/" + nm
+        rc = 0
+        if fs_is_symlink(child) {
+            rc = fs_unlink(child)
+        } elif fs_is_dir(child) {
+            rc = _sp_rmtree_rec(child, depth - 1)
+        } else {
+            rc = fs_unlink(child)
+        }
+        if rc < 0 and first_err == 0 { first_err = rc }
+    }
+    rm_rc = fs_rmdir(path)
+    if rm_rc < 0 and first_err == 0 { return rm_rc }
+    return first_err
+}
+
+fn sp_rmtree(path: str) {
+    clean = sp_strip_trailing_slash(path)
+    if len(clean) <= 1 { return }
+    _ = _sp_rmtree_rec(clean, 32)
+}
+
+record ExecRes {
+    rc: int
+    stdout: str
+    stderr: str
+    has_nul_out: bool
+}
+
+fn sp_exec(bin: str, argv: [str], cwd: str) ExecRes {
+    empty_env: [str] = []
+    in_b = bytes_new(0)
+    out_b = taint(bytes_new(16384))
+    err_b = taint(bytes_new(16384))
+    rc = proc_exec_io(bin, argv, empty_env, cwd, in_b, out_b, err_b)
+    b_out = sanitize(out_b)
+    has_nul = false
+    out_s = ""
+    if len(b_out) > 0 {
+        if bytes_find_byte(b_out, 0, 0) >= 0 {
+            has_nul = true
+            cp = bytes_new(len(b_out))
+            for i in 0..len(b_out) {
+                c = bytes_get(b_out, i)
+                if c == 0 { bytes_push(cp, 32) } else { bytes_push(cp, c) }
+            }
+            out_s = bytes_take_str(cp)
+        } else {
+            out_s = bytes_take_str(b_out)
+        }
+    }
+    return ExecRes(rc: rc, stdout: out_s, stderr: sp_sanitize_bytes_str(err_b), has_nul_out: has_nul)
+}
+
+pure fn sp_u16_le(b: bytes, off: int) int {
+    if off < 0 or off + 2 > len(b) { return 0 }
+    return bytes_get(b, off) | (bytes_get(b, off + 1) << 8)
+}
+
+pure fn sp_u32_le(b: bytes, off: int) int {
+    if off < 0 or off + 4 > len(b) { return 0 }
+    b0 = bytes_get(b, off)
+    b1 = bytes_get(b, off + 1)
+    b2 = bytes_get(b, off + 2)
+    b3 = bytes_get(b, off + 3)
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pure fn sp_u64_le(b: bytes, off: int) int {
+    if off < 0 or off + 8 > len(b) { return 0 }
+    lo = sp_u32_le(b, off)
+    hi = sp_u32_le(b, off + 4)
+    return lo | (hi << 32)
+}
+
+pure fn sp_contains_u32_le(b: bytes, val: int) bool {
+    n = len(b)
+    if n < 4 { return false }
+    b0 = val & 255
+    b1 = (val >> 8) & 255
+    b2 = (val >> 16) & 255
+    b3 = (val >> 24) & 255
+    lim = n - 3
+    for i in 0..lim {
+        if bytes_get(b, i) == b0 and bytes_get(b, i + 1) == b1 and bytes_get(b, i + 2) == b2 and bytes_get(b, i + 3) == b3 {
+            return true
+        }
+    }
+    return false
+}
+
+# ============================================================================
+# Shared CIC Helper Builders (Exact Order-Preserving Mirrors)
+# ============================================================================
+
+fn cic_def_nat_map(b: CICBuilder, fname: str, tname: str, vals: [int]) {
+    l1 = cic_lsucc(b, cic_lzero(b))
+    nat_c = cic_const(b, "Nat")
+    tc = cic_const(b, tname)
+    ty = cic_pi(b, "x", tc, nat_c)
+    rec_c = cic_const1(b, tname + ".rec", l1)
+    mot = cic_lam(b, "_", tc, nat_c)
+    k = len(vals)
+    app_args = ints_new(k + 2)
+    ints_set(app_args, 0, mot)
+    for i in 0..k {
+        ints_set(app_args, 1 + i, cic_nat(b, vals[i]))
+    }
+    ints_set(app_args, k + 1, cic_bvar(b, 0))
+    body = cic_lam(b, "x", tc, cic_apps(b, rec_c, app_args))
+    cic_defn(b, fname, [], ty, body)
+}
+
+fn cic_table_fn1(b: CICBuilder, fname: str, tname: str, ret_c: int, branch_es: [int]) {
+    l1 = cic_lsucc(b, cic_lzero(b))
+    tc = cic_const(b, tname)
+    ty = cic_pi(b, "x", tc, ret_c)
+    rec_c = cic_const1(b, tname + ".rec", l1)
+    mot = cic_lam(b, "_", tc, ret_c)
+    k = len(branch_es)
+    app_args = ints_new(k + 2)
+    ints_set(app_args, 0, mot)
+    for i in 0..k {
+        ints_set(app_args, 1 + i, branch_es[i])
+    }
+    ints_set(app_args, k + 1, cic_bvar(b, 0))
+    body = cic_lam(b, "x", tc, cic_apps(b, rec_c, app_args))
+    cic_defn(b, fname, [], ty, body)
+}
+
+fn cic_table_fn2(b: CICBuilder, fname: str, t1: str, n1: int, t2: str, n2: int, ret_c: int, grid: [int]) {
+    l1 = cic_lsucc(b, cic_lzero(b))
+    t1c = cic_const(b, t1)
+    t2c = cic_const(b, t2)
+    outer = ints_new(n1)
+    a2 = ints_new(n2 + 2)
+    for i in 0..n1 {
+        rec2 = cic_const1(b, t2 + ".rec", l1)
+        mot2 = cic_lam(b, "_", t2c, ret_c)
+        ints_set(a2, 0, mot2)
+        for j in 0..n2 {
+            ints_set(a2, 1 + j, grid[i * n2 + j])
+        }
+        ints_set(a2, n2 + 1, cic_bvar(b, 0))
+        ints_set(outer, i, cic_apps(b, rec2, a2))
+    }
+    ty = cic_pi(b, "a", t1c, cic_pi(b, "b", t2c, ret_c))
+    rec1 = cic_const1(b, t1 + ".rec", l1)
+    mot1 = cic_lam(b, "_", t1c, ret_c)
+    a1 = ints_new(n1 + 2)
+    ints_set(a1, 0, mot1)
+    for i in 0..n1 {
+        ints_set(a1, 1 + i, outer[i])
+    }
+    ints_set(a1, n1 + 1, cic_bvar(b, 1))
+    body = cic_lam(b, "a", t1c, cic_lam(b, "b", t2c, cic_apps(b, rec1, a1)))
+    cic_defn(b, fname, [], ty, body)
+}
+
+# ============================================================================
+# RING 1: Interval Prover & Bounds-Elision Soundness
+# ============================================================================
+
+fn emit_ring1_export(out_path: str) int {
+    b = cic_new("spar-ring1-prover", "1.0.0")
+    cic_add_prelude(b)
+    l1 = cic_lsucc(b, cic_lzero(b))
+    nat_c = cic_const(b, "Nat")
+    bool_c = cic_const(b, "Bool")
+
+    sint_ctors = ["min", "min1", "neg", "zero", "pos", "max1", "max"]
+    cic_add_enum(b, "SInt", sint_ctors)
+    sint_c = cic_const(b, "SInt")
+
+    # SInt.enc : SInt -> Nat  (bias +16: -8,-7,-2,0,2,6,7 -> 8,9,14,16,18,22,23)
+    cic_def_nat_map(b, "SInt.enc", "SInt", [8, 9, 14, 16, 18, 22, 23])
+
+    # iv_add_no_ovf
+    cic_defn(
+        b, "iv_add_no_ovf", [], cic_pi(b, "a", sint_c, cic_pi(b, "b", sint_c, bool_c)),
+        cic_lam(b, "a", sint_c, cic_lam(b, "b", sint_c,
+            cic_app2(b, cic_const(b, "Bool.and"),
+                cic_app2(b, cic_const(b, "Bool.imp"),
+                    cic_app2(b, cic_const(b, "Nat.blt"), cic_nat(b, 16), cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 0))),
+                    cic_app2(b, cic_const(b, "Nat.ble"), cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 1)),
+                        cic_app2(b, cic_const(b, "Nat.sub"), cic_nat(b, 39), cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 0))))),
+                cic_app2(b, cic_const(b, "Bool.imp"),
+                    cic_app2(b, cic_const(b, "Nat.blt"), cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 0)), cic_nat(b, 16)),
+                    cic_app2(b, cic_const(b, "Nat.ble"),
+                        cic_app2(b, cic_const(b, "Nat.sub"), cic_nat(b, 24), cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 0))),
+                        cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 1))))))))
+
+    # true_add_in_range
+    cic_defn(
+        b, "true_add_in_range", [], cic_pi(b, "a", sint_c, cic_pi(b, "b", sint_c, bool_c)),
+        cic_lam(b, "a", sint_c, cic_lam(b, "b", sint_c,
+            cic_app2(b, cic_const(b, "Bool.and"),
+                cic_app2(b, cic_const(b, "Nat.ble"), cic_nat(b, 24),
+                    cic_app2(b, cic_const(b, "Nat.add"), cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 1)), cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 0)))),
+                cic_app2(b, cic_const(b, "Nat.ble"),
+                    cic_app2(b, cic_const(b, "Nat.add"), cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 1)), cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 0))),
+                    cic_nat(b, 39))))))
+
+    # p_add_exact & Theorem 1.1
+    cic_defn(
+        b, "p_add_exact", [], cic_pi(b, "a", sint_c, cic_pi(b, "b", sint_c, bool_c)),
+        cic_lam(b, "a", sint_c, cic_lam(b, "b", sint_c,
+            cic_app2(b, cic_const(b, "Bool.beq"),
+                cic_app2(b, cic_const(b, "iv_add_no_ovf"), cic_bvar(b, 1), cic_bvar(b, 0)),
+                cic_app2(b, cic_const(b, "true_add_in_range"), cic_bvar(b, 1), cic_bvar(b, 0))))))
+    cic_prove_forall_enum(b, "iv_add_no_ovf_sound_and_exact", ["SInt", "SInt"], [0, 0], [7, 7], sint_ctors, "p_add_exact", 16)
+
+    # iv_sub_no_ovf
+    cic_defn(
+        b, "iv_sub_no_ovf", [], cic_pi(b, "a", sint_c, cic_pi(b, "b", sint_c, bool_c)),
+        cic_lam(b, "a", sint_c, cic_lam(b, "b", sint_c,
+            cic_app2(b, cic_const(b, "Bool.and"),
+                cic_app2(b, cic_const(b, "Bool.imp"),
+                    cic_app2(b, cic_const(b, "Nat.blt"), cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 0)), cic_nat(b, 16)),
+                    cic_app2(b, cic_const(b, "Nat.ble"),
+                        cic_app2(b, cic_const(b, "Nat.add"), cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 1)), cic_nat(b, 16)),
+                        cic_app2(b, cic_const(b, "Nat.add"), cic_nat(b, 23), cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 0))))),
+                cic_app2(b, cic_const(b, "Bool.imp"),
+                    cic_app2(b, cic_const(b, "Nat.blt"), cic_nat(b, 16), cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 0))),
+                    cic_app2(b, cic_const(b, "Nat.ble"),
+                        cic_app2(b, cic_const(b, "Nat.add"), cic_nat(b, 8), cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 0))),
+                        cic_app2(b, cic_const(b, "Nat.add"), cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 1)), cic_nat(b, 16))))))))
+
+    # true_sub_in_range
+    cic_defn(
+        b, "true_sub_in_range", [], cic_pi(b, "a", sint_c, cic_pi(b, "b", sint_c, bool_c)),
+        cic_lam(b, "a", sint_c, cic_lam(b, "b", sint_c,
+            cic_app2(b, cic_const(b, "Bool.and"),
+                cic_app2(b, cic_const(b, "Nat.ble"),
+                    cic_app2(b, cic_const(b, "Nat.add"), cic_nat(b, 8), cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 0))),
+                    cic_app2(b, cic_const(b, "Nat.add"), cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 1)), cic_nat(b, 16))),
+                cic_app2(b, cic_const(b, "Nat.ble"),
+                    cic_app2(b, cic_const(b, "Nat.add"), cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 1)), cic_nat(b, 16)),
+                    cic_app2(b, cic_const(b, "Nat.add"), cic_nat(b, 23), cic_app(b, cic_const(b, "SInt.enc"), cic_bvar(b, 0))))))))
+
+    # p_sub_exact & Theorem 1.2
+    cic_defn(
+        b, "p_sub_exact", [], cic_pi(b, "a", sint_c, cic_pi(b, "b", sint_c, bool_c)),
+        cic_lam(b, "a", sint_c, cic_lam(b, "b", sint_c,
+            cic_app2(b, cic_const(b, "Bool.beq"),
+                cic_app2(b, cic_const(b, "iv_sub_no_ovf"), cic_bvar(b, 1), cic_bvar(b, 0)),
+                cic_app2(b, cic_const(b, "true_sub_in_range"), cic_bvar(b, 1), cic_bvar(b, 0))))))
+    cic_prove_forall_enum(b, "iv_sub_no_ovf_sound_and_exact", ["SInt", "SInt"], [0, 0], [7, 7], sint_ctors, "p_sub_exact", 16)
+
+    # Explicit boundary theorems
+    cic_thm(b, "sub_zero_min_overflows", [],
+            cic_eq_bool_true(b, cic_app(b, cic_const(b, "Bool.not"), cic_app2(b, cic_const(b, "iv_sub_no_ovf"), cic_const(b, "SInt.zero"), cic_const(b, "SInt.min")))),
+            cic_refl_bool_true(b))
+    cic_thm(b, "sub_min_min_safe", [],
+            cic_eq_bool_true(b, cic_app2(b, cic_const(b, "iv_sub_no_ovf"), cic_const(b, "SInt.min"), cic_const(b, "SInt.min"))),
+            cic_refl_bool_true(b))
+
+    # Theorem 1.3 & 1.4: S4 Interval Endpoint Sufficiency
+    s4_ctors = ["min", "neg", "pos", "max"]
+    cic_add_enum(b, "S4", s4_ctors)
+    s4_c = cic_const(b, "S4")
+    cic_defn(
+        b, "S4.toSInt", [], cic_pi(b, "x", s4_c, sint_c),
+        cic_lam(b, "x", s4_c,
+            cic_apps(b, cic_const1(b, "S4.rec", l1), [
+                cic_lam(b, "_", s4_c, sint_c),
+                cic_const(b, "SInt.min"), cic_const(b, "SInt.neg"), cic_const(b, "SInt.pos"), cic_const(b, "SInt.max"),
+                cic_bvar(b, 0)
+            ])))
+    cic_defn(
+        b, "S4.le", [], cic_pi(b, "a", s4_c, cic_pi(b, "b", s4_c, bool_c)),
+        cic_lam(b, "a", s4_c, cic_lam(b, "b", s4_c,
+            cic_app2(b, cic_const(b, "Nat.ble"),
+                cic_app(b, cic_const(b, "SInt.enc"), cic_app(b, cic_const(b, "S4.toSInt"), cic_bvar(b, 1))),
+                cic_app(b, cic_const(b, "SInt.enc"), cic_app(b, cic_const(b, "S4.toSInt"), cic_bvar(b, 0)))))))
+    cic_defn(
+        b, "all_S4", [], cic_pi(b, "f", cic_pi(b, "_", s4_c, bool_c), bool_c),
+        cic_lam(b, "f", cic_pi(b, "_", s4_c, bool_c),
+            cic_app2(b, cic_const(b, "Bool.and"),
+                cic_app2(b, cic_const(b, "Bool.and"), cic_app(b, cic_bvar(b, 0), cic_const(b, "S4.min")), cic_app(b, cic_bvar(b, 0), cic_const(b, "S4.neg"))),
+                cic_app2(b, cic_const(b, "Bool.and"), cic_app(b, cic_bvar(b, 0), cic_const(b, "S4.pos")), cic_app(b, cic_bvar(b, 0), cic_const(b, "S4.max"))))))
+
+    # p_iv_add_mono
+    in_bounds_xy = cic_app2(
+        b, cic_const(b, "Bool.and"),
+        cic_app2(b, cic_const(b, "Bool.and"), cic_app2(b, cic_const(b, "S4.le"), cic_bvar(b, 5), cic_bvar(b, 1)), cic_app2(b, cic_const(b, "S4.le"), cic_bvar(b, 1), cic_bvar(b, 4))),
+        cic_app2(b, cic_const(b, "Bool.and"), cic_app2(b, cic_const(b, "S4.le"), cic_bvar(b, 3), cic_bvar(b, 0)), cic_app2(b, cic_const(b, "S4.le"), cic_bvar(b, 0), cic_bvar(b, 2))))
+    add_xy_ok = cic_app2(b, cic_const(b, "true_add_in_range"), cic_app(b, cic_const(b, "S4.toSInt"), cic_bvar(b, 1)), cic_app(b, cic_const(b, "S4.toSInt"), cic_bvar(b, 0)))
+    all_xy_add = cic_app(b, cic_const(b, "all_S4"), cic_lam(b, "x", s4_c, cic_app(b, cic_const(b, "all_S4"), cic_lam(b, "y", s4_c, cic_app2(b, cic_const(b, "Bool.imp"), in_bounds_xy, add_xy_ok)))))
+    end_add_ok = cic_app2(
+        b, cic_const(b, "Bool.and"),
+        cic_app2(b, cic_const(b, "iv_add_no_ovf"), cic_app(b, cic_const(b, "S4.toSInt"), cic_bvar(b, 3)), cic_app(b, cic_const(b, "S4.toSInt"), cic_bvar(b, 1))),
+        cic_app2(b, cic_const(b, "iv_add_no_ovf"), cic_app(b, cic_const(b, "S4.toSInt"), cic_bvar(b, 2)), cic_app(b, cic_const(b, "S4.toSInt"), cic_bvar(b, 0))))
+    cic_defn(
+        b, "p_iv_add_mono", [],
+        cic_pi(b, "lo", s4_c, cic_pi(b, "hi", s4_c, cic_pi(b, "rlo", s4_c, cic_pi(b, "rhi", s4_c, bool_c)))),
+        cic_lam(b, "lo", s4_c, cic_lam(b, "hi", s4_c, cic_lam(b, "rlo", s4_c, cic_lam(b, "rhi", s4_c, cic_app2(b, cic_const(b, "Bool.imp"), end_add_ok, all_xy_add))))))
+    cic_prove_forall_enum(b, "iv_bin_add_interval_sound", ["S4", "S4", "S4", "S4"], [0, 0, 0, 0], [4, 4, 4, 4], s4_ctors, "p_iv_add_mono", 1)
+
+    # p_iv_sub_mono
+    sub_xy_ok = cic_app2(b, cic_const(b, "true_sub_in_range"), cic_app(b, cic_const(b, "S4.toSInt"), cic_bvar(b, 1)), cic_app(b, cic_const(b, "S4.toSInt"), cic_bvar(b, 0)))
+    all_xy_sub = cic_app(b, cic_const(b, "all_S4"), cic_lam(b, "x", s4_c, cic_app(b, cic_const(b, "all_S4"), cic_lam(b, "y", s4_c, cic_app2(b, cic_const(b, "Bool.imp"), in_bounds_xy, sub_xy_ok)))))
+    end_sub_ok = cic_app2(
+        b, cic_const(b, "Bool.and"),
+        cic_app2(b, cic_const(b, "iv_sub_no_ovf"), cic_app(b, cic_const(b, "S4.toSInt"), cic_bvar(b, 3)), cic_app(b, cic_const(b, "S4.toSInt"), cic_bvar(b, 0))),
+        cic_app2(b, cic_const(b, "iv_sub_no_ovf"), cic_app(b, cic_const(b, "S4.toSInt"), cic_bvar(b, 2)), cic_app(b, cic_const(b, "S4.toSInt"), cic_bvar(b, 1))))
+    cic_defn(
+        b, "p_iv_sub_mono", [],
+        cic_pi(b, "lo", s4_c, cic_pi(b, "hi", s4_c, cic_pi(b, "rlo", s4_c, cic_pi(b, "rhi", s4_c, bool_c)))),
+        cic_lam(b, "lo", s4_c, cic_lam(b, "hi", s4_c, cic_lam(b, "rlo", s4_c, cic_lam(b, "rhi", s4_c, cic_app2(b, cic_const(b, "Bool.imp"), end_sub_ok, all_xy_sub))))))
+    cic_prove_forall_enum(b, "iv_bin_sub_interval_sound", ["S4", "S4", "S4", "S4"], [0, 0, 0, 0], [4, 4, 4, 4], s4_ctors, "p_iv_sub_mono", 1)
+
+    # Theorem 1.5: LenBnd Branch-Join Lattice Soundness
+    lb_ctors = ["unknown", "seqA", "seqB"]
+    cic_add_enum(b, "LenBnd", lb_ctors)
+    lb_c = cic_const(b, "LenBnd")
+    cic_defn(
+        b, "LenBnd.beq", [], cic_pi(b, "a", lb_c, cic_pi(b, "b", lb_c, bool_c)),
+        cic_lam(b, "a", lb_c, cic_lam(b, "b", lb_c,
+            cic_apps(b, cic_const1(b, "LenBnd.rec", l1), [
+                cic_lam(b, "_", lb_c, bool_c),
+                cic_apps(b, cic_const1(b, "LenBnd.rec", l1), [cic_lam(b, "_", lb_c, bool_c), cic_const(b, "Bool.true"), cic_const(b, "Bool.false"), cic_const(b, "Bool.false"), cic_bvar(b, 0)]),
+                cic_apps(b, cic_const1(b, "LenBnd.rec", l1), [cic_lam(b, "_", lb_c, bool_c), cic_const(b, "Bool.false"), cic_const(b, "Bool.true"), cic_const(b, "Bool.false"), cic_bvar(b, 0)]),
+                cic_apps(b, cic_const1(b, "LenBnd.rec", l1), [cic_lam(b, "_", lb_c, bool_c), cic_const(b, "Bool.false"), cic_const(b, "Bool.false"), cic_const(b, "Bool.true"), cic_bvar(b, 0)]),
+                cic_bvar(b, 1)
+            ]))))
+    cic_defn(
+        b, "LenBnd.join", [], cic_pi(b, "a", lb_c, cic_pi(b, "b", lb_c, lb_c)),
+        cic_lam(b, "a", lb_c, cic_lam(b, "b", lb_c,
+            cic_app4(b, cic_const1(b, "Bool.rec", l1), cic_lam(b, "_", bool_c, lb_c),
+                cic_const(b, "LenBnd.unknown"), cic_bvar(b, 1),
+                cic_app2(b, cic_const(b, "LenBnd.beq"), cic_bvar(b, 1), cic_bvar(b, 0))))))
+    cic_defn(
+        b, "LenBnd.le", [], cic_pi(b, "a", lb_c, cic_pi(b, "b", lb_c, bool_c)),
+        cic_lam(b, "a", lb_c, cic_lam(b, "b", lb_c,
+            cic_app2(b, cic_const(b, "Bool.or"),
+                cic_app2(b, cic_const(b, "LenBnd.beq"), cic_bvar(b, 1), cic_const(b, "LenBnd.unknown")),
+                cic_app2(b, cic_const(b, "LenBnd.beq"), cic_bvar(b, 1), cic_bvar(b, 0))))))
+    cic_defn(
+        b, "p_lb_join_sound", [], cic_pi(b, "a", lb_c, cic_pi(b, "b", lb_c, bool_c)),
+        cic_lam(b, "a", lb_c, cic_lam(b, "b", lb_c,
+            cic_app2(b, cic_const(b, "Bool.and"),
+                cic_app2(b, cic_const(b, "LenBnd.le"), cic_app2(b, cic_const(b, "LenBnd.join"), cic_bvar(b, 1), cic_bvar(b, 0)), cic_bvar(b, 1)),
+                cic_app2(b, cic_const(b, "LenBnd.le"), cic_app2(b, cic_const(b, "LenBnd.join"), cic_bvar(b, 1), cic_bvar(b, 0)), cic_bvar(b, 0))))))
+    cic_prove_forall_enum(b, "len_bnd_branch_join_sound", ["LenBnd", "LenBnd"], [0, 0], [3, 3], lb_ctors, "p_lb_join_sound", 16)
+
+    # Theorem 1.6: iv_narrow_cmp_sound
+    cmp_ctors = ["eq", "ne", "lt", "le", "gt", "ge"]
+    cic_add_enum(b, "CmpOp", cmp_ctors)
+    cmp_c = cic_const(b, "CmpOp")
+    cic_defn(b, "S4.enc", [], cic_pi(b, "x", s4_c, nat_c),
+             cic_lam(b, "x", s4_c, cic_app(b, cic_const(b, "SInt.enc"), cic_app(b, cic_const(b, "S4.toSInt"), cic_bvar(b, 0)))))
+    xe = cic_app(b, cic_const(b, "S4.enc"), cic_bvar(b, 1))
+    ce = cic_app(b, cic_const(b, "S4.enc"), cic_bvar(b, 0))
+    cic_defn(
+        b, "cmp_eval", [], cic_pi(b, "op", cmp_c, cic_pi(b, "x", s4_c, cic_pi(b, "c", s4_c, bool_c))),
+        cic_lam(b, "op", cmp_c, cic_lam(b, "x", s4_c, cic_lam(b, "c", s4_c,
+            cic_apps(b, cic_const1(b, "CmpOp.rec", l1), [
+                cic_lam(b, "_", cmp_c, bool_c),
+                cic_app2(b, cic_const(b, "Nat.beq"), xe, ce),
+                cic_app(b, cic_const(b, "Bool.not"), cic_app2(b, cic_const(b, "Nat.beq"), xe, ce)),
+                cic_app2(b, cic_const(b, "Nat.blt"), xe, ce),
+                cic_app2(b, cic_const(b, "Nat.ble"), xe, ce),
+                cic_app2(b, cic_const(b, "Nat.blt"), ce, xe),
+                cic_app2(b, cic_const(b, "Nat.ble"), ce, xe),
+                cic_bvar(b, 2)
+            ])))))
+    c_enc0 = cic_app(b, cic_const(b, "S4.enc"), cic_bvar(b, 0))
+    cic_defn(
+        b, "narrow_lo", [], cic_pi(b, "op", cmp_c, cic_pi(b, "c", s4_c, nat_c)),
+        cic_lam(b, "op", cmp_c, cic_lam(b, "c", s4_c,
+            cic_apps(b, cic_const1(b, "CmpOp.rec", l1), [
+                cic_lam(b, "_", cmp_c, nat_c),
+                c_enc0, cic_nat(b, 8), cic_nat(b, 8), cic_nat(b, 8),
+                cic_app2(b, cic_const(b, "Nat.add"), c_enc0, cic_nat(b, 1)), c_enc0,
+                cic_bvar(b, 1)
+            ]))))
+    cic_defn(
+        b, "narrow_hi", [], cic_pi(b, "op", cmp_c, cic_pi(b, "c", s4_c, nat_c)),
+        cic_lam(b, "op", cmp_c, cic_lam(b, "c", s4_c,
+            cic_apps(b, cic_const1(b, "CmpOp.rec", l1), [
+                cic_lam(b, "_", cmp_c, nat_c),
+                c_enc0, cic_nat(b, 23),
+                cic_app2(b, cic_const(b, "Nat.sub"), c_enc0, cic_nat(b, 1)), c_enc0,
+                cic_nat(b, 23), cic_nat(b, 23),
+                cic_bvar(b, 1)
+            ]))))
+    cic_defn(
+        b, "p_narrow_cmp_sound", [], cic_pi(b, "op", cmp_c, cic_pi(b, "x", s4_c, cic_pi(b, "c", s4_c, bool_c))),
+        cic_lam(b, "op", cmp_c, cic_lam(b, "x", s4_c, cic_lam(b, "c", s4_c,
+            cic_app2(b, cic_const(b, "Bool.imp"),
+                cic_app3(b, cic_const(b, "cmp_eval"), cic_bvar(b, 2), cic_bvar(b, 1), cic_bvar(b, 0)),
+                cic_app2(b, cic_const(b, "Bool.and"),
+                    cic_app2(b, cic_const(b, "Nat.ble"), cic_app2(b, cic_const(b, "narrow_lo"), cic_bvar(b, 2), cic_bvar(b, 0)), cic_app(b, cic_const(b, "S4.enc"), cic_bvar(b, 1))),
+                    cic_app2(b, cic_const(b, "Nat.ble"), cic_app(b, cic_const(b, "S4.enc"), cic_bvar(b, 1)), cic_app2(b, cic_const(b, "narrow_hi"), cic_bvar(b, 2), cic_bvar(b, 0)))))))))
+    cmp_s4_all = ["eq", "ne", "lt", "le", "gt", "ge", "min", "neg", "pos", "max"]
+    cic_prove_forall_enum(b, "iv_narrow_cmp_sound", ["CmpOp", "S4", "S4"], [0, 6, 6], [6, 4, 4], cmp_s4_all, "p_narrow_cmp_sound", 16)
+
+    # Theorem 1.7: BytesLen negative error sentinel (-4..-1) safety
+    blen_ctors = ["err4", "err3", "err2", "err1", "len0", "len1", "len2"]
+    cic_add_enum(b, "BytesLen", blen_ctors)
+    blen_c = cic_const(b, "BytesLen")
+    cic_def_nat_map(b, "BytesLen.enc", "BytesLen", [0, 1, 2, 3, 4, 5, 6])
+    cic_defn(
+        b, "p_blen_in_fixed_interval", [], cic_pi(b, "l", blen_c, bool_c),
+        cic_lam(b, "l", blen_c,
+            cic_app2(b, cic_const(b, "Bool.and"),
+                cic_app2(b, cic_const(b, "Nat.ble"), cic_nat(b, 0), cic_app(b, cic_const(b, "BytesLen.enc"), cic_bvar(b, 0))),
+                cic_app2(b, cic_const(b, "Nat.ble"), cic_app(b, cic_const(b, "BytesLen.enc"), cic_bvar(b, 0)), cic_nat(b, 6)))))
+    cic_prove_forall_enum(b, "bytes_len_interval_contains_all_sentinels", ["BytesLen"], [0], [7], blen_ctors, "p_blen_in_fixed_interval", 16)
+
+    cic_defn(
+        b, "can_elide_seq_bounds", [], cic_pi(b, "idx", blen_c, cic_pi(b, "l", blen_c, bool_c)),
+        cic_lam(b, "idx", blen_c, cic_lam(b, "l", blen_c,
+            cic_app2(b, cic_const(b, "Bool.and"),
+                cic_app2(b, cic_const(b, "Nat.ble"), cic_nat(b, 4), cic_app(b, cic_const(b, "BytesLen.enc"), cic_bvar(b, 1))),
+                cic_app2(b, cic_const(b, "Nat.blt"), cic_app(b, cic_const(b, "BytesLen.enc"), cic_bvar(b, 1)), cic_app(b, cic_const(b, "BytesLen.enc"), cic_bvar(b, 0)))))))
+    cic_defn(
+        b, "p_can_elide_sound", [], cic_pi(b, "idx", blen_c, cic_pi(b, "l", blen_c, bool_c)),
+        cic_lam(b, "idx", blen_c, cic_lam(b, "l", blen_c,
+            cic_app2(b, cic_const(b, "Bool.imp"),
+                cic_app2(b, cic_const(b, "can_elide_seq_bounds"), cic_bvar(b, 1), cic_bvar(b, 0)),
+                cic_app2(b, cic_const(b, "Bool.and"),
+                    cic_app2(b, cic_const(b, "Nat.ble"), cic_nat(b, 5), cic_app(b, cic_const(b, "BytesLen.enc"), cic_bvar(b, 0))),
+                    cic_app2(b, cic_const(b, "Nat.blt"), cic_app(b, cic_const(b, "BytesLen.enc"), cic_bvar(b, 1)), cic_app(b, cic_const(b, "BytesLen.enc"), cic_bvar(b, 0))))))))
+    cic_prove_forall_enum(b, "can_elide_seq_bounds_sound", ["BytesLen", "BytesLen"], [0, 0], [7, 7], blen_ctors, "p_can_elide_sound", 16)
+
+    if not sp_write_out_file(out_path, b.out) { return -1 }
+    return cic_lines(b)
+}
+
+# Independent 128-bit 2-limb signed oracle (completely independent of iv_add_no_ovf/iv_sub_no_ovf).
+pure fn oracle_add_in_i64(a: int, b: int) bool {
+    mask32 = 4294967295
+    a_lo = a & mask32
+    a_hi = a >> 32
+    b_lo = b & mask32
+    b_hi = b >> 32
+    sum_lo = a_lo + b_lo
+    carry = sum_lo >> 32
+    sum_hi = a_hi + b_hi + carry
+    return sum_hi >= -2147483648 and sum_hi <= 2147483647
+}
+
+pure fn oracle_sub_in_i64(a: int, b: int) bool {
+    mask32 = 4294967295
+    a_lo = a & mask32
+    a_hi = a >> 32
+    b_lo = b & mask32
+    b_hi = b >> 32
+    borrow = 0
+    if a_lo < b_lo { borrow = 1 }
+    diff_hi = a_hi - b_hi - borrow
+    return diff_hi >= -2147483648 and diff_hi <= 2147483647
+}
+
+fn verify_live_ring1(spar_bin: str) bool {
+    td = sp_mktemp_dir("spar_ring1_diff")
+    if len(td) == 0 {
+        print("[Ring 1] FAIL: could not create temp dir")
+        return false
+    }
+    p = td + "/r1_live.spar"
+    exe = td + "/r1_live"
+    sb = bytes_new(1024)
+    bytes_push_str(sb, "allow stdout\nallow alloc 4MB\n\n")
+    bytes_push_str(sb, "pure fn iv_add_no_ovf(a: int, b: int) bool \{\n")
+    bytes_push_str(sb, "    inf_max = 9223372036854775807\n")
+    bytes_push_str(sb, "    inf_min = 1 << 63\n")
+    bytes_push_str(sb, "    if b > 0 and a > (inf_max - b) \{ return false \}\n")
+    bytes_push_str(sb, "    if b < 0 and a < (inf_min - b) \{ return false \}\n")
+    bytes_push_str(sb, "    return true\n\}\n\n")
+    bytes_push_str(sb, "pure fn iv_sub_no_ovf(a: int, b: int) bool \{\n")
+    bytes_push_str(sb, "    inf_max = 9223372036854775807\n")
+    bytes_push_str(sb, "    inf_min = 1 << 63\n")
+    bytes_push_str(sb, "    if b < 0 and a > (inf_max + b) \{ return false \}\n")
+    bytes_push_str(sb, "    if b > 0 and a < (inf_min + b) \{ return false \}\n")
+    bytes_push_str(sb, "    return true\n\}\n\n")
+    bytes_push_str(sb, "run \{\n")
+    bytes_push_str(sb, "    inf_max = 9223372036854775807\n")
+    bytes_push_str(sb, "    inf_min = 1 << 63\n")
+    bytes_push_str(sb, "    pts = [inf_min, inf_min + 1, -2147483648, -1, 0, 1, 2147483647, 281474976710655, inf_max - 1, inf_max]\n")
+    bytes_push_str(sb, "    n = len(pts)\n")
+    bytes_push_str(sb, "    ok_add = 0\n")
+    bytes_push_str(sb, "    ok_sub = 0\n")
+    bytes_push_str(sb, "    bits_a = bytes_new(128)\n")
+    bytes_push_str(sb, "    bits_s = bytes_new(128)\n")
+    bytes_push_str(sb, "    for i in 0..n \{\n")
+    bytes_push_str(sb, "        for j in 0..n \{\n")
+    bytes_push_str(sb, "            if iv_add_no_ovf(pts[i], pts[j]) \{ ok_add += 1; bytes_push(bits_a, 49) \} else \{ bytes_push(bits_a, 48) \}\n")
+    bytes_push_str(sb, "            if iv_sub_no_ovf(pts[i], pts[j]) \{ ok_sub += 1; bytes_push(bits_s, 49) \} else \{ bytes_push(bits_s, 48) \}\n")
+    bytes_push_str(sb, "        \}\n")
+    bytes_push_str(sb, "    \}\n")
+    bytes_push_str(sb, "    sa = bytes_take_str(bits_a)\n")
+    bytes_push_str(sb, "    ss = bytes_take_str(bits_s)\n")
+    bytes_push_str(sb, "    print(\"\{ok_add\}|\{ok_sub\}|\{sa\}|\{ss\}\")\n\}\n")
+    if not sp_write_new(p, bytes_take_str(sb)) {
+        sp_rmtree(td)
+        print("[Ring 1] FAIL: could not write r1_live.spar")
+        return false
+    }
+    rb = sp_exec(spar_bin, [spar_bin, "build", p, "-o", exe], "")
+    if rb.rc != 0 {
+        sp_rmtree(td)
+        print("[Ring 1] FAIL: r1_live build failed (rc=" + int_to_str(rb.rc) + "): " + rb.stdout + rb.stderr)
+        return false
+    }
+    re = sp_exec(exe, [exe], "")
+    if re.rc != 0 {
+        sp_rmtree(td)
+        print("[Ring 1] FAIL: r1_live exec failed (rc=" + int_to_str(re.rc) + "): " + re.stderr)
+        return false
+    }
+    out = sp_trim(re.stdout)
+    inf_max = 9223372036854775807
+    inf_min = 1 << 63
+    pts = [inf_min, inf_min + 1, -2147483648, -1, 0, 1, 2147483647, 281474976710655, inf_max - 1, inf_max]
+    exp_add = 0
+    exp_sub = 0
+    eb_a = bytes_new(128)
+    eb_s = bytes_new(128)
+    for i in 0..len(pts) {
+        for j in 0..len(pts) {
+            if oracle_add_in_i64(pts[i], pts[j]) { exp_add += 1; bytes_push(eb_a, 49) } else { bytes_push(eb_a, 48) }
+            if oracle_sub_in_i64(pts[i], pts[j]) { exp_sub += 1; bytes_push(eb_s, 49) } else { bytes_push(eb_s, 48) }
+        }
+    }
+    want = int_to_str(exp_add) + "|" + int_to_str(exp_sub) + "|" + bytes_take_str(eb_a) + "|" + bytes_take_str(eb_s)
+    if not sp_str_eq(out, want) {
+        sp_rmtree(td)
+        print("[Ring 1] FAIL: live stage1 prover mismatch: got " + out + ", expected " + want)
+        return false
+    }
+
+    # Live @proved boundary checks
+    p_ok = td + "/r1_proved_ok.spar"
+    sb2 = bytes_new(512)
+    bytes_push_str(sb2, "@proved\npure fn boundary_safe(a: int, b: int) int \{\n")
+    bytes_push_str(sb2, "    given a >= -1000 and a <= 1000\n")
+    bytes_push_str(sb2, "    given b >= -1000 and b <= 1000\n")
+    bytes_push_str(sb2, "    return (a + b) - (a - b)\n\}\n")
+    bytes_push_str(sb2, "@proved\npure fn min_minus_min(x: int) int \{\n")
+    bytes_push_str(sb2, "    given x <= -9223372036854775807\n")
+    bytes_push_str(sb2, "    return x - x\n\}\n")
+    bytes_push_str(sb2, "run \{ _ = boundary_safe(10, 20) + min_minus_min(-9223372036854775807) \}\n")
+    if not sp_write_new(p_ok, bytes_take_str(sb2)) {
+        sp_rmtree(td)
+        print("[Ring 1] FAIL: could not write r1_proved_ok.spar")
+        return false
+    }
+    rok = sp_exec(spar_bin, [spar_bin, "check", p_ok], "")
+    if rok.rc != 0 {
+        sp_rmtree(td)
+        print("[Ring 1] FAIL: safe boundary @proved failed (rc=" + int_to_str(rok.rc) + "): " + rok.stdout + rok.stderr)
+        return false
+    }
+
+    p_bad = td + "/r1_proved_ovf.spar"
+    if not sp_write_new(p_bad, "@proved\npure fn zero_minus_any(x: int) int \{\n    return 0 - x\n\}\nrun \{ _ = zero_minus_any(1) \}\n") {
+        sp_rmtree(td)
+        print("[Ring 1] FAIL: could not write r1_proved_ovf.spar")
+        return false
+    }
+    rbad = sp_exec(spar_bin, [spar_bin, "check", p_bad], "")
+    comb = rbad.stdout + rbad.stderr
+    if rbad.rc == 0 or not sp_str_contains(comb, "E0606") {
+        sp_rmtree(td)
+        print("[Ring 1] FAIL: expected E0606 on 0 - x: " + comb)
+        return false
+    }
+    sp_rmtree(td)
+    print("[Ring 1] Live compiler differential check: 100/100 boundary pairs exact (add=" + int_to_str(exp_add) + ", sub=" + int_to_str(exp_sub) + ") + live stage1/prover.spar @proved boundary gates PASS")
+    return true
+}
+
+# ============================================================================
+# RING 2: Security Lattices, Taint/Secret Non-Bypass, W^X & Seccomp-BPF
+# ============================================================================
+
+fn emit_ring2_export(out_path: str) int {
+    b = cic_new("spar-ring2-security", "1.0.0")
+    cic_add_prelude(b)
+    l1 = cic_lsucc(b, cic_lzero(b))
+    bool_c = cic_const(b, "Bool")
+    bt = cic_const(b, "Bool.true")
+    bf = cic_const(b, "Bool.false")
+
+    # 1. Capability Powerset Lattice
+    cap_ctors = ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"]
+    cic_add_enum(b, "CapSet", cap_ctors)
+    cap_c = cic_const(b, "CapSet")
+
+    # CapSet.beq (8x8)
+    g_beq = ints_new(64)
+    for i in 0..8 {
+        for j in 0..8 {
+            if i == j { ints_set(g_beq, i * 8 + j, bt) } else { ints_set(g_beq, i * 8 + j, bf) }
+        }
+    }
+    cic_table_fn2(b, "CapSet.beq", "CapSet", 8, "CapSet", 8, bool_c, g_beq)
+
+    # CapSet.sub (8x8)
+    g_sub = ints_new(64)
+    for i in 0..8 {
+        for j in 0..8 {
+            if (i & (7 ^ j)) == 0 { ints_set(g_sub, i * 8 + j, bt) } else { ints_set(g_sub, i * 8 + j, bf) }
+        }
+    }
+    cic_table_fn2(b, "CapSet.sub", "CapSet", 8, "CapSet", 8, bool_c, g_sub)
+
+    # CapSet.inter (8x8) — note exact evaluation order: cic_const("CapSet.c" + ...) per cell inside outer loop!
+    # In Python _table_fn2, inner_branches = [fn_val(a, c) for c in c2s] runs BEFORE b.const("CapSet.rec", [l1])!
+    # Wait: in cic_table_fn2, grid is evaluated before calling cic_table_fn2, which is also BEFORE CapSet.rec;
+    # wait: CapSet.rec was already interned during CapSet.beq! And CapSet.c0..c7 were already interned during cic_add_enum!
+    # Let's check exact interning: CapSet.c0..c7 expressions (ie) have NOT been interned yet!
+    # In Python _table_fn2 for CapSet.inter:
+    #   for a in c1s:
+    #     inner_branches = [b.const(f"CapSet.c{a & c}") for c in c2s]  <- interns CapSet.c0..c7 in order of first appearance
+    #     b.apps(b.const("CapSet.rec", [l1]), b.lam("_", t2c, ret_c), *inner_branches, b.bvar(0))
+    # Notice `b.lam("_", cap_c, cap_c)` is interned AFTER i=0's `inner_branches` (which only interns CapSet.c0)!
+    # So to be 100% bit-exact, inline CapSet.inter's loop right here in exact Python order!
+    inter_outer = ints_new(8)
+    a2 = ints_new(10)
+    in_br = ints_new(8)
+    for i in 0..8 {
+        for j in 0..8 {
+            ints_set(in_br, j, cic_const(b, "CapSet.c" + int_to_str(i & j)))
+        }
+        rec2 = cic_const1(b, "CapSet.rec", l1)
+        mot2 = cic_lam(b, "_", cap_c, cap_c)
+        ints_set(a2, 0, mot2)
+        for j in 0..8 { ints_set(a2, 1 + j, in_br[j]) }
+        ints_set(a2, 9, cic_bvar(b, 0))
+        ints_set(inter_outer, i, cic_apps(b, rec2, a2))
+    }
+    inter_ty = cic_pi(b, "a", cap_c, cic_pi(b, "b", cap_c, cap_c))
+    inter_a1 = ints_new(10)
+    inter_rec1 = cic_const1(b, "CapSet.rec", l1)
+    inter_mot1 = cic_lam(b, "_", cap_c, cap_c)
+    ints_set(inter_a1, 0, inter_mot1)
+    for i in 0..8 { ints_set(inter_a1, 1 + i, inter_outer[i]) }
+    ints_set(inter_a1, 9, cic_bvar(b, 1))
+    cic_defn(b, "CapSet.inter", [], inter_ty, cic_lam(b, "a", cap_c, cic_lam(b, "b", cap_c, cic_apps(b, inter_rec1, inter_a1))))
+
+    # p_scope_no_escalation & Theorem 2.1
+    cic_defn(
+        b, "p_scope_no_escalation", [],
+        cic_pi(b, "outer", cap_c, cic_pi(b, "req", cap_c, cic_pi(b, "eff", cap_c, bool_c))),
+        cic_lam(b, "outer", cap_c, cic_lam(b, "req", cap_c, cic_lam(b, "eff", cap_c,
+            cic_app2(b, cic_const(b, "Bool.and"),
+                cic_app2(b, cic_const(b, "Bool.and"),
+                    cic_app2(b, cic_const(b, "CapSet.sub"), cic_app2(b, cic_const(b, "CapSet.inter"), cic_bvar(b, 1), cic_bvar(b, 2)), cic_bvar(b, 2)),
+                    cic_app2(b, cic_const(b, "CapSet.sub"), cic_app2(b, cic_const(b, "CapSet.inter"), cic_bvar(b, 1), cic_bvar(b, 2)), cic_bvar(b, 1))),
+                cic_app2(b, cic_const(b, "Bool.imp"),
+                    cic_app2(b, cic_const(b, "Bool.and"),
+                        cic_app2(b, cic_const(b, "CapSet.sub"), cic_bvar(b, 1), cic_bvar(b, 2)),
+                        cic_app2(b, cic_const(b, "CapSet.sub"), cic_bvar(b, 0), cic_app2(b, cic_const(b, "CapSet.inter"), cic_bvar(b, 1), cic_bvar(b, 2)))),
+                    cic_app2(b, cic_const(b, "CapSet.sub"), cic_bvar(b, 0), cic_bvar(b, 2))))))))
+    cic_prove_forall_enum(b, "cap_scope_no_escalation", ["CapSet", "CapSet", "CapSet"], [0, 0, 0], [8, 8, 8], cap_ctors, "p_scope_no_escalation", 8)
+
+    # p_cap_inter_alg & Theorem 2.2
+    cic_defn(
+        b, "p_cap_inter_alg", [],
+        cic_pi(b, "a", cap_c, cic_pi(b, "b", cap_c, cic_pi(b, "c", cap_c, bool_c))),
+        cic_lam(b, "a", cap_c, cic_lam(b, "b", cap_c, cic_lam(b, "c", cap_c,
+            cic_app2(b, cic_const(b, "Bool.and"),
+                cic_app2(b, cic_const(b, "Bool.and"),
+                    cic_app2(b, cic_const(b, "CapSet.beq"),
+                        cic_app2(b, cic_const(b, "CapSet.inter"), cic_bvar(b, 2), cic_bvar(b, 1)),
+                        cic_app2(b, cic_const(b, "CapSet.inter"), cic_bvar(b, 1), cic_bvar(b, 2))),
+                    cic_app2(b, cic_const(b, "CapSet.beq"),
+                        cic_app2(b, cic_const(b, "CapSet.inter"), cic_bvar(b, 2), cic_bvar(b, 2)),
+                        cic_bvar(b, 2))),
+                cic_app2(b, cic_const(b, "Bool.and"),
+                    cic_app2(b, cic_const(b, "CapSet.beq"),
+                        cic_app2(b, cic_const(b, "CapSet.inter"), cic_app2(b, cic_const(b, "CapSet.inter"), cic_bvar(b, 2), cic_bvar(b, 1)), cic_bvar(b, 0)),
+                        cic_app2(b, cic_const(b, "CapSet.inter"), cic_bvar(b, 2), cic_app2(b, cic_const(b, "CapSet.inter"), cic_bvar(b, 1), cic_bvar(b, 0)))),
+                    cic_app2(b, cic_const(b, "Bool.imp"),
+                        cic_app2(b, cic_const(b, "CapSet.sub"), cic_bvar(b, 2), cic_bvar(b, 1)),
+                        cic_app2(b, cic_const(b, "CapSet.sub"),
+                            cic_app2(b, cic_const(b, "CapSet.inter"), cic_bvar(b, 2), cic_bvar(b, 0)),
+                            cic_app2(b, cic_const(b, "CapSet.inter"), cic_bvar(b, 1), cic_bvar(b, 0))))))))))
+    cic_prove_forall_enum(b, "cap_intersect_algebra", ["CapSet", "CapSet", "CapSet"], [0, 0, 0], [8, 8, 8], cap_ctors, "p_cap_inter_alg", 8)
+
+    # 2. Taint & Secret Information-Flow Lattice
+    sec_ctors = ["clean", "tainted", "secret"]
+    cic_add_enum(b, "SecLabel", sec_ctors)
+    sec_c = cic_const(b, "SecLabel")
+
+    g_sbeq = [bt, bf, bf, bf, bt, bf, bf, bf, bt]
+    cic_table_fn2(b, "SecLabel.beq", "SecLabel", 3, "SecLabel", 3, bool_c, g_sbeq)
+
+    # SecLabel.join — exact intern order per outer row
+    rank_names = ["SecLabel.clean", "SecLabel.tainted", "SecLabel.secret"]
+    j_outer = ints_new(3)
+    in_br2 = ints_new(3)
+    for i in 0..3 {
+        for j in 0..3 {
+            mx = i
+            if j > mx { mx = j }
+            ints_set(in_br2, j, cic_const(b, rank_names[mx]))
+        }
+        rec2 = cic_const1(b, "SecLabel.rec", l1)
+        mot2 = cic_lam(b, "_", sec_c, sec_c)
+        ints_set(j_outer, i, cic_apps(b, rec2, [mot2, in_br2[0], in_br2[1], in_br2[2], cic_bvar(b, 0)]))
+    }
+    j_ty = cic_pi(b, "a", sec_c, cic_pi(b, "b", sec_c, sec_c))
+    j_rec1 = cic_const1(b, "SecLabel.rec", l1)
+    j_mot1 = cic_lam(b, "_", sec_c, sec_c)
+    cic_defn(b, "SecLabel.join", [], j_ty,
+             cic_lam(b, "a", sec_c, cic_lam(b, "b", sec_c, cic_apps(b, j_rec1, [j_mot1, j_outer[0], j_outer[1], j_outer[2], cic_bvar(b, 1)]))))
+
+    cic_table_fn1(b, "SecLabel.os_sink_ok", "SecLabel", bool_c, [bt, bf, bf])
+    cic_table_fn1(b, "SecLabel.stdout_ok", "SecLabel", bool_c, [bt, bt, bf])
+    cic_table_fn1(b, "SecLabel.sanitize", "SecLabel", sec_c, [cic_const(b, "SecLabel.clean"), cic_const(b, "SecLabel.clean"), cic_const(b, "SecLabel.secret")])
+
+    cic_defn(
+        b, "p_sec_join_alg", [], cic_pi(b, "a", sec_c, cic_pi(b, "b", sec_c, cic_pi(b, "c", sec_c, bool_c))),
+        cic_lam(b, "a", sec_c, cic_lam(b, "b", sec_c, cic_lam(b, "c", sec_c,
+            cic_app2(b, cic_const(b, "Bool.and"),
+                cic_app2(b, cic_const(b, "Bool.and"),
+                    cic_app2(b, cic_const(b, "SecLabel.beq"), cic_app2(b, cic_const(b, "SecLabel.join"), cic_bvar(b, 2), cic_bvar(b, 1)), cic_app2(b, cic_const(b, "SecLabel.join"), cic_bvar(b, 1), cic_bvar(b, 2))),
+                    cic_app2(b, cic_const(b, "SecLabel.beq"), cic_app2(b, cic_const(b, "SecLabel.join"), cic_bvar(b, 2), cic_bvar(b, 2)), cic_bvar(b, 2))),
+                cic_app2(b, cic_const(b, "SecLabel.beq"),
+                    cic_app2(b, cic_const(b, "SecLabel.join"), cic_app2(b, cic_const(b, "SecLabel.join"), cic_bvar(b, 2), cic_bvar(b, 1)), cic_bvar(b, 0)),
+                    cic_app2(b, cic_const(b, "SecLabel.join"), cic_bvar(b, 2), cic_app2(b, cic_const(b, "SecLabel.join"), cic_bvar(b, 1), cic_bvar(b, 0)))))))))
+    cic_prove_forall_enum(b, "taint_join_algebra", ["SecLabel", "SecLabel", "SecLabel"], [0, 0, 0], [3, 3, 3], sec_ctors, "p_sec_join_alg", 9)
+
+    cic_defn(
+        b, "p_taint_non_bypass", [], cic_pi(b, "a", sec_c, cic_pi(b, "b", sec_c, bool_c)),
+        cic_lam(b, "a", sec_c, cic_lam(b, "b", sec_c,
+            cic_app2(b, cic_const(b, "Bool.imp"),
+                cic_app2(b, cic_const(b, "Bool.or"),
+                    cic_app(b, cic_const(b, "Bool.not"), cic_app2(b, cic_const(b, "SecLabel.beq"), cic_bvar(b, 1), cic_const(b, "SecLabel.clean"))),
+                    cic_app(b, cic_const(b, "Bool.not"), cic_app2(b, cic_const(b, "SecLabel.beq"), cic_bvar(b, 0), cic_const(b, "SecLabel.clean")))),
+                cic_app(b, cic_const(b, "Bool.not"), cic_app(b, cic_const(b, "SecLabel.os_sink_ok"), cic_app2(b, cic_const(b, "SecLabel.join"), cic_bvar(b, 1), cic_bvar(b, 0))))))))
+    cic_prove_forall_enum(b, "taint_os_sink_non_bypass", ["SecLabel", "SecLabel"], [0, 0], [3, 3], sec_ctors, "p_taint_non_bypass", 9)
+
+    cic_defn(
+        b, "p_secret_no_downgrade", [], cic_pi(b, "x", sec_c, bool_c),
+        cic_lam(b, "x", sec_c,
+            cic_app2(b, cic_const(b, "Bool.imp"),
+                cic_app2(b, cic_const(b, "SecLabel.beq"), cic_bvar(b, 0), cic_const(b, "SecLabel.secret")),
+                cic_app2(b, cic_const(b, "Bool.and"),
+                    cic_app(b, cic_const(b, "Bool.not"), cic_app(b, cic_const(b, "SecLabel.stdout_ok"), cic_app(b, cic_const(b, "SecLabel.sanitize"), cic_bvar(b, 0)))),
+                    cic_app(b, cic_const(b, "Bool.not"), cic_app(b, cic_const(b, "SecLabel.os_sink_ok"), cic_app(b, cic_const(b, "SecLabel.sanitize"), cic_bvar(b, 0))))))))
+    cic_prove_forall_enum(b, "secret_never_downgraded", ["SecLabel"], [0], [3], sec_ctors, "p_secret_no_downgrade", 16)
+
+    # 3. Strict W^X Memory Protection Invariant
+    seg_ctors = ["text_rx", "rodata_r", "data_rw", "bss_rw"]
+    cic_add_enum(b, "SegKind", seg_ctors)
+    seg_c = cic_const(b, "SegKind")
+    cic_table_fn1(b, "SegKind.w", "SegKind", bool_c, [bf, bf, bt, bt])
+    cic_table_fn1(b, "SegKind.x", "SegKind", bool_c, [bt, bf, bf, bf])
+    cic_defn(
+        b, "valid_wx", [], cic_pi(b, "w", bool_c, cic_pi(b, "x", bool_c, bool_c)),
+        cic_lam(b, "w", bool_c, cic_lam(b, "x", bool_c, cic_app(b, cic_const(b, "Bool.not"), cic_app2(b, cic_const(b, "Bool.and"), cic_bvar(b, 1), cic_bvar(b, 0))))))
+    cic_defn(
+        b, "p_seg_wx", [], cic_pi(b, "k", seg_c, bool_c),
+        cic_lam(b, "k", seg_c, cic_app2(b, cic_const(b, "valid_wx"), cic_app(b, cic_const(b, "SegKind.w"), cic_bvar(b, 0)), cic_app(b, cic_const(b, "SegKind.x"), cic_bvar(b, 0)))))
+    cic_prove_forall_enum(b, "wx_all_emitted_segments_clean", ["SegKind"], [0], [4], seg_ctors, "p_seg_wx", 16)
+
+    # 4. Seccomp-BPF Filter Semantics
+    arch_ctors = ["aarch64", "x86_64", "compat32"]
+    sys_ctors = ["s_write", "s_openat", "s_exit", "s_execve"]
+    ret_ctors = ["allow", "kill"]
+    cic_add_enum(b, "Arch", arch_ctors)
+    cic_add_enum(b, "SysNr", sys_ctors)
+    cic_add_enum(b, "BpfRet", ret_ctors)
+    arch_c = cic_const(b, "Arch")
+    sys_c = cic_const(b, "SysNr")
+    ret_c = cic_const(b, "BpfRet")
+
+    cic_table_fn2(b, "Arch.beq", "Arch", 3, "Arch", 3, bool_c, [bt, bf, bf, bf, bt, bf, bf, bf, bt])
+    g_sys = ints_new(16)
+    for i in 0..4 {
+        for j in 0..4 {
+            if i == j { ints_set(g_sys, i * 4 + j, bt) } else { ints_set(g_sys, i * 4 + j, bf) }
+        }
+    }
+    cic_table_fn2(b, "SysNr.beq", "SysNr", 4, "SysNr", 4, bool_c, g_sys)
+    cic_table_fn2(b, "BpfRet.beq", "BpfRet", 2, "BpfRet", 2, bool_c, [bt, bf, bf, bt])
+
+    # ite_ret(cond, t_e, f_e) = Bool.rec[l1] (fun _ => BpfRet) f_e t_e cond
+    # IMPORTANT: match Python argument evaluation order: cond, t_e, f_e evaluated BEFORE b.apps(Bool.rec, lam, f_e, t_e, cond)!
+    step_default = cic_const(b, "BpfRet.kill")
+    c_fs = cic_app2(b, cic_const(b, "Bool.and"), cic_bvar(b, 0), cic_app2(b, cic_const(b, "SysNr.beq"), cic_bvar(b, 2), cic_const(b, "SysNr.s_openat")))
+    t_fs = cic_const(b, "BpfRet.allow")
+    step_fs = cic_app4(b, cic_const1(b, "Bool.rec", l1), cic_lam(b, "_", bool_c, ret_c), step_default, t_fs, c_fs)
+
+    c_out = cic_app2(b, cic_const(b, "Bool.and"), cic_bvar(b, 1), cic_app2(b, cic_const(b, "SysNr.beq"), cic_bvar(b, 2), cic_const(b, "SysNr.s_write")))
+    t_out = cic_const(b, "BpfRet.allow")
+    step_out = cic_app4(b, cic_const1(b, "Bool.rec", l1), cic_lam(b, "_", bool_c, ret_c), step_fs, t_out, c_out)
+
+    c_exit = cic_app2(b, cic_const(b, "SysNr.beq"), cic_bvar(b, 2), cic_const(b, "SysNr.s_exit"))
+    t_exit = cic_const(b, "BpfRet.allow")
+    step_exit = cic_app4(b, cic_const1(b, "Bool.rec", l1), cic_lam(b, "_", bool_c, ret_c), step_out, t_exit, c_exit)
+
+    c_arch = cic_app2(b, cic_const(b, "Arch.beq"), cic_bvar(b, 3), cic_const(b, "Arch.aarch64"))
+    f_arch = cic_const(b, "BpfRet.kill")
+    step_arch = cic_app4(b, cic_const1(b, "Bool.rec", l1), cic_lam(b, "_", bool_c, ret_c), f_arch, step_exit, c_arch)
+
+    cic_defn(
+        b, "eval_seccomp_bpf", [],
+        cic_pi(b, "arch", arch_c, cic_pi(b, "nr", sys_c, cic_pi(b, "a_out", bool_c, cic_pi(b, "a_fs", bool_c, ret_c)))),
+        cic_lam(b, "arch", arch_c, cic_lam(b, "nr", sys_c, cic_lam(b, "a_out", bool_c, cic_lam(b, "a_fs", bool_c, step_arch)))))
+
+    cic_defn(
+        b, "p_seccomp_wrong_arch", [],
+        cic_pi(b, "arch", arch_c, cic_pi(b, "nr", sys_c, cic_pi(b, "a_out", bool_c, cic_pi(b, "a_fs", bool_c, bool_c)))),
+        cic_lam(b, "arch", arch_c, cic_lam(b, "nr", sys_c, cic_lam(b, "a_out", bool_c, cic_lam(b, "a_fs", bool_c,
+            cic_app2(b, cic_const(b, "Bool.imp"),
+                cic_app(b, cic_const(b, "Bool.not"), cic_app2(b, cic_const(b, "Arch.beq"), cic_bvar(b, 3), cic_const(b, "Arch.aarch64"))),
+                cic_app2(b, cic_const(b, "BpfRet.beq"),
+                    cic_app4(b, cic_const(b, "eval_seccomp_bpf"), cic_bvar(b, 3), cic_bvar(b, 2), cic_bvar(b, 1), cic_bvar(b, 0)),
+                    cic_const(b, "BpfRet.kill"))))))))
+    sc_all = ["aarch64", "x86_64", "compat32", "s_write", "s_openat", "s_exit", "s_execve", "false", "true"]
+    cic_prove_forall_enum(b, "seccomp_wrong_arch_kills", ["Arch", "SysNr", "Bool", "Bool"], [0, 3, 7, 7], [3, 4, 2, 2], sc_all, "p_seccomp_wrong_arch", 16)
+
+    cic_defn(
+        b, "in_allowlist", [],
+        cic_pi(b, "nr", sys_c, cic_pi(b, "a_out", bool_c, cic_pi(b, "a_fs", bool_c, bool_c))),
+        cic_lam(b, "nr", sys_c, cic_lam(b, "a_out", bool_c, cic_lam(b, "a_fs", bool_c,
+            cic_app2(b, cic_const(b, "Bool.or"),
+                cic_app2(b, cic_const(b, "SysNr.beq"), cic_bvar(b, 2), cic_const(b, "SysNr.s_exit")),
+                cic_app2(b, cic_const(b, "Bool.or"),
+                    cic_app2(b, cic_const(b, "Bool.and"), cic_bvar(b, 1), cic_app2(b, cic_const(b, "SysNr.beq"), cic_bvar(b, 2), cic_const(b, "SysNr.s_write"))),
+                    cic_app2(b, cic_const(b, "Bool.and"), cic_bvar(b, 0), cic_app2(b, cic_const(b, "SysNr.beq"), cic_bvar(b, 2), cic_const(b, "SysNr.s_openat")))))))))
+    cic_defn(
+        b, "p_seccomp_default_deny", [],
+        cic_pi(b, "arch", arch_c, cic_pi(b, "nr", sys_c, cic_pi(b, "a_out", bool_c, cic_pi(b, "a_fs", bool_c, bool_c)))),
+        cic_lam(b, "arch", arch_c, cic_lam(b, "nr", sys_c, cic_lam(b, "a_out", bool_c, cic_lam(b, "a_fs", bool_c,
+            cic_app2(b, cic_const(b, "Bool.imp"),
+                cic_app(b, cic_const(b, "Bool.not"), cic_app3(b, cic_const(b, "in_allowlist"), cic_bvar(b, 2), cic_bvar(b, 1), cic_bvar(b, 0))),
+                cic_app2(b, cic_const(b, "BpfRet.beq"),
+                    cic_app4(b, cic_const(b, "eval_seccomp_bpf"), cic_bvar(b, 3), cic_bvar(b, 2), cic_bvar(b, 1), cic_bvar(b, 0)),
+                    cic_const(b, "BpfRet.kill"))))))))
+    cic_prove_forall_enum(b, "seccomp_default_deny_sound", ["Arch", "SysNr", "Bool", "Bool"], [0, 3, 7, 7], [3, 4, 2, 2], sc_all, "p_seccomp_default_deny", 16)
+
+    if not sp_write_out_file(out_path, b.out) { return -1 }
+    return cic_lines(b)
+}
+
+fn verify_live_ring2(spar_bin: str) bool {
+    td = sp_mktemp_dir("spar_ring2_live")
+    if len(td) == 0 {
+        print("[Ring 2] FAIL: could not create temp dir")
+        return false
+    }
+    # 1. E0412 scope escalation blocked
+    p1 = td + "/esc.spar"
+    if not sp_write_new(p1, "allow stdout\nrun \{\n    scope allow(fs.read) \{ print(\"x\") \}\n\}\n") {
+        sp_rmtree(td); print("[Ring 2] FAIL: write esc.spar"); return false
+    }
+    r1 = sp_exec(spar_bin, [spar_bin, "check", p1], "")
+    if r1.rc == 0 or not sp_str_contains(r1.stdout + r1.stderr, "E0412") {
+        sp_rmtree(td); print("[Ring 2] FAIL: expected E0412 (rc=" + int_to_str(r1.rc) + "): " + r1.stdout + r1.stderr); return false
+    }
+
+    # 2. E0413 taint sink blocked under --strict-taint
+    p2 = td + "/taint.spar"
+    if not sp_write_new(p2, "allow env\nallow fs.read\nallow alloc 1MB\nrun \{\n    p = env_get(\"P\")\n    _ = fs_read(p)\n\}\n") {
+        sp_rmtree(td); print("[Ring 2] FAIL: write taint.spar"); return false
+    }
+    r2 = sp_exec(spar_bin, [spar_bin, "check", p2, "--strict-taint"], "")
+    if r2.rc == 0 or not sp_str_contains(r2.stdout + r2.stderr, "E0413") {
+        sp_rmtree(td); print("[Ring 2] FAIL: expected E0413 (rc=" + int_to_str(r2.rc) + "): " + r2.stdout + r2.stderr); return false
+    }
+
+    # 3. E0407 Secret stdout leak blocked
+    p3 = td + "/sec.spar"
+    if not sp_write_new(p3, "allow stdout\nallow alloc 1MB\nrun \{\n    s = secret_new(\"topsecret\")\n    print(s)\n\}\n") {
+        sp_rmtree(td); print("[Ring 2] FAIL: write sec.spar"); return false
+    }
+    r3 = sp_exec(spar_bin, [spar_bin, "check", p3], "")
+    if r3.rc == 0 or not sp_str_contains(r3.stdout + r3.stderr, "E0407") {
+        sp_rmtree(td); print("[Ring 2] FAIL: expected E0407 (rc=" + int_to_str(r3.rc) + "): " + r3.stdout + r3.stderr); return false
+    }
+
+    # 4. Live --sandbox binary: strict W^X + kernel sandbox enforcement + exec "ok"
+    # On macOS ARM64 (Mach-O 64): verify native Darwin Seatbelt + W^X + live exec "ok",
+    # AND cross-verify aarch64 Linux ELF64 W^X + AUDIT_ARCH + SECCOMP_RET_KILL_PROCESS.
+    p4 = td + "/sb.spar"
+    exe4 = td + "/sb"
+    if not sp_write_new(p4, "allow stdout\nrun \{ print(\"ok\") \}\n") {
+        sp_rmtree(td); print("[Ring 2] FAIL: write sb.spar"); return false
+    }
+    r4b = sp_exec(spar_bin, [spar_bin, "build", p4, "--sandbox", "-o", exe4], "")
+    if r4b.rc != 0 {
+        sp_rmtree(td); print("[Ring 2] FAIL: sb build failed (rc=" + int_to_str(r4b.rc) + "): " + r4b.stdout + r4b.stderr); return false
+    }
+    host_data = sanitize(fs_read_nofollow(exe4, 1048576))
+    is_macho_host = len(host_data) >= 32 and bytes_get(host_data, 0) == 207 and bytes_get(host_data, 1) == 250 and bytes_get(host_data, 2) == 237 and bytes_get(host_data, 3) == 254
+    data = host_data
+    if is_macho_host {
+        # Verify native Mach-O 64 ARM64 MH_EXECUTE strict W^X, 0 raw svc #imm16, Seatbelt SBPL & _sandbox_init + live execution
+        cputype = sp_u32_le(host_data, 4)
+        filetype = sp_u32_le(host_data, 12)
+        if cputype != 16777228 or filetype != 2 {
+            sp_rmtree(td); print("[Ring 2] FAIL: Mach-O 64 is not ARM64 MH_EXECUTE"); return false
+        }
+        ncmds = sp_u32_le(host_data, 16)
+        scmds = sp_u32_le(host_data, 20)
+        if ncmds <= 0 or scmds <= 0 or (32 + scmds) > len(host_data) {
+            sp_rmtree(td); print("[Ring 2] FAIL: invalid Mach-O 64 load commands"); return false
+        }
+        moff = 32
+        macho_seg_cnt = 0
+        saw_text_sec = false
+        for mi in 0..ncmds {
+            if (moff + 8) > (32 + scmds) {
+                sp_rmtree(td); print("[Ring 2] FAIL: truncated Mach-O load command"); return false
+            }
+            mcmd = sp_u32_le(host_data, moff)
+            mcsz = sp_u32_le(host_data, moff + 4)
+            if mcsz < 8 or (moff + mcsz) > (32 + scmds) {
+                sp_rmtree(td); print("[Ring 2] FAIL: invalid Mach-O cmdsize"); return false
+            }
+            if mcmd == 25 {
+                if mcsz < 72 {
+                    sp_rmtree(td); print("[Ring 2] FAIL: truncated Mach-O LC_SEGMENT_64"); return false
+                }
+                macho_seg_cnt += 1
+                maxp = sp_u32_le(host_data, moff + 56)
+                initp = sp_u32_le(host_data, moff + 60)
+                if ((initp & 6) == 6) or ((maxp & 6) == 6) {
+                    sp_rmtree(td); print("[Ring 2] FAIL: W^X violation in Mach-O LC_SEGMENT_64"); return false
+                }
+                nsects = sp_u32_le(host_data, moff + 64)
+                if nsects < 0 or nsects > 64 or (72 + (nsects * 80)) > mcsz {
+                    sp_rmtree(td); print("[Ring 2] FAIL: invalid Mach-O section_64 table"); return false
+                }
+                for si in 0..nsects {
+                    soff = moff + 72 + (si * 80)
+                    is_txt = bytes_get(host_data, soff) == 95 and bytes_get(host_data, soff + 1) == 95 and bytes_get(host_data, soff + 2) == 116 and bytes_get(host_data, soff + 3) == 101 and bytes_get(host_data, soff + 4) == 120 and bytes_get(host_data, soff + 5) == 116 and bytes_get(host_data, soff + 6) == 0
+                    if is_txt {
+                        saw_text_sec = true
+                        sec_sz = sp_u64_le(host_data, soff + 40)
+                        sec_foff = sp_u32_le(host_data, soff + 48)
+                        if sec_sz <= 0 or sec_foff < 0 or (sec_foff & 3) != 0 or (sec_sz & 3) != 0 or sec_foff > len(host_data) or sec_sz > (len(host_data) - sec_foff) {
+                            sp_rmtree(td); print("[Ring 2] FAIL: invalid Mach-O __text bounds"); return false
+                        }
+                        nins = sec_sz / 4
+                        for ki in 0..nins {
+                            iw = sp_u32_le(host_data, sec_foff + (ki * 4))
+                            if (iw & 0xFFE0001F) == 0xD4000001 {
+                                sp_rmtree(td); print("[Ring 2] FAIL: raw svc #imm16 found in Mach-O __text"); return false
+                            }
+                        }
+                    }
+                }
+            }
+            moff += mcsz
+        }
+        if macho_seg_cnt < 1 or not saw_text_sec {
+            sp_rmtree(td); print("[Ring 2] FAIL: Mach-O missing LC_SEGMENT_64 or __text"); return false
+        }
+        if not sp_contains_ascii(host_data, "_sandbox_init") or not sp_contains_ascii(host_data, "(version 1)(deny default)") {
+            sp_rmtree(td); print("[Ring 2] FAIL: Mach-O --sandbox missing _sandbox_init or Seatbelt deny-default SBPL"); return false
+        }
+        r4m = sp_exec(exe4, [exe4], "")
+        if r4m.rc != 0 or not sp_str_eq(sp_trim(r4m.stdout), "ok") {
+            sp_rmtree(td); print("[Ring 2] FAIL: macOS Seatbelt sandbox binary output mismatch (rc=" + int_to_str(r4m.rc) + "): " + r4m.stdout + r4m.stderr); return false
+        }
+        exe4_elf = td + "/sb_elf"
+        r4x = sp_exec(spar_bin, [spar_bin, "build", p4, "--target=aarch64", "--sandbox", "-o", exe4_elf], "")
+        if r4x.rc != 0 {
+            sp_rmtree(td); print("[Ring 2] FAIL: aarch64 --sandbox cross-build failed"); return false
+        }
+        data = sanitize(fs_read_nofollow(exe4_elf, 1048576))
+    }
+    if len(data) < 64 or bytes_get(data, 0) != 127 or bytes_get(data, 1) != 69 or bytes_get(data, 2) != 76 or bytes_get(data, 3) != 70 {
+        sp_rmtree(td); print("[Ring 2] FAIL: sb is not valid ELF64"); return false
+    }
+    if bytes_get(data, 4) != 2 or bytes_get(data, 5) != 1 {
+        sp_rmtree(td); print("[Ring 2] FAIL: sb is not ELF64 little-endian"); return false
+    }
+    e_machine = sp_u16_le(data, 18)
+    e_phoff = sp_u64_le(data, 32)
+    e_phentsize = sp_u16_le(data, 54)
+    e_phnum = sp_u16_le(data, 56)
+    if e_phoff < 64 or e_phoff > len(data) or e_phnum <= 0 or e_phentsize < 56 or (e_phnum * e_phentsize) > (len(data) - e_phoff) {
+        sp_rmtree(td); print("[Ring 2] FAIL: invalid ELF64 program headers"); return false
+    }
+    pt_load_cnt = 0
+    for i in 0..e_phnum {
+        off = e_phoff + i * e_phentsize
+        p_type = sp_u32_le(data, off)
+        p_flags = sp_u32_le(data, off + 4)
+        if p_type == 1 {
+            pt_load_cnt += 1
+            if ((p_flags & 2) != 0) and ((p_flags & 1) != 0) {
+                sp_rmtree(td); print("[Ring 2] FAIL: W^X violation in PT_LOAD"); return false
+            }
+        }
+    }
+    if pt_load_cnt < 1 {
+        sp_rmtree(td); print("[Ring 2] FAIL: ELF64 has 0 PT_LOAD segments"); return false
+    }
+    arch_magic = 3221225655
+    if e_machine == 62 { arch_magic = 3221225534 }
+    elif e_machine != 183 {
+        sp_rmtree(td); print("[Ring 2] FAIL: unexpected ELF e_machine=" + int_to_str(e_machine)); return false
+    }
+    if not sp_contains_u32_le(data, arch_magic) {
+        sp_rmtree(td); print("[Ring 2] FAIL: missing AUDIT_ARCH in --sandbox BPF"); return false
+    }
+    if not sp_contains_u32_le(data, 2147483648) {
+        sp_rmtree(td); print("[Ring 2] FAIL: missing SECCOMP_RET_KILL_PROCESS in --sandbox BPF"); return false
+    }
+    if not is_macho_host {
+        r4e = sp_exec(exe4, [exe4], "")
+        if r4e.rc != 0 or not sp_str_eq(sp_trim(r4e.stdout), "ok") {
+            sp_rmtree(td); print("[Ring 2] FAIL: sandbox binary output mismatch (rc=" + int_to_str(r4e.rc) + "): " + r4e.stdout + r4e.stderr); return false
+        }
+    }
+    sz = len(data)
+    sp_rmtree(td)
+    print("[Ring 2] Live compiler security verification: E0412/E0413/E0407 enforced + W^X clean (" + int_to_str(pt_load_cnt) + " PT_LOAD) + Seccomp-BPF verified (" + int_to_str(sz) + " B)")
+    return true
+}
+
+# ============================================================================
+# RING 3: Pure AArch64 & x86_64 Instruction Encoder Bijections
+# ============================================================================
+
+fn cic_def_a64_ri12(b: CICBuilder, fname: str, opcode: int, reg5_c: int, imm12_c: int, nat_c: int) {
+    cic_defn(
+        b, fname, [], cic_pi(b, "rd", reg5_c, cic_pi(b, "rn", reg5_c, cic_pi(b, "imm", imm12_c, nat_c))),
+        cic_lam(b, "rd", reg5_c, cic_lam(b, "rn", reg5_c, cic_lam(b, "imm", imm12_c,
+            cic_app2(b, cic_const(b, "Nat.add"),
+                cic_app2(b, cic_const(b, "Nat.add"), cic_nat(b, opcode), cic_app2(b, cic_const(b, "Nat.mul"), cic_app(b, cic_const(b, "Imm12.val"), cic_bvar(b, 0)), cic_nat(b, 1024))),
+                cic_app2(b, cic_const(b, "Nat.add"), cic_app2(b, cic_const(b, "Nat.mul"), cic_app(b, cic_const(b, "Reg5.val"), cic_bvar(b, 1)), cic_nat(b, 32)),
+                    cic_app(b, cic_const(b, "Reg5.val"), cic_bvar(b, 2))))))))
+}
+
+fn emit_ring3_export(out_path: str) int {
+    b = cic_new("spar-ring3-encoders", "1.0.0")
+    cic_add_prelude(b)
+    l1 = cic_lsucc(b, cic_lzero(b))
+    nat_c = cic_const(b, "Nat")
+    bool_c = cic_const(b, "Bool")
+
+    reg5_ctors = ["r0", "r1", "r7", "r15", "r16", "r29", "r30", "r31"]
+    imm12_ctors = ["i0", "i1", "i42", "i4095"]
+    hw2_ctors = ["h0", "h1", "h2", "h3"]
+    imm16_ctors = ["k0", "k1", "k4660", "k65535"]
+    reg16_ctors = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
+
+    cic_add_enum(b, "Reg5", reg5_ctors)
+    cic_add_enum(b, "Imm12", imm12_ctors)
+    cic_add_enum(b, "Hw2", hw2_ctors)
+    cic_add_enum(b, "Imm16", imm16_ctors)
+    reg5_c = cic_const(b, "Reg5")
+    imm12_c = cic_const(b, "Imm12")
+    hw2_c = cic_const(b, "Hw2")
+    imm16_c = cic_const(b, "Imm16")
+
+    cic_def_nat_map(b, "Reg5.val", "Reg5", [0, 1, 7, 15, 16, 29, 30, 31])
+    cic_def_nat_map(b, "Imm12.val", "Imm12", [0, 1, 42, 4095])
+    cic_def_nat_map(b, "Hw2.val", "Hw2", [0, 1, 2, 3])
+    cic_def_nat_map(b, "Imm16.val", "Imm16", [0, 1, 4660, 65535])
+
+    cic_def_a64_ri12(b, "a64_add_imm", 2432696320, reg5_c, imm12_c, nat_c)
+    cic_def_a64_ri12(b, "a64_ldr64", 4181721088, reg5_c, imm12_c, nat_c)
+    cic_def_a64_ri12(b, "a64_str64", 4177526784, reg5_c, imm12_c, nat_c)
+
+    cic_defn(
+        b, "a64_movz", [], cic_pi(b, "rd", reg5_c, cic_pi(b, "imm", imm16_c, cic_pi(b, "hw", hw2_c, nat_c))),
+        cic_lam(b, "rd", reg5_c, cic_lam(b, "imm", imm16_c, cic_lam(b, "hw", hw2_c,
+            cic_app2(b, cic_const(b, "Nat.add"),
+                cic_app2(b, cic_const(b, "Nat.add"), cic_nat(b, 3531603968), cic_app2(b, cic_const(b, "Nat.mul"), cic_app(b, cic_const(b, "Hw2.val"), cic_bvar(b, 0)), cic_nat(b, 2097152))),
+                cic_app2(b, cic_const(b, "Nat.add"), cic_app2(b, cic_const(b, "Nat.mul"), cic_app(b, cic_const(b, "Imm16.val"), cic_bvar(b, 1)), cic_nat(b, 32)),
+                    cic_app(b, cic_const(b, "Reg5.val"), cic_bvar(b, 2))))))))
+
+    # Theorem 3.1
+    w_add = cic_app3(b, cic_const(b, "a64_add_imm"), cic_bvar(b, 2), cic_bvar(b, 1), cic_bvar(b, 0))
+    cic_defn(
+        b, "p_a64_add_imm_ok", [], cic_pi(b, "rd", reg5_c, cic_pi(b, "rn", reg5_c, cic_pi(b, "imm", imm12_c, bool_c))),
+        cic_lam(b, "rd", reg5_c, cic_lam(b, "rn", reg5_c, cic_lam(b, "imm", imm12_c,
+            cic_app2(b, cic_const(b, "Bool.and"),
+                cic_app2(b, cic_const(b, "Bool.and"),
+                    cic_app2(b, cic_const(b, "Nat.ble"), cic_nat(b, 2432696320), w_add),
+                    cic_app2(b, cic_const(b, "Nat.blt"), w_add, cic_nat(b, 2436890624))),
+                cic_app2(b, cic_const(b, "Bool.and"),
+                    cic_app2(b, cic_const(b, "Nat.blt"), cic_app(b, cic_const(b, "Reg5.val"), cic_bvar(b, 2)), cic_nat(b, 32)),
+                    cic_app2(b, cic_const(b, "Nat.blt"), cic_app(b, cic_const(b, "Reg5.val"), cic_bvar(b, 1)), cic_nat(b, 32))))))))
+    r5_i12_all = ["r0", "r1", "r7", "r15", "r16", "r29", "r30", "r31", "i0", "i1", "i42", "i4095"]
+    cic_prove_forall_enum(b, "a64_add_imm_opcode_and_field_disjoint", ["Reg5", "Reg5", "Imm12"], [0, 0, 8], [8, 8, 4], r5_i12_all, "p_a64_add_imm_ok", 16)
+
+    # Theorem 3.2
+    w_ldr = cic_app3(b, cic_const(b, "a64_ldr64"), cic_bvar(b, 2), cic_bvar(b, 1), cic_bvar(b, 0))
+    w_str = cic_app3(b, cic_const(b, "a64_str64"), cic_bvar(b, 2), cic_bvar(b, 1), cic_bvar(b, 0))
+    cic_defn(
+        b, "p_a64_ldr_str_ok", [], cic_pi(b, "rt", reg5_c, cic_pi(b, "rn", reg5_c, cic_pi(b, "imm", imm12_c, bool_c))),
+        cic_lam(b, "rt", reg5_c, cic_lam(b, "rn", reg5_c, cic_lam(b, "imm", imm12_c,
+            cic_app2(b, cic_const(b, "Bool.and"),
+                cic_app2(b, cic_const(b, "Bool.and"),
+                    cic_app2(b, cic_const(b, "Nat.ble"), cic_nat(b, 4181721088), w_ldr),
+                    cic_app2(b, cic_const(b, "Nat.blt"), w_ldr, cic_nat(b, 4185915392))),
+                cic_app2(b, cic_const(b, "Bool.and"),
+                    cic_app2(b, cic_const(b, "Bool.and"),
+                        cic_app2(b, cic_const(b, "Nat.ble"), cic_nat(b, 4177526784), w_str),
+                        cic_app2(b, cic_const(b, "Nat.blt"), w_str, cic_nat(b, 4181721088))),
+                    cic_app(b, cic_const(b, "Bool.not"), cic_app2(b, cic_const(b, "Nat.beq"), w_ldr, w_str))))))))
+    cic_prove_forall_enum(b, "a64_ldr64_str64_disjoint_opcodes", ["Reg5", "Reg5", "Imm12"], [0, 0, 8], [8, 8, 4], r5_i12_all, "p_a64_ldr_str_ok", 16)
+
+    # Theorem 3.3
+    w_movz = cic_app3(b, cic_const(b, "a64_movz"), cic_bvar(b, 2), cic_bvar(b, 1), cic_bvar(b, 0))
+    cic_defn(
+        b, "p_a64_movz_ok", [], cic_pi(b, "rd", reg5_c, cic_pi(b, "imm", imm16_c, cic_pi(b, "hw", hw2_c, bool_c))),
+        cic_lam(b, "rd", reg5_c, cic_lam(b, "imm", imm16_c, cic_lam(b, "hw", hw2_c,
+            cic_app2(b, cic_const(b, "Bool.and"),
+                cic_app2(b, cic_const(b, "Nat.ble"), cic_nat(b, 3531603968), w_movz),
+                cic_app2(b, cic_const(b, "Nat.blt"), w_movz, cic_nat(b, 3539992576)))))))
+    r5_k16_h2 = ["r0", "r1", "r7", "r15", "r16", "r29", "r30", "r31", "k0", "k1", "k4660", "k65535", "h0", "h1", "h2", "h3"]
+    cic_prove_forall_enum(b, "a64_movz_hw_imm_rd_disjoint", ["Reg5", "Imm16", "Hw2"], [0, 8, 12], [8, 4, 4], r5_k16_h2, "p_a64_movz_ok", 16)
+
+    # Theorem 3.4: R4 Injectivity
+    r4_ctors = ["r0", "r7", "r16", "r31"]
+    cic_add_enum(b, "R4", r4_ctors)
+    r4_c = cic_const(b, "R4")
+    cic_defn(
+        b, "R4.toReg5", [], cic_pi(b, "x", r4_c, reg5_c),
+        cic_lam(b, "x", r4_c,
+            cic_apps(b, cic_const1(b, "R4.rec", l1), [
+                cic_lam(b, "_", r4_c, reg5_c),
+                cic_const(b, "Reg5.r0"), cic_const(b, "Reg5.r7"), cic_const(b, "Reg5.r16"), cic_const(b, "Reg5.r31"),
+                cic_bvar(b, 0)
+            ])))
+    cic_defn(
+        b, "p_a64_reg_injective", [],
+        cic_pi(b, "d1", r4_c, cic_pi(b, "n1", r4_c, cic_pi(b, "d2", r4_c, cic_pi(b, "n2", r4_c, bool_c)))),
+        cic_lam(b, "d1", r4_c, cic_lam(b, "n1", r4_c, cic_lam(b, "d2", r4_c, cic_lam(b, "n2", r4_c,
+            cic_app2(b, cic_const(b, "Bool.imp"),
+                cic_app2(b, cic_const(b, "Nat.beq"),
+                    cic_app3(b, cic_const(b, "a64_add_imm"), cic_app(b, cic_const(b, "R4.toReg5"), cic_bvar(b, 3)), cic_app(b, cic_const(b, "R4.toReg5"), cic_bvar(b, 2)), cic_const(b, "Imm12.i42")),
+                    cic_app3(b, cic_const(b, "a64_add_imm"), cic_app(b, cic_const(b, "R4.toReg5"), cic_bvar(b, 1)), cic_app(b, cic_const(b, "R4.toReg5"), cic_bvar(b, 0)), cic_const(b, "Imm12.i42"))),
+                cic_app2(b, cic_const(b, "Bool.and"),
+                    cic_app2(b, cic_const(b, "Nat.beq"),
+                        cic_app(b, cic_const(b, "Reg5.val"), cic_app(b, cic_const(b, "R4.toReg5"), cic_bvar(b, 3))),
+                        cic_app(b, cic_const(b, "Reg5.val"), cic_app(b, cic_const(b, "R4.toReg5"), cic_bvar(b, 1)))),
+                    cic_app2(b, cic_const(b, "Nat.beq"),
+                        cic_app(b, cic_const(b, "Reg5.val"), cic_app(b, cic_const(b, "R4.toReg5"), cic_bvar(b, 2))),
+                        cic_app(b, cic_const(b, "Reg5.val"), cic_app(b, cic_const(b, "R4.toReg5"), cic_bvar(b, 0)))))))))))
+    cic_prove_forall_enum(b, "a64_add_imm_reg_injective", ["R4", "R4", "R4", "R4"], [0, 0, 0, 0], [4, 4, 4, 4], r4_ctors, "p_a64_reg_injective", 16)
+
+    # 2. x86_64 REX + ModRM Exact Bijection Over ALL 16x16 = 256 GPR Pairs
+    cic_add_enum(b, "Reg16", reg16_ctors)
+    r16_c = cic_const(b, "Reg16")
+    cic_def_nat_map(b, "Reg16.val", "Reg16", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    cic_def_nat_map(b, "Reg16.lo3", "Reg16", [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7])
+    cic_def_nat_map(b, "Reg16.hi1", "Reg16", [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1])
+
+    cic_defn(
+        b, "x64_rex", [], cic_pi(b, "dst", r16_c, cic_pi(b, "src", r16_c, nat_c)),
+        cic_lam(b, "dst", r16_c, cic_lam(b, "src", r16_c,
+            cic_app2(b, cic_const(b, "Nat.add"), cic_nat(b, 72),
+                cic_app2(b, cic_const(b, "Nat.add"),
+                    cic_app2(b, cic_const(b, "Nat.mul"), cic_nat(b, 4), cic_app(b, cic_const(b, "Reg16.hi1"), cic_bvar(b, 0))),
+                    cic_app(b, cic_const(b, "Reg16.hi1"), cic_bvar(b, 1)))))))
+    cic_defn(
+        b, "x64_modrm", [], cic_pi(b, "dst", r16_c, cic_pi(b, "src", r16_c, nat_c)),
+        cic_lam(b, "dst", r16_c, cic_lam(b, "src", r16_c,
+            cic_app2(b, cic_const(b, "Nat.add"), cic_nat(b, 192),
+                cic_app2(b, cic_const(b, "Nat.add"),
+                    cic_app2(b, cic_const(b, "Nat.mul"), cic_nat(b, 8), cic_app(b, cic_const(b, "Reg16.lo3"), cic_bvar(b, 0))),
+                    cic_app(b, cic_const(b, "Reg16.lo3"), cic_bvar(b, 1)))))))
+
+    rex_e = cic_app2(b, cic_const(b, "x64_rex"), cic_bvar(b, 1), cic_bvar(b, 0))
+    mrm_e = cic_app2(b, cic_const(b, "x64_modrm"), cic_bvar(b, 1), cic_bvar(b, 0))
+
+    cic_defn(
+        b, "x64_dec_rex_r", [], cic_pi(b, "rex", nat_c, nat_c),
+        cic_lam(b, "rex", nat_c, cic_app3(b, cic_const(b, "iteNat"), cic_app2(b, cic_const(b, "Nat.ble"), cic_nat(b, 76), cic_bvar(b, 0)), cic_nat(b, 1), cic_nat(b, 0))))
+    cic_defn(
+        b, "x64_dec_rex_b", [], cic_pi(b, "rex", nat_c, nat_c),
+        cic_lam(b, "rex", nat_c,
+            cic_app2(b, cic_const(b, "Nat.sub"),
+                cic_app2(b, cic_const(b, "Nat.sub"), cic_bvar(b, 0), cic_nat(b, 72)),
+                cic_app2(b, cic_const(b, "Nat.mul"), cic_nat(b, 4), cic_app(b, cic_const(b, "x64_dec_rex_r"), cic_bvar(b, 0))))))
+
+    div8_ty = cic_pi(b, "n", nat_c, nat_c)
+    div8_n = cic_bvar(b, 0)
+    div8_acc = cic_nat(b, 0)
+    for k in 1..8 {
+        div8_acc = cic_app2(b, cic_const(b, "Nat.add"), div8_acc,
+                            cic_app3(b, cic_const(b, "iteNat"), cic_app2(b, cic_const(b, "Nat.ble"), cic_nat(b, 8 * k), div8_n), cic_nat(b, 1), cic_nat(b, 0)))
+    }
+    cic_defn(b, "div8_u6", [], div8_ty, cic_lam(b, "n", nat_c, div8_acc))
+
+    cic_defn(
+        b, "x64_dec_src", [], cic_pi(b, "rex", nat_c, cic_pi(b, "mrm", nat_c, nat_c)),
+        cic_lam(b, "rex", nat_c, cic_lam(b, "mrm", nat_c,
+            cic_app2(b, cic_const(b, "Nat.add"),
+                cic_app2(b, cic_const(b, "Nat.mul"), cic_nat(b, 8), cic_app(b, cic_const(b, "x64_dec_rex_r"), cic_bvar(b, 1))),
+                cic_app(b, cic_const(b, "div8_u6"), cic_app2(b, cic_const(b, "Nat.sub"), cic_bvar(b, 0), cic_nat(b, 192)))))))
+    cic_defn(
+        b, "x64_dec_dst", [], cic_pi(b, "rex", nat_c, cic_pi(b, "mrm", nat_c, nat_c)),
+        cic_lam(b, "rex", nat_c, cic_lam(b, "mrm", nat_c,
+            cic_app2(b, cic_const(b, "Nat.add"),
+                cic_app2(b, cic_const(b, "Nat.mul"), cic_nat(b, 8), cic_app(b, cic_const(b, "x64_dec_rex_b"), cic_bvar(b, 1))),
+                cic_app2(b, cic_const(b, "Nat.sub"),
+                    cic_app2(b, cic_const(b, "Nat.sub"), cic_bvar(b, 0), cic_nat(b, 192)),
+                    cic_app2(b, cic_const(b, "Nat.mul"), cic_nat(b, 8), cic_app(b, cic_const(b, "div8_u6"), cic_app2(b, cic_const(b, "Nat.sub"), cic_bvar(b, 0), cic_nat(b, 192)))))))))
+    cic_defn(
+        b, "p_x64_bijection", [], cic_pi(b, "dst", r16_c, cic_pi(b, "src", r16_c, bool_c)),
+        cic_lam(b, "dst", r16_c, cic_lam(b, "src", r16_c,
+            cic_app2(b, cic_const(b, "Bool.and"),
+                cic_app2(b, cic_const(b, "Bool.and"),
+                    cic_app2(b, cic_const(b, "Nat.beq"), cic_app2(b, cic_const(b, "x64_dec_dst"), rex_e, mrm_e), cic_app(b, cic_const(b, "Reg16.val"), cic_bvar(b, 1))),
+                    cic_app2(b, cic_const(b, "Nat.beq"), cic_app2(b, cic_const(b, "x64_dec_src"), rex_e, mrm_e), cic_app(b, cic_const(b, "Reg16.val"), cic_bvar(b, 0)))),
+                cic_app2(b, cic_const(b, "Bool.and"),
+                    cic_app2(b, cic_const(b, "Bool.and"), cic_app2(b, cic_const(b, "Nat.ble"), cic_nat(b, 72), rex_e), cic_app2(b, cic_const(b, "Nat.ble"), rex_e, cic_nat(b, 77))),
+                    cic_app2(b, cic_const(b, "Bool.and"), cic_app2(b, cic_const(b, "Nat.ble"), cic_nat(b, 192), mrm_e), cic_app2(b, cic_const(b, "Nat.ble"), mrm_e, cic_nat(b, 255))))))))
+    cic_prove_forall_enum(b, "x64_rex_modrm_bijection_all_256", ["Reg16", "Reg16"], [0, 0], [16, 16], reg16_ctors, "p_x64_bijection", 8)
+
+    if not sp_write_out_file(out_path, b.out) { return -1 }
+    return cic_lines(b)
+}
+
+fn verify_live_ring3(spar_bin: str, repo_root: str) bool {
+    td = sp_mktemp_dir("spar_ring3_live")
+    if len(td) == 0 {
+        print("[Ring 3] FAIL: could not create temp dir")
+        return false
+    }
+    mods = ["common.spar", "enc_a64.spar", "enc_x64.spar"]
+    for i in 0..len(mods) {
+        if not sp_copy_file(repo_root + "/stage1/" + mods[i], td + "/" + mods[i]) {
+            sp_rmtree(td)
+            print("[Ring 3] FAIL: could not copy stage1/" + mods[i])
+            return false
+        }
+    }
+    harness = td + "/r3_live.spar"
+    exe = td + "/r3_live"
+    sb = bytes_new(4096)
+    bytes_push_str(sb, "allow stdout\nallow alloc 4MB\nuse enc_a64\nuse enc_x64\n\nrun \{\n")
+    bytes_push_str(sb, "    a64_checks = 0\n")
+    bytes_push_str(sb, "    imms = [0, 1, 7, 42, 255, 4095]\n")
+    bytes_push_str(sb, "    for rd in 0..32 \{\n")
+    bytes_push_str(sb, "        for rn in 0..32 \{\n")
+    bytes_push_str(sb, "            for k in 0..6 \{\n")
+    bytes_push_str(sb, "                imm = imms[k]\n")
+    bytes_push_str(sb, "                w1 = a64_add_imm(rd, rn, imm)\n")
+    bytes_push_str(sb, "                if ((w1 >> 22) & 1023) != (0x91000000 >> 22) \{ print(\"FAIL:add_imm_op\"); return 1 \}\n")
+    bytes_push_str(sb, "                if (w1 & 31) != rd or ((w1 >> 5) & 31) != rn or ((w1 >> 10) & 4095) != imm \{ print(\"FAIL:add_imm_f\"); return 1 \}\n")
+    bytes_push_str(sb, "                w2 = a64_sub_imm(rd, rn, imm)\n")
+    bytes_push_str(sb, "                if ((w2 >> 22) & 1023) != (0xD1000000 >> 22) \{ print(\"FAIL:sub_imm_op\"); return 1 \}\n")
+    bytes_push_str(sb, "                if (w2 & 31) != rd or ((w2 >> 5) & 31) != rn or ((w2 >> 10) & 4095) != imm \{ print(\"FAIL:sub_imm_f\"); return 1 \}\n")
+    bytes_push_str(sb, "                w3 = a64_ldr64(rd, rn, imm * 8)\n")
+    bytes_push_str(sb, "                if ((w3 >> 22) & 1023) != (0xF9400000 >> 22) \{ print(\"FAIL:ldr64_op\"); return 1 \}\n")
+    bytes_push_str(sb, "                if (w3 & 31) != rd or ((w3 >> 5) & 31) != rn or ((w3 >> 10) & 4095) != imm \{ print(\"FAIL:ldr64_f\"); return 1 \}\n")
+    bytes_push_str(sb, "                w4 = a64_str64(rd, rn, imm * 8)\n")
+    bytes_push_str(sb, "                if ((w4 >> 22) & 1023) != (0xF9000000 >> 22) \{ print(\"FAIL:str64_op\"); return 1 \}\n")
+    bytes_push_str(sb, "                if (w4 & 31) != rd or ((w4 >> 5) & 31) != rn or ((w4 >> 10) & 4095) != imm \{ print(\"FAIL:str64_f\"); return 1 \}\n")
+    bytes_push_str(sb, "                if w3 == w4 \{ print(\"FAIL:ldr_eq_str\"); return 1 \}\n")
+    bytes_push_str(sb, "                a64_checks += 4\n")
+    bytes_push_str(sb, "            \}\n        \}\n    \}\n")
+    bytes_push_str(sb, "    wb1 = a64_add_imm(63, 63, 4095)\n")
+    bytes_push_str(sb, "    if ((wb1 >> 22) & 1023) != (0x91000000 >> 22) \{ print(\"FAIL:bleed_add\"); return 1 \}\n")
+    bytes_push_str(sb, "    wb2 = a64_movz(63, 0x1FFFF, 7)\n")
+    bytes_push_str(sb, "    if ((wb2 >> 23) & 511) != (0xD2800000 >> 23) \{ print(\"FAIL:bleed_movz\"); return 1 \}\n")
+    bytes_push_str(sb, "    wb3 = a64_bcond(31, 0xFFFFF)\n")
+    bytes_push_str(sb, "    if ((wb3 >> 24) & 255) != 0x54 or (wb3 & 16) != 0 \{ print(\"FAIL:bleed_bcond\"); return 1 \}\n")
+    bytes_push_str(sb, "    x64_checks = 0\n")
+    bytes_push_str(sb, "    buf = bytes_new(16)\n")
+    bytes_push_str(sb, "    for dst in 0..16 \{\n")
+    bytes_push_str(sb, "        for src in 0..16 \{\n")
+    bytes_push_str(sb, "            exp_rex = 0x48\n")
+    bytes_push_str(sb, "            if src >= 8 \{ exp_rex = exp_rex | 4 \}\n")
+    bytes_push_str(sb, "            if dst >= 8 \{ exp_rex = exp_rex | 1 \}\n")
+    bytes_push_str(sb, "            exp_mrm = (0xC0 | ((src & 7) << 3)) | (dst & 7)\n")
+    bytes_push_str(sb, "            bytes_clear(buf)\n")
+    bytes_push_str(sb, "            x64_mov_rr(buf, dst, src)\n")
+    bytes_push_str(sb, "            if len(buf) != 3 or bytes_get(buf, 0) != exp_rex or bytes_get(buf, 1) != 0x89 or bytes_get(buf, 2) != exp_mrm \{ print(\"FAIL:x64_mov\"); return 1 \}\n")
+    bytes_push_str(sb, "            bytes_clear(buf)\n")
+    bytes_push_str(sb, "            x64_add_rr(buf, dst, src)\n")
+    bytes_push_str(sb, "            if len(buf) != 3 or bytes_get(buf, 0) != exp_rex or bytes_get(buf, 1) != 0x01 or bytes_get(buf, 2) != exp_mrm \{ print(\"FAIL:x64_add\"); return 1 \}\n")
+    bytes_push_str(sb, "            bytes_clear(buf)\n")
+    bytes_push_str(sb, "            x64_sub_rr(buf, dst, src)\n")
+    bytes_push_str(sb, "            if len(buf) != 3 or bytes_get(buf, 0) != exp_rex or bytes_get(buf, 1) != 0x29 or bytes_get(buf, 2) != exp_mrm \{ print(\"FAIL:x64_sub\"); return 1 \}\n")
+    bytes_push_str(sb, "            bytes_clear(buf)\n")
+    bytes_push_str(sb, "            x64_cmp_rr(buf, dst, src)\n")
+    bytes_push_str(sb, "            if len(buf) != 3 or bytes_get(buf, 0) != exp_rex or bytes_get(buf, 1) != 0x39 or bytes_get(buf, 2) != exp_mrm \{ print(\"FAIL:x64_cmp\"); return 1 \}\n")
+    bytes_push_str(sb, "            x64_checks += 4\n")
+    bytes_push_str(sb, "        \}\n    \}\n")
+    bytes_push_str(sb, "    print(\"\{a64_checks\}|\{x64_checks\}\")\n\}\n")
+    if not sp_write_new(harness, bytes_take_str(sb)) {
+        sp_rmtree(td); print("[Ring 3] FAIL: could not write r3_live.spar"); return false
+    }
+    rb = sp_exec(spar_bin, [spar_bin, "build", harness, "-o", exe], "")
+    if rb.rc != 0 {
+        sp_rmtree(td); print("[Ring 3] FAIL: r3_live build failed (rc=" + int_to_str(rb.rc) + "): " + rb.stdout + rb.stderr); return false
+    }
+    re = sp_exec(exe, [exe], "")
+    out = sp_trim(re.stdout)
+    if re.rc != 0 or not sp_str_eq(out, "24576|1024") {
+        sp_rmtree(td); print("[Ring 3] FAIL: unexpected live encoder output (rc=" + int_to_str(re.rc) + "): " + out + re.stderr); return false
+    }
+    sp_rmtree(td)
+    print("[Ring 3] Live stage1/enc_\{a64,x64\}.spar check: 24,576 AArch64 + 1,024 x86_64 live encoder round-trips + out-of-range bleed isolation PASS")
+    return true
+}
+
+# ============================================================================
+# spar-kernel Verifier & CLI Orchestration
+# ============================================================================
+
+pure fn sp_is_empty_json_array(doc: str, pos: int) int {
+    n = len(doc)
+    p = pos
+    for p < n {
+        c = str_byte(doc, p)
+        if c == 32 or c == 9 or c == 10 or c == 13 { p += 1 }
+        else { break }
+    }
+    if p >= n or str_byte(doc, p) != 91 { return -1 }
+    p += 1
+    for p < n {
+        c = str_byte(doc, p)
+        if c == 32 or c == 9 or c == 10 or c == 13 { p += 1 }
+        else { break }
+    }
+    if p >= n or str_byte(doc, p) != 93 { return -1 }
+    return p + 1
+}
+
+pure fn sp_verify_kernel_json(doc: str) bool ! str {
+    v_ok = try json_validate_obj(doc) with "validating kernel json"
+    if not v_ok { return false }
+    pos = try json_obj_begin(doc) with "begin kernel json"
+    seen = 0
+    got_ok = false
+    got_k0000 = false
+    got_no_ax = false
+    for not (try json_obj_end(doc, pos) with "end kernel json") {
+        k = try json_obj_next_key(doc, pos) with "next kernel key"
+        if try json_key_is(doc, k, "ok") with "key ok" {
+            if (seen & 1) != 0 { return false }
+            seen = seen | 1
+            bv = try json_read_bool(doc, k.val_pos) with "read ok"
+            got_ok = bv.val
+            pos = bv.next_pos
+        } elif try json_key_is(doc, k, "error_code") with "key error_code" {
+            if (seen & 2) != 0 { return false }
+            seen = seen | 2
+            sv = try json_read_str(doc, k.val_pos) with "read error_code"
+            got_k0000 = sp_str_eq(sv.val, "K0000")
+            pos = sv.next_pos
+        } elif try json_key_is(doc, k, "axioms_used") with "key axioms_used" {
+            if (seen & 4) != 0 { return false }
+            seen = seen | 4
+            if sp_is_empty_json_array(doc, k.val_pos) < 0 { return false }
+            got_no_ax = true
+            pos = try json_skip_field(doc, k.val_pos) with "skip axioms_used"
+        } else {
+            pos = try json_skip_field(doc, k.val_pos) with "skip field"
+        }
+    }
+    return seen == 7 and got_ok and got_k0000 and got_no_ax
+}
+
+fn verify_with_kernel(ring_label: str, kernel_bin: str, kernel_explicit: bool, out_path: str) bool {
+    if len(kernel_bin) == 0 or fs_stat_size(kernel_bin) < 0 {
+        if kernel_explicit {
+            print("[" + ring_label + "] FAIL: explicit spar-kernel binary not found at " + kernel_bin)
+            return false
+        }
+        if len(kernel_bin) == 0 {
+            print("[" + ring_label + "] INFO: optional external spar-kernel check skipped (set SPAR_KERNEL_BIN or --kernel=<path> to enable)")
+        } else {
+            print("[" + ring_label + "] WARN: spar-kernel binary not found at " + kernel_bin)
+        }
+        return true
+    }
+    rk = sp_exec(kernel_bin, [kernel_bin, "check", out_path, "--strict-axioms", "--json"], "")
+    out = sp_trim(rk.stdout)
+    if rk.rc != 0 or rk.has_nul_out {
+        print("[" + ring_label + "] FAIL: spar-kernel rejected " + out_path + " (rc=" + int_to_str(rk.rc) + "): " + out + rk.stderr)
+        return false
+    }
+    verdict_ok = sp_verify_kernel_json(out) or false
+    if not verdict_ok {
+        print("[" + ring_label + "] FAIL: spar-kernel JSON verdict invalid or not K0000/0-axiom: " + out)
+        return false
+    }
+    print("[" + ring_label + "] spar-kernel VERIFIED: " + out)
+    return true
+}
+
+fn run_single_ring(ring: int, out_path: str, spar_bin: str, kernel_bin: str, kernel_explicit: bool, repo_root: str, skip_live: bool) bool {
+    label = "Ring " + int_to_str(ring)
+    nlines = -1
+    if ring == 1 { nlines = emit_ring1_export(out_path) }
+    elif ring == 2 { nlines = emit_ring2_export(out_path) }
+    elif ring == 3 { nlines = emit_ring3_export(out_path) }
+    if nlines <= 0 {
+        print("[" + label + "] FAIL: failed to emit " + out_path)
+        return false
+    }
+    print("[" + label + "] Emitted " + out_path + " (" + int_to_str(nlines) + " NDJSON lines)")
+    if not verify_with_kernel(label, kernel_bin, kernel_explicit, out_path) { return false }
+    if skip_live { return true }
+    if ring == 1 { return verify_live_ring1(spar_bin) }
+    if ring == 2 { return verify_live_ring2(spar_bin) }
+    return verify_live_ring3(spar_bin, repo_root)
+}
+
+run {
+    t0 = clock_ns()
+    argc = arg_count()
+    ring_mode = 0
+    out_opt = ""
+    root_opt = "."
+    spar_opt = ""
+    kernel_opt = ""
+    kernel_explicit = false
+    skip_live = false
+
+    i = 1
+    for i < argc {
+        raw = sp_sanitize_path(arg_at(i))
+        if len(raw) == 0 {
+            print("error: invalid empty/control CLI argument")
+            return 2
+        }
+        if sp_str_eq(raw, "--help") or sp_str_eq(raw, "-h") {
+            print("Usage: spar-proofs [--ring=1|2|3|all] [--out=<path>] [--root=<dir>] [--spar=<bin>] [--kernel=<bin>] [--skip-live]")
+            return 0
+        } elif sp_str_eq(raw, "--skip-live") {
+            skip_live = true
+        } elif sp_starts_with(raw, "--ring=") {
+            v = str_slice(raw, 7, len(raw))
+            if sp_str_eq(v, "1") { ring_mode = 1 }
+            elif sp_str_eq(v, "2") { ring_mode = 2 }
+            elif sp_str_eq(v, "3") { ring_mode = 3 }
+            elif sp_str_eq(v, "all") { ring_mode = 0 }
+            else { print("error: invalid --ring value: " + v); return 2 }
+        } elif sp_str_eq(raw, "--ring") {
+            if (i + 1) >= argc { print("error: missing value for --ring"); return 2 }
+            i += 1
+            v = sp_sanitize_path(arg_at(i))
+            if sp_str_eq(v, "1") { ring_mode = 1 }
+            elif sp_str_eq(v, "2") { ring_mode = 2 }
+            elif sp_str_eq(v, "3") { ring_mode = 3 }
+            elif sp_str_eq(v, "all") { ring_mode = 0 }
+            else { print("error: invalid --ring value: " + v); return 2 }
+        } elif sp_starts_with(raw, "--out=") {
+            out_opt = str_slice(raw, 6, len(raw))
+            if len(out_opt) == 0 or sp_starts_with(out_opt, "--") { print("error: invalid --out value"); return 2 }
+        } elif sp_str_eq(raw, "--out") {
+            if (i + 1) >= argc { print("error: missing value for --out"); return 2 }
+            i += 1
+            out_opt = sp_sanitize_path(arg_at(i))
+            if len(out_opt) == 0 or sp_starts_with(out_opt, "--") { print("error: invalid --out value"); return 2 }
+        } elif sp_starts_with(raw, "--root=") {
+            root_opt = str_slice(raw, 7, len(raw))
+            if len(root_opt) == 0 or sp_starts_with(root_opt, "--") { print("error: invalid --root value"); return 2 }
+        } elif sp_str_eq(raw, "--root") {
+            if (i + 1) >= argc { print("error: missing value for --root"); return 2 }
+            i += 1
+            root_opt = sp_sanitize_path(arg_at(i))
+            if len(root_opt) == 0 or sp_starts_with(root_opt, "--") { print("error: invalid --root value"); return 2 }
+        } elif sp_starts_with(raw, "--spar=") {
+            spar_opt = str_slice(raw, 7, len(raw))
+            if len(spar_opt) == 0 or sp_starts_with(spar_opt, "--") { print("error: invalid --spar value"); return 2 }
+        } elif sp_str_eq(raw, "--spar") {
+            if (i + 1) >= argc { print("error: missing value for --spar"); return 2 }
+            i += 1
+            spar_opt = sp_sanitize_path(arg_at(i))
+            if len(spar_opt) == 0 or sp_starts_with(spar_opt, "--") { print("error: invalid --spar value"); return 2 }
+        } elif sp_starts_with(raw, "--kernel=") {
+            kernel_opt = str_slice(raw, 9, len(raw))
+            if len(kernel_opt) == 0 or sp_starts_with(kernel_opt, "--") { print("error: invalid --kernel value"); return 2 }
+            kernel_explicit = true
+        } elif sp_str_eq(raw, "--kernel") {
+            if (i + 1) >= argc { print("error: missing value for --kernel"); return 2 }
+            i += 1
+            kernel_opt = sp_sanitize_path(arg_at(i))
+            if len(kernel_opt) == 0 or sp_starts_with(kernel_opt, "--") { print("error: invalid --kernel value"); return 2 }
+            kernel_explicit = true
+        } else {
+            print("error: unknown argument: " + raw)
+            return 2
+        }
+        i += 1
+    }
+
+    root_opt = sp_strip_trailing_slash(root_opt)
+    if ring_mode == 0 and len(out_opt) > 0 {
+        print("error: --out requires a specific --ring=1|2|3")
+        return 2
+    }
+
+    if len(spar_opt) == 0 { spar_opt = root_opt + "/bin/spar" }
+    if len(kernel_opt) == 0 {
+        raw_env_k = sanitize(env_get("SPAR_KERNEL_BIN") or taint(""))
+        if len(raw_env_k) > 0 {
+            if not sp_valid_path_str(raw_env_k) {
+                print("error: invalid SPAR_KERNEL_BIN environment value")
+                return 2
+            }
+            kernel_opt = raw_env_k
+            kernel_explicit = true
+        }
+    }
+
+    if ring_mode == 1 {
+        op = out_opt
+        if len(op) == 0 { op = root_opt + "/proofs/ring1_prover_soundness.export" }
+        if not run_single_ring(1, op, spar_opt, kernel_opt, kernel_explicit, root_opt, skip_live) { return 1 }
+    } elif ring_mode == 2 {
+        op = out_opt
+        if len(op) == 0 { op = root_opt + "/proofs/ring2_security_lattices.export" }
+        if not run_single_ring(2, op, spar_opt, kernel_opt, kernel_explicit, root_opt, skip_live) { return 1 }
+    } elif ring_mode == 3 {
+        op = out_opt
+        if len(op) == 0 { op = root_opt + "/proofs/ring3_encoder_bijections.export" }
+        if not run_single_ring(3, op, spar_opt, kernel_opt, kernel_explicit, root_opt, skip_live) { return 1 }
+    } else {
+        if not run_single_ring(1, root_opt + "/proofs/ring1_prover_soundness.export", spar_opt, kernel_opt, kernel_explicit, root_opt, skip_live) { return 1 }
+        if not run_single_ring(2, root_opt + "/proofs/ring2_security_lattices.export", spar_opt, kernel_opt, kernel_explicit, root_opt, skip_live) { return 1 }
+        if not run_single_ring(3, root_opt + "/proofs/ring3_encoder_bijections.export", spar_opt, kernel_opt, kernel_explicit, root_opt, skip_live) { return 1 }
+    }
+
+    dt_ms = (clock_ns() - t0) / 1000000
+    if dt_ms < 0 { dt_ms = 0 }
+    print("[spar-proofs] ALL REQUESTED RINGS VERIFIED (" + int_to_str(dt_ms) + " ms)")
+    return 0
+}

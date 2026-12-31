@@ -1,0 +1,357 @@
+# tests/test_spar_bootstrap_verify.spar — Pure-SparLang Test Suite for tools/spar_bootstrap_verify.spar
+# Verifies CLI error/conflict handling, path-injection/traversal/blocked-sys-root/symlink rejection,
+# standalone --check-macho & --check-elf tamper rejection (good, cross-format, truncated, W^X,
+# forbidden dylib, raw svc #0, corrupt LC_CODE_SIGNATURE, ELF PT_INTERP/PT_DYNAMIC), and cleanup.
+
+allow stdout
+allow fs.read
+allow fs.write
+allow alloc
+allow proc
+allow env
+allow clock
+allow rand
+
+use tools/spar_principles_core
+
+pure fn t_str_eq(a: str, b: str) bool {
+    if len(a) != len(b) { return false }
+    for i in 0..len(a) {
+        if str_byte(a, i) != str_byte(b, i) { return false }
+    }
+    return true
+}
+
+pure fn t_str_contains(hay: str, needle: str) bool {
+    hn = len(hay)
+    nn = len(needle)
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    c0 = str_byte(needle, 0)
+    lim = hn - nn + 1
+    for i in 0..lim {
+        if str_byte(hay, i) == c0 {
+            ok = true
+            for j in 1..nn {
+                if str_byte(hay, i + j) != str_byte(needle, j) {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return true }
+        }
+    }
+    return false
+}
+
+pure fn t_hex_nib(v: int) int {
+    x = v & 15
+    if x < 10 { return 48 + x }
+    return 87 + x
+}
+
+fn t_bound_path_env(path_s: str, max_len: int) str {
+    if len(path_s) <= max_len { return path_s }
+    cut = max_len
+    for cut > 0 {
+        if str_byte(path_s, cut) == 58 { break }
+        cut -= 1
+    }
+    if cut <= 0 { return str_slice(path_s, 0, max_len) }
+    return str_slice(path_s, 0, cut)
+}
+
+fn t_rand_hex16() str {
+    rb = bytes_new(16)
+    got = rand_bytes(rb, 16)
+    if got != 16 or len(rb) != 16 { return "" }
+    out = bytes_new(32)
+    for i in 0..16 {
+        b = bytes_get(rb, i)
+        bytes_push(out, t_hex_nib(b >> 4))
+        bytes_push(out, t_hex_nib(b))
+    }
+    return bytes_take_str(out)
+}
+
+fn t_str_bytes(s: str) bytes {
+    b = bytes_new(len(s))
+    bytes_push_str(b, s)
+    return b
+}
+
+fn t_copy_bytes(src: bytes) bytes {
+    n = len(src)
+    out = bytes_new(n)
+    for i in 0..n { bytes_push(out, bytes_get(src, i)) }
+    return out
+}
+
+fn t_run(bin: str, argv: [str], envp: [str], rc_out: [int]) str {
+    ints_set(rc_out, 0, -1)
+    raw = proc_exec_env(bin, argv, envp, [0, 60], rc_out)
+    return sanitize(raw)
+}
+
+fn t_check(stats: [int], label: str, cond: bool) {
+    if cond {
+        ints_set(stats, 0, stats[0] + 1)
+    } else {
+        ints_set(stats, 1, stats[1] + 1)
+        print("  [FAIL] " + label)
+    }
+}
+
+run {
+    t0 = clock_ns()
+    stats = ints_new(2)
+    ints_set(stats, 0, 0)
+    ints_set(stats, 1, 0)
+    rc_buf = ints_new(2)
+
+    raw_spar = env_get("SPAR_BIN") or ""
+    spar_bin = "bin/spar"
+    if len(raw_spar) > 0 {
+        spar_bin = sanitize(raw_spar)
+    }
+    path_env = t_bound_path_env(sanitize(env_get("PATH") or ""), 4080)
+    home_env = sanitize(env_get("HOME") or "")
+    envp = ["PATH=" + path_env]
+    if len(home_env) > 0 and len(home_env) <= 4000 {
+        envp = ["PATH=" + path_env, "HOME=" + home_env]
+    }
+
+    run_id = t_rand_hex16()
+    if len(run_id) != 32 {
+        print("[FAIL] CSPRNG failure")
+        exit(1)
+    }
+    work_dir = "/tmp/spar_bv_test_" + run_id
+    t_check(stats, "create private test dir", fs_mkdir(work_dir) == 0)
+    _ = fs_chmod(work_dir, 448)
+
+    bv_bin = work_dir + "/verifier"
+    hello_src = work_dir + "/hello.spar"
+    mac_bin = work_dir + "/hello_mac"
+    x64_bin = work_dir + "/hello_x64"
+    a64_bin = work_dir + "/hello_a64"
+    bad_mac_lib = work_dir + "/bad_mac_lib"
+    bad_mac_wx = work_dir + "/bad_mac_wx"
+    bad_mac_svc = work_dir + "/bad_mac_svc"
+    bad_mac_cs = work_dir + "/bad_mac_cs"
+    bad_elf_wx = work_dir + "/bad_elf_wx"
+    bad_elf_interp = work_dir + "/bad_elf_interp"
+    bad_elf_dyn = work_dir + "/bad_elf_dyn"
+    bad_trunc = work_dir + "/bad_trunc"
+    sym_mac = work_dir + "/sym_mac"
+    sym_elf = work_dir + "/sym_elf"
+    sym_dir = work_dir + "/sym_dir"
+
+    # Build tools/spar_bootstrap_verify.spar
+    _ = t_run(spar_bin, [spar_bin, "build", "tools/spar_bootstrap_verify.spar", "-o", bv_bin], envp, rc_buf)
+    t_check(stats, "build tools/spar_bootstrap_verify.spar succeeds", rc_buf[0] == 0)
+
+    # Build minimal hello fixtures for macos-arm64, x86_64, aarch64
+    h_bytes = t_str_bytes("allow stdout\n\nrun \{\n    print(\"hello\")\n\}\n")
+    t_check(stats, "create temp hello.spar", fs_create_excl_nofollow(hello_src, h_bytes) == len(h_bytes))
+    _ = t_run(spar_bin, [spar_bin, "build", hello_src, "--target=macos-arm64", "-o", mac_bin], envp, rc_buf)
+    t_check(stats, "build macos-arm64 fixture", rc_buf[0] == 0)
+    _ = t_run(spar_bin, [spar_bin, "build", hello_src, "--target=x86_64", "-o", x64_bin], envp, rc_buf)
+    t_check(stats, "build x86_64 fixture", rc_buf[0] == 0)
+    _ = t_run(spar_bin, [spar_bin, "build", hello_src, "--target=aarch64", "-o", a64_bin], envp, rc_buf)
+    t_check(stats, "build aarch64 fixture", rc_buf[0] == 0)
+
+    # 1. --help exits 0
+    o_help = t_run(bv_bin, [bv_bin, "--help"], envp, rc_buf)
+    t_check(stats, "--help exits 0 with usage", rc_buf[0] == 0 and t_str_contains(o_help, "--check-macho="))
+
+    # 2. Unknown arg, missing seed, empty flag values, and mutually exclusive flag conflicts fail closed (rc=2)
+    _ = t_run(bv_bin, [bv_bin, "--bogus"], envp, rc_buf)
+    t_check(stats, "unknown flag exits 2", rc_buf[0] == 2)
+    _ = t_run(bv_bin, [bv_bin], envp, rc_buf)
+    t_check(stats, "missing --seed exits 2", rc_buf[0] == 2)
+    _ = t_run(bv_bin, [bv_bin, "--target=riscv64", "--seed=" + mac_bin], envp, rc_buf)
+    t_check(stats, "unsupported --target exits 2", rc_buf[0] == 2)
+    _ = t_run(bv_bin, [bv_bin, "--check-macho="], envp, rc_buf)
+    t_check(stats, "empty --check-macho= exits 2", rc_buf[0] == 2)
+    _ = t_run(bv_bin, [bv_bin, "--seed="], envp, rc_buf)
+    t_check(stats, "empty --seed= exits 2", rc_buf[0] == 2)
+    _ = t_run(bv_bin, [bv_bin, "--check-macho=" + mac_bin, "--check-elf=" + x64_bin], envp, rc_buf)
+    t_check(stats, "conflicting --check-macho and --check-elf exits 2", rc_buf[0] == 2)
+    _ = t_run(bv_bin, [bv_bin, "--seed=" + mac_bin, "--install=" + work_dir + "/out", "--verify-only"], envp, rc_buf)
+    t_check(stats, "conflicting --install and --verify-only exits 2", rc_buf[0] == 2)
+
+    # 3. Path traversal, injection, root, dot-segment, double-slash & nonexistent --work-dir rejected (rc=2)
+    _ = t_run(bv_bin, [bv_bin, "--check-macho=/tmp/../etc/passwd"], envp, rc_buf)
+    t_check(stats, "traversal in --check-macho rejected rc=2", rc_buf[0] == 2)
+    _ = t_run(bv_bin, [bv_bin, "--check-elf=/dev/null"], envp, rc_buf)
+    t_check(stats, "blocked /dev root in --check-elf rejected rc=2", rc_buf[0] == 2)
+    _ = t_run(bv_bin, [bv_bin, "--seed=" + mac_bin, "--verify-only", "--work-dir=/tmp/bad\"quote"], envp, rc_buf)
+    t_check(stats, "quote injection in --work-dir rejected rc=2", rc_buf[0] == 2)
+    _ = t_run(bv_bin, [bv_bin, "--seed=" + mac_bin, "--verify-only", "--work-dir=/tmp/bad\{brace\}"], envp, rc_buf)
+    t_check(stats, "brace injection in --work-dir rejected rc=2", rc_buf[0] == 2)
+    _ = t_run(bv_bin, [bv_bin, "--seed=" + mac_bin, "--verify-only", "--work-dir=/"], envp, rc_buf)
+    t_check(stats, "root / --work-dir rejected rc=2", rc_buf[0] == 2)
+    _ = t_run(bv_bin, [bv_bin, "--seed=" + mac_bin, "--verify-only", "--work-dir=/tmp/./foo"], envp, rc_buf)
+    t_check(stats, "dot-segment --work-dir rejected rc=2", rc_buf[0] == 2)
+    _ = t_run(bv_bin, [bv_bin, "--seed=" + mac_bin, "--verify-only", "--work-dir=/tmp/a//b"], envp, rc_buf)
+    t_check(stats, "double-slash --work-dir rejected rc=2", rc_buf[0] == 2)
+    _ = t_run(bv_bin, [bv_bin, "--seed=" + mac_bin, "--verify-only", "--work-dir=" + work_dir + "/no_such_dir"], envp, rc_buf)
+    t_check(stats, "nonexistent --work-dir rejected rc=2", rc_buf[0] == 2)
+    _ = t_run(bv_bin, [bv_bin, "--seed=" + mac_bin, "--verify-only", "--work-dir=" + hello_src], envp, rc_buf)
+    t_check(stats, "regular-file --work-dir rejected rc=2", rc_buf[0] == 2)
+
+    # 4. Symlink refusal across --check-macho, --check-elf, --seed, --work-dir
+    t_check(stats, "create Mach-O symlink fixture", fs_symlink(mac_bin, sym_mac) == 0)
+    t_check(stats, "create ELF symlink fixture", fs_symlink(x64_bin, sym_elf) == 0)
+    t_check(stats, "create dir symlink fixture", fs_symlink(work_dir, sym_dir) == 0)
+    _ = t_run(bv_bin, [bv_bin, "--check-macho=" + sym_mac], envp, rc_buf)
+    t_check(stats, "--check-macho rejects symlink", rc_buf[0] != 0)
+    _ = t_run(bv_bin, [bv_bin, "--check-elf=" + sym_elf, "--target=x86_64"], envp, rc_buf)
+    t_check(stats, "--check-elf rejects symlink", rc_buf[0] != 0)
+    _ = t_run(bv_bin, [bv_bin, "--seed=" + sym_mac, "--verify-only"], envp, rc_buf)
+    t_check(stats, "--seed rejects symlink", rc_buf[0] != 0)
+    _ = t_run(bv_bin, [bv_bin, "--seed=" + mac_bin, "--verify-only", "--work-dir=" + sym_dir], envp, rc_buf)
+    t_check(stats, "--work-dir rejects symlink rc=2", rc_buf[0] == 2)
+
+    # 5. --check-macho accepts genuine Mach-O and rejects ELF64 / truncated / dylib / W^X / svc #0 / CodeSig tamper
+    o_mac = t_run(bv_bin, [bv_bin, "--check-macho=" + mac_bin], envp, rc_buf)
+    t_check(stats, "--check-macho accepts valid Mach-O", rc_buf[0] == 0 and t_str_contains(o_mac, "/usr/lib/libSystem.B.dylib"))
+
+    o_mac_elf = t_run(bv_bin, [bv_bin, "--check-macho=" + x64_bin], envp, rc_buf)
+    t_check(stats, "--check-macho rejects x86_64 ELF", rc_buf[0] != 0 and t_str_contains(o_mac_elf, "Not Mach-O 64"))
+
+    t_check(stats, "write truncated fixture", fs_create_excl_nofollow(bad_trunc, t_str_bytes("short")) == 5)
+    _ = t_run(bv_bin, [bv_bin, "--check-macho=" + bad_trunc], envp, rc_buf)
+    t_check(stats, "--check-macho rejects truncated binary", rc_buf[0] != 0)
+
+    # Tamper Mach-O dylib name ('B' -> 'X')
+    mac_raw = sanitize(fs_read_nofollow(mac_bin, 1048576))
+    mac_bad_lib = t_copy_bytes(mac_raw)
+    patched_lib = 0
+    for i in 0..(len(mac_bad_lib) - 26) {
+        if pr_match_at(mac_bad_lib, i, "/usr/lib/libSystem.B.dylib") == 1 {
+            bytes_set(mac_bad_lib, i + 19, 88)
+            patched_lib = 1
+            break
+        }
+    }
+    t_check(stats, "located libSystem string for tamper", patched_lib == 1)
+    t_check(stats, "write tampered dylib Mach-O", fs_create_excl_nofollow(bad_mac_lib, mac_bad_lib) == len(mac_bad_lib))
+    _ = t_run(bv_bin, [bv_bin, "--check-macho=" + bad_mac_lib], envp, rc_buf)
+    t_check(stats, "--check-macho rejects non-libSystem dylib", rc_buf[0] != 0)
+
+    # Tamper Mach-O W^X, raw `svc #0` in __text, and LC_CODE_SIGNATURE SuperBlob magic
+    mac_bad_wx = t_copy_bytes(mac_raw)
+    mac_bad_svc = t_copy_bytes(mac_raw)
+    mac_bad_cs = t_copy_bytes(mac_raw)
+    ncmds = pr_u32_le(mac_raw, 16)
+    off = 32
+    patched_wx = 0
+    patched_svc = 0
+    patched_cs = 0
+    for i in 0..ncmds {
+        cmd = pr_u32_le(mac_raw, off)
+        csz = pr_u32_le(mac_raw, off + 4)
+        if cmd == 0x19 {
+            initp = pr_u32_le(mac_raw, off + 60)
+            nsects = pr_u32_le(mac_raw, off + 64)
+            if (initp & 4) != 0 and patched_wx == 0 {
+                bytes_set(mac_bad_wx, off + 60, initp | 2)
+                patched_wx = 1
+                if nsects > 0 {
+                    sfoff = pr_u32_le(mac_raw, off + 72 + 48)
+                    if sfoff > 0 and (sfoff + 4) <= len(mac_bad_svc) {
+                        # Inject ARM64 `svc #0` (0xD4000001 LE)
+                        bytes_set(mac_bad_svc, sfoff, 0x01)
+                        bytes_set(mac_bad_svc, sfoff + 1, 0x00)
+                        bytes_set(mac_bad_svc, sfoff + 2, 0x00)
+                        bytes_set(mac_bad_svc, sfoff + 3, 0xD4)
+                        patched_svc = 1
+                    }
+                }
+            }
+        } elif cmd == 0x1D and patched_cs == 0 {
+            cs_off = pr_u32_le(mac_raw, off + 8)
+            if cs_off > 0 and (cs_off + 4) <= len(mac_bad_cs) {
+                bytes_set(mac_bad_cs, cs_off, 0x00)
+                patched_cs = 1
+            }
+        }
+        off += csz
+    }
+    t_check(stats, "located Mach-O exec segment for W^X tamper", patched_wx == 1)
+    t_check(stats, "write W^X-tampered Mach-O", fs_create_excl_nofollow(bad_mac_wx, mac_bad_wx) == len(mac_bad_wx))
+    _ = t_run(bv_bin, [bv_bin, "--check-macho=" + bad_mac_wx], envp, rc_buf)
+    t_check(stats, "--check-macho rejects W^X violation", rc_buf[0] != 0)
+
+    t_check(stats, "located Mach-O __text for svc #0 tamper", patched_svc == 1)
+    t_check(stats, "write svc-tampered Mach-O", fs_create_excl_nofollow(bad_mac_svc, mac_bad_svc) == len(mac_bad_svc))
+    o_svc = t_run(bv_bin, [bv_bin, "--check-macho=" + bad_mac_svc], envp, rc_buf)
+    t_check(stats, "--check-macho rejects raw svc #0 (code=207)", rc_buf[0] != 0 and t_str_contains(o_svc, "code=207"))
+
+    t_check(stats, "located LC_CODE_SIGNATURE for tamper", patched_cs == 1)
+    t_check(stats, "write tampered CodeSig Mach-O", fs_create_excl_nofollow(bad_mac_cs, mac_bad_cs) == len(mac_bad_cs))
+    o_cs = t_run(bv_bin, [bv_bin, "--check-macho=" + bad_mac_cs], envp, rc_buf)
+    t_check(stats, "--check-macho rejects corrupt SuperBlob (code=209)", rc_buf[0] != 0 and t_str_contains(o_cs, "code=209"))
+
+    # 6. --check-elf accepts valid x86_64/aarch64 ELF64 and rejects wrong arch / Mach-O / W^X / PT_INTERP / PT_DYNAMIC
+    _ = t_run(bv_bin, [bv_bin, "--check-elf=" + x64_bin, "--target=x86_64"], envp, rc_buf)
+    t_check(stats, "--check-elf accepts valid x86_64 ELF", rc_buf[0] == 0)
+    _ = t_run(bv_bin, [bv_bin, "--check-elf=" + a64_bin, "--target=aarch64"], envp, rc_buf)
+    t_check(stats, "--check-elf accepts valid aarch64 ELF", rc_buf[0] == 0)
+    _ = t_run(bv_bin, [bv_bin, "--check-elf=" + x64_bin, "--target=aarch64"], envp, rc_buf)
+    t_check(stats, "--check-elf rejects wrong arch (x86_64 as aarch64)", rc_buf[0] != 0)
+    _ = t_run(bv_bin, [bv_bin, "--check-elf=" + mac_bin, "--target=x86_64"], envp, rc_buf)
+    t_check(stats, "--check-elf rejects Mach-O binary", rc_buf[0] != 0)
+
+    x64_raw = sanitize(fs_read_nofollow(x64_bin, 1048576))
+    phoff = pr_u64_le(x64_raw, 32)
+
+    x64_bad_wx = t_copy_bytes(x64_raw)
+    bytes_set(x64_bad_wx, phoff + 4, 7)
+    t_check(stats, "write W^X-tampered ELF64", fs_create_excl_nofollow(bad_elf_wx, x64_bad_wx) == len(x64_bad_wx))
+    _ = t_run(bv_bin, [bv_bin, "--check-elf=" + bad_elf_wx, "--target=x86_64"], envp, rc_buf)
+    t_check(stats, "--check-elf rejects RWE W^X violation", rc_buf[0] != 0)
+
+    x64_bad_interp = t_copy_bytes(x64_raw)
+    bytes_set(x64_bad_interp, phoff, 3)
+    t_check(stats, "write PT_INTERP-tampered ELF64", fs_create_excl_nofollow(bad_elf_interp, x64_bad_interp) == len(x64_bad_interp))
+    o_interp = t_run(bv_bin, [bv_bin, "--check-elf=" + bad_elf_interp, "--target=x86_64"], envp, rc_buf)
+    t_check(stats, "--check-elf rejects PT_INTERP (code=105)", rc_buf[0] != 0 and t_str_contains(o_interp, "code=105"))
+
+    x64_bad_dyn = t_copy_bytes(x64_raw)
+    bytes_set(x64_bad_dyn, phoff, 2)
+    t_check(stats, "write PT_DYNAMIC-tampered ELF64", fs_create_excl_nofollow(bad_elf_dyn, x64_bad_dyn) == len(x64_bad_dyn))
+    o_dyn = t_run(bv_bin, [bv_bin, "--check-elf=" + bad_elf_dyn, "--target=x86_64"], envp, rc_buf)
+    t_check(stats, "--check-elf rejects PT_DYNAMIC (code=106)", rc_buf[0] != 0 and t_str_contains(o_dyn, "code=106"))
+
+    # 7. Target/seed mismatch rejected before bootstrap
+    _ = t_run(bv_bin, [bv_bin, "--target=macos-arm64", "--seed=" + x64_bin, "--verify-only"], envp, rc_buf)
+    t_check(stats, "seed/target format mismatch rejected", rc_buf[0] != 0)
+
+    # Cleanup all temp fixtures and verify work_dir is removed cleanly (zero leftovers)
+    _ = fs_unlink(bv_bin)
+    _ = fs_unlink(hello_src)
+    _ = fs_unlink(mac_bin)
+    _ = fs_unlink(x64_bin)
+    _ = fs_unlink(a64_bin)
+    _ = fs_unlink(bad_mac_lib)
+    _ = fs_unlink(bad_mac_wx)
+    _ = fs_unlink(bad_mac_svc)
+    _ = fs_unlink(bad_mac_cs)
+    _ = fs_unlink(bad_elf_wx)
+    _ = fs_unlink(bad_elf_interp)
+    _ = fs_unlink(bad_elf_dyn)
+    _ = fs_unlink(bad_trunc)
+    _ = fs_unlink(sym_mac)
+    _ = fs_unlink(sym_elf)
+    _ = fs_unlink(sym_dir)
+    t_check(stats, "cleanup removes private work_dir cleanly", fs_rmdir(work_dir) == 0)
+
+    dt_ms = (clock_ns() - t0) / 1000000
+    if dt_ms < 0 { dt_ms = 0 }
+    print("[test_spar_bootstrap_verify] " + int_to_str(stats[0]) + " passed, " + int_to_str(stats[1]) + " failed (" + int_to_str(dt_ms) + "ms)")
+    if stats[1] > 0 { exit(1) }
+    exit(0)
+}

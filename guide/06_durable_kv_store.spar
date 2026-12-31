@@ -1,0 +1,80 @@
+# @guide id: durable_kv_store
+# @title: Durable Crash-Safe KV Store under Landlock
+# @tags: kv, storage, wal, sstable, compaction, crash-recovery, sandbox
+# @allows: stdout, alloc, fs.read, fs.write
+# @antipattern: Never omit fs_write_file_sync/WAL checks or ignore KvStore errors; always scope fs.read/fs.write to the exact data directory
+
+allow stdout
+allow alloc
+allow fs.read("/tmp")
+allow fs.write("/tmp")
+
+use std/kv allow fs.read, fs.write, alloc
+use std/fs allow fs.read, fs.write, alloc
+
+fn open_fresh_store(store_dir: str) KvStore {
+    kv = KvStore(
+        dir: "",
+        wal_path: "",
+        sst_path: "",
+        wal_buf: "",
+        keys: seq_new(1),
+        vals: seq_new(1),
+        alive: seq_new(1),
+        live_count: 0,
+        wal_records: 0,
+        corrupt_frames: 0
+    )
+    kv.init(store_dir)
+    return kv
+}
+
+run {
+    store_dir = "/tmp"
+    wal_p = "/tmp/wal.log"
+    sst_p = "/tmp/data.sst"
+    _z1 = fs_write_file_sync(wal_p, bytes_new(0))
+    _z2 = fs_write_file_sync(sst_p, bytes_new(0))
+    defer {
+        _c1 = fs_write_file_sync(wal_p, bytes_new(0))
+        _c2 = fs_write_file_sync(sst_p, bytes_new(0))
+    }
+
+    kv = open_fresh_store(store_dir)
+    r0 = kv.open()
+    if r0 < 0 {
+        print("kv open failed")
+        exit(1)
+    }
+
+    _p1 = kv.put("cfg:host", "127.0.0.1")
+    _p2 = kv.put("cfg:port", "8443")
+    _p3 = kv.put("cfg:port", "9443")
+    _p4 = kv.put("tmp:token", "ephemeral")
+    _d1 = kv.delete("tmp:token")
+
+    compacted = kv.compact()
+    _p5 = kv.put("state:epoch", "7")
+
+    # Simulate power-loss crash with a bad checksum frame + truncated tail in WAL
+    cur_wal = fs_read_str(wal_p) catch _e { "" }
+    _w = fs_write_str(wal_p, cur_wal + "P|626164|76616c|0000000000000000\nP|partial") catch _e { 0 }
+
+    # Reopen into a fresh KvStore to verify SSTable + WAL crash recovery
+    kv2 = open_fresh_store(store_dir)
+    replayed = kv2.open()
+    port_val = kv2.get("cfg:port") or "MISSING"
+    epoch_val = kv2.get("state:epoch") or "MISSING"
+    deleted_gone = is_none(kv2.get("tmp:token"))
+    cfg_keys = kv2.scan_prefix("cfg:")
+
+    ok = (compacted == 2) and
+         ((replayed == 3) and
+          ((kv2.corrupt_frames == 2) and
+           ((port_val == "9443") and ((epoch_val == "7") and (deleted_gone and (len(cfg_keys) == 2))))))
+    if not ok {
+        print("kv verification failed")
+        exit(1)
+    }
+    print("kv_ok=true compacted={compacted} replayed={replayed} corrupt_skipped={kv2.corrupt_frames} port={port_val} epoch={epoch_val}")
+}

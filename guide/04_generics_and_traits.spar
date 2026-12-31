@@ -1,0 +1,65 @@
+# @guide id: generics_and_traits
+# @title: Zero-Overhead Monomorphized Generics & Static Trait Bounds
+# @tags: generics, traits, impl, monomorphization, polymorphism
+# @allows: stdout
+# @antipattern: Never leave an impl block incomplete (triggers E0802) or pass a type that does not implement a required <T: Trait> bound (triggers E0803)
+
+allow stdout
+
+trait Measurable {
+    pure fn weight() int
+    pure fn label() str
+}
+
+record ModelChunk {
+    bytes_kb: int
+    tag: str
+}
+
+impl Measurable for ModelChunk {
+    pure fn weight() int { return bytes_kb }
+    pure fn label() str { return tag }
+}
+
+record IndexShard {
+    vectors: int
+    shard_id: str
+}
+
+impl Measurable for IndexShard {
+    pure fn weight() int { return vectors * 4 }
+    pure fn label() str { return shard_id }
+}
+
+record Pair<K, V> {
+    first: K
+    second: V
+
+    pure fn key() K { return first }
+}
+
+pure fn clamp_generic<T>(x: T, lo: T, hi: T) T {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+pure fn combined_weight<T: Measurable>(a: T, b: T) int {
+    return a.weight() + b.weight()
+}
+
+run {
+    ci = clamp_generic<int>(150, 0, 100)
+    cf = clamp_generic<float>(0.25, 0.5, 1.0)
+
+    c1 = ModelChunk(bytes_kb: 256, tag: "embed")
+    c2 = ModelChunk(bytes_kb: 512, tag: "mlp")
+    cw = combined_weight<ModelChunk>(c1, c2)
+
+    s1 = IndexShard(vectors: 100, shard_id: "s0")
+    s2 = IndexShard(vectors: 150, shard_id: "s1")
+    sw = combined_weight<IndexShard>(s1, s2)
+
+    p = Pair<str, int>(first: c1.label(), second: cw)
+    print("clamped=({ci}, {cf}) chunks_kb={cw} shards_w={sw} pair={p.key()}:{p.second}")
+}

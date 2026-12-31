@@ -1,0 +1,73 @@
+# std/log.spar — Structured JSONL logging (Zero C, explicit `allow stdout`)
+# Import with: `use std/log allow stdout`
+# Importing without `allow stdout` is rejected at compile time with E0406.
+
+allow stdout
+
+pure fn _log_hex_digit(v: int) str {
+    digits = "0123456789abcdef"
+    return str_slice(digits, v & 15, (v & 15) + 1)
+}
+
+pure fn _log_escape(s: str) str {
+    n = len(s)
+    out = ""
+    seg = 0
+    for i in 0..n {
+        c = str_byte(s, i)
+        esc = ""
+        need = false
+        if c == 34 {
+            esc = "\\\""
+            need = true
+        } elif c == 92 {
+            esc = "\\\\"
+            need = true
+        } elif c == 10 {
+            esc = "\\n"
+            need = true
+        } elif c == 13 {
+            esc = "\\r"
+            need = true
+        } elif c == 9 {
+            esc = "\\t"
+            need = true
+        } elif c == 8 {
+            esc = "\\b"
+            need = true
+        } elif c == 12 {
+            esc = "\\f"
+            need = true
+        } elif c < 32 {
+            esc = "\\u00" + _log_hex_digit((c >> 4) & 15) + _log_hex_digit(c & 15)
+            need = true
+        }
+        if need {
+            if i > seg {
+                out = out + str_slice(s, seg, i)
+            }
+            out = out + esc
+            seg = i + 1
+        }
+    }
+    if seg == 0 { return s }
+    if seg < n {
+        out = out + str_slice(s, seg, n)
+    }
+    return out
+}
+
+fn log_info(msg: str) {
+    esc = _log_escape(msg)
+    print("\{\"level\":\"info\",\"msg\":\"{esc}\"\}")
+}
+
+fn log_warn(msg: str) {
+    esc = _log_escape(msg)
+    print("\{\"level\":\"warn\",\"msg\":\"{esc}\"\}")
+}
+
+fn log_err(err: str) {
+    ej = err_json(err)
+    print("\{\"level\":\"error\",\"detail\":{ej}\}")
+}

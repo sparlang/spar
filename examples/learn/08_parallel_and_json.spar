@@ -1,0 +1,39 @@
+# Step 8: Multi-core `par_map` and pure `std/json` (zero C, zero extra permissions)
+allow stdout
+allow alloc
+
+use std/json
+
+pure fn score_item(x: int) int {
+    return (x * x) + (3 * x) + 1
+}
+
+pure fn build_report_json(job: str, items: int, total: int, ok: bool) str {
+    return "\{" +
+        json_kv_str("job", job) + "," +
+        json_kv_int("items", items) + "," +
+        json_kv_int("total", total) + "," +
+        json_kv_bool("ok", ok) + "\}"
+}
+
+run {
+    # 1. Process 1,000 items across available CPU cores with `par_map`
+    n = 1000
+    inputs = ints_new(n)
+    for i in 0..n {
+        ints_set(inputs, i, i % 20)
+    }
+    scored = par_map(inputs, score_item)
+    total_score = sum(scored)
+
+    # 2. Encode the summary as JSON using pure `std/json`
+    payload = build_report_json("batch-score", n, total_score, true)
+    print("Encoded JSON: {payload}")
+
+    # 3. Validate and read fields back safely
+    job = json_get_str(payload, "job") or "unknown"
+    items = json_get_int(payload, "items") or 0
+    total = json_get_int(payload, "total") or 0
+    ok = json_get_bool(payload, "ok") or false
+    print("Decoded back: job={job} items={items} total={total} ok={ok}")
+}

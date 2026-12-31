@@ -1,0 +1,821 @@
+# std/csv.spar — Strict RFC 4180 CSV Parser, Encoder & Tabular Wrangling Engine
+# Zero C, Zero ambient I/O authority — `allow alloc` ONLY.
+# Import with: `use std/csv allow alloc`
+# (Importing without explicit `allow alloc` is rejected with E0406.)
+
+allow alloc
+
+# -----------------------------------------------------------------------------
+# 1. Public Records
+# -----------------------------------------------------------------------------
+
+record CsvRows {
+    cells: [str]
+    row_starts: [int]
+    row_lens: [int]
+    nrows: int
+}
+
+record CsvTable {
+    headers: [str]
+    cells: [str]
+    ncols: int
+    nrows: int
+}
+
+# -----------------------------------------------------------------------------
+# 2. Internal Helpers (_csv_*)
+# -----------------------------------------------------------------------------
+
+pure fn _csv_str_cmp(a: str, b: str) int {
+    na = len(a)
+    nb = len(b)
+    lim = na
+    if nb < lim { lim = nb }
+    for i in 0..lim {
+        ca = str_byte(a, i)
+        cb = str_byte(b, i)
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+    }
+    if na < nb { return -1 }
+    if na > nb { return 1 }
+    return 0
+}
+
+pure fn _csv_parse_int64(s: str, out_val: [int]) bool {
+    t = str_trim(s)
+    n = len(t)
+    if (n == 0) or (len(out_val) < 1) { return false }
+    p = 0
+    neg = false
+    c0 = str_byte(t, 0)
+    if c0 == 45 {
+        neg = true
+        p = 1
+    } elif c0 == 43 {
+        p = 1
+    }
+    if p >= n { return false }
+    lim_div = 922337203685477580
+    acc = 0
+    hit_min = false
+    for p < n {
+        c = str_byte(t, p)
+        if (c < 48) or (c > 57) { return false }
+        d = c - 48
+        if hit_min { return false }
+        if acc > lim_div { return false }
+        if acc == lim_div {
+            if neg {
+                if d > 8 { return false }
+                if d == 8 {
+                    hit_min = true
+                    p += 1
+                    continue
+                }
+            } else {
+                if d > 7 { return false }
+            }
+        }
+        acc = (acc * 10) + d
+        p += 1
+    }
+    if hit_min {
+        ints_set(out_val, 0, (-9223372036854775807) - 1)
+        return true
+    }
+    if neg {
+        ints_set(out_val, 0, 0 - acc)
+    } else {
+        ints_set(out_val, 0, acc)
+    }
+    return true
+}
+
+pure fn _csv_field_needs_quote(s: str) bool {
+    n = len(s)
+    for i in 0..n {
+        c = str_byte(s, i)
+        if (c == 44) or ((c == 34) or ((c == 10) or (c == 13))) {
+            return true
+        }
+    }
+    return false
+}
+
+pure fn _csv_encoded_field_len(s: str) int {
+    if not _csv_field_needs_quote(s) {
+        return len(s)
+    }
+    n = len(s)
+    extra = 2
+    for i in 0..n {
+        if str_byte(s, i) == 34 {
+            extra += 1
+        }
+    }
+    return n + extra
+}
+
+fn _csv_write_field(buf: bytes, s: str) {
+    n = len(s)
+    if not _csv_field_needs_quote(s) {
+        for i in 0..n {
+            bytes_push(buf, str_byte(s, i))
+        }
+        return
+    }
+    bytes_push(buf, 34)
+    for i in 0..n {
+        c = str_byte(s, i)
+        if c == 34 {
+            bytes_push(buf, 34)
+            bytes_push(buf, 34)
+        } else {
+            bytes_push(buf, c)
+        }
+    }
+    bytes_push(buf, 34)
+}
+
+pure fn _csv_has_header(hdrs: [str], name: str) bool {
+    n = len(hdrs)
+    for i in 0..n {
+        if hdrs[i] == name { return true }
+    }
+    return false
+}
+
+# -----------------------------------------------------------------------------
+# 3. Strict RFC 4180 Parser
+# -----------------------------------------------------------------------------
+
+fn csv_parse(text: str) CsvRows ! str {
+    n = len(text)
+    cells: [str] = seq_new(32)
+    rstarts: [int] = seq_new(16)
+    rlens: [int] = seq_new(16)
+    if n == 0 {
+        return CsvRows(cells: cells, row_starts: rstarts, row_lens: rlens, nrows: 0)
+    }
+
+    # Single reusable byte scratch buffer for all quoted fields (O(N) total).
+    qbuf = bytes_new(n + 16)
+    pos = 0
+    row_start = 0
+    row_fields = 0
+
+    for pos < n {
+        if row_fields == 0 {
+            row_start = len(cells)
+        }
+        c0 = str_byte(text, pos)
+        if c0 == 34 {
+            # Quoted field (may contain commas, escaped `""`, and embedded `\n` / `\r\n`)
+            pos += 1
+            bstart = len(qbuf)
+            closed = false
+            for pos < n {
+                c = str_byte(text, pos)
+                if c == 34 {
+                    if ((pos + 1) < n) and (str_byte(text, pos + 1) == 34) {
+                        bytes_push(qbuf, 34)
+                        pos += 2
+                        continue
+                    }
+                    closed = true
+                    pos += 1
+                    break
+                }
+                bytes_push(qbuf, c)
+                pos += 1
+            }
+            if not closed {
+                fail "csv: unclosed quoted field"
+            }
+            push(cells, str_slice(qbuf, bstart, len(qbuf)))
+            row_fields += 1
+
+            # After closing quote, only `,`, `\n`, `\r\n`, or EOF is valid!
+            if pos >= n {
+                push(rstarts, row_start)
+                push(rlens, row_fields)
+                row_fields = 0
+                break
+            }
+            nxt = str_byte(text, pos)
+            if nxt == 44 {
+                pos += 1
+                if pos == n {
+                    # Trailing comma at EOF produces final empty field
+                    push(cells, "")
+                    row_fields += 1
+                    push(rstarts, row_start)
+                    push(rlens, row_fields)
+                    row_fields = 0
+                    break
+                }
+                continue
+            }
+            if nxt == 10 {
+                pos += 1
+                push(rstarts, row_start)
+                push(rlens, row_fields)
+                row_fields = 0
+                continue
+            }
+            if nxt == 13 {
+                if ((pos + 1) < n) and (str_byte(text, pos + 1) == 10) {
+                    pos += 2
+                    push(rstarts, row_start)
+                    push(rlens, row_fields)
+                    row_fields = 0
+                    continue
+                }
+                fail "csv: unexpected bare CR after closing quote"
+            }
+            fail "csv: unexpected character after closing quote"
+        }
+
+        # Unquoted field: scan until `,`, `\n`, or `\r`
+        fstart = pos
+        for pos < n {
+            c = str_byte(text, pos)
+            if (c == 44) or ((c == 10) or (c == 13)) { break }
+            if c == 34 {
+                fail "csv: unexpected quote inside unquoted field"
+            }
+            pos += 1
+        }
+        push(cells, str_slice(text, fstart, pos))
+        row_fields += 1
+
+        if pos >= n {
+            push(rstarts, row_start)
+            push(rlens, row_fields)
+            row_fields = 0
+            break
+        }
+        delim = str_byte(text, pos)
+        if delim == 44 {
+            pos += 1
+            if pos == n {
+                # Trailing comma at EOF produces final empty field
+                push(cells, "")
+                row_fields += 1
+                push(rstarts, row_start)
+                push(rlens, row_fields)
+                row_fields = 0
+                break
+            }
+            continue
+        }
+        if delim == 10 {
+            pos += 1
+            push(rstarts, row_start)
+            push(rlens, row_fields)
+            row_fields = 0
+            continue
+        }
+        if delim == 13 {
+            if ((pos + 1) < n) and (str_byte(text, pos + 1) == 10) {
+                pos += 2
+                push(rstarts, row_start)
+                push(rlens, row_fields)
+                row_fields = 0
+                continue
+            }
+            fail "csv: unexpected bare CR in unquoted field"
+        }
+    }
+
+    return CsvRows(cells: cells, row_starts: rstarts, row_lens: rlens, nrows: len(rstarts))
+}
+
+pure fn csv_rows_count(rows: CsvRows) int {
+    return rows.nrows
+}
+
+pure fn csv_row_len(rows: CsvRows, row: int) int {
+    if (row < 0) or (row >= rows.nrows) { return 0 }
+    return rows.row_lens[row]
+}
+
+pure fn csv_row_get(rows: CsvRows, row: int, col: int) str {
+    if (row < 0) or (row >= rows.nrows) { return "" }
+    rl = rows.row_lens[row]
+    if (col < 0) or (col >= rl) { return "" }
+    return rows.cells[rows.row_starts[row] + col]
+}
+
+fn csv_row_slice(rows: CsvRows, row: int)[str] {
+    out: [str] = seq_new(8)
+    if (row < 0) or (row >= rows.nrows) { return out }
+    st = rows.row_starts[row]
+    rl = rows.row_lens[row]
+    for c in 0..rl {
+        push(out, rows.cells[st + c])
+    }
+    return out
+}
+
+# Parse strict rectangular CSV table: row 0 = headers, remaining rows = data.
+# Enforces exact column width match across all rows.
+fn csv_parse_table(text: str) CsvTable ! str {
+    rows = try csv_parse(text)
+    if rows.nrows == 0 {
+        fail "csv: cannot parse table from empty input"
+    }
+    ncols = rows.row_lens[0]
+    if ncols <= 0 {
+        fail "csv: empty header row"
+    }
+    hdrs: [str] = seq_new(ncols + 2)
+    hstart = rows.row_starts[0]
+    for c in 0..ncols {
+        hname = rows.cells[hstart + c]
+        if _csv_has_header(hdrs, hname) {
+            fail "csv: duplicate header column: " + hname
+        }
+        push(hdrs, hname)
+    }
+    nrows = rows.nrows - 1
+    dcells: [str] = seq_new((nrows * ncols) + 4)
+    for r in 0..nrows {
+        ri = r + 1
+        if rows.row_lens[ri] != ncols {
+            fail "csv: row column count mismatch"
+        }
+        rs = rows.row_starts[ri]
+        for c in 0..ncols {
+            push(dcells, rows.cells[rs + c])
+        }
+    }
+    return CsvTable(headers: hdrs, cells: dcells, ncols: ncols, nrows: nrows)
+}
+
+# -----------------------------------------------------------------------------
+# 4. Strict RFC 4180 Encoders
+# -----------------------------------------------------------------------------
+
+fn csv_encode_field(field: str) str {
+    if not _csv_field_needs_quote(field) {
+        return field
+    }
+    buf = bytes_new(_csv_encoded_field_len(field) + 8)
+    _csv_write_field(buf, field)
+    return str_slice(buf, 0, len(buf))
+}
+
+fn csv_encode_row(fields: [str]) str {
+    nf = len(fields)
+    if nf == 0 { return "" }
+    total = nf - 1
+    for i in 0..nf {
+        total += _csv_encoded_field_len(fields[i])
+    }
+    buf = bytes_new(total + 16)
+    for i in 0..nf {
+        if i > 0 { bytes_push(buf, 44) }
+        _csv_write_field(buf, fields[i])
+    }
+    return str_slice(buf, 0, len(buf))
+}
+
+fn csv_encode_rows(rows: CsvRows) str {
+    if rows.nrows == 0 { return "" }
+    total = rows.nrows
+    for r in 0..rows.nrows {
+        rl = rows.row_lens[r]
+        rs = rows.row_starts[r]
+        if rl > 1 { total += rl - 1 }
+        for c in 0..rl {
+            total += _csv_encoded_field_len(rows.cells[rs + c])
+        }
+    }
+    buf = bytes_new(total + 16)
+    for r in 0..rows.nrows {
+        rl = rows.row_lens[r]
+        rs = rows.row_starts[r]
+        for c in 0..rl {
+            if c > 0 { bytes_push(buf, 44) }
+            _csv_write_field(buf, rows.cells[rs + c])
+        }
+        bytes_push(buf, 10)
+    }
+    return str_slice(buf, 0, len(buf))
+}
+
+fn csv_encode(rows: CsvRows) str {
+    return csv_encode_rows(rows)
+}
+
+fn csv_encode_table(tbl: CsvTable) str {
+    if tbl.ncols == 0 { return "" }
+    total = (tbl.nrows + 1) * tbl.ncols
+    for c in 0..tbl.ncols {
+        total += _csv_encoded_field_len(tbl.headers[c])
+    }
+    ncells = tbl.nrows * tbl.ncols
+    for i in 0..ncells {
+        total += _csv_encoded_field_len(tbl.cells[i])
+    }
+    buf = bytes_new(total + 32)
+    for c in 0..tbl.ncols {
+        if c > 0 { bytes_push(buf, 44) }
+        _csv_write_field(buf, tbl.headers[c])
+    }
+    bytes_push(buf, 10)
+    for r in 0..tbl.nrows {
+        base = r * tbl.ncols
+        for c in 0..tbl.ncols {
+            if c > 0 { bytes_push(buf, 44) }
+            _csv_write_field(buf, tbl.cells[base + c])
+        }
+        bytes_push(buf, 10)
+    }
+    return str_slice(buf, 0, len(buf))
+}
+
+# -----------------------------------------------------------------------------
+# 5. Tabular Wrangling API on CsvTable
+# -----------------------------------------------------------------------------
+
+pure fn csv_table_get(tbl: CsvTable, row: int, col: int) str {
+    if (row < 0) or (row >= tbl.nrows) { return "" }
+    if (col < 0) or (col >= tbl.ncols) { return "" }
+    return tbl.cells[(row * tbl.ncols) + col]
+}
+
+fn csv_table_row(tbl: CsvTable, row: int)[str] {
+    out: [str] = seq_new(tbl.ncols + 2)
+    if (row < 0) or (row >= tbl.nrows) { return out }
+    base = row * tbl.ncols
+    for c in 0..tbl.ncols {
+        push(out, tbl.cells[base + c])
+    }
+    return out
+}
+
+pure fn csv_table_col_index(tbl: CsvTable, name: str) int {
+    for c in 0..tbl.ncols {
+        if tbl.headers[c] == name { return c }
+    }
+    return -1
+}
+
+fn csv_table_col(tbl: CsvTable, name: str)[str] ! str {
+    ci = csv_table_col_index(tbl, name)
+    if ci < 0 {
+        fail "csv: unknown column: " + name
+    }
+    out: [str] = seq_new(tbl.nrows + 4)
+    for r in 0..tbl.nrows {
+        push(out, tbl.cells[(r * tbl.ncols) + ci])
+    }
+    return out
+}
+
+fn csv_table_select(tbl: CsvTable, cols: [str]) CsvTable ! str {
+    nsel = len(cols)
+    if nsel == 0 {
+        fail "csv: select requires at least one column"
+    }
+    cidxs = ints_new(nsel)
+    nhdrs: [str] = seq_new(nsel + 2)
+    for j in 0..nsel {
+        cname = cols[j]
+        ci = csv_table_col_index(tbl, cname)
+        if ci < 0 {
+            fail "csv: unknown column in select: " + cname
+        }
+        if _csv_has_header(nhdrs, cname) {
+            fail "csv: duplicate column in select: " + cname
+        }
+        ints_set(cidxs, j, ci)
+        push(nhdrs, cname)
+    }
+    ncells: [str] = seq_new((tbl.nrows * nsel) + 4)
+    for r in 0..tbl.nrows {
+        base = r * tbl.ncols
+        for j in 0..nsel {
+            push(ncells, tbl.cells[base + cidxs[j]])
+        }
+    }
+    return CsvTable(headers: nhdrs, cells: ncells, ncols: nsel, nrows: tbl.nrows)
+}
+
+fn csv_table_filter_eq(tbl: CsvTable, col: str, val: str) CsvTable ! str {
+    ci = csv_table_col_index(tbl, col)
+    if ci < 0 {
+        fail "csv: unknown column in filter_eq: " + col
+    }
+    nhdrs: [str] = seq_new(tbl.ncols + 2)
+    for c in 0..tbl.ncols {
+        push(nhdrs, tbl.headers[c])
+    }
+    ncells: [str] = seq_new(16)
+    kept = 0
+    for r in 0..tbl.nrows {
+        base = r * tbl.ncols
+        if tbl.cells[base + ci] == val {
+            for c in 0..tbl.ncols {
+                push(ncells, tbl.cells[base + c])
+            }
+            kept += 1
+        }
+    }
+    return CsvTable(headers: nhdrs, cells: ncells, ncols: tbl.ncols, nrows: kept)
+}
+
+fn csv_table_group_count(tbl: CsvTable, col: str, out_counts: {str: int}) int ! str {
+    ci = csv_table_col_index(tbl, col)
+    if ci < 0 {
+        fail "csv: unknown column in group_count: " + col
+    }
+    i64_min = (-9223372036854775807) - 1
+    for r in 0..tbl.nrows {
+        k = tbl.cells[(r * tbl.ncols) + ci]
+        prev = 0
+        if has(out_counts, k) {
+            prev = out_counts[k] or i64_min
+        }
+        if prev == 9223372036854775807 {
+            fail "csv: integer overflow in group_count"
+        }
+        out_counts[k] = prev + 1
+    }
+    return len(out_counts)
+}
+
+fn csv_table_group_sum_int(tbl: CsvTable, key_col: str, val_col: str, out_sums: {str: int}) int ! str {
+    ki = csv_table_col_index(tbl, key_col)
+    if ki < 0 {
+        fail "csv: unknown key column in group_sum_int: " + key_col
+    }
+    vi = csv_table_col_index(tbl, val_col)
+    if vi < 0 {
+        fail "csv: unknown value column in group_sum_int: " + val_col
+    }
+    i64_max = 9223372036854775807
+    i64_min = (-9223372036854775807) - 1
+    pbuf = ints_new(1)
+    for r in 0..tbl.nrows {
+        base = r * tbl.ncols
+        k = tbl.cells[base + ki]
+        raw_v = tbl.cells[base + vi]
+        if not _csv_parse_int64(raw_v, pbuf) {
+            fail "csv: non-integer value in group_sum_int: " + raw_v
+        }
+        v = pbuf[0]
+        prev = 0
+        if has(out_sums, k) {
+            prev = out_sums[k] or i64_min
+        }
+        if (v > 0) and (prev > (i64_max - v)) {
+            fail "csv: integer overflow in group_sum_int"
+        }
+        if (v < 0) and (prev < (i64_min - v)) {
+            fail "csv: integer overflow in group_sum_int"
+        }
+        out_sums[k] = prev + v
+    }
+    return len(out_sums)
+}
+
+# Reorder CsvTable rows according to permutation `order[0..nrows)`.
+fn _csv_reorder_rows(tbl: CsvTable, order: [int]) CsvTable {
+    nhdrs: [str] = seq_new(tbl.ncols + 2)
+    for c in 0..tbl.ncols {
+        push(nhdrs, tbl.headers[c])
+    }
+    ncells: [str] = seq_new((tbl.nrows * tbl.ncols) + 4)
+    for i in 0..tbl.nrows {
+        src_base = order[i] * tbl.ncols
+        for c in 0..tbl.ncols {
+            push(ncells, tbl.cells[src_base + c])
+        }
+    }
+    return CsvTable(headers: nhdrs, cells: ncells, ncols: tbl.ncols, nrows: tbl.nrows)
+}
+
+# Stable O(n log n) bottom-up merge sort by string column.
+fn csv_table_sort_by(tbl: CsvTable, col: str, ascending: bool) CsvTable ! str {
+    ci = csv_table_col_index(tbl, col)
+    if ci < 0 {
+        fail "csv: unknown column in sort_by: " + col
+    }
+    n = tbl.nrows
+    order = ints_new(n)
+    tmp = ints_new(n)
+    for i in 0..n {
+        ints_set(order, i, i)
+    }
+    if n <= 1 {
+        return _csv_reorder_rows(tbl, order)
+    }
+
+    width = 1
+    for width < n {
+        left = 0
+        for left < n {
+            mid = left + width
+            if mid > n { mid = n }
+            right = left + (width * 2)
+            if right > n { right = n }
+            i = left
+            j = mid
+            k = left
+            for (i < mid) and (j < right) {
+                sa = tbl.cells[(order[i] * tbl.ncols) + ci]
+                sb = tbl.cells[(order[j] * tbl.ncols) + ci]
+                cmp = _csv_str_cmp(sa, sb)
+                take_left = false
+                if ascending {
+                    take_left = cmp <= 0
+                } else {
+                    take_left = cmp >= 0
+                }
+                if take_left {
+                    ints_set(tmp, k, order[i])
+                    i += 1
+                } else {
+                    ints_set(tmp, k, order[j])
+                    j += 1
+                }
+                k += 1
+            }
+            for i < mid {
+                ints_set(tmp, k, order[i])
+                i += 1
+                k += 1
+            }
+            for j < right {
+                ints_set(tmp, k, order[j])
+                j += 1
+                k += 1
+            }
+            for t in left..right {
+                ints_set(order, t, tmp[t])
+            }
+            left = right
+        }
+        width = width * 2
+    }
+    return _csv_reorder_rows(tbl, order)
+}
+
+# Stable O(n log n) bottom-up merge sort by integer column.
+fn csv_table_sort_by_int(tbl: CsvTable, col: str, ascending: bool) CsvTable ! str {
+    ci = csv_table_col_index(tbl, col)
+    if ci < 0 {
+        fail "csv: unknown column in sort_by_int: " + col
+    }
+    n = tbl.nrows
+    keys = ints_new(n)
+    pbuf = ints_new(1)
+    for r in 0..n {
+        raw_v = tbl.cells[(r * tbl.ncols) + ci]
+        if not _csv_parse_int64(raw_v, pbuf) {
+            fail "csv: non-integer value in sort_by_int: " + raw_v
+        }
+        ints_set(keys, r, pbuf[0])
+    }
+    order = ints_new(n)
+    tmp = ints_new(n)
+    for i in 0..n {
+        ints_set(order, i, i)
+    }
+    if n <= 1 {
+        return _csv_reorder_rows(tbl, order)
+    }
+
+    width = 1
+    for width < n {
+        left = 0
+        for left < n {
+            mid = left + width
+            if mid > n { mid = n }
+            right = left + (width * 2)
+            if right > n { right = n }
+            i = left
+            j = mid
+            k = left
+            for (i < mid) and (j < right) {
+                va = keys[order[i]]
+                vb = keys[order[j]]
+                take_left = false
+                if ascending {
+                    take_left = va <= vb
+                } else {
+                    take_left = va >= vb
+                }
+                if take_left {
+                    ints_set(tmp, k, order[i])
+                    i += 1
+                } else {
+                    ints_set(tmp, k, order[j])
+                    j += 1
+                }
+                k += 1
+            }
+            for i < mid {
+                ints_set(tmp, k, order[i])
+                i += 1
+                k += 1
+            }
+            for j < right {
+                ints_set(tmp, k, order[j])
+                j += 1
+                k += 1
+            }
+            for t in left..right {
+                ints_set(order, t, tmp[t])
+            }
+            left = right
+        }
+        width = width * 2
+    }
+    return _csv_reorder_rows(tbl, order)
+}
+
+# Hash inner join on `key_col` supporting duplicate keys (1:1, 1:N, N:1, N:M).
+# Colliding non-key right-side column names are prefixed with `right_`.
+fn csv_table_inner_join(left: CsvTable, right: CsvTable, key_col: str) CsvTable ! str {
+    lk = csv_table_col_index(left, key_col)
+    if lk < 0 {
+        fail "csv: join key column not found in left table: " + key_col
+    }
+    rk = csv_table_col_index(right, key_col)
+    if rk < 0 {
+        fail "csv: join key column not found in right table: " + key_col
+    }
+
+    # Build output headers and record which right columns to copy.
+    nhdrs: [str] = seq_new((left.ncols + right.ncols) + 2)
+    for c in 0..left.ncols {
+        push(nhdrs, left.headers[c])
+    }
+    rcols: [int] = seq_new(right.ncols + 2)
+    for c in 0..right.ncols {
+        if c == rk { continue }
+        push(rcols, c)
+        rname = right.headers[c]
+        if _csv_has_header(nhdrs, rname) {
+            cand = "right_" + rname
+            for _csv_has_header(nhdrs, cand) {
+                cand = "right_" + cand
+            }
+            push(nhdrs, cand)
+        } else {
+            push(nhdrs, rname)
+        }
+    }
+    out_ncols = len(nhdrs)
+    nrcols = len(rcols)
+
+    # Index right table by key using head/tail maps + intrusive `next_row` chain.
+    head: {str: int} = {}
+    tail: {str: int} = {}
+    next_row = ints_new(right.nrows)
+    for r in 0..right.nrows {
+        ints_set(next_row, r, -1)
+    }
+    for r in 0..right.nrows {
+        k = right.cells[(r * right.ncols) + rk]
+        h = head[k] or 0
+        if h == 0 {
+            head[k] = r + 1
+            tail[k] = r + 1
+        } else {
+            t = (tail[k] or 1) - 1
+            ints_set(next_row, t, r)
+            tail[k] = r + 1
+        }
+    }
+
+    # Probe with each left row and emit all matching joined rows in order.
+    ocells: [str] = seq_new(32)
+    out_rows = 0
+    for lr in 0..left.nrows {
+        lbase = lr * left.ncols
+        k = left.cells[lbase + lk]
+        h = head[k] or 0
+        if h == 0 { continue }
+        rr = h - 1
+        for rr >= 0 {
+            for c in 0..left.ncols {
+                push(ocells, left.cells[lbase + c])
+            }
+            rbase = rr * right.ncols
+            for j in 0..nrcols {
+                push(ocells, right.cells[rbase + rcols[j]])
+            }
+            out_rows += 1
+            rr = next_row[rr]
+        }
+    }
+
+    return CsvTable(headers: nhdrs, cells: ocells, ncols: out_ncols, nrows: out_rows)
+}

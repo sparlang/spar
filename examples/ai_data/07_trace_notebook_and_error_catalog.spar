@@ -1,0 +1,324 @@
+# Step 7: Comprehensive `.spartrace` Visual Notebook & Spar Error-Handling Catalog
+# Run sandboxed: `./bin/spar run --sandbox examples/ai_data/07_trace_notebook_and_error_catalog.spar`
+# Replay faults: `./bin/spar sim --seed=42 --fault-rate=200 --sandbox examples/ai_data/07_trace_notebook_and_error_catalog.spar`
+# Inspect TUI:   `./bin/spar view --tui /tmp/spar_error_notebook.spartrace`
+# Export HTML:   `./bin/spar view --html=/tmp/spar_error_notebook.html /tmp/spar_error_notebook.spartrace`
+allow stdout
+allow clock
+allow alloc
+allow net.listen
+allow net.connect
+allow fs.read("/tmp")
+allow fs.write("/tmp")
+
+use std/crypto allow alloc
+use std/table allow alloc
+use std/mesh allow net.listen, net.connect, alloc, clock
+use std/trace allow clock, alloc, fs.read, fs.write
+use std/view allow clock, alloc, fs.read, fs.write
+
+# -----------------------------------------------------------------------------
+# Section 1 Helpers: Multi-Hop Causal Errors (`T ! str` + `try ... with` + LIFO `defer`)
+# -----------------------------------------------------------------------------
+
+pure fn validate_batch_budget(rows: int, max_rows: int) int ! str {
+    if rows <= 0 { fail "batch row count must be positive" }
+    if rows > max_rows { fail "batch exceeds memory budget of 500 rows" }
+    return rows
+}
+
+pure fn prepare_shard(shard_id: int, rows: int) int ! str {
+    ok_rows = try validate_batch_budget(rows, 500) with "validating shard ingestion budget"
+    return (shard_id * 1000) + ok_rows
+}
+
+fn execute_guarded_shard(tr: TraceRecorder, shard_id: int, rows: int, cleanup_log: [str]) int ! str {
+    defer {
+        push(cleanup_log, "released_shard_lease")
+        tr.log(TRACE_LVL_INFO(), "defer[2/2]: released shard lease (LIFO)")
+    }
+    defer {
+        push(cleanup_log, "flushed_write_buffer")
+        tr.log(TRACE_LVL_INFO(), "defer[1/2]: flushed shard write buffer (LIFO)")
+    }
+    return try prepare_shard(shard_id, rows) with "executing guarded shard pipeline"
+}
+
+fn stage_causal_errors(tr: TraceRecorder) bool {
+    sid = view_section_begin(tr, "1. Causal Error Breadcrumbs & LIFO Defer")
+    t0 = tr.span_start_ns()
+    defer { view_section_end(tr, sid, t0, "1. Causal Error Breadcrumbs & LIFO Defer") }
+
+    view_md(tr, "# Spar Visual Notebook: Complete Error-Handling & Fault-Recovery Catalog\nDemonstrates causal `try ... with` traces, typed `choice` errors, `T?` optionals, Arrow CSV quarantine, Tensor drift diagnostics, and authenticated mesh fault recovery.")
+
+    cleanups: [str] = seq_new(4)
+    err_seen = false
+    root_msg = ""
+    json_trace = ""
+
+    _ = execute_guarded_shard(tr, 7, 1200, cleanups) catch err {
+        err_seen = true
+        root_msg = err_root(err)
+        json_trace = err_json(err)
+        tr.log(TRACE_LVL_ERROR(), "caught causal error: " + root_msg)
+        tr.log(TRACE_LVL_WARN(), "structured err_json: " + json_trace)
+        0
+    }
+
+    lifo_ok = (len(cleanups) == 2) and ((cleanups[0] == "flushed_write_buffer") and (cleanups[1] == "released_shard_lease"))
+    view_md(tr, "## Section 1 Summary\n- Root cause (`err_root`): `" + root_msg + "`\n- LIFO `defer` cleanup order: `flushed_write_buffer` -> `released_shard_lease`\n- Structured JSON trace captured (`" + int_to_str(len(json_trace)) + "` bytes)")
+    view_metric(tr, "sec1.causal_hops_caught", 1.0)
+    view_metric(tr, "sec1.defer_cleanups", len(cleanups) as float)
+
+    print("  [Section 1] Causal error caught={err_seen} | err_root=\"{root_msg}\" | LIFO defer ok={lifo_ok}")
+    return err_seen and lifo_ok
+}
+
+# -----------------------------------------------------------------------------
+# Section 2 Helpers: Typed Domain Errors (`choice` + `match`) & Optionals (`T?` + `or`)
+# -----------------------------------------------------------------------------
+
+choice StageErr {
+    BadInput(int)
+    Timeout(int)
+    QuotaExceeded(int)
+    IntegrityFail
+}
+
+pure fn recover_stage_err(e: StageErr) str {
+    match e {
+        BadInput(code) { return "quarantine_input(code=" + int_to_str(code) + ")" }
+        Timeout(ms) { return "exponential_backoff(wait_ms=" + int_to_str(ms * 2) + ")" }
+        QuotaExceeded(cap) { return "shed_load(limit=" + int_to_str(cap) + ")" }
+        IntegrityFail { return "halt_and_rotate_keys" }
+    }
+    return "unknown"
+}
+
+pure fn lookup_cached_score(key: str) int? {
+    if key == "model_v2" { return 94 }
+    return none
+}
+
+fn stage_typed_errors_and_optionals(tr: TraceRecorder) bool {
+    sid = view_section_begin(tr, "2. Typed Domain Errors & Optional Fallbacks")
+    t0 = tr.span_start_ns()
+    defer { view_section_end(tr, sid, t0, "2. Typed Domain Errors & Optional Fallbacks") }
+
+    a1 = recover_stage_err(BadInput(422))
+    a2 = recover_stage_err(Timeout(150))
+    a3 = recover_stage_err(QuotaExceeded(1000))
+    a4 = recover_stage_err(IntegrityFail)
+
+    tr.log(TRACE_LVL_WARN(), "StageErr::BadInput -> " + a1)
+    tr.log(TRACE_LVL_WARN(), "StageErr::Timeout -> " + a2)
+    tr.log(TRACE_LVL_WARN(), "StageErr::QuotaExceeded -> " + a3)
+    tr.log(TRACE_LVL_ERROR(), "StageErr::IntegrityFail -> " + a4)
+
+    hit_score = lookup_cached_score("model_v2") or 50
+    miss_score = lookup_cached_score("model_v3_cold") or 50
+    tr.log(TRACE_LVL_INFO(), "optional cache lookup: hit=" + int_to_str(hit_score) + " miss_fallback=" + int_to_str(miss_score))
+
+    view_md(tr, "## Section 2 Summary\nExhaustive `match` over `choice StageErr` guaranteed every failure mode maps to an explicit recovery policy:\n- `BadInput(422)` -> `" + a1 + "`\n- `Timeout(150)` -> `" + a2 + "`\n- `QuotaExceeded(1000)` -> `" + a3 + "`\n- `IntegrityFail` -> `" + a4 + "`\n- Optional `T?` fallback: hit=`" + int_to_str(hit_score) + "`, miss=`" + int_to_str(miss_score) + "`")
+    view_metric(tr, "sec2.typed_variants_handled", 4.0)
+    view_metric(tr, "sec2.cache_hit_score", hit_score as float)
+    view_metric(tr, "sec2.cache_fallback_score", miss_score as float)
+
+    print("  [Section 2] Typed StageErr variants=4 | optional hit={hit_score} miss_fallback={miss_score}")
+    return (hit_score == 94) and (miss_score == 50)
+}
+
+# -----------------------------------------------------------------------------
+# Section 3: Data Ingestion Errors (`std/table` `CsvQuarantine`)
+# -----------------------------------------------------------------------------
+
+fn stage_quarantine_errors(tr: TraceRecorder) bool {
+    sid = view_section_begin(tr, "3. Data Ingestion Quarantine (std/table)")
+    t0 = tr.span_start_ns()
+    defer { view_section_end(tr, sid, t0, "3. Data Ingestion Quarantine (std/table)") }
+
+    messy_csv = "sensor,reading\ns_alpha,125\ns_beta,null\ns_gamma,-42\ns_delta,oops_text\nbroken_no_comma\ns_eps,310\ns_zeta,99999\ns_eta,NaN\ns_theta,215\n"
+    q = CsvQuarantine(
+        clean_keys: table_empty_strs(),
+        clean_vals: table_empty_ints(),
+        valid_bm: table_empty_ints(),
+        bad_rows: table_empty_strs(),
+        bad_reasons: table_empty_strs()
+    )
+    q.ingest_kv_csv(messy_csv, true, 0, 1000)
+
+    stats4 = ints_new(4)
+    ints_set(stats4, 0, q.total_rows)
+    ints_set(stats4, 1, q.clean_rows)
+    ints_set(stats4, 2, q.null_cells)
+    ints_set(stats4, 3, q.quarantined_rows)
+
+    preview = "sensor\treading\tstatus\n"
+    for i in 0..q.clean_rows {
+        k = q.clean_keys[i]
+        if bitmap_is_valid(q.valid_bm, i) {
+            preview = preview + k + "\t" + int_to_str(q.clean_vals[i]) + "\tvalid\n"
+        } else {
+            preview = preview + k + "\tnull\tnull_bitmap\n"
+        }
+    }
+
+    q_md = "## Section 3 Quarantined Rows\n"
+    for i in 0..q.quarantined_rows {
+        q_md = q_md + "- `" + q.bad_rows[i] + "` -> " + q.bad_reasons[i] + "\n"
+        tr.log(TRACE_LVL_WARN(), "quarantined: " + q.bad_rows[i] + " (" + q.bad_reasons[i] + ")")
+    }
+
+    view_md(tr, q_md)
+    view_table_preview(tr, "Messy Telemetry Batch (Quarantine Split)", stats4, preview)
+    view_table(tr, "Quarantine Totals", q.total_rows, q.clean_rows, q.null_cells, q.quarantined_rows)
+    view_metric(tr, "sec3.clean_rows", q.clean_rows as float)
+    view_metric(tr, "sec3.null_cells", q.null_cells as float)
+    view_metric(tr, "sec3.quarantined_rows", q.quarantined_rows as float)
+
+    print("  [Section 3] CSV Quarantine: total={q.total_rows} clean={q.clean_rows} nulls={q.null_cells} quarantined={q.quarantined_rows}")
+    return (q.total_rows == 9) and ((q.clean_rows == 5) and (q.quarantined_rows == 4))
+}
+
+# -----------------------------------------------------------------------------
+# Section 4: Tensor Drift & Anomaly Diagnostics + Full Pipeline DAG
+# -----------------------------------------------------------------------------
+
+fn stage_tensor_drift(tr: TraceRecorder) bool {
+    sid = view_section_begin(tr, "4. Tensor Drift & Anomaly Diagnostics")
+    t0 = tr.span_start_ns()
+    defer { view_section_end(tr, sid, t0, "4. Tensor Drift & Anomaly Diagnostics") }
+
+    view_dag(tr, "Error-Resilient Pipeline DAG", "CausalGuard[recovered]->TypedRouter[ok]\nTypedRouter[ok]->CsvQuarantine[4_quarantined]\nCsvQuarantine[4_quarantined]->DriftMonitor[alert]\nDriftMonitor[alert]->MeshRetry[recovered]\nMeshRetry[recovered]->SparTraceNotebook[ok]")
+
+    rows = 4
+    cols = 8
+    baseline = tensor_zeros(rows, cols)
+    drifted = tensor_zeros(rows, cols)
+
+    max_err = 0.0
+    sq_sum = 0.0
+    for r in 0..rows {
+        for c in 0..cols {
+            b = ((((r * cols) + c) - 16) as float) * 0.125
+            delta = 0.004 * (((c % 3) - 1) as float)
+            # Inject an activation drift spike on layer row 2
+            if r == 2 {
+                delta = 0.35 + ((c as float) * 0.02)
+            }
+            tensor_set(baseline, r, c, b)
+            tensor_set(drifted, r, c, b + delta)
+            ad = abs(delta)
+            if ad > max_err { max_err = ad }
+            sq_sum = sq_sum + (delta * delta)
+        }
+    }
+    mse = sq_sum / ((rows * cols) as float)
+
+    view_md(tr, "## Section 4 Anomaly Report\nDetected activation drift spike in row 2 (`max_err` > 0.25 threshold). Baseline vs drifted tensors recorded for visual diff inspection.")
+    view_tensor(tr, "Baseline Activations (4x8)", baseline)
+    view_tensor(tr, "Drifted Activations (4x8)", drifted)
+    view_diff_tensor(tr, "Activation Drift Diff (Baseline vs Drifted)", baseline, drifted)
+    view_metric(tr, "sec4.drift_max_err", max_err)
+    view_metric(tr, "sec4.drift_mse", mse)
+    tr.log(TRACE_LVL_WARN(), "activation drift threshold exceeded on row 2")
+
+    print("  [Section 4] Tensor drift detected: max_err={max_err} mse={mse}")
+
+    tensor_free(baseline)
+    tensor_free(drifted)
+    return max_err > 0.3
+}
+
+# -----------------------------------------------------------------------------
+# Section 5: Cryptographic Tamper Rejection & Simulated Network Fault Recovery
+# -----------------------------------------------------------------------------
+
+fn stage_crypto_and_mesh_recovery(tr: TraceRecorder) bool {
+    sid = view_section_begin(tr, "5. Tamper Rejection & Mesh Fault Recovery")
+    t0 = tr.span_start_ns()
+    defer { view_section_end(tr, sid, t0, "5. Tamper Rejection & Mesh Fault Recovery") }
+
+    key = sha256_bytes(str_to_bytes("spar-error-notebook-mesh-key"))
+    payload_t = tensor_fill(2, 4, 1.75)
+    packed = mesh_pack_tensor(payload_t)
+    clean_frame = mesh_encode_frame_auth(mesh_kind_tensor(), 42, packed, key) catch err { bytes_new(1) }
+
+    # Flip 1 bit on the wire -> SPMS v2 HMAC-SHA256 must fail closed
+    corrupt_frame = bytes_slice(clean_frame, 0, len(clean_frame))
+    bytes_set(corrupt_frame, len(corrupt_frame) - 1, bytes_get(corrupt_frame, len(corrupt_frame) - 1) ^ 1)
+    tamper_rejected = not is_ok(mesh_decode_frame_auth(corrupt_frame, key))
+
+    # Retry with retransmitted authentic frame -> recovers cleanly
+    recovered_frame = mesh_decode_frame_auth(clean_frame, key) catch err {
+        MeshFrame(kind: 0, flags: 0, seq: -1, payload: bytes_new(1))
+    }
+    retry_ok = (recovered_frame.kind == mesh_kind_tensor()) and (recovered_frame.seq == 42)
+    tr.log(TRACE_LVL_ERROR(), "rejected corrupted SPMS v2 wire frame (HMAC mismatch)")
+    tr.log(TRACE_LVL_INFO(), "recovered cleanly on retransmitted seq=42 frame")
+    view_metric(tr, "sec5.tamper_rejected", 1.0)
+    view_metric(tr, "sec5.retry_recovered", 1.0)
+
+    fault_bps = sim_fault_bps()
+    sim_ok = true
+    if sim_is_active() {
+        # Scale MeshSimPipe drop rate using `--fault-rate` (basis points)
+        drop_pct = 20 + (fault_bps / 20)
+        if drop_pct > 50 { drop_pct = 50 }
+        pipe = MeshSimPipe()
+        pipe.init(3, drop_pct, 30)
+        pipe.set_partition_window(1, 80, 260)
+        deliv = pipe.run(12)
+        sim_ok = deliv == 12
+        view_md(tr, "## Section 5 Deterministic Fault Replay\n- `sim_seed`: `" + int_to_str(sim_seed()) + "` | `sim_fault_bps`: `" + int_to_str(fault_bps) + "` | effective drop rate: `" + int_to_str(drop_pct) + "%`\n- Delivered: `" + int_to_str(deliv) + "/12` | Retries: `" + int_to_str(pipe.retries) + "` | Backpressure stalls: `" + int_to_str(pipe.backpressure_stalls) + "` | Trace hash: `" + int_to_str(pipe.trace_hash) + "`")
+        view_metric(tr, "sec5.sim_fault_bps", fault_bps as float)
+        view_metric(tr, "sec5.sim_delivered", deliv as float)
+        view_metric(tr, "sec5.sim_retries", pipe.retries as float)
+        view_metric(tr, "sec5.sim_net_dropped", pipe.net_dropped as float)
+        tr.log(TRACE_LVL_INFO(), "MeshSimPipe deterministic replay completed with 12/12 delivered")
+        print("  [Section 5] Tamper rejected={tamper_rejected} retry_ok={retry_ok} | sim(seed={sim_seed()}, fault_bps={fault_bps}) delivered={deliv}/12 retries={pipe.retries} hash={pipe.trace_hash}")
+    } else {
+        view_md(tr, "## Section 5 Live Tamper Recovery\n- Corrupted SPMS v2 frame rejected (`HMAC-SHA256`), retransmitted frame verified (`seq=42`).\n- Run with `./bin/spar sim --seed=42 --fault-rate=200 --sandbox examples/ai_data/07_trace_notebook_and_error_catalog.spar` for deterministic network fault replay.")
+        print("  [Section 5] Tamper rejected={tamper_rejected} retry_ok={retry_ok} | (run with `spar sim --seed=42 --fault-rate=200` for deterministic mesh fault replay)")
+    }
+
+    tensor_free(payload_t)
+    return (tamper_rejected and retry_ok) and sim_ok
+}
+
+run {
+    print("=== Step 7: Visual Notebook & Complete Spar Error-Handling Catalog ===")
+
+    tr = TraceRecorder(
+        buf: bytes_new(1),
+        meta: ints_new(1),
+        idx_ts: ints_new(1),
+        idx_off: ints_new(1)
+    )
+    tr.init(262144)
+
+    tr.log(TRACE_LVL_INFO(), "error_catalog_notebook_started")
+    ok1 = stage_causal_errors(tr)
+    ok2 = stage_typed_errors_and_optionals(tr)
+    ok3 = stage_quarantine_errors(tr)
+    ok4 = stage_tensor_drift(tr)
+    ok5 = stage_crypto_and_mesh_recovery(tr)
+    tr.log(TRACE_LVL_INFO(), "error_catalog_notebook_finished")
+
+    data = tr.finalize()
+    if not trace_verify_header(data) {
+        print("ERROR: .spartrace header verification failed")
+        exit(1)
+    }
+
+    out_path = "/tmp/spar_error_notebook.spartrace"
+    written = trace_save_file(out_path, data) catch err {
+        print("ERROR saving .spartrace: {err}")
+        exit(1)
+        0
+    }
+
+    all_ok = ((ok1 and ok2) and (ok3 and ok4)) and ok5
+    print("Notebook saved: {written} bytes ({tr.frame_count()} frames, {tr.index_count()} seek-index entries) -> {out_path} [all_ok={all_ok}]")
+    if not all_ok { exit(1) }
+}

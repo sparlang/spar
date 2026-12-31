@@ -1,0 +1,2208 @@
+# std/tls.spar — Pure zero-C TLS 1.3 client (RFC 8446 / RFC 10024 / CNSA 2.0)
+# Cipher suites: TLS_AES_256_GCM_SHA384 (0x1302) + TLS_CHACHA20_POLY1305_SHA256 (0x1303)
+# Groups: SecP384r1MLKEM1024 (0x11ED), MLKEM1024 (0x0202), X25519MLKEM768 (0x11EC), X25519 (0x001D) + RFC 8446 HRR
+# Signatures: ML-DSA-87, SLH-DSA-SHA2-256f, ML-DSA-65, ECDSA P-384/P-256, RSA-PSS, Ed25519 + X.509 CA & CNSA 2.0 policy
+# Import with: `use std/tls allow net.connect, alloc`
+
+allow net.connect
+allow alloc
+
+use std/crypto allow alloc
+use std/x509 allow alloc
+
+# TLS 1.3 Cipher Suite, NamedGroup & Policy Constants (Phase PQC-2 / NSA CNSA 2.0)
+const TLS_CIPHER_AES_256_GCM_SHA384: int = 0x1302
+const TLS_CIPHER_CHACHA20_POLY1305_SHA256: int = 0x1303
+
+const TLS_GROUP_X25519: int = 0x001D
+const TLS_GROUP_MLKEM1024: int = 0x0202
+const TLS_GROUP_X25519_MLKEM768: int = 0x11EC
+const TLS_GROUP_SECP384R1_MLKEM1024: int = 0x11ED
+
+const TLS_POLICY_DEFAULT: int = 0
+const TLS_POLICY_CLASSICAL: int = 1
+const TLS_POLICY_HYBRID_PQC: int = 2
+const TLS_POLICY_CNSA20: int = 3
+
+# -----------------------------------------------------------------------------
+# 1. TLS 1.3 Wire Encoding & HKDF-Expand-Label (RFC 8446 Sec 7.1)
+# -----------------------------------------------------------------------------
+
+fn _tls_push_u16(b: bytes, v: int) {
+    bytes_push(b, (v >> 8) & 255)
+    bytes_push(b, v & 255)
+}
+
+fn _tls_push_u24(b: bytes, v: int) {
+    bytes_push(b, (v >> 16) & 255)
+    bytes_push(b, (v >> 8) & 255)
+    bytes_push(b, v & 255)
+}
+
+pure fn _tls_u16(b: bytes, off: int) int {
+    return (bytes_get(b, off) << 8) | bytes_get(b, off + 1)
+}
+
+pure fn _tls_u24(b: bytes, off: int) int {
+    return ((bytes_get(b, off) << 16) | (bytes_get(b, off + 1) << 8)) | bytes_get(b, off + 2)
+}
+
+fn _tls_zeros(n: int) bytes {
+    out = bytes_new(n + 8)
+    for i in 0..n { bytes_push(out, 0) }
+    return out
+}
+
+fn _tls_zeroize(b: bytes) {
+    n = len(b)
+    for i in 0..n {
+        bytes_set(b, i, 0)
+    }
+}
+
+pure fn _tls_is_zero(b: bytes) bool {
+    n = len(b)
+    if n == 0 { return true }
+    acc = 0
+    for i in 0..n {
+        acc = acc | bytes_get(b, i)
+    }
+    return acc == 0
+}
+
+fn _tls_hmac_sha384(key: bytes, msg: bytes) bytes {
+    k0 = key
+    k0_hashed = false
+    if len(k0) > 128 {
+        k0 = sha384_bytes(k0)
+        k0_hashed = true
+    }
+    kpad = bytes_new(144)
+    klen = len(k0)
+    for i in 0..klen { bytes_push(kpad, bytes_get(k0, i)) }
+    if k0_hashed { _tls_zeroize(k0) }
+    for len(kpad) < 128 { bytes_push(kpad, 0) }
+    mlen = len(msg)
+    inner = bytes_new((128 + mlen) + 16)
+    for i in 0..128 { bytes_push(inner, bytes_get(kpad, i) ^ 0x36) }
+    for i in 0..mlen { bytes_push(inner, bytes_get(msg, i)) }
+    ihash = sha384_bytes(inner)
+    _tls_zeroize(inner)
+    outer = bytes_new(192)
+    for i in 0..128 { bytes_push(outer, bytes_get(kpad, i) ^ 0x5c) }
+    for i in 0..48 { bytes_push(outer, bytes_get(ihash, i)) }
+    res = sha384_bytes(outer)
+    _tls_zeroize(kpad)
+    _tls_zeroize(ihash)
+    _tls_zeroize(outer)
+    return res
+}
+
+fn tls_hkdf_sha384_extract(salt: bytes, ikm: bytes) bytes {
+    s = salt
+    if len(s) == 0 {
+        s = _tls_zeros(48)
+    }
+    return _tls_hmac_sha384(s, ikm)
+}
+
+fn _tls_hkdf_sha384_expand(prk: bytes, info: bytes, out_len: int) bytes {
+    if (out_len <= 0) or (out_len > 12240) {
+        return bytes_new(1)
+    }
+    out = bytes_new(out_len + 64)
+    prev = bytes_new(64)
+    ilen = len(info)
+    inp = bytes_new((48 + ilen) + 16)
+    ctr = 1
+    for len(out) < out_len {
+        bytes_clear(inp)
+        plen = len(prev)
+        for i in 0..plen { bytes_push(inp, bytes_get(prev, i)) }
+        for i in 0..ilen { bytes_push(inp, bytes_get(info, i)) }
+        bytes_push(inp, ctr & 255)
+        nxt = _tls_hmac_sha384(prk, inp)
+        _tls_zeroize(inp)
+        _tls_zeroize(prev)
+        prev = nxt
+        for i in 0..48 {
+            if len(out) < out_len { bytes_push(out, bytes_get(prev, i)) }
+        }
+        ctr += 1
+    }
+    _tls_zeroize(inp)
+    _tls_zeroize(prev)
+    return out
+}
+
+fn _tls_hkdf_expand_label(secret: bytes, label: str, ctx: bytes, out_len: int) bytes {
+    full_lbl = "tls13 " + label
+    llen = len(full_lbl)
+    clen = len(ctx)
+    info = bytes_new(llen + clen + 16)
+    _tls_push_u16(info, out_len)
+    bytes_push(info, llen & 255)
+    for i in 0..llen { bytes_push(info, str_byte(full_lbl, i)) }
+    bytes_push(info, clen & 255)
+    for i in 0..clen { bytes_push(info, bytes_get(ctx, i)) }
+    return hkdf_expand(secret, info, out_len)
+}
+
+fn tls_hkdf_sha384_expand_label(secret: bytes, label: str, ctx: bytes, out_len: int) bytes {
+    full_lbl = "tls13 " + label
+    llen = len(full_lbl)
+    clen = len(ctx)
+    info = bytes_new(llen + clen + 16)
+    _tls_push_u16(info, out_len)
+    bytes_push(info, llen & 255)
+    for i in 0..llen { bytes_push(info, str_byte(full_lbl, i)) }
+    bytes_push(info, clen & 255)
+    for i in 0..clen { bytes_push(info, bytes_get(ctx, i)) }
+    return _tls_hkdf_sha384_expand(secret, info, out_len)
+}
+
+fn _tls_derive_secret(secret: bytes, label: str, transcript: bytes) bytes {
+    th = sha256_bytes(transcript)
+    return _tls_hkdf_expand_label(secret, label, th, 32)
+}
+
+fn tls_derive_secret_sha384(secret: bytes, label: str, transcript: bytes) bytes {
+    th = sha384_bytes(transcript)
+    return tls_hkdf_sha384_expand_label(secret, label, th, 48)
+}
+
+fn _tls_hash_for(cipher: int, data: bytes) bytes {
+    if cipher == TLS_CIPHER_AES_256_GCM_SHA384 { return sha384_bytes(data) }
+    return sha256_bytes(data)
+}
+
+fn _tls_hmac_for(cipher: int, key: bytes, msg: bytes) bytes {
+    if cipher == TLS_CIPHER_AES_256_GCM_SHA384 { return _tls_hmac_sha384(key, msg) }
+    return hmac_sha256(key, msg)
+}
+
+fn _tls_hkdf_extract_for(cipher: int, salt: bytes, ikm: bytes) bytes {
+    if cipher == TLS_CIPHER_AES_256_GCM_SHA384 { return tls_hkdf_sha384_extract(salt, ikm) }
+    return hkdf_extract(salt, ikm)
+}
+
+fn _tls_hkdf_expand_label_for(cipher: int, secret: bytes, label: str, ctx: bytes, out_len: int) bytes {
+    if cipher == TLS_CIPHER_AES_256_GCM_SHA384 {
+        return tls_hkdf_sha384_expand_label(secret, label, ctx, out_len)
+    }
+    return _tls_hkdf_expand_label(secret, label, ctx, out_len)
+}
+
+fn _tls_derive_secret_for(cipher: int, secret: bytes, label: str, transcript: bytes) bytes {
+    if cipher == TLS_CIPHER_AES_256_GCM_SHA384 {
+        return tls_derive_secret_sha384(secret, label, transcript)
+    }
+    return _tls_derive_secret(secret, label, transcript)
+}
+
+fn _tls_make_nonce(iv12: bytes, seq: int) bytes {
+    out = bytes_new(16)
+    for i in 0..12 { bytes_push(out, bytes_get(iv12, i)) }
+    for i in 0..8 {
+        sh = (7 - i) * 8
+        sb = (seq >> sh) & 255
+        bytes_set(out, 4 + i, bytes_get(out, 4 + i) ^ sb)
+    }
+    return out
+}
+
+pure fn _tls_is_ipv4_literal(host: str) bool {
+    n = len(host)
+    if (n < 7) or (n > 15) {
+        return false
+    }
+    oct = 0
+    val = 0
+    digits = 0
+    for i in 0..n {
+        c = str_byte(host, i)
+        if c == 46 {
+            if (digits == 0) or ((val > 255) or (oct >= 3)) {
+                return false
+            }
+            oct += 1
+            val = 0
+            digits = 0
+        } elif (c >= 48) and (c <= 57) {
+            if (digits > 0) and (val == 0) {
+                return false
+            }
+            val = (val * 10) + (c - 48)
+            digits += 1
+            if val > 255 {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    return (digits > 0) and (oct == 3)
+}
+
+pure fn _tls_is_ip_literal(s: str) bool {
+    n = len(s)
+    if n == 0 {
+        return false
+    }
+    if _tls_is_ipv4_literal(s) {
+        return true
+    }
+    for i in 0..n {
+        if str_byte(s, i) == 58 {
+            return true
+        }
+    }
+    return false
+}
+
+pure fn _tls_is_all_digits_dots(s: str) bool {
+    n = len(s)
+    if n == 0 { return false }
+    has_digit = false
+    for i in 0..n {
+        c = str_byte(s, i)
+        if (c >= 48) and (c <= 57) {
+            has_digit = true
+        } elif c != 46 {
+            return false
+        }
+    }
+    return has_digit
+}
+
+pure fn _tls_wire_sni(sni: str) str {
+    n = len(sni)
+    if n == 0 {
+        return ""
+    }
+    # Strip trailing dot BEFORE IPv4 / numeric classification (RFC 6066 §3 / F3-10)
+    eff = sni
+    if str_byte(eff, n - 1) == 46 {
+        eff = str_slice(eff, 0, n - 1)
+    }
+    if len(eff) == 0 {
+        return ""
+    }
+    if _tls_is_ip_literal(eff) or _tls_is_all_digits_dots(eff) {
+        return ""
+    }
+    return eff
+}
+
+fn _tls_normalize_hex_pin(pin: str) str ! str {
+    if len(pin) != 64 {
+        fail "tls: cert_pin_sha256 must be exactly 64 hex characters"
+    }
+    out = bytes_new(68)
+    for i in 0..64 {
+        c = str_byte(pin, i)
+        if ((c >= 48) and (c <= 57)) or ((c >= 97) and (c <= 102)) {
+            bytes_push(out, c)
+        } elif (c >= 65) and (c <= 70) {
+            bytes_push(out, c + 32)
+        } else {
+            fail "tls: cert_pin_sha256 contains invalid hex character"
+        }
+    }
+    return str_slice(out, 0, 64)
+}
+
+fn ipv4_parse(host: str) int ! str {
+    # Parses dotted IPv4 "a.b.c.d" into Linux network-byte-order u32 (a | b<<8 | c<<16 | d<<24)
+    if host == "localhost" {
+        return 0x0100007F
+    }
+    n = len(host)
+    oct = 0
+    val = 0
+    digits = 0
+    res = 0
+    for i in 0..n {
+        c = str_byte(host, i)
+        if c == 46 {
+            if (digits == 0) or ((val > 255) or (oct >= 3)) {
+                fail "invalid IPv4 address: " + host
+            }
+            res = res | (val << (oct * 8))
+            oct += 1
+            val = 0
+            digits = 0
+        } elif (c >= 48) and (c <= 57) {
+            if (digits > 0) and (val == 0) {
+                fail "invalid IPv4 address (leading zero in octet): " + host
+            }
+            val = (val * 10) + (c - 48)
+            digits += 1
+            if val > 255 {
+                fail "IPv4 octet out of range: " + host
+            }
+        } else {
+            fail "invalid character in IPv4 address: " + host
+        }
+    }
+    if (digits == 0) or (oct != 3) {
+        fail "incomplete IPv4 address: " + host
+    }
+    return res | (val << 24)
+}
+
+# -----------------------------------------------------------------------------
+# 2. Exact-Byte TCP Framing Helpers (Signed-rc Timeout vs Clean EOF)
+# -----------------------------------------------------------------------------
+
+fn _tls_read_exact(fd: int, want: int) bytes ! str {
+    if want < 0 {
+        fail "tls: negative record read length"
+    }
+    out = taint(bytes_new(want + 32))
+    for len(out) < want {
+        rem = want - len(out)
+        rc = tcp_read_into(fd, out, rem)
+        if rc == -11 {
+            fail "tls: socket read timed out"
+        }
+        if rc < 0 {
+            fail "tls: socket read error (" + int_to_str(rc) + ")"
+        }
+        if rc == 0 {
+            fail "TLS unexpected EOF from peer"
+        }
+    }
+    if len(out) != want {
+        fail "tls: record byte count mismatch"
+    }
+    return sanitize(out)
+}
+
+fn _tls_write_record_ver(fd: int, rtype: int, ver_lo: int, payload: bytes) int ! str {
+    plen = len(payload)
+    if (rtype != 23) and (plen > 16384) {
+        fail "tls: plaintext record exceeds maximum RFC 8446 length (16384)"
+    }
+    if plen > 16640 {
+        fail "tls: ciphertext record exceeds maximum RFC 8446 length (16640)"
+    }
+    rec = bytes_new(plen + 16)
+    bytes_push(rec, rtype & 255)
+    bytes_push(rec, 0x03)
+    bytes_push(rec, ver_lo & 255)
+    _tls_push_u16(rec, plen)
+    for i in 0..plen { bytes_push(rec, bytes_get(payload, i)) }
+    nw = tcp_write_bytes(fd, rec)
+    if nw < len(rec) {
+        fail "TLS short socket write"
+    }
+    return nw
+}
+
+fn _tls_write_record(fd: int, rtype: int, payload: bytes) int ! str {
+    return try _tls_write_record_ver(fd, rtype, 0x03, payload) with "writing TLS 1.3 record"
+}
+
+fn tls_encrypt_record_bytes(cipher: int, inner_type: int, inner_data: bytes, key: bytes, iv: bytes, seq: int) bytes ! str {
+    if seq < 0 {
+        fail "tls: record sequence number overflow"
+    }
+    dlen = len(inner_data)
+    if dlen > 16384 {
+        fail "tls: plaintext record exceeds maximum RFC 8446 length (16384)"
+    }
+    pt = bytes_new(dlen + 16)
+    for i in 0..dlen { bytes_push(pt, bytes_get(inner_data, i)) }
+    bytes_push(pt, inner_type & 255)
+    ct_len = len(pt) + 16
+    aad = bytes_new(16)
+    bytes_push(aad, 23)
+    bytes_push(aad, 0x03)
+    bytes_push(aad, 0x03)
+    _tls_push_u16(aad, ct_len)
+    nonce = _tls_make_nonce(iv, seq)
+    ct_tag = bytes_new(1)
+    if cipher == TLS_CIPHER_AES_256_GCM_SHA384 {
+        ct_tag = try aes256_gcm_encrypt(key, nonce, aad, pt) with "encrypting TLS 1.3 AES-256-GCM record"
+    } elif cipher == TLS_CIPHER_CHACHA20_POLY1305_SHA256 {
+        ct_tag = aead_chacha20_poly1305_seal(key, nonce, aad, pt)
+    } else {
+        _tls_zeroize(nonce)
+        fail "tls: unsupported AEAD cipher suite"
+    }
+    _tls_zeroize(nonce)
+    out = bytes_new(len(ct_tag) + 8)
+    bytes_push(out, 23)
+    for i in 0..len(ct_tag) { bytes_push(out, bytes_get(ct_tag, i)) }
+    return out
+}
+
+fn _tls_write_encrypted_cipher(fd: int, cipher: int, inner_type: int, inner_data: bytes, key: bytes, iv: bytes, seq: int) int ! str {
+    raw_rec = try tls_encrypt_record_bytes(cipher, inner_type, inner_data, key, iv, seq) with "encrypting TLS 1.3 record"
+    ct_tag = bytes_slice(raw_rec, 1, len(raw_rec))
+    return try _tls_write_record(fd, 23, ct_tag) with "writing encrypted TLS 1.3 record"
+}
+
+fn _tls_write_encrypted(fd: int, inner_type: int, inner_data: bytes, key: bytes, iv: bytes, seq: int) int ! str {
+    return try _tls_write_encrypted_cipher(fd, TLS_CIPHER_CHACHA20_POLY1305_SHA256, inner_type, inner_data, key, iv, seq)
+}
+
+fn _tls_read_raw_record(fd: int) bytes ! str {
+    # Returns [rtype (1 byte) || payload...]
+    hdr_raw = taint(bytes_new(16))
+    rc0 = tcp_read_into(fd, hdr_raw, 5)
+    if rc0 == -11 {
+        fail "tls: socket read timed out"
+    }
+    if rc0 < 0 {
+        fail "tls: socket read error (" + int_to_str(rc0) + ")"
+    }
+    if rc0 == 0 {
+        fail "TLS clean EOF at record boundary"
+    }
+    for len(hdr_raw) < 5 {
+        rem = 5 - len(hdr_raw)
+        rc = tcp_read_into(fd, hdr_raw, rem)
+        if rc == -11 {
+            fail "tls: socket read timed out"
+        }
+        if rc < 0 {
+            fail "tls: socket read error (" + int_to_str(rc) + ")"
+        }
+        if rc == 0 {
+            fail "TLS unexpected EOF from peer"
+        }
+    }
+    if len(hdr_raw) != 5 {
+        fail "tls: invalid 5-byte TLS record header"
+    }
+    hdr = sanitize(hdr_raw)
+    rtype = bytes_get(hdr, 0)
+    ver_hi = bytes_get(hdr, 1)
+    ver_lo = bytes_get(hdr, 2)
+    if ver_hi != 0x03 {
+        fail "tls: invalid TLS record version"
+    }
+    if rtype == 23 {
+        if ver_lo != 0x03 {
+            fail "tls: invalid TLS record version"
+        }
+    } else {
+        if (ver_lo != 0x03) and (ver_lo != 0x01) {
+            fail "tls: invalid TLS record version"
+        }
+    }
+    rlen = _tls_u16(hdr, 3)
+    if (rtype != 23) and (rlen > 16384) {
+        fail "TLS plaintext record exceeds maximum RFC 8446 length (16384)"
+    }
+    if rlen > 16640 {
+        fail "TLS record exceeds maximum RFC 8446 ciphertext length (16640)"
+    }
+    body = try _tls_read_exact(fd, rlen) with "reading TLS record body"
+    out = bytes_new(rlen + 16)
+    bytes_push(out, rtype)
+    for i in 0..rlen { bytes_push(out, bytes_get(body, i)) }
+    return out
+}
+
+fn _tls_read_handshake_single(fd: int, allow_ccs: bool, ccs_box: [int]) bytes ! str {
+    # Reads one plaintext Handshake message (type 22), optionally skipping <= 4 middlebox CCS (type 20)
+    buf = bytes_new(1280)
+    iters = 0
+    for true {
+        iters += 1
+        if iters > 16 {
+            fail "tls: excessive records reading ServerHello"
+        }
+        rec = try _tls_read_raw_record(fd) with "reading ServerHello record"
+        rty = bytes_get(rec, 0)
+        if (rty == 20) and allow_ccs {
+            c = ccs_box[0] + 1
+            if c > 4 {
+                fail "tls: excessive ChangeCipherSpec records"
+            }
+            if (len(rec) != 2) or (bytes_get(rec, 1) != 1) {
+                fail "tls: malformed ChangeCipherSpec record"
+            }
+            ints_set(ccs_box, 0, c)
+            continue
+        }
+        if rty == 21 {
+            fail "peer sent TLS alert during handshake"
+        }
+        if rty != 22 {
+            fail "expected Handshake record (22) for ServerHello"
+        }
+        if len(rec) <= 1 {
+            fail "tls: empty handshake record for ServerHello"
+        }
+        buf = bytes_concat(buf, bytes_slice(rec, 1, len(rec)))
+        if len(buf) > 16384 {
+            fail "tls: ServerHello exceeds maximum size"
+        }
+        if len(buf) >= 4 {
+            want = 4 + _tls_u24(buf, 1)
+            if len(buf) == want {
+                return buf
+            }
+            if len(buf) > want {
+                fail "tls: ServerHello handshake length mismatch"
+            }
+        }
+    }
+    fail "tls: unexpected end reading ServerHello"
+}
+
+fn tls_decrypt_record_bytes(cipher: int, raw_rec: bytes, key: bytes, iv: bytes, seq: int) bytes ! str {
+    # Input: [23 || ct_tag]; Output: [inner_type || inner_payload]
+    if seq < 0 {
+        fail "tls: record sequence number overflow"
+    }
+    rlen = len(raw_rec) - 1
+    if rlen < 17 {
+        fail "TLS 1.3 encrypted record too short"
+    }
+    aad = bytes_new(16)
+    bytes_push(aad, 23)
+    bytes_push(aad, 0x03)
+    bytes_push(aad, 0x03)
+    _tls_push_u16(aad, rlen)
+    ct_tag = bytes_slice(raw_rec, 1, len(raw_rec))
+    nonce = _tls_make_nonce(iv, seq)
+    pt = bytes_new(1)
+    if cipher == TLS_CIPHER_AES_256_GCM_SHA384 {
+        pt = try aes256_gcm_decrypt(key, nonce, aad, ct_tag) with "decrypting TLS 1.3 AES-256-GCM record"
+    } elif cipher == TLS_CIPHER_CHACHA20_POLY1305_SHA256 {
+        pt = try aead_chacha20_poly1305_open(key, nonce, aad, ct_tag) with "decrypting TLS 1.3 record"
+    } else {
+        _tls_zeroize(nonce)
+        fail "tls: unsupported AEAD cipher suite"
+    }
+    _tls_zeroize(nonce)
+    if len(pt) > 16385 {
+        fail "TLS 1.3 inner plaintext exceeds maximum RFC 8446 length (16385)"
+    }
+    # Strip trailing zero padding bytes to locate inner content type
+    end = len(pt) - 1
+    for (end >= 0) and (bytes_get(pt, end) == 0) {
+        end -= 1
+    }
+    if end < 0 {
+        fail "TLS 1.3 inner plaintext missing content type"
+    }
+    if end > 16384 {
+        fail "TLS 1.3 inner content exceeds maximum RFC 8446 length (16384)"
+    }
+    inner_ty = bytes_get(pt, end)
+    out = bytes_new(end + 16)
+    bytes_push(out, inner_ty)
+    for i in 0..end { bytes_push(out, bytes_get(pt, i)) }
+    return out
+}
+
+fn _tls_decrypt_record(raw_rec: bytes, key: bytes, iv: bytes, seq: int) bytes ! str {
+    return try tls_decrypt_record_bytes(TLS_CIPHER_CHACHA20_POLY1305_SHA256, raw_rec, key, iv, seq)
+}
+
+# -----------------------------------------------------------------------------
+# 3. ClientHello Builder & ServerHello / HelloRetryRequest Parser
+# -----------------------------------------------------------------------------
+
+fn _tls_push_sig_algs_exts(exts: bytes) {
+    # signature_algorithms (0x000D): all 6 RFC 8446 CertificateVerify schemes
+    _tls_push_u16(exts, 0x000D)
+    _tls_push_u16(exts, 14)
+    _tls_push_u16(exts, 12)
+    _tls_push_u16(exts, 0x0807)
+    _tls_push_u16(exts, 0x0403)
+    _tls_push_u16(exts, 0x0503)
+    _tls_push_u16(exts, 0x0804)
+    _tls_push_u16(exts, 0x0805)
+    _tls_push_u16(exts, 0x0806)
+    # signature_algorithms_cert (0x0032): also allow RSA-PKCS1-v1.5 inside X.509 certificates (RFC 8446 Sec 4.2.3)
+    _tls_push_u16(exts, 0x0032)
+    _tls_push_u16(exts, 20)
+    _tls_push_u16(exts, 18)
+    _tls_push_u16(exts, 0x0807)
+    _tls_push_u16(exts, 0x0403)
+    _tls_push_u16(exts, 0x0503)
+    _tls_push_u16(exts, 0x0804)
+    _tls_push_u16(exts, 0x0805)
+    _tls_push_u16(exts, 0x0806)
+    _tls_push_u16(exts, 0x0401)
+    _tls_push_u16(exts, 0x0501)
+    _tls_push_u16(exts, 0x0601)
+}
+
+fn _tls_build_client_hello_ex(
+    sni: str,
+    cli_rand: bytes,
+    cli_sid: bytes,
+    groups_mode: int,
+    shares_mode: int,
+    hybrid_pk: bytes,
+    x25519_pub: bytes,
+    cookie_ext: bytes
+) bytes {
+    # groups_mode / shares_mode:
+    #   0 = [0x001D] (classical X25519 only)
+    #   1 = [0x11EC, 0x001D] (hybrid X25519MLKEM768 + classical X25519 fallback)
+    #   2 = [0x11EC] (PQC-only X25519MLKEM768)
+    wire_sni = _tls_wire_sni(sni)
+    hlen = len(hybrid_pk)
+    clen = len(cookie_ext)
+    exts = bytes_new(((len(wire_sni) + hlen) + clen) + 256)
+
+    # 1. server_name (SNI, 0x0000) only for non-empty non-IP DNS hostnames (RFC 6066 Sec 3)
+    if (len(wire_sni) > 0) and (len(wire_sni) <= 255) {
+        sn = len(wire_sni)
+        _tls_push_u16(exts, 0x0000)
+        _tls_push_u16(exts, sn + 5)
+        _tls_push_u16(exts, sn + 3)
+        bytes_push(exts, 0)
+        _tls_push_u16(exts, sn)
+        for i in 0..sn { bytes_push(exts, str_byte(wire_sni, i)) }
+    }
+
+    # 2. supported_groups (0x000A)
+    _tls_push_u16(exts, 0x000A)
+    if groups_mode == 1 {
+        _tls_push_u16(exts, 6)
+        _tls_push_u16(exts, 4)
+        _tls_push_u16(exts, 0x11EC)
+        _tls_push_u16(exts, 0x001D)
+    } elif groups_mode == 2 {
+        _tls_push_u16(exts, 4)
+        _tls_push_u16(exts, 2)
+        _tls_push_u16(exts, 0x11EC)
+    } else {
+        _tls_push_u16(exts, 4)
+        _tls_push_u16(exts, 2)
+        _tls_push_u16(exts, 0x001D)
+    }
+
+    # 3. signature_algorithms (0x000D) + signature_algorithms_cert (0x0032)
+    _tls_push_sig_algs_exts(exts)
+
+    # 4. supported_versions (0x002B): TLS 1.3 (0x0304)
+    _tls_push_u16(exts, 0x002B)
+    _tls_push_u16(exts, 3)
+    bytes_push(exts, 2)
+    _tls_push_u16(exts, 0x0304)
+
+    # 5. key_share (0x0033)
+    if shares_mode == 1 {
+        shares_len = (4 + hlen) + 36
+        _tls_push_u16(exts, 0x0033)
+        _tls_push_u16(exts, 2 + shares_len)
+        _tls_push_u16(exts, shares_len)
+        _tls_push_u16(exts, 0x11EC)
+        _tls_push_u16(exts, hlen)
+        for i in 0..hlen { bytes_push(exts, bytes_get(hybrid_pk, i)) }
+        _tls_push_u16(exts, 0x001D)
+        _tls_push_u16(exts, 32)
+        for i in 0..32 { bytes_push(exts, bytes_get(x25519_pub, i)) }
+    } elif shares_mode == 2 {
+        shares_len = 4 + hlen
+        _tls_push_u16(exts, 0x0033)
+        _tls_push_u16(exts, 2 + shares_len)
+        _tls_push_u16(exts, shares_len)
+        _tls_push_u16(exts, 0x11EC)
+        _tls_push_u16(exts, hlen)
+        for i in 0..hlen { bytes_push(exts, bytes_get(hybrid_pk, i)) }
+    } else {
+        _tls_push_u16(exts, 0x0033)
+        _tls_push_u16(exts, 38)
+        _tls_push_u16(exts, 36)
+        _tls_push_u16(exts, 0x001D)
+        _tls_push_u16(exts, 32)
+        for i in 0..32 { bytes_push(exts, bytes_get(x25519_pub, i)) }
+    }
+
+    # 6. Optional cookie extension (0x002C) echoed on HelloRetryRequest CH2
+    if clen > 0 {
+        _tls_push_u16(exts, 0x002C)
+        _tls_push_u16(exts, clen)
+        for i in 0..clen { bytes_push(exts, bytes_get(cookie_ext, i)) }
+    }
+
+    body = bytes_new(len(exts) + 128)
+    # legacy_version = 0x0303 (TLS 1.2)
+    _tls_push_u16(body, 0x0303)
+    # random (32 bytes)
+    for i in 0..32 { bytes_push(body, bytes_get(cli_rand, i)) }
+    # legacy_session_id = 32-byte random ID (RFC 8446 Sec 4.1.2 middlebox compat)
+    bytes_push(body, 32)
+    for i in 0..32 { bytes_push(body, bytes_get(cli_sid, i)) }
+    # cipher_suites: TLS_CHACHA20_POLY1305_SHA256 (0x1303)
+    _tls_push_u16(body, 2)
+    _tls_push_u16(body, 0x1303)
+    # legacy_compression_methods: 1 byte [0x00]
+    bytes_push(body, 1)
+    bytes_push(body, 0)
+    # extensions
+    _tls_push_u16(body, len(exts))
+    for i in 0..len(exts) { bytes_push(body, bytes_get(exts, i)) }
+
+    hs = bytes_new(len(body) + 16)
+    bytes_push(hs, 1)
+    _tls_push_u24(hs, len(body))
+    for i in 0..len(body) { bytes_push(hs, bytes_get(body, i)) }
+    return hs
+}
+
+fn _tls_build_client_hello(sni: str, cli_rand: bytes, cli_pub: bytes) bytes {
+    return _tls_build_client_hello_ex(sni, cli_rand, _tls_zeros(32), 0, 0, bytes_new(1), cli_pub, bytes_new(1))
+}
+
+fn _tls_push_sig_algs_cnsa20(exts: bytes) {
+    # signature_algorithms (0x000D): STRICT CNSA 2.0 Level 5 PQC ONLY (ZERO classical schemes)
+    # 0x0906=ML-DSA-87, 0x0916=SLH-DSA-SHA2-256f
+    _tls_push_u16(exts, 0x000D)
+    _tls_push_u16(exts, 6)
+    _tls_push_u16(exts, 4)
+    _tls_push_u16(exts, 0x0906)
+    _tls_push_u16(exts, 0x0916)
+    # signature_algorithms_cert (0x0032): STRICT CNSA 2.0 Level 5 PQC ONLY
+    _tls_push_u16(exts, 0x0032)
+    _tls_push_u16(exts, 6)
+    _tls_push_u16(exts, 4)
+    _tls_push_u16(exts, 0x0906)
+    _tls_push_u16(exts, 0x0916)
+}
+
+pure fn tls_cert_verify_scheme_allowed(policy: int, sig_scheme: int) bool {
+    # RFC 8446 §4.2.3 & CNSA 2.0 strict 1-to-1 correspondence between offered and accepted CertificateVerify schemes.
+    if (policy < TLS_POLICY_DEFAULT) or (policy > TLS_POLICY_CNSA20) {
+        return false
+    }
+    if policy == TLS_POLICY_CNSA20 {
+        return (sig_scheme == 0x0906) or (sig_scheme == 0x0916)
+    }
+    return (((sig_scheme == 0x0807) or (sig_scheme == 0x0403)) or ((sig_scheme == 0x0503) or (sig_scheme == 0x0804))) or ((sig_scheme == 0x0805) or (sig_scheme == 0x0806))
+}
+
+fn _tls_build_client_hello_cnsa20(
+    sni: str,
+    cli_rand: bytes,
+    cli_sid: bytes,
+    shares_mode: int,
+    p384_mlkem1024_pk: bytes,
+    mlkem1024_ek: bytes,
+    cookie_ext: bytes
+) bytes {
+    # shares_mode: 3=[0x11ED, 0x0202], 4=[0x11ED], 5=[0x0202]
+    wire_sni = _tls_wire_sni(sni)
+    plen = len(p384_mlkem1024_pk)
+    mlen = len(mlkem1024_ek)
+    clen = len(cookie_ext)
+    exts = bytes_new((((len(wire_sni) + plen) + mlen) + clen) + 256)
+
+    if (len(wire_sni) > 0) and (len(wire_sni) <= 255) {
+        sn = len(wire_sni)
+        _tls_push_u16(exts, 0x0000)
+        _tls_push_u16(exts, sn + 5)
+        _tls_push_u16(exts, sn + 3)
+        bytes_push(exts, 0)
+        _tls_push_u16(exts, sn)
+        for i in 0..sn { bytes_push(exts, str_byte(wire_sni, i)) }
+    }
+
+    # supported_groups (0x000A): STRICTLY [SecP384r1MLKEM1024 (0x11ED), MLKEM1024 (0x0202)]
+    _tls_push_u16(exts, 0x000A)
+    _tls_push_u16(exts, 6)
+    _tls_push_u16(exts, 4)
+    _tls_push_u16(exts, TLS_GROUP_SECP384R1_MLKEM1024)
+    _tls_push_u16(exts, TLS_GROUP_MLKEM1024)
+
+    _tls_push_sig_algs_cnsa20(exts)
+
+    # supported_versions (0x002B): TLS 1.3 (0x0304)
+    _tls_push_u16(exts, 0x002B)
+    _tls_push_u16(exts, 3)
+    bytes_push(exts, 2)
+    _tls_push_u16(exts, 0x0304)
+
+    # key_share (0x0033)
+    if (shares_mode == 3) and ((plen > 0) and (mlen > 0)) {
+        shares_len = (4 + plen) + (4 + mlen)
+        _tls_push_u16(exts, 0x0033)
+        _tls_push_u16(exts, 2 + shares_len)
+        _tls_push_u16(exts, shares_len)
+        _tls_push_u16(exts, TLS_GROUP_SECP384R1_MLKEM1024)
+        _tls_push_u16(exts, plen)
+        for i in 0..plen { bytes_push(exts, bytes_get(p384_mlkem1024_pk, i)) }
+        _tls_push_u16(exts, TLS_GROUP_MLKEM1024)
+        _tls_push_u16(exts, mlen)
+        for i in 0..mlen { bytes_push(exts, bytes_get(mlkem1024_ek, i)) }
+    } elif (shares_mode == 5) or (plen == 0) {
+        shares_len = 4 + mlen
+        _tls_push_u16(exts, 0x0033)
+        _tls_push_u16(exts, 2 + shares_len)
+        _tls_push_u16(exts, shares_len)
+        _tls_push_u16(exts, TLS_GROUP_MLKEM1024)
+        _tls_push_u16(exts, mlen)
+        for i in 0..mlen { bytes_push(exts, bytes_get(mlkem1024_ek, i)) }
+    } else {
+        shares_len = 4 + plen
+        _tls_push_u16(exts, 0x0033)
+        _tls_push_u16(exts, 2 + shares_len)
+        _tls_push_u16(exts, shares_len)
+        _tls_push_u16(exts, TLS_GROUP_SECP384R1_MLKEM1024)
+        _tls_push_u16(exts, plen)
+        for i in 0..plen { bytes_push(exts, bytes_get(p384_mlkem1024_pk, i)) }
+    }
+
+    if clen > 0 {
+        _tls_push_u16(exts, 0x002C)
+        _tls_push_u16(exts, clen)
+        for i in 0..clen { bytes_push(exts, bytes_get(cookie_ext, i)) }
+    }
+
+    body = bytes_new(len(exts) + 128)
+    _tls_push_u16(body, 0x0303)
+    for i in 0..32 { bytes_push(body, bytes_get(cli_rand, i)) }
+    bytes_push(body, 32)
+    for i in 0..32 { bytes_push(body, bytes_get(cli_sid, i)) }
+    # cipher_suites: STRICTLY TLS_AES_256_GCM_SHA384 (0x1302) ONLY
+    _tls_push_u16(body, 2)
+    _tls_push_u16(body, TLS_CIPHER_AES_256_GCM_SHA384)
+    bytes_push(body, 1)
+    bytes_push(body, 0)
+    _tls_push_u16(body, len(exts))
+    for i in 0..len(exts) { bytes_push(body, bytes_get(exts, i)) }
+
+    hs = bytes_new(len(body) + 16)
+    bytes_push(hs, 1)
+    _tls_push_u24(hs, len(body))
+    for i in 0..len(body) { bytes_push(hs, bytes_get(body, i)) }
+    return hs
+}
+
+fn tls_build_cnsa20_client_hello(sni: str, cli_rand: bytes, cli_sid: bytes, p384_mlkem1024_pk: bytes, mlkem1024_ek: bytes) bytes {
+    # Builds a strict NSA CNSA 2.0 ClientHello advertising ONLY [0x11ED, 0x0202] + TLS_AES_256_GCM_SHA384 (0x1302)
+    return _tls_build_client_hello_cnsa20(sni, cli_rand, cli_sid, 3, p384_mlkem1024_pk, mlkem1024_ek, bytes_new(1))
+}
+
+fn tls_build_hybrid_pqc_client_hello(sni: str, cli_rand: bytes, hybrid_pk: bytes, x25519_pub: bytes) bytes {
+    # Builds a TLS 1.3 ClientHello advertising X25519MLKEM768 (0x11EC) + X25519 (0x001D)
+    return _tls_build_client_hello_ex(sni, cli_rand, _tls_zeros(32), 1, 1, hybrid_pk, x25519_pub, bytes_new(1))
+}
+
+fn _tls_extract_hrr_cookie(sh_hs: bytes) bytes {
+    # Extracts raw extension payload for cookie (0x002C) from a validated HRR ServerHello
+    n = len(sh_hs)
+    pos = 38
+    if pos >= n { return bytes_new(1) }
+    sid_len = bytes_get(sh_hs, pos)
+    pos += 1 + sid_len + 3
+    if (pos + 2) > n { return bytes_new(1) }
+    ext_total = _tls_u16(sh_hs, pos)
+    pos += 2
+    ext_end = pos + ext_total
+    empty_cookie = bytes_new(1)
+    if ext_end > n { return empty_cookie }
+    for (pos + 4) <= ext_end {
+        etype = _tls_u16(sh_hs, pos)
+        elen = _tls_u16(sh_hs, pos + 2)
+        pos += 4
+        if (pos + elen) > ext_end { return empty_cookie }
+        if etype == 0x002C {
+            return bytes_slice(sh_hs, pos, pos + elen)
+        }
+        pos += elen
+    }
+    return empty_cookie
+}
+
+fn tls_parse_server_hello_policy(sh_hs: bytes, expected_sid: bytes, policy: int, out_meta: [int]) bytes ! str {
+    # Policy-enforcing TLS 1.3 ServerHello / HRR parser (strict RFC 8446 §4.1.3 offered-set correspondence).
+    # Sets out_meta[0] = selected group, out_meta[1] = 1 if HRR else 0, out_meta[2] = cipher suite (when len >= 3).
+    # Fails closed on unknown policy IDs, unoffered ciphers, and unoffered groups!
+    if (policy < TLS_POLICY_DEFAULT) or (policy > TLS_POLICY_CNSA20) {
+        fail "tls: unknown TLS policy"
+    }
+    n = len(sh_hs)
+    if (n < 44) or (bytes_get(sh_hs, 0) != 2) {
+        fail "expected TLS 1.3 ServerHello handshake message"
+    }
+    if (_tls_u24(sh_hs, 1) + 4) != n {
+        fail "tls: ServerHello handshake length mismatch"
+    }
+    if _tls_u16(sh_hs, 4) != 0x0303 {
+        fail "tls: unexpected ServerHello legacy_version"
+    }
+    srv_rand = bytes_slice(sh_hs, 6, 38)
+    hrr_magic = hex_to_bytes("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+    is_hrr = ct_eq_bytes(srv_rand, hrr_magic)
+
+    pos = 38
+    sid_len = bytes_get(sh_hs, pos)
+    if sid_len != 32 {
+        fail "tls: ServerHello legacy_session_id_echo length mismatch"
+    }
+    if (pos + 1 + sid_len + 5) > n {
+        fail "truncated ServerHello"
+    }
+    sid_echo = bytes_slice(sh_hs, pos + 1, pos + 1 + sid_len)
+    if (len(expected_sid) != 32) or (not ct_eq_bytes(sid_echo, expected_sid)) {
+        fail "tls: ServerHello legacy_session_id_echo mismatch"
+    }
+    pos += 1 + sid_len
+    cipher = _tls_u16(sh_hs, pos)
+    if policy == TLS_POLICY_CNSA20 {
+        if cipher != TLS_CIPHER_AES_256_GCM_SHA384 {
+            fail "tls: CNSA 2.0 requires TLS_AES_256_GCM_SHA384 (0x1302)"
+        }
+    } else {
+        if cipher != TLS_CIPHER_CHACHA20_POLY1305_SHA256 {
+            fail "server did not select TLS_CHACHA20_POLY1305_SHA256 (0x1303)"
+        }
+    }
+    if bytes_get(sh_hs, pos + 2) != 0 {
+        fail "tls: non-zero legacy_compression_method in ServerHello"
+    }
+    pos += 3
+    ext_total = _tls_u16(sh_hs, pos)
+    pos += 2
+    ext_end = pos + ext_total
+    if ext_end != n {
+        fail "tls: ServerHello extensions length mismatch"
+    }
+    seen_sv = false
+    seen_ks = false
+    seen_cookie = false
+    got_v13 = false
+    sel_grp = 0
+    srv_share = bytes_new(1680)
+    for (pos + 4) <= ext_end {
+        etype = _tls_u16(sh_hs, pos)
+        elen = _tls_u16(sh_hs, pos + 2)
+        pos += 4
+        if (pos + elen) > ext_end {
+            fail "tls: truncated ServerHello extension"
+        }
+        if etype == 0x002B {
+            if seen_sv {
+                fail "tls: duplicate supported_versions extension in ServerHello"
+            }
+            seen_sv = true
+            if elen != 2 {
+                fail "tls: invalid supported_versions extension length"
+            }
+            if _tls_u16(sh_hs, pos) == 0x0304 { got_v13 = true }
+        } elif etype == 0x0033 {
+            if seen_ks {
+                fail "tls: duplicate key_share extension in ServerHello"
+            }
+            seen_ks = true
+            if is_hrr {
+                if elen != 2 {
+                    fail "tls: invalid key_share extension length in HelloRetryRequest"
+                }
+                grp = _tls_u16(sh_hs, pos)
+                if policy == TLS_POLICY_CNSA20 {
+                    if (grp != TLS_GROUP_SECP384R1_MLKEM1024) and (grp != TLS_GROUP_MLKEM1024) {
+                        fail "tls: CNSA 2.0 rejected non-CNSA HelloRetryRequest group"
+                    }
+                } elif policy == TLS_POLICY_CLASSICAL {
+                    if grp != TLS_GROUP_X25519 {
+                        fail "tls: TLS_POLICY_CLASSICAL rejected unoffered HelloRetryRequest group"
+                    }
+                } else {
+                    if (grp != TLS_GROUP_X25519_MLKEM768) and (grp != TLS_GROUP_X25519) {
+                        fail "tls: unsupported HelloRetryRequest selected_group"
+                    }
+                }
+                sel_grp = grp
+            } else {
+                if elen < 4 {
+                    fail "tls: invalid key_share extension length"
+                }
+                grp = _tls_u16(sh_hs, pos)
+                klen = _tls_u16(sh_hs, pos + 2)
+                if (4 + klen) != elen {
+                    fail "tls: ServerHello key_share length mismatch"
+                }
+                if policy == TLS_POLICY_CNSA20 {
+                    if grp == TLS_GROUP_SECP384R1_MLKEM1024 {
+                        if klen != 1665 {
+                            fail "tls: invalid SecP384r1MLKEM1024 key_share length"
+                        }
+                        sel_grp = TLS_GROUP_SECP384R1_MLKEM1024
+                        for i in 0..1665 { bytes_push(srv_share, bytes_get(sh_hs, pos + 4 + i)) }
+                    } elif grp == TLS_GROUP_MLKEM1024 {
+                        if klen != 1568 {
+                            fail "tls: invalid MLKEM1024 key_share length"
+                        }
+                        sel_grp = TLS_GROUP_MLKEM1024
+                        for i in 0..1568 { bytes_push(srv_share, bytes_get(sh_hs, pos + 4 + i)) }
+                    } else {
+                        fail "tls: CNSA 2.0 rejected non-CNSA ServerHello key_share group"
+                    }
+                } elif policy == TLS_POLICY_CLASSICAL {
+                    if grp == TLS_GROUP_X25519 {
+                        if klen != 32 {
+                            fail "tls: invalid X25519 key_share length"
+                        }
+                        sel_grp = TLS_GROUP_X25519
+                        for i in 0..32 { bytes_push(srv_share, bytes_get(sh_hs, pos + 4 + i)) }
+                    } else {
+                        fail "tls: TLS_POLICY_CLASSICAL rejected unoffered ServerHello key_share group"
+                    }
+                } else {
+                    if grp == TLS_GROUP_X25519_MLKEM768 {
+                        if klen != 1120 {
+                            fail "tls: invalid X25519MLKEM768 key_share length"
+                        }
+                        sel_grp = TLS_GROUP_X25519_MLKEM768
+                        for i in 0..1120 { bytes_push(srv_share, bytes_get(sh_hs, pos + 4 + i)) }
+                    } elif grp == TLS_GROUP_X25519 {
+                        if klen != 32 {
+                            fail "tls: invalid X25519 key_share length"
+                        }
+                        sel_grp = TLS_GROUP_X25519
+                        for i in 0..32 { bytes_push(srv_share, bytes_get(sh_hs, pos + 4 + i)) }
+                    } else {
+                        fail "tls: unsupported ServerHello key_share group"
+                    }
+                }
+            }
+        } elif etype == 0x002C {
+            if not is_hrr {
+                fail "tls: unexpected cookie extension in ServerHello"
+            }
+            if seen_cookie {
+                fail "tls: duplicate cookie extension in HelloRetryRequest"
+            }
+            seen_cookie = true
+            if elen > 8192 {
+                fail "tls: HelloRetryRequest cookie exceeds maximum length (8192)"
+            }
+            if (elen < 3) or ((2 + _tls_u16(sh_hs, pos)) != elen) {
+                fail "tls: malformed cookie extension in HelloRetryRequest"
+            }
+        } else {
+            fail "tls: unexpected or unoffered extension in ServerHello"
+        }
+        pos += elen
+    }
+    if pos != ext_end {
+        fail "tls: trailing bytes in ServerHello extensions"
+    }
+    if not got_v13 {
+        fail "server did not negotiate TLS 1.3 (0x0304)"
+    }
+    if is_hrr {
+        if (not seen_ks) and (not seen_cookie) {
+            fail "tls: HelloRetryRequest missing key_share and cookie"
+        }
+        ints_set(out_meta, 0, sel_grp)
+        ints_set(out_meta, 1, 1)
+        if len(out_meta) >= 3 { ints_set(out_meta, 2, cipher) }
+        return bytes_new(1)
+    }
+    if (not seen_ks) or (sel_grp == 0) {
+        fail "ServerHello missing supported key_share"
+    }
+    ints_set(out_meta, 0, sel_grp)
+    ints_set(out_meta, 1, 0)
+    if len(out_meta) >= 3 { ints_set(out_meta, 2, cipher) }
+    return srv_share
+}
+
+fn _tls_parse_server_hello_ex(sh_hs: bytes, expected_sid: bytes, out_meta: [int]) bytes ! str {
+    return try tls_parse_server_hello_policy(sh_hs, expected_sid, TLS_POLICY_DEFAULT, out_meta)
+}
+
+fn _tls_parse_server_hello(sh_hs: bytes) bytes ! str {
+    meta = ints_new(4)
+    srv_share = try _tls_parse_server_hello_ex(sh_hs, _tls_zeros(32), meta) with "parsing ServerHello"
+    if meta[1] != 0 {
+        fail "tls: HelloRetryRequest not supported"
+    }
+    if (meta[0] != 0x001D) or (len(srv_share) != 32) {
+        fail "ServerHello missing X25519 key_share"
+    }
+    return srv_share
+}
+
+# -----------------------------------------------------------------------------
+# 3b. ASN.1 DER ECDSA Signature Decoder (P-256 & P-384) & CertificateVerify
+# -----------------------------------------------------------------------------
+
+fn _tls_der_tlv(buf: bytes, pos: int, end: int, out: [int]) bool {
+    # Strict DER TLV reader over [pos, end).
+    # Writes out[0] = tag, out[1] = val_start, out[2] = val_end.
+    if (pos < 0) or (pos >= end) { return false }
+    tag = bytes_get(buf, pos)
+    if (tag & 0x1F) == 0x1F { return false }
+    p = pos + 1
+    if p >= end { return false }
+    l0 = bytes_get(buf, p)
+    p += 1
+    vlen = 0
+    if (l0 & 0x80) == 0 {
+        vlen = l0
+    } else {
+        nbytes = l0 & 0x7F
+        if (nbytes < 1) or (nbytes > 3) { return false }
+        if (p + nbytes) > end { return false }
+        if bytes_get(buf, p) == 0 { return false }
+        for i in 0..nbytes {
+            vlen = (vlen << 8) | bytes_get(buf, p + i)
+        }
+        p += nbytes
+        if vlen < 128 { return false }
+    }
+    if (p + vlen) > end { return false }
+    ints_set(out, 0, tag)
+    ints_set(out, 1, p)
+    ints_set(out, 2, p + vlen)
+    return true
+}
+
+fn _tls_der_int_to_fixed(buf: bytes, lo: int, hi: int, width: int) bytes ! str {
+    s = lo
+    n = hi - s
+    if (n <= 0) or (n > (width + 1)) {
+        fail "tls: invalid DER INTEGER length in ECDSA signature"
+    }
+    b0 = bytes_get(buf, s)
+    if (b0 & 0x80) != 0 {
+        fail "tls: negative DER INTEGER in ECDSA signature"
+    }
+    if b0 == 0 {
+        if n == 1 {
+            fail "tls: zero DER INTEGER in ECDSA signature"
+        }
+        if (bytes_get(buf, s + 1) & 0x80) == 0 {
+            fail "tls: non-minimal DER INTEGER in ECDSA signature"
+        }
+        s += 1
+        n -= 1
+    }
+    if n > width {
+        fail "tls: ECDSA signature integer exceeds curve width"
+    }
+    out = bytes_new(width + 8)
+    pad = width - n
+    for _i in 0..pad { bytes_push(out, 0) }
+    for i in 0..n { bytes_push(out, bytes_get(buf, s + i)) }
+    if _tls_is_zero(out) {
+        fail "tls: zero integer in ECDSA signature"
+    }
+    return out
+}
+
+fn _tls_parse_ecdsa_der_sig_w(sig: bytes, width: int) bytes ! str {
+    # Parses ASN.1 DER SEQUENCE { INTEGER r, INTEGER s } -> 2*width bytes (r || s)
+    n = len(sig)
+    if n < 8 {
+        fail "tls: truncated ECDSA DER signature"
+    }
+    tlv = ints_new(4)
+    if (not _tls_der_tlv(sig, 0, n, tlv)) or ((tlv[0] != 0x30) or (tlv[2] != n)) {
+        fail "tls: malformed ECDSA DER SEQUENCE"
+    }
+    p = tlv[1]
+    seq_end = tlv[2]
+    if (not _tls_der_tlv(sig, p, seq_end, tlv)) or (tlv[0] != 0x02) {
+        fail "tls: malformed ECDSA DER r INTEGER"
+    }
+    r = try _tls_der_int_to_fixed(sig, tlv[1], tlv[2], width) with "decoding ECDSA r"
+    p = tlv[2]
+    if (not _tls_der_tlv(sig, p, seq_end, tlv)) or ((tlv[0] != 0x02) or (tlv[2] != seq_end)) {
+        fail "tls: malformed ECDSA DER s INTEGER"
+    }
+    s = try _tls_der_int_to_fixed(sig, tlv[1], tlv[2], width) with "decoding ECDSA s"
+    return bytes_concat(r, s)
+}
+
+fn _tls_parse_ecdsa_der_sig(sig: bytes) bytes ! str {
+    return try _tls_parse_ecdsa_der_sig_w(sig, 32) with "parsing ECDSA P-256 signature"
+}
+
+fn _tls_build_cert_verify_content_for(cipher: int, transcript: bytes) bytes {
+    # RFC 8446 Sec 4.4.3:
+    #   64 * 0x20 || "TLS 1.3, server CertificateVerify" || 0x00 || Transcript-Hash(transcript)
+    th = _tls_hash_for(cipher, transcript)
+    ctx_str = "TLS 1.3, server CertificateVerify"
+    out = bytes_new(160)
+    for _i in 0..64 { bytes_push(out, 0x20) }
+    for i in 0..len(ctx_str) { bytes_push(out, str_byte(ctx_str, i)) }
+    bytes_push(out, 0)
+    for i in 0..len(th) { bytes_push(out, bytes_get(th, i)) }
+    return out
+}
+
+fn _tls_build_cert_verify_content(transcript: bytes) bytes {
+    return _tls_build_cert_verify_content_for(TLS_CIPHER_CHACHA20_POLY1305_SHA256, transcript)
+}
+
+# -----------------------------------------------------------------------------
+# 4. TLS 1.3 Public Configuration, Result & Connection Records
+# -----------------------------------------------------------------------------
+
+record TlsConfig {
+    port: int = 443
+    sni: str = ""
+    ca_pem: str = ""
+    cert_pin_sha256: str = ""
+    now_unix_s: int = 0
+    timeout_ms: int = 30000
+    hybrid_pqc: bool = true
+    require_pqc: bool = false
+    insecure_skip_verify: bool = false
+    policy: int = 0
+    require_close_notify: bool = true
+}
+
+record TlsResult {
+    data: bytes
+    negotiated_group: int
+    cert_sha256: str
+    chain_depth: int
+    got_close_notify: bool
+    negotiated_cipher: int = 0x1303
+}
+
+record TlsConn {
+    fd: int
+    c_seq: int
+    s_seq: int
+    closed: int
+    keys: bytes
+    cert_sha256: str
+}
+
+fn _tls_pack_keys(ck: bytes, civ: bytes, sk: bytes, siv: bytes) bytes {
+    out = bytes_new(96)
+    for i in 0..32 { bytes_push(out, bytes_get(ck, i)) }
+    for i in 0..12 { bytes_push(out, bytes_get(civ, i)) }
+    for i in 0..32 { bytes_push(out, bytes_get(sk, i)) }
+    for i in 0..12 { bytes_push(out, bytes_get(siv, i)) }
+    return out
+}
+
+# -----------------------------------------------------------------------------
+# 5. Full TLS 1.3 + Hybrid X25519MLKEM768 + X.509 Exchange
+# -----------------------------------------------------------------------------
+
+fn _tls_verify_chain_cnsa20_policy(chain_packed: bytes) int ! str {
+    num_chain = try x509_pack_count(chain_packed) with "reading CNSA 2.0 certificate chain"
+    if num_chain < 1 {
+        fail "tls: empty Certificate chain under CNSA 2.0"
+    }
+    for i in 0..num_chain {
+        c_der = try x509_pack_get(chain_packed, i) with "reading CNSA 2.0 certificate entry"
+        c_parsed = try x509_parse_cert(c_der) with "parsing CNSA 2.0 certificate"
+        _ = try x509_check_pqc_policy(c_parsed, POLICY_CNSA20) with "enforcing CNSA 2.0 certificate policy"
+    }
+    return num_chain
+}
+
+fn tls_exchange_config(host_ip: str, cfg: TlsConfig, req_data: bytes) TlsResult ! str {
+    if (cfg.policy < TLS_POLICY_DEFAULT) or (cfg.policy > TLS_POLICY_CNSA20) {
+        fail "tls: unknown TLS policy"
+    }
+    if (cfg.policy == TLS_POLICY_CLASSICAL) and cfg.require_pqc {
+        fail "tls: TLS_POLICY_CLASSICAL conflicts with require_pqc"
+    }
+    if cfg.timeout_ms <= 0 {
+        fail "tls: timeout_ms must be > 0"
+    }
+    if (cfg.port < 1) or (cfg.port > 65535) {
+        fail "tls: invalid target port"
+    }
+    if len(cfg.sni) > 255 {
+        fail "tls: SNI exceeds maximum length (255)"
+    }
+    if (len(cfg.ca_pem) == 0) and ((len(cfg.cert_pin_sha256) == 0) and (not cfg.insecure_skip_verify)) {
+        fail "tls: authentication required (provide ca_pem, cert_pin_sha256, or explicit insecure_skip_verify)"
+    }
+    norm_pin = ""
+    if len(cfg.cert_pin_sha256) > 0 {
+        norm_pin = try _tls_normalize_hex_pin(cfg.cert_pin_sha256) with "validating cert_pin_sha256"
+    }
+    if len(cfg.ca_pem) > 0 {
+        if len(cfg.sni) == 0 {
+            fail "tls: ca_pem requires non-empty sni for hostname verification"
+        }
+        if cfg.now_unix_s <= 0 {
+            fail "tls: ca_pem requires positive now_unix_s for certificate validity verification"
+        }
+    }
+
+    ip_nbo = try ipv4_parse(host_ip) with "parsing TLS target IPv4"
+    fd = tcp_connect_ipv4(ip_nbo, cfg.port)
+    if fd < 0 {
+        fail "TLS tcp_connect_ipv4 failed for " + host_ip
+    }
+    defer { tcp_close(fd) }
+    rc_to = tcp_set_timeout(fd, cfg.timeout_ms)
+    if rc_to < 0 {
+        fail "tls: tcp_set_timeout failed for " + host_ip
+    }
+
+    # 1. Generate ephemeral keys + 32-byte client random + 32-byte session ID via kernel getrandom
+    is_cnsa20 = cfg.policy == TLS_POLICY_CNSA20
+    cli_rand = bytes_new(40)
+    cli_sid = bytes_new(40)
+    x_fb_priv = bytes_new(40)
+    hybrid_pk = bytes_new(1232)
+    hybrid_sk = bytes_new(2448)
+    cnsa_hyb_pk = bytes_new(1680)
+    cnsa_hyb_sk = bytes_new(3232)
+    cnsa_ml_ek = bytes_new(1584)
+    cnsa_ml_dk = bytes_new(3184)
+    defer {
+        _tls_zeroize(x_fb_priv)
+        _tls_zeroize(hybrid_sk)
+        _tls_zeroize(cnsa_hyb_sk)
+        _tls_zeroize(cnsa_ml_dk)
+    }
+
+    _r1 = rand_bytes(cli_rand, 32)
+    _r3 = rand_bytes(cli_sid, 32)
+    if (len(cli_rand) != 32) or (len(cli_sid) != 32) {
+        fail "kernel getrandom failed"
+    }
+    x_fb_pub = bytes_new(1)
+    use_hybrid = false
+    if is_cnsa20 {
+        d1 = bytes_new(40)
+        z1 = bytes_new(40)
+        p384_priv = bytes_new(56)
+        d2 = bytes_new(40)
+        z2 = bytes_new(40)
+        defer {
+            _tls_zeroize(d1)
+            _tls_zeroize(z1)
+            _tls_zeroize(p384_priv)
+            _tls_zeroize(d2)
+            _tls_zeroize(z2)
+        }
+        _ = rand_bytes(d1, 32)
+        _ = rand_bytes(z1, 32)
+        _ = rand_bytes(p384_priv, 48)
+        _ = rand_bytes(d2, 32)
+        _ = rand_bytes(z2, 32)
+        if (((len(d1) != 32) or (len(z1) != 32)) or (len(p384_priv) != 48)) or ((len(d2) != 32) or (len(z2) != 32)) {
+            fail "kernel getrandom failed"
+        }
+        bytes_set(p384_priv, 0, bytes_get(p384_priv, 0) & 0x7F)
+        if _tls_is_zero(p384_priv) { bytes_set(p384_priv, 47, 1) }
+        kg1 = hybrid_kem_p384_1024_keygen(d1, z1, p384_priv, cnsa_hyb_pk, cnsa_hyb_sk)
+        kg2 = ml_kem_1024_keygen(d2, z2, cnsa_ml_ek, cnsa_ml_dk)
+        _tls_zeroize(d1)
+        _tls_zeroize(z1)
+        _tls_zeroize(p384_priv)
+        _tls_zeroize(d2)
+        _tls_zeroize(z2)
+        if (kg1 != 0) or ((len(cnsa_hyb_pk) != 1665) or (len(cnsa_hyb_sk) != 3216)) {
+            fail "tls: SecP384r1MLKEM1024 keygen failed"
+        }
+        if (kg2 != 0) or ((len(cnsa_ml_ek) != 1568) or (len(cnsa_ml_dk) != 3168)) {
+            fail "tls: MLKEM1024 keygen failed"
+        }
+    } else {
+        _r2 = rand_bytes(x_fb_priv, 32)
+        if len(x_fb_priv) != 32 {
+            fail "kernel getrandom failed"
+        }
+        x_fb_pub = x25519_public_key(x_fb_priv)
+
+        use_hybrid = ((cfg.hybrid_pqc or cfg.require_pqc) or (cfg.policy == TLS_POLICY_HYBRID_PQC)) and (cfg.policy != TLS_POLICY_CLASSICAL)
+        if use_hybrid {
+            d32 = bytes_new(40)
+            z32 = bytes_new(40)
+            x_hyb_priv = bytes_new(40)
+            defer {
+                _tls_zeroize(d32)
+                _tls_zeroize(z32)
+                _tls_zeroize(x_hyb_priv)
+            }
+            _rd = rand_bytes(d32, 32)
+            _rz = rand_bytes(z32, 32)
+            _rx = rand_bytes(x_hyb_priv, 32)
+            if ((len(d32) != 32) or (len(z32) != 32)) or (len(x_hyb_priv) != 32) {
+                fail "kernel getrandom failed"
+            }
+            kg_rc = hybrid_kem_keygen(d32, z32, x_hyb_priv, hybrid_pk, hybrid_sk)
+            _tls_zeroize(d32)
+            _tls_zeroize(z32)
+            _tls_zeroize(x_hyb_priv)
+            if (kg_rc != 0) or ((len(hybrid_pk) != 1216) or (len(hybrid_sk) != 2432)) {
+                fail "tls: hybrid X25519MLKEM768 keygen failed"
+            }
+        }
+    }
+
+    # Determine ClientHello group / key_share mode
+    groups_mode = 0
+    shares_mode = 0
+    if is_cnsa20 {
+        groups_mode = 3
+        shares_mode = 3
+    } elif cfg.require_pqc {
+        groups_mode = 2
+        shares_mode = 2
+    } elif use_hybrid {
+        groups_mode = 1
+        shares_mode = 1
+    }
+
+    # 2. Send ClientHello1 (record version 0x0301 for RFC 8446 compatibility)
+    wire_sni = _tls_wire_sni(cfg.sni)
+    sent_sni = len(wire_sni) > 0
+    empty_b = bytes_new(1)
+    ch_hs = bytes_new(1)
+    if is_cnsa20 {
+        ch_hs = _tls_build_client_hello_cnsa20(cfg.sni, cli_rand, cli_sid, shares_mode, cnsa_hyb_pk, cnsa_ml_ek, empty_b)
+    } else {
+        ch_hs = _tls_build_client_hello_ex(cfg.sni, cli_rand, cli_sid, groups_mode, shares_mode, hybrid_pk, x_fb_pub, empty_b)
+    }
+    _wch = try _tls_write_record_ver(fd, 22, 0x01, ch_hs) with "sending TLS ClientHello"
+
+    # 3. Read ServerHello (or RFC 8446 HelloRetryRequest + single retry)
+    ccs_box = ints_new(2)
+    ints_set(ccs_box, 0, 0)
+    sh_hs = try _tls_read_handshake_single(fd, false, ccs_box) with "reading ServerHello"
+    sh_meta = ints_new(4)
+    srv_share = try tls_parse_server_hello_policy(sh_hs, cli_sid, cfg.policy, sh_meta) with "parsing ServerHello"
+    neg_cipher = sh_meta[2]
+    hash_len = 32
+    if neg_cipher == TLS_CIPHER_AES_256_GCM_SHA384 { hash_len = 48 }
+
+    transcript = empty_b
+    if sh_meta[1] == 1 {
+        # RFC 8446 Sec 4.4.1 HelloRetryRequest handling (at most one HRR)
+        hrr_grp = sh_meta[0]
+        ch2_shares_mode = shares_mode
+        if is_cnsa20 {
+            if hrr_grp == TLS_GROUP_SECP384R1_MLKEM1024 {
+                ch2_shares_mode = 4
+            } elif hrr_grp == TLS_GROUP_MLKEM1024 {
+                ch2_shares_mode = 5
+            } elif hrr_grp != 0 {
+                fail "tls: CNSA 2.0 rejected non-CNSA HelloRetryRequest group"
+            }
+        } elif hrr_grp == TLS_GROUP_X25519_MLKEM768 {
+            if not use_hybrid {
+                fail "tls: HelloRetryRequest selected unoffered group 0x11EC"
+            }
+            ch2_shares_mode = 2
+        } elif hrr_grp == TLS_GROUP_X25519 {
+            if cfg.require_pqc {
+                fail "tls: server requested classical X25519 via HelloRetryRequest but require_pqc is true"
+            }
+            ch2_shares_mode = 0
+        } elif hrr_grp != 0 {
+            fail "tls: HelloRetryRequest selected unsupported group"
+        }
+
+        hrr_cookie = _tls_extract_hrr_cookie(sh_hs)
+        if len(hrr_cookie) > 8192 {
+            fail "tls: HelloRetryRequest cookie exceeds maximum length (8192)"
+        }
+        already_sent = false
+        if is_cnsa20 {
+            already_sent = true
+        } elif hrr_grp == TLS_GROUP_X25519_MLKEM768 {
+            already_sent = (shares_mode == 1) or (shares_mode == 2)
+        } elif hrr_grp == TLS_GROUP_X25519 {
+            already_sent = (shares_mode == 0) or (shares_mode == 1)
+        } elif hrr_grp == 0 {
+            already_sent = true
+        }
+        if already_sent and (len(hrr_cookie) == 0) {
+            fail "tls: HelloRetryRequest requested no change from ClientHello1"
+        }
+
+        # Synthetic message_hash = [254, 0, 0, hash_len] || Hash(CH1)
+        ch1_hash = _tls_hash_for(neg_cipher, ch_hs)
+        msg_hash = bytes_new(hash_len + 8)
+        bytes_push(msg_hash, 254)
+        bytes_push(msg_hash, 0)
+        bytes_push(msg_hash, 0)
+        bytes_push(msg_hash, hash_len & 255)
+        for i in 0..hash_len { bytes_push(msg_hash, bytes_get(ch1_hash, i)) }
+        transcript = bytes_concat(msg_hash, sh_hs)
+
+        ch2_hs = bytes_new(1)
+        if is_cnsa20 {
+            ch2_hs = _tls_build_client_hello_cnsa20(cfg.sni, cli_rand, cli_sid, ch2_shares_mode, cnsa_hyb_pk, cnsa_ml_ek, hrr_cookie)
+        } else {
+            ch2_hs = _tls_build_client_hello_ex(cfg.sni, cli_rand, cli_sid, groups_mode, ch2_shares_mode, hybrid_pk, x_fb_pub, hrr_cookie)
+        }
+        _wch2 = try _tls_write_record_ver(fd, 22, 0x03, ch2_hs) with "sending TLS ClientHello2 after HelloRetryRequest"
+
+        sh2_hs = try _tls_read_handshake_single(fd, true, ccs_box) with "reading ServerHello after HelloRetryRequest"
+        srv_share = try tls_parse_server_hello_policy(sh2_hs, cli_sid, cfg.policy, sh_meta) with "parsing ServerHello after HelloRetryRequest"
+        if sh_meta[1] == 1 {
+            fail "tls: received second HelloRetryRequest"
+        }
+        if sh_meta[2] != neg_cipher {
+            fail "tls: ServerHello cipher suite changed after HelloRetryRequest"
+        }
+        if (hrr_grp != 0) and (sh_meta[0] != hrr_grp) {
+            fail "tls: ServerHello group does not match HelloRetryRequest"
+        }
+        transcript = bytes_concat(bytes_concat(transcript, ch2_hs), sh2_hs)
+    } else {
+        transcript = bytes_concat(ch_hs, sh_hs)
+    }
+
+    # 4. Derive Shared Secret & Handshake Traffic Keys (RFC 8446 Sec 7.1 + RFC 10024)
+    neg_grp = sh_meta[0]
+    shared = empty_b
+    if neg_grp == TLS_GROUP_SECP384R1_MLKEM1024 {
+        if not is_cnsa20 {
+            fail "tls: ServerHello selected unoffered group 0x11ED"
+        }
+        if len(srv_share) != 1665 {
+            fail "tls: invalid SecP384r1MLKEM1024 key_share length"
+        }
+        shared = try hybrid_kem_p384_1024_decaps_raw(cnsa_hyb_sk, srv_share) with "decapsulating SecP384r1MLKEM1024 key_share"
+    } elif neg_grp == TLS_GROUP_MLKEM1024 {
+        if not is_cnsa20 {
+            fail "tls: ServerHello selected unoffered group 0x0202"
+        }
+        if len(srv_share) != 1568 {
+            fail "tls: invalid MLKEM1024 key_share length"
+        }
+        shared = try ml_kem_1024_decaps(cnsa_ml_dk, srv_share) with "decapsulating MLKEM1024 key_share"
+    } elif neg_grp == TLS_GROUP_X25519_MLKEM768 {
+        if is_cnsa20 or (not use_hybrid) {
+            fail "tls: ServerHello selected unoffered group 0x11EC"
+        }
+        if len(srv_share) != 1120 {
+            fail "tls: invalid X25519MLKEM768 key_share length"
+        }
+        shared = try hybrid_kem_decaps_raw(hybrid_sk, srv_share) with "decapsulating X25519MLKEM768 key_share"
+    } elif neg_grp == TLS_GROUP_X25519 {
+        if is_cnsa20 or cfg.require_pqc {
+            fail "tls: ServerHello selected classical X25519 under PQC-only policy"
+        }
+        if len(srv_share) != 32 {
+            fail "tls: invalid X25519 key_share length"
+        }
+        shared = x25519(x_fb_priv, srv_share)
+        if _tls_is_zero(shared) {
+            fail "tls: all-zero X25519 shared secret rejected"
+        }
+    } else {
+        fail "tls: unsupported negotiated key exchange group"
+    }
+    defer { _tls_zeroize(shared) }
+
+    zeros_h = _tls_zeros(hash_len)
+    early_sec = _tls_hkdf_extract_for(neg_cipher, zeros_h, zeros_h)
+    derived1 = _tls_derive_secret_for(neg_cipher, early_sec, "derived", empty_b)
+    hs_sec = _tls_hkdf_extract_for(neg_cipher, derived1, shared)
+    defer {
+        _tls_zeroize(early_sec)
+        _tls_zeroize(derived1)
+        _tls_zeroize(hs_sec)
+    }
+    _tls_zeroize(hybrid_sk)
+    _tls_zeroize(x_fb_priv)
+    _tls_zeroize(cnsa_hyb_sk)
+    _tls_zeroize(cnsa_ml_dk)
+    _tls_zeroize(shared)
+    _tls_zeroize(early_sec)
+    _tls_zeroize(derived1)
+
+    c_hs_tr = _tls_derive_secret_for(neg_cipher, hs_sec, "c hs traffic", transcript)
+    s_hs_tr = _tls_derive_secret_for(neg_cipher, hs_sec, "s hs traffic", transcript)
+    c_hs_key = _tls_hkdf_expand_label_for(neg_cipher, c_hs_tr, "key", empty_b, 32)
+    c_hs_iv = _tls_hkdf_expand_label_for(neg_cipher, c_hs_tr, "iv", empty_b, 12)
+    s_hs_key = _tls_hkdf_expand_label_for(neg_cipher, s_hs_tr, "key", empty_b, 32)
+    s_hs_iv = _tls_hkdf_expand_label_for(neg_cipher, s_hs_tr, "iv", empty_b, 12)
+    defer {
+        _tls_zeroize(c_hs_tr)
+        _tls_zeroize(s_hs_tr)
+        _tls_zeroize(c_hs_key)
+        _tls_zeroize(c_hs_iv)
+        _tls_zeroize(s_hs_key)
+        _tls_zeroize(s_hs_iv)
+    }
+
+    # 5. Receive & decrypt Server EncryptedExtensions, Certificate, CertificateVerify, Finished
+    s_hs_seq = 0
+    hs_buf = bytes_new(16)
+    got_ee = false
+    got_cert = false
+    got_cv = false
+    got_sf = false
+    leaf_cert_hash = ""
+    leaf_pub = bytes_new(1)
+    leaf_rsa_exp = bytes_new(16)
+    leaf_key_kind = ints_new(2)
+    ints_set(leaf_key_kind, 0, 0)
+    chain_packed = bytes_new(16)
+    empty_ctx = bytes_new(0)
+    hs_iters = 0
+    for not got_sf {
+        hs_iters += 1
+        if hs_iters > 128 {
+            fail "tls: handshake record limit exceeded"
+        }
+        rec = try _tls_read_raw_record(fd) with "reading server handshake flight"
+        rty = bytes_get(rec, 0)
+        if rty == 20 {
+            # Ignore middlebox ChangeCipherSpec (RFC 8446 Sec 5), capped against DoS
+            c = ccs_box[0] + 1
+            if c > 4 {
+                fail "tls: excessive ChangeCipherSpec records"
+            }
+            if (len(rec) != 2) or (bytes_get(rec, 1) != 1) {
+                fail "tls: malformed ChangeCipherSpec record"
+            }
+            ints_set(ccs_box, 0, c)
+            continue
+        }
+        if rty == 21 {
+            fail "peer sent TLS alert during handshake"
+        }
+        if rty != 23 {
+            fail "unexpected TLS record type during encrypted handshake"
+        }
+        dec = try tls_decrypt_record_bytes(neg_cipher, rec, s_hs_key, s_hs_iv, s_hs_seq) with "decrypting server handshake"
+        s_hs_seq += 1
+        ity = bytes_get(dec, 0)
+        if ity == 21 {
+            fail "peer sent encrypted TLS alert during handshake"
+        }
+        if ity != 22 {
+            fail "tls: unexpected inner record type during handshake"
+        }
+        if len(dec) <= 1 {
+            fail "tls: empty encrypted handshake record"
+        }
+        hs_buf = bytes_concat(hs_buf, bytes_slice(dec, 1, len(dec)))
+        if len(hs_buf) > 196608 {
+            fail "tls: handshake buffer exceeds maximum size"
+        }
+
+        # Strict RFC 8446 handshake state machine:
+        #   EncryptedExtensions (8) -> Certificate (11) -> CertificateVerify (15) -> Finished (20)
+        off = 0
+        for (not got_sf) and ((off + 4) <= len(hs_buf)) {
+            mty = bytes_get(hs_buf, off)
+            mlen = _tls_u24(hs_buf, off + 1)
+            if mlen > 196608 {
+                fail "tls: handshake message exceeds maximum size"
+            }
+            if (off + 4 + mlen) > len(hs_buf) { break }
+            msg = bytes_slice(hs_buf, off, off + 4 + mlen)
+            if mty == 8 {
+                # EncryptedExtensions must come first
+                if (got_ee or got_cert) or got_cv {
+                    fail "tls: unexpected or duplicate EncryptedExtensions"
+                }
+                if mlen < 2 {
+                    fail "tls: truncated EncryptedExtensions"
+                }
+                ee_ext_len = _tls_u16(msg, 4)
+                if (ee_ext_len + 2) != mlen {
+                    fail "tls: EncryptedExtensions extensions length mismatch"
+                }
+                ee_pos = 6
+                ee_end = 6 + ee_ext_len
+                seen_ee_sni = false
+                seen_ee_groups = false
+                for (ee_pos + 4) <= ee_end {
+                    ee_etype = _tls_u16(msg, ee_pos)
+                    ee_elen = _tls_u16(msg, ee_pos + 2)
+                    ee_pos += 4
+                    if (ee_pos + ee_elen) > ee_end {
+                        fail "tls: truncated EncryptedExtensions extension"
+                    }
+                    if ee_etype == 0x0000 {
+                        if not sent_sni {
+                            fail "tls: unexpected unoffered server_name extension in EncryptedExtensions"
+                        }
+                        if seen_ee_sni {
+                            fail "tls: duplicate extension in EncryptedExtensions"
+                        }
+                        if ee_elen != 0 {
+                            fail "tls: non-empty server_name extension in EncryptedExtensions"
+                        }
+                        seen_ee_sni = true
+                    } elif ee_etype == 0x000A {
+                        # RFC 8446 §4.2.7: server may send supported_groups (NamedGroupList)
+                        if seen_ee_groups {
+                            fail "tls: duplicate extension in EncryptedExtensions"
+                        }
+                        if (ee_elen < 4) or ((ee_elen & 1) != 0) {
+                            fail "tls: malformed supported_groups extension in EncryptedExtensions"
+                        }
+                        if (2 + _tls_u16(msg, ee_pos)) != ee_elen {
+                            fail "tls: malformed supported_groups extension in EncryptedExtensions"
+                        }
+                        seen_ee_groups = true
+                    } else {
+                        fail "tls: unexpected or unoffered extension in EncryptedExtensions"
+                    }
+                    ee_pos += ee_elen
+                }
+                if ee_pos != ee_end {
+                    fail "tls: malformed EncryptedExtensions extension framing"
+                }
+                got_ee = true
+                transcript = bytes_concat(transcript, msg)
+            } elif mty == 11 {
+                # Certificate must come after EncryptedExtensions, once, with non-empty leaf cert
+                if not got_ee {
+                    fail "tls: Certificate received before EncryptedExtensions"
+                }
+                if got_cert {
+                    fail "tls: duplicate Certificate message"
+                }
+                if mlen < 9 {
+                    fail "tls: truncated Certificate message"
+                }
+                cctx_len = bytes_get(msg, 4)
+                if cctx_len != 0 {
+                    fail "tls: non-empty server Certificate request context"
+                }
+                list_pos = 5 + cctx_len
+                if (list_pos + 3) > len(msg) {
+                    fail "tls: truncated Certificate list"
+                }
+                list_len = _tls_u24(msg, list_pos)
+                list_end = list_pos + 3 + list_len
+                if (list_end != len(msg)) or (list_len < 5) {
+                    fail "tls: empty or malformed Certificate list"
+                }
+                cpos = list_pos + 3
+                entry_idx = 0
+                bytes_clear(chain_packed)
+                for cpos < list_end {
+                    if entry_idx >= 16 {
+                        fail "tls: Certificate chain exceeds maximum 16 entries"
+                    }
+                    if (cpos + 3) > list_end {
+                        fail "tls: truncated CertificateEntry length"
+                    }
+                    clen = _tls_u24(msg, cpos)
+                    if (clen == 0) or ((cpos + 3 + clen + 2) > list_end) {
+                        fail "tls: empty or truncated certificate entry"
+                    }
+                    entry_der = bytes_slice(msg, cpos + 3, cpos + 3 + clen)
+                    chain_packed = x509_pack_append_der(chain_packed, entry_der)
+                    if entry_idx == 0 {
+                        leaf_cert_hash = bytes_to_hex(sha256_bytes(entry_der))
+                        bytes_clear(leaf_rsa_exp)
+                        leaf_pub = try x509_extract_spki(entry_der, leaf_key_kind, leaf_rsa_exp) with "extracting leaf certificate SPKI"
+                    }
+                    cext_pos = cpos + 3 + clen
+                    cext_len = _tls_u16(msg, cext_pos)
+                    if cext_len != 0 {
+                        fail "tls: unexpected unoffered extension in CertificateEntry"
+                    }
+                    cext_end = cext_pos + 2
+                    if cext_end > list_end {
+                        fail "tls: CertificateEntry extensions exceed certificate_list bounds"
+                    }
+                    cpos = cext_end
+                    entry_idx += 1
+                }
+                if entry_idx == 0 {
+                    fail "tls: empty Certificate list"
+                }
+                got_cert = true
+                transcript = bytes_concat(transcript, msg)
+            } elif mty == 15 {
+                # CertificateVerify (RFC 8446 Sec 4.4.3): MUST follow Certificate, BEFORE Finished
+                if (not got_ee) or (not got_cert) {
+                    fail "tls: CertificateVerify received out of order"
+                }
+                if got_cv {
+                    fail "tls: duplicate CertificateVerify message"
+                }
+                if mlen < 4 {
+                    fail "tls: CertificateVerify signature invalid"
+                }
+                sig_scheme = _tls_u16(msg, 4)
+                sig_len = _tls_u16(msg, 6)
+                if (4 + sig_len) != mlen {
+                    fail "tls: CertificateVerify signature invalid"
+                }
+                sig_bytes = bytes_slice(msg, 8, 8 + sig_len)
+                if not tls_cert_verify_scheme_allowed(cfg.policy, sig_scheme) {
+                    fail "tls: CertificateVerify signature scheme not permitted by TLS policy"
+                }
+                cv_content = _tls_build_cert_verify_content_for(neg_cipher, transcript)
+                kk = leaf_key_kind[0]
+                if sig_scheme == 0x0906 {
+                    # ML-DSA-87 (CNSA 2.0 ONLY — offered solely under TLS_POLICY_CNSA20)
+                    if (not is_cnsa20) or ((kk != 6) or (sig_len != 4627)) {
+                        fail "tls: CertificateVerify signature invalid"
+                    }
+                    if not ml_dsa_87_verify(leaf_pub, cv_content, empty_ctx, sig_bytes) {
+                        fail "tls: CertificateVerify signature invalid"
+                    }
+                } elif sig_scheme == 0x0916 {
+                    # SLH-DSA-SHA2-256f (CNSA 2.0 ONLY — offered solely under TLS_POLICY_CNSA20)
+                    if (not is_cnsa20) or ((kk != 7) or (sig_len != 49856)) {
+                        fail "tls: CertificateVerify signature invalid"
+                    }
+                    if not slh_dsa_sha2_256f_verify(leaf_pub, cv_content, empty_ctx, sig_bytes) {
+                        fail "tls: CertificateVerify signature invalid"
+                    }
+                } elif sig_scheme == 0x0807 {
+                    # Ed25519 (rejected under strict CNSA 2.0)
+                    if is_cnsa20 or ((kk != 1) or (sig_len != 64)) {
+                        fail "tls: CertificateVerify signature invalid"
+                    }
+                    if not ed25519_verify(leaf_pub, cv_content, sig_bytes) {
+                        fail "tls: CertificateVerify signature invalid"
+                    }
+                } elif sig_scheme == 0x0403 {
+                    # ecdsa_secp256r1_sha256 (rejected under strict CNSA 2.0)
+                    if is_cnsa20 or (kk != 2) {
+                        fail "tls: CertificateVerify signature invalid"
+                    }
+                    rs = _tls_parse_ecdsa_der_sig_w(sig_bytes, 32) catch _e { empty_b }
+                    if len(rs) != 64 {
+                        fail "tls: CertificateVerify signature invalid"
+                    }
+                    sig_r32 = bytes_slice(rs, 0, 32)
+                    sig_s32 = bytes_slice(rs, 32, 64)
+                    cv_hash = sha256_bytes(cv_content)
+                    if not ecdsa_p256_verify(leaf_pub, cv_hash, sig_r32, sig_s32) {
+                        fail "tls: CertificateVerify signature invalid"
+                    }
+                } elif sig_scheme == 0x0503 {
+                    # ecdsa_secp384r1_sha384 (rejected under strict CNSA 2.0)
+                    if is_cnsa20 or (kk != 3) {
+                        fail "tls: CertificateVerify signature invalid"
+                    }
+                    rs = _tls_parse_ecdsa_der_sig_w(sig_bytes, 48) catch _e { empty_b }
+                    if len(rs) != 96 {
+                        fail "tls: CertificateVerify signature invalid"
+                    }
+                    sig_r48 = bytes_slice(rs, 0, 48)
+                    sig_s48 = bytes_slice(rs, 48, 96)
+                    cv_hash = sha384_bytes(cv_content)
+                    if not ecdsa_p384_verify(leaf_pub, cv_hash, sig_r48, sig_s48) {
+                        fail "tls: CertificateVerify signature invalid"
+                    }
+                } elif sig_scheme == 0x0804 {
+                    # rsa_pss_rsae_sha256 (rejected under strict CNSA 2.0)
+                    if is_cnsa20 or (kk != 4) {
+                        fail "tls: CertificateVerify signature invalid"
+                    }
+                    cv_hash = sha256_bytes(cv_content)
+                    if not rsa_pss_verify(leaf_pub, leaf_rsa_exp, 256, cv_hash, sig_bytes) {
+                        fail "tls: CertificateVerify signature invalid"
+                    }
+                } elif sig_scheme == 0x0805 {
+                    # rsa_pss_rsae_sha384 (rejected under strict CNSA 2.0)
+                    if is_cnsa20 or (kk != 4) {
+                        fail "tls: CertificateVerify signature invalid"
+                    }
+                    cv_hash = sha384_bytes(cv_content)
+                    if not rsa_pss_verify(leaf_pub, leaf_rsa_exp, 384, cv_hash, sig_bytes) {
+                        fail "tls: CertificateVerify signature invalid"
+                    }
+                } elif sig_scheme == 0x0806 {
+                    # rsa_pss_rsae_sha512 (rejected under strict CNSA 2.0)
+                    if is_cnsa20 or (kk != 4) {
+                        fail "tls: CertificateVerify signature invalid"
+                    }
+                    cv_hash = sha512_bytes(cv_content)
+                    if not rsa_pss_verify(leaf_pub, leaf_rsa_exp, 512, cv_hash, sig_bytes) {
+                        fail "tls: CertificateVerify signature invalid"
+                    }
+                } else {
+                    fail "tls: CertificateVerify signature invalid"
+                }
+                got_cv = true
+                transcript = bytes_concat(transcript, msg)
+            } elif mty == 20 {
+                # Finished: MUST follow EncryptedExtensions, Certificate, CertificateVerify
+                if not got_ee {
+                    fail "tls: missing EncryptedExtensions"
+                }
+                if not got_cert {
+                    fail "tls: missing Certificate"
+                }
+                if not got_cv {
+                    fail "tls: missing CertificateVerify"
+                }
+                if mlen != hash_len {
+                    fail "TLS 1.3 Server Finished invalid length"
+                }
+                # Verify Server Finished MAC BEFORE appending to transcript
+                s_fin_key = _tls_hkdf_expand_label_for(neg_cipher, s_hs_tr, "finished", empty_b, hash_len)
+                defer { _tls_zeroize(s_fin_key) }
+                exp_sf = _tls_hmac_for(neg_cipher, s_fin_key, _tls_hash_for(neg_cipher, transcript))
+                _tls_zeroize(s_fin_key)
+                got_sf_mac = bytes_slice(msg, 4, len(msg))
+                if not ct_eq_bytes(got_sf_mac, exp_sf) {
+                    fail "TLS 1.3 Server Finished MAC verification failed"
+                }
+                transcript = bytes_concat(transcript, msg)
+                got_sf = true
+            } else {
+                fail "tls: unexpected handshake message type"
+            }
+            off += 4 + mlen
+        }
+        if off > 0 {
+            hs_buf = bytes_slice(hs_buf, off, len(hs_buf))
+        }
+        if got_sf and (len(hs_buf) > 0) {
+            fail "tls: unexpected trailing data after Server Finished"
+        }
+    }
+
+    # 5b. Unconditional CNSA 2.0 Certificate Policy Gate + Full X.509 CA Chain Verification & Leaf Pin Check
+    if is_cnsa20 {
+        # Always enforce CNSA 2.0 policy on EVERY certificate in chain_packed (even for cert_pin_sha256 or insecure_skip_verify)
+        _ = try _tls_verify_chain_cnsa20_policy(chain_packed) with "verifying CNSA 2.0 policy on TLS certificate chain"
+    }
+    chain_depth = 0
+    if len(cfg.ca_pem) > 0 {
+        if is_cnsa20 {
+            chain_depth = try x509_verify_chain_pqc(chain_packed, cfg.ca_pem, cfg.sni, cfg.now_unix_s, POLICY_CNSA20) with "verifying CNSA 2.0 TLS certificate chain"
+        } else {
+            chain_depth = try x509_verify_chain(chain_packed, cfg.ca_pem, cfg.sni, cfg.now_unix_s) with "verifying TLS certificate chain"
+        }
+    }
+    if len(norm_pin) > 0 {
+        if not ct_eq_bytes(str_to_bytes(leaf_cert_hash), str_to_bytes(norm_pin)) {
+            fail "TLS certificate SHA-256 pin mismatch: got " + leaf_cert_hash
+        }
+    }
+
+    # 6. Derive Application Traffic Keys (RFC 8446 Sec 7.1)
+    derived2 = _tls_derive_secret_for(neg_cipher, hs_sec, "derived", empty_b)
+    master_sec = _tls_hkdf_extract_for(neg_cipher, derived2, zeros_h)
+    c_ap_tr = _tls_derive_secret_for(neg_cipher, master_sec, "c ap traffic", transcript)
+    s_ap_tr = _tls_derive_secret_for(neg_cipher, master_sec, "s ap traffic", transcript)
+    c_ap_key = _tls_hkdf_expand_label_for(neg_cipher, c_ap_tr, "key", empty_b, 32)
+    c_ap_iv = _tls_hkdf_expand_label_for(neg_cipher, c_ap_tr, "iv", empty_b, 12)
+    s_ap_key = _tls_hkdf_expand_label_for(neg_cipher, s_ap_tr, "key", empty_b, 32)
+    s_ap_iv = _tls_hkdf_expand_label_for(neg_cipher, s_ap_tr, "iv", empty_b, 12)
+    defer {
+        _tls_zeroize(derived2)
+        _tls_zeroize(master_sec)
+        _tls_zeroize(c_ap_tr)
+        _tls_zeroize(s_ap_tr)
+        _tls_zeroize(c_ap_key)
+        _tls_zeroize(c_ap_iv)
+        _tls_zeroize(s_ap_key)
+        _tls_zeroize(s_ap_iv)
+    }
+    _tls_zeroize(hs_sec)
+    _tls_zeroize(derived2)
+    _tls_zeroize(master_sec)
+
+    # 7. Send Client Finished (encrypted under c_hs_key/iv, seq=0)
+    c_fin_key = _tls_hkdf_expand_label_for(neg_cipher, c_hs_tr, "finished", empty_b, hash_len)
+    defer { _tls_zeroize(c_fin_key) }
+    c_fin_mac = _tls_hmac_for(neg_cipher, c_fin_key, _tls_hash_for(neg_cipher, transcript))
+    c_fin_hs = bytes_new(hash_len + 16)
+    bytes_push(c_fin_hs, 20)
+    _tls_push_u24(c_fin_hs, hash_len)
+    for i in 0..hash_len { bytes_push(c_fin_hs, bytes_get(c_fin_mac, i)) }
+    _wf = try _tls_write_encrypted_cipher(fd, neg_cipher, 22, c_fin_hs, c_hs_key, c_hs_iv, 0) with "sending Client Finished"
+    _tls_zeroize(c_hs_tr)
+    _tls_zeroize(s_hs_tr)
+    _tls_zeroize(c_hs_key)
+    _tls_zeroize(c_hs_iv)
+    _tls_zeroize(s_hs_key)
+    _tls_zeroize(s_hs_iv)
+    _tls_zeroize(c_fin_key)
+
+    # 8. Send encrypted Application Data (chunked <= 16384 bytes per record)
+    c_ap_seq = 0
+    rpos = 0
+    rlen = len(req_data)
+    for rpos < rlen {
+        take = rlen - rpos
+        if take > 16384 { take = 16384 }
+        chunk = bytes_slice(req_data, rpos, rpos + take)
+        _wa = try _tls_write_encrypted_cipher(fd, neg_cipher, 23, chunk, c_ap_key, c_ap_iv, c_ap_seq) with "sending TLS app data"
+        c_ap_seq += 1
+        rpos += take
+    }
+
+    # 9. Read encrypted Application Data until close_notify or clean EOF (4 MiB hard cap, fail loudly)
+    s_ap_seq = 0
+    resp = bytes_new(16)
+    pending = bytes_new(16)
+    post_hs_buf = bytes_new(16)
+    resp_total = 0
+    max_resp = 4194304
+    ap_non_data = 0
+    ap_recs = 0
+    got_close_notify = false
+    for true {
+        raw_err = ""
+        raw = _tls_read_raw_record(fd) catch e {
+            raw_err = e
+            empty_b
+        }
+        if len(raw_err) > 0 {
+            if raw_err == "TLS clean EOF at record boundary" {
+                break
+            }
+            fail raw_err
+        }
+        if len(raw) == 0 { break }
+        rty = bytes_get(raw, 0)
+        if rty != 23 {
+            fail "tls: unexpected plaintext record type in application data phase"
+        }
+        dec = try tls_decrypt_record_bytes(neg_cipher, raw, s_ap_key, s_ap_iv, s_ap_seq) with "decrypting TLS app data"
+        s_ap_seq += 1
+        ity = bytes_get(dec, 0)
+        if ity == 23 {
+            dlen = len(dec) - 1
+            if dlen == 0 {
+                ap_non_data += 1
+                if ap_non_data > 16 {
+                    fail "tls: excessive empty application records"
+                }
+                continue
+            }
+            ap_recs += 1
+            if ap_recs > 4096 {
+                fail "tls: excessive application data records"
+            }
+            if (resp_total + dlen) > max_resp {
+                fail "tls: response exceeds 4 MiB maximum"
+            }
+            pending = bytes_concat(pending, bytes_slice(dec, 1, len(dec)))
+            resp_total += dlen
+            if len(pending) >= 131072 {
+                resp = bytes_concat(resp, pending)
+                bytes_clear(pending)
+            }
+        } elif ity == 22 {
+            # Validate post-handshake messages: allow ONLY NewSessionTicket (4)
+            if len(dec) <= 1 {
+                fail "tls: empty encrypted handshake record"
+            }
+            ap_non_data += 1
+            if ap_non_data > 16 {
+                fail "tls: excessive post-handshake records"
+            }
+            post_hs_buf = bytes_concat(post_hs_buf, bytes_slice(dec, 1, len(dec)))
+            if len(post_hs_buf) > 32768 {
+                fail "tls: post-handshake buffer exceeds maximum size"
+            }
+            poff = 0
+            for poff < len(post_hs_buf) {
+                pmty = bytes_get(post_hs_buf, poff)
+                if pmty == 24 {
+                    fail "tls: KeyUpdate post-handshake message not supported"
+                }
+                if pmty == 13 {
+                    fail "tls: CertificateRequest post-handshake message not supported"
+                }
+                if pmty != 4 {
+                    fail "tls: unsupported post-handshake message type"
+                }
+                if (poff + 4) > len(post_hs_buf) {
+                    break
+                }
+                pmlen = _tls_u24(post_hs_buf, poff + 1)
+                if pmlen > 16384 {
+                    fail "tls: post-handshake NewSessionTicket exceeds maximum size (16384)"
+                }
+                if (poff + 4 + pmlen) > len(post_hs_buf) {
+                    break
+                }
+                poff += 4 + pmlen
+            }
+            if poff > 0 {
+                post_hs_buf = bytes_slice(post_hs_buf, poff, len(post_hs_buf))
+            }
+            continue
+        } elif ity == 21 {
+            # Encrypted alert: fail on fatal alerts (level == 2); break only on close_notify
+            if len(dec) < 3 {
+                fail "tls: malformed encrypted TLS alert"
+            }
+            alevel = bytes_get(dec, 1)
+            adesc = bytes_get(dec, 2)
+            if alevel == 2 {
+                fail "tls: received fatal TLS alert"
+            }
+            if (alevel == 1) and (adesc == 0) {
+                got_close_notify = true
+                break
+            }
+            fail "tls: received unexpected encrypted TLS alert"
+        } else {
+            fail "tls: unexpected inner record type"
+        }
+    }
+    _tls_zeroize(c_ap_tr)
+    _tls_zeroize(s_ap_tr)
+    _tls_zeroize(c_ap_key)
+    _tls_zeroize(c_ap_iv)
+    _tls_zeroize(s_ap_key)
+    _tls_zeroize(s_ap_iv)
+
+    if len(post_hs_buf) > 0 {
+        fail "tls: truncated post-handshake handshake message"
+    }
+    if len(pending) > 0 {
+        resp = bytes_concat(resp, pending)
+    }
+    if (not got_close_notify) and (resp_total == 0) {
+        fail "tls: empty response or timeout without close_notify"
+    }
+    if cfg.require_close_notify and (not got_close_notify) {
+        fail "tls: peer closed connection without TLS close_notify (possible truncation)"
+    }
+    return TlsResult(
+        data: resp,
+        negotiated_group: neg_grp,
+        cert_sha256: leaf_cert_hash,
+        chain_depth: chain_depth,
+        got_close_notify: got_close_notify,
+        negotiated_cipher: neg_cipher
+    )
+}
+
+fn tls_exchange_bytes_timeout(host_ip: str, port: int, sni: str, cert_pin_sha256: str, req_data: bytes, timeout_ms: int) bytes ! str {
+    cfg = TlsConfig(
+        port: port,
+        sni: sni,
+        ca_pem: "",
+        cert_pin_sha256: cert_pin_sha256,
+        now_unix_s: 0,
+        timeout_ms: timeout_ms,
+        hybrid_pqc: false,
+        require_pqc: false,
+        insecure_skip_verify: false,
+        require_close_notify: true
+    )
+    res = try tls_exchange_config(host_ip, cfg, req_data) with "TLS 1.3 exchange"
+    return res.data
+}
+
+fn tls_exchange_bytes(host_ip: str, port: int, sni: str, cert_pin_sha256: str, req_data: bytes) bytes ! str {
+    return try tls_exchange_bytes_timeout(host_ip, port, sni, cert_pin_sha256, req_data, 30000) with "TLS 1.3 exchange"
+}
+
+fn tls_exchange_str_timeout(host_ip: str, port: int, sni: str, cert_pin_sha256: str, req: str, timeout_ms: int) str ! str {
+    resp_b = try tls_exchange_bytes_timeout(host_ip, port, sni, cert_pin_sha256, str_to_bytes(req), timeout_ms) with "TLS 1.3 exchange"
+    return str_slice(resp_b, 0, len(resp_b))
+}
+
+fn tls_exchange_str(host_ip: str, port: int, sni: str, cert_pin_sha256: str, req: str) str ! str {
+    resp_b = try tls_exchange_bytes(host_ip, port, sni, cert_pin_sha256, str_to_bytes(req)) with "TLS 1.3 exchange"
+    return str_slice(resp_b, 0, len(resp_b))
+}

@@ -1,0 +1,68 @@
+{
+  "name": "sparlang-vscode",
+  "displayName": "SparLang",
+  "description": "Language support and zero-C Language Server Protocol (LSP) integration for SparLang (.spar)",
+  "version": "0.9.5",
+  "publisher": "sparlang",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters"
+  ],
+  "keywords": [
+    "spar",
+    "sparlang",
+    "lsp",
+    "zero-c",
+    "sandbox"
+  ],
+  "activationEvents": [
+    "onLanguage:spar"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "spar",
+        "aliases": [
+          "SparLang",
+          "spar"
+        ],
+        "extensions": [
+          ".spar"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "spar",
+        "scopeName": "source.spar",
+        "path": "./syntaxes/spar.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "SparLang",
+      "properties": {
+        "sparlang.lspPath": {
+          "type": "string",
+          "default": "bin/spar-lsp",
+          "description": "Path to the compiled SparLang LSP binary (built from tools/spar_lsp.spar)."
+        }
+      }
+    },
+    "configurationDefaults": {
+      "[spar]": {
+        "editor.formatOnSave": true,
+        "editor.defaultFormatter": "sparlang.sparlang-vscode"
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

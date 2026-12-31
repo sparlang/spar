@@ -1,0 +1,2 @@
+# Built on demand by `make playground` (playground/build_playground.spar)
+dist/*.wasm

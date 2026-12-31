@@ -1,0 +1,58 @@
+allow stdout
+allow alloc
+allow clock
+
+use std/json
+
+@schema
+record TelemetryDoc {
+    id: int
+    service: str
+    latency_us: int
+    status: int
+    ok: bool
+    payload_bytes: int
+}
+
+fn build_doc(i: int) str {
+    lat = ((i * 73) + 19) % 400
+    st = 200
+    if (i % 19) == 0 { st = 503 }
+    if (i % 37) == 0 { st = 429 }
+    plen = 64 + ((i * 11) % 4096)
+    return "\{" + json_kv_int("id", i) + "," + json_kv_str("service", "svc-{i % 16}") + "," + json_kv_int("latency_us", lat) + "," + json_kv_int("status", st) + "," + json_kv_bool("ok", st == 200) + "," + json_kv_int("payload_bytes", plen) + "\}"
+}
+
+fn parse_one(doc: str) int ! str {
+    d = try json_decode<TelemetryDoc>(doc)
+    ok_bit = 0
+    if d.ok { ok_bit = 1 }
+    return (d.id + (d.latency_us * 3) + (d.status * 7) + (ok_bit * 13) + (len(d.service) * 17) + (d.payload_bytes * 5)) & 0x7FFFFFFF
+}
+
+run {
+    docs: [str] = []
+    in_bytes = 0
+    for i in 0..5000 {
+        d = build_doc(i)
+        in_bytes += len(d)
+        push(docs, d)
+    }
+
+    t0 = clock_ns()
+    acc = 0
+    for i in 0..len(docs) {
+        arena 16384 {
+            v = parse_one(docs[i]) catch err {
+                print("PARSE_ERROR at {i}: {err}")
+                exit(1)
+                0
+            }
+            acc = (acc + v) & 0x7FFFFFFF
+        }
+    }
+    elapsed_us = (clock_ns() - t0) / 1000
+    print("INPUT_BYTES {in_bytes}")
+    print("CHECKSUM {acc}")
+    print("ELAPSED_US {elapsed_us}")
+}

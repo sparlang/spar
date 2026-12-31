@@ -1,0 +1,2461 @@
+# std/x509.spar — Pure zero-C RFC 5280 / RFC 6125 X.509 PKI parser & verifier in Spar
+# Implements: Strict Base64 & PEM decoding, ASN.1 DER X.509 certificate parser,
+#             SPKI extraction (Ed25519, ECDSA P-256/P-384, RSA-2048..4096, ML-DSA-65, ML-DSA-87, SLH-DSA-SHA2-256f),
+#             UTC/GeneralizedTime epoch conversion, RFC 6125 hostname/SAN matching,
+#             X.509 signature verification, USG EO 14412 / CNSA 2.0 policy gate, and full CA chain validation.
+# Import with: `use std/x509 allow alloc`
+
+allow alloc
+
+use std/crypto allow alloc
+
+# Key & Policy Constants (Phase PQC-2: USG EO 14412 / NSA CNSA 2.0)
+const X509_KEY_ED25519: int = 1
+const X509_KEY_ECDSA_P256: int = 2
+const X509_KEY_ECDSA_P384: int = 3
+const X509_KEY_RSA: int = 4
+const X509_KEY_ML_DSA_65: int = 5
+const X509_KEY_ML_DSA_87: int = 6
+const X509_KEY_SLH_DSA_256F: int = 7
+
+const POLICY_NIST: int = 1
+const POLICY_USG_EO14412: int = 2
+const POLICY_CNSA20: int = 3
+
+# -----------------------------------------------------------------------------
+# 1. Packed DER Chain Helpers ([u32_be(len) || der_bytes]*)
+# -----------------------------------------------------------------------------
+
+fn _x509_push_be32(buf: bytes, v: int) {
+    bytes_push(buf, (v >> 24) & 255)
+    bytes_push(buf, (v >> 16) & 255)
+    bytes_push(buf, (v >> 8) & 255)
+    bytes_push(buf, v & 255)
+}
+
+pure fn _x509_read_be32(buf: bytes, off: int) int {
+    b0 = bytes_get(buf, off)
+    b1 = bytes_get(buf, off + 1)
+    b2 = bytes_get(buf, off + 2)
+    b3 = bytes_get(buf, off + 3)
+    return (((b0 << 24) | (b1 << 16)) | (b2 << 8)) | b3
+}
+
+fn _x509_push_be16(buf: bytes, v: int) {
+    bytes_push(buf, (v >> 8) & 255)
+    bytes_push(buf, v & 255)
+}
+
+pure fn _x509_read_be16(buf: bytes, off: int) int {
+    return (bytes_get(buf, off) << 8) | bytes_get(buf, off + 1)
+}
+
+# Note: `packed` must be pre-allocated with capacity >= len(packed) + 4 + len(der).
+fn x509_pack_push_der(packed: bytes, der: bytes) {
+    n = len(der)
+    _x509_push_be32(packed, n)
+    for i in 0..n {
+        bytes_push(packed, bytes_get(der, i))
+    }
+}
+
+fn x509_pack_append_der(packed: bytes, der: bytes) bytes {
+    pn = len(packed)
+    dn = len(der)
+    out = bytes_new((pn + dn) + 32)
+    for i in 0..pn {
+        bytes_push(out, bytes_get(packed, i))
+    }
+    x509_pack_push_der(out, der)
+    return out
+}
+
+fn x509_pack_der_chain(a: bytes, b: bytes) bytes {
+    out = bytes_new((len(a) + len(b)) + 32)
+    if len(a) > 0 {
+        x509_pack_push_der(out, a)
+    }
+    if len(b) > 0 {
+        x509_pack_push_der(out, b)
+    }
+    return out
+}
+
+fn x509_pack_count(packed: bytes) int ! str {
+    n = len(packed)
+    pos = 0
+    count = 0
+    for pos < n {
+        if (pos + 4) > n {
+            fail "x509: truncated packed DER length header"
+        }
+        dlen = _x509_read_be32(packed, pos)
+        pos += 4
+        if (dlen <= 0) or ((pos + dlen) > n) {
+            fail "x509: invalid or truncated packed DER entry"
+        }
+        pos += dlen
+        count += 1
+    }
+    return count
+}
+
+fn x509_pack_get(packed: bytes, idx: int) bytes ! str {
+    if idx < 0 {
+        fail "x509: negative packed DER index"
+    }
+    n = len(packed)
+    pos = 0
+    cur = 0
+    for pos < n {
+        if (pos + 4) > n {
+            fail "x509: truncated packed DER length header"
+        }
+        dlen = _x509_read_be32(packed, pos)
+        pos += 4
+        if (dlen <= 0) or ((pos + dlen) > n) {
+            fail "x509: invalid or truncated packed DER entry"
+        }
+        if cur == idx {
+            return bytes_slice(packed, pos, pos + dlen)
+        }
+        pos += dlen
+        cur += 1
+    }
+    fail "x509: packed DER index out of range"
+}
+
+# -----------------------------------------------------------------------------
+# 2. Strict Base64 & PEM Decoding
+# -----------------------------------------------------------------------------
+
+pure fn _x509_is_ws(c: int) bool {
+    return ((c == 32) or (c == 9)) or ((c == 10) or (c == 13))
+}
+
+pure fn _x509_b64_val(c: int) int {
+    if (c >= 65) and (c <= 90) { return c - 65 }
+    if (c >= 97) and (c <= 122) { return (c - 97) + 26 }
+    if (c >= 48) and (c <= 57) { return (c - 48) + 52 }
+    if c == 43 { return 62 }
+    if c == 47 { return 63 }
+    if c == 61 { return 64 }
+    return -1
+}
+
+fn _x509_b64_decode_range(s: str, lo: int, hi: int) bytes ! str {
+    if (lo < 0) or (hi < lo) {
+        fail "x509: invalid Base64 range"
+    }
+    out = bytes_new((((hi - lo) * 3) / 4) + 32)
+    q0 = 0
+    q1 = 0
+    q2 = 0
+    q3 = 0
+    qlen = 0
+    seen_pad = false
+
+    for i in lo..hi {
+        c = str_byte(s, i)
+        if _x509_is_ws(c) {
+            continue
+        }
+        if seen_pad {
+            fail "x509: trailing Base64 data after padding"
+        }
+        v = _x509_b64_val(c)
+        if v < 0 {
+            fail "x509: invalid Base64 character"
+        }
+        if qlen == 0 {
+            q0 = v
+            qlen = 1
+        } elif qlen == 1 {
+            q1 = v
+            qlen = 2
+        } elif qlen == 2 {
+            q2 = v
+            qlen = 3
+        } else {
+            q3 = v
+            qlen = 0
+            if (q0 == 64) or (q1 == 64) {
+                fail "x509: invalid Base64 padding in first two chars"
+            }
+            if q2 == 64 {
+                if q3 != 64 {
+                    fail "x509: invalid Base64 single '=' in third position"
+                }
+                if (q1 & 15) != 0 {
+                    fail "x509: non-zero trailing Base64 pad bits (==)"
+                }
+                bytes_push(out, ((q0 << 2) | (q1 >> 4)) & 255)
+                seen_pad = true
+            } elif q3 == 64 {
+                if (q2 & 3) != 0 {
+                    fail "x509: non-zero trailing Base64 pad bits (=)"
+                }
+                bytes_push(out, ((q0 << 2) | (q1 >> 4)) & 255)
+                bytes_push(out, (((q1 & 15) << 4) | (q2 >> 2)) & 255)
+                seen_pad = true
+            } else {
+                bytes_push(out, ((q0 << 2) | (q1 >> 4)) & 255)
+                bytes_push(out, (((q1 & 15) << 4) | (q2 >> 2)) & 255)
+                bytes_push(out, (((q2 & 3) << 6) | q3) & 255)
+            }
+        }
+    }
+
+    if qlen != 0 {
+        fail "x509: truncated Base64 input (not a multiple of 4)"
+    }
+    return out
+}
+
+fn x509_b64_decode(s: str) bytes ! str {
+    return try _x509_b64_decode_range(s, 0, len(s)) with "decoding Base64"
+}
+
+pure fn _x509_str_matches_at(s: str, pos: int, pat: str) bool {
+    plen = len(pat)
+    if (pos + plen) > len(s) {
+        return false
+    }
+    for i in 0..plen {
+        if str_byte(s, pos + i) != str_byte(pat, i) {
+            return false
+        }
+    }
+    return true
+}
+
+fn x509_pem_to_der_list(pem_bundle: str) bytes ! str {
+    begin_hdr = "-----BEGIN CERTIFICATE-----"
+    end_hdr = "-----END CERTIFICATE-----"
+    blen = len(begin_hdr)
+    elen = len(end_hdr)
+    n = len(pem_bundle)
+    out = bytes_new(n + 64)
+
+    pos = 0
+    for pos < n {
+        # Advance to start of current line, find end of line
+        line_start = pos
+        line_end = pos
+        for (line_end < n) and (str_byte(pem_bundle, line_end) != 10) {
+            line_end += 1
+        }
+        next_pos = line_end
+        if next_pos < n {
+            next_pos += 1
+        }
+        # Trim trailing CR/spaces/tabs on the header line
+        trim_end = line_end
+        for (trim_end > line_start) and _x509_is_ws(str_byte(pem_bundle, trim_end - 1)) {
+            trim_end -= 1
+        }
+
+        if ((trim_end - line_start) == blen) and _x509_str_matches_at(pem_bundle, line_start, begin_hdr) {
+            body_start = next_pos
+            cur = next_pos
+            found_end = false
+            body_end = body_start
+            for cur < n {
+                ls = cur
+                le = cur
+                for (le < n) and (str_byte(pem_bundle, le) != 10) {
+                    le += 1
+                }
+                np = le
+                if np < n {
+                    np += 1
+                }
+                te = le
+                for (te > ls) and _x509_is_ws(str_byte(pem_bundle, te - 1)) {
+                    te -= 1
+                }
+                if ((te - ls) == elen) and _x509_str_matches_at(pem_bundle, ls, end_hdr) {
+                    body_end = ls
+                    cur = np
+                    found_end = true
+                    break
+                }
+                cur = np
+            }
+            if not found_end {
+                fail "x509: unclosed PEM CERTIFICATE block"
+            }
+            der = try _x509_b64_decode_range(pem_bundle, body_start, body_end) with "decoding PEM certificate body"
+            if len(der) == 0 {
+                fail "x509: empty PEM CERTIFICATE block"
+            }
+            x509_pack_push_der(out, der)
+            pos = cur
+        } else {
+            pos = next_pos
+        }
+    }
+    return out
+}
+
+# -----------------------------------------------------------------------------
+# 3. Strict ASN.1 DER Primitives
+# -----------------------------------------------------------------------------
+
+fn _x509_der_tlv(buf: bytes, pos: int, end: int, out: [int]) bool {
+    # Strict DER TLV reader over [pos, end).
+    # Writes out[0] = tag, out[1] = val_start, out[2] = val_end.
+    if (pos < 0) or (pos >= end) { return false }
+    tag = bytes_get(buf, pos)
+    if (tag & 0x1F) == 0x1F { return false }
+    p = pos + 1
+    if p >= end { return false }
+    l0 = bytes_get(buf, p)
+    p += 1
+    vlen = 0
+    if (l0 & 0x80) == 0 {
+        vlen = l0
+    } else {
+        nbytes = l0 & 0x7F
+        if (nbytes < 1) or (nbytes > 3) { return false }
+        if (p + nbytes) > end { return false }
+        if bytes_get(buf, p) == 0 { return false }
+        for i in 0..nbytes {
+            vlen = (vlen << 8) | bytes_get(buf, p + i)
+        }
+        p += nbytes
+        if vlen < 128 { return false }
+    }
+    if (p + vlen) > end { return false }
+    ints_set(out, 0, tag)
+    ints_set(out, 1, p)
+    ints_set(out, 2, p + vlen)
+    return true
+}
+
+pure fn _x509_check_der_int(buf: bytes, lo: int, hi: int) bool {
+    n = hi - lo
+    if n <= 0 { return false }
+    if n >= 2 {
+        b0 = bytes_get(buf, lo)
+        b1 = bytes_get(buf, lo + 1)
+        if (b0 == 0) and ((b1 & 0x80) == 0) { return false }
+        if (b0 == 0xFF) and ((b1 & 0x80) != 0) { return false }
+    }
+    return true
+}
+
+pure fn _x509_check_der_bitstring(buf: bytes, lo: int, hi: int) bool {
+    n = hi - lo
+    if n < 1 { return false }
+    unused = bytes_get(buf, lo)
+    if unused > 7 { return false }
+    if (n == 1) and (unused != 0) { return false }
+    if unused > 0 {
+        last = bytes_get(buf, hi - 1)
+        mask = (1 << unused) - 1
+        if (last & mask) != 0 { return false }
+    }
+    return true
+}
+
+fn _x509_parse_nonneg_small_int(buf: bytes, lo: int, hi: int) int ! str {
+    if not _x509_check_der_int(buf, lo, hi) {
+        fail "x509: non-minimal DER INTEGER"
+    }
+    if (bytes_get(buf, lo) & 0x80) != 0 {
+        fail "x509: negative DER INTEGER where non-negative required"
+    }
+    s = lo
+    if (bytes_get(buf, s) == 0) and ((hi - s) > 1) {
+        s += 1
+    }
+    n = hi - s
+    if n > 4 {
+        # Clamp very large positive integers safely (e.g. pathLenConstraint)
+        return 1000000000
+    }
+    val = 0
+    for i in 0..n {
+        val = (val << 8) | bytes_get(buf, s + i)
+    }
+    return val
+}
+
+fn _x509_der_int_to_fixed(buf: bytes, lo: int, hi: int, width: int) bytes ! str {
+    if not _x509_check_der_int(buf, lo, hi) {
+        fail "x509: non-minimal DER INTEGER in ECDSA signature"
+    }
+    s = lo
+    n = hi - s
+    if n <= 0 {
+        fail "x509: empty DER INTEGER in ECDSA signature"
+    }
+    b0 = bytes_get(buf, s)
+    if (b0 & 0x80) != 0 {
+        fail "x509: negative DER INTEGER in ECDSA signature"
+    }
+    if b0 == 0 {
+        if n == 1 {
+            fail "x509: zero DER INTEGER in ECDSA signature"
+        }
+        s += 1
+        n -= 1
+    }
+    if n > width {
+        fail "x509: ECDSA signature integer exceeds curve width"
+    }
+    out = bytes_new(width + 8)
+    pad = width - n
+    for _i in 0..pad { bytes_push(out, 0) }
+    for i in 0..n { bytes_push(out, bytes_get(buf, s + i)) }
+    if bytes_is_all_zero(out) {
+        fail "x509: zero integer in ECDSA signature"
+    }
+    return out
+}
+
+fn _x509_parse_ecdsa_sig(sig: bytes, width: int, out_r: bytes, out_s: bytes) int ! str {
+    n = len(sig)
+    if n < 8 {
+        fail "x509: truncated ECDSA DER signature"
+    }
+    tlv = ints_new(4)
+    if (not _x509_der_tlv(sig, 0, n, tlv)) or ((tlv[0] != 0x30) or (tlv[2] != n)) {
+        fail "x509: malformed ECDSA DER SEQUENCE"
+    }
+    p = tlv[1]
+    seq_end = tlv[2]
+    if (not _x509_der_tlv(sig, p, seq_end, tlv)) or (tlv[0] != 0x02) {
+        fail "x509: malformed ECDSA DER r INTEGER"
+    }
+    r = try _x509_der_int_to_fixed(sig, tlv[1], tlv[2], width) with "decoding ECDSA r"
+    p = tlv[2]
+    if (not _x509_der_tlv(sig, p, seq_end, tlv)) or ((tlv[0] != 0x02) or (tlv[2] != seq_end)) {
+        fail "x509: malformed ECDSA DER s INTEGER"
+    }
+    s = try _x509_der_int_to_fixed(sig, tlv[1], tlv[2], width) with "decoding ECDSA s"
+    for i in 0..width {
+        bytes_push(out_r, bytes_get(r, i))
+        bytes_push(out_s, bytes_get(s, i))
+    }
+    return width
+}
+
+# -----------------------------------------------------------------------------
+# 4. UTC Time & GeneralizedTime Parsing (RFC 5280 Sec 4.1.2.5)
+# -----------------------------------------------------------------------------
+
+pure fn _x509_is_leap(y: int) bool {
+    if (y % 4) != 0 { return false }
+    if (y % 100) != 0 { return true }
+    return (y % 400) == 0
+}
+
+pure fn _x509_days_in_month(y: int, m: int) int {
+    if m == 2 {
+        if _x509_is_leap(y) { return 29 }
+        return 28
+    }
+    if ((m == 4) or (m == 6)) or ((m == 9) or (m == 11)) {
+        return 30
+    }
+    return 31
+}
+
+pure fn _x509_digit2(buf: bytes, off: int) int {
+    c0 = bytes_get(buf, off)
+    c1 = bytes_get(buf, off + 1)
+    if ((c0 < 48) or (c0 > 57)) or ((c1 < 48) or (c1 > 57)) {
+        return -1
+    }
+    return ((c0 - 48) * 10) + (c1 - 48)
+}
+
+fn _x509_ymd_hms_to_unix(y: int, mo: int, d: int, hh: int, mm: int, ss: int) int ! str {
+    if (y < 1950) or (y > 9999) {
+        fail "x509: certificate timestamp year out of supported range (1950..9999)"
+    }
+    if (mo < 1) or (mo > 12) {
+        fail "x509: invalid certificate timestamp month"
+    }
+    dim = _x509_days_in_month(y, mo)
+    if (d < 1) or (d > dim) {
+        fail "x509: invalid certificate timestamp day"
+    }
+    if ((hh < 0) or (hh > 23)) or (((mm < 0) or (mm > 59)) or ((ss < 0) or (ss > 59))) {
+        fail "x509: invalid certificate timestamp time-of-day"
+    }
+    # Exact O(1) Howard Hinnant civil-to-days formula (valid for y in 1950..9999, no int64 overflow)
+    y_adj = y
+    m_adj = mo - 3
+    if mo <= 2 {
+        y_adj = y - 1
+        m_adj = mo + 9
+    }
+    era = y_adj / 400
+    yoe = y_adj - (era * 400)
+    doy = (((153 * m_adj) + 2) / 5) + (d - 1)
+    doe = (((yoe * 365) + (yoe / 4)) - (yoe / 100)) + doy
+    days = ((era * 146097) + doe) - 719468
+    return (((days * 86400) + (hh * 3600)) + (mm * 60)) + ss
+}
+
+fn _x509_parse_time(buf: bytes, pos: int, end: int, out_unix: [int]) int ! str {
+    tlv = ints_new(4)
+    if not _x509_der_tlv(buf, pos, end, tlv) {
+        fail "x509: truncated Validity time TLV"
+    }
+    tag = tlv[0]
+    s = tlv[1]
+    e = tlv[2]
+    vlen = e - s
+    year = 0
+    off = s
+
+    if tag == 0x17 {
+        # UTCTime: YYMMDDHHMMSSZ (13 bytes)
+        if (vlen != 13) or (bytes_get(buf, e - 1) != 90) {
+            fail "x509: malformed UTCTime"
+        }
+        yy = _x509_digit2(buf, off)
+        if yy < 0 {
+            fail "x509: invalid UTCTime year digits"
+        }
+        if yy >= 50 {
+            year = 1900 + yy
+        } else {
+            year = 2000 + yy
+        }
+        off += 2
+    } elif tag == 0x18 {
+        # GeneralizedTime: YYYYMMDDHHMMSSZ (15 bytes)
+        if (vlen != 15) or (bytes_get(buf, e - 1) != 90) {
+            fail "x509: malformed GeneralizedTime"
+        }
+        yhi = _x509_digit2(buf, off)
+        ylo = _x509_digit2(buf, off + 2)
+        if (yhi < 0) or (ylo < 0) {
+            fail "x509: invalid GeneralizedTime year digits"
+        }
+        year = (yhi * 100) + ylo
+        off += 4
+    } else {
+        fail "x509: unsupported Validity time ASN.1 tag"
+    }
+
+    mo = _x509_digit2(buf, off)
+    d = _x509_digit2(buf, off + 2)
+    hh = _x509_digit2(buf, off + 4)
+    mm = _x509_digit2(buf, off + 6)
+    ss = _x509_digit2(buf, off + 8)
+    if ((mo < 0) or (d < 0)) or (((hh < 0) or (mm < 0)) or (ss < 0)) {
+        fail "x509: non-digit in certificate timestamp"
+    }
+    ts = try _x509_ymd_hms_to_unix(year, mo, d, hh, mm, ss) with "converting certificate timestamp"
+    ints_set(out_unix, 0, ts)
+    return e
+}
+
+# -----------------------------------------------------------------------------
+# 5. SubjectPublicKeyInfo (SPKI) Extraction
+# -----------------------------------------------------------------------------
+
+fn _x509_extract_spki_inner(spki_der: bytes, out_kind: [int], out_aux: bytes) bytes ! str {
+    if len(out_aux) != 0 {
+        fail "x509: out_aux buffer must be empty"
+    }
+    n = len(spki_der)
+    tlv = ints_new(4)
+    if (not _x509_der_tlv(spki_der, 0, n, tlv)) or ((tlv[0] != 0x30) or (tlv[2] != n)) {
+        fail "x509: malformed SubjectPublicKeyInfo SEQUENCE"
+    }
+    spki_p = tlv[1]
+    spki_end = tlv[2]
+
+    # algorithm ::= AlgorithmIdentifier (SEQUENCE)
+    if (not _x509_der_tlv(spki_der, spki_p, spki_end, tlv)) or (tlv[0] != 0x30) {
+        fail "x509: malformed SPKI algorithm SEQUENCE"
+    }
+    alg_p = tlv[1]
+    alg_end = tlv[2]
+    spki_p = alg_end
+
+    if (not _x509_der_tlv(spki_der, alg_p, alg_end, tlv)) or (tlv[0] != 0x06) {
+        fail "x509: malformed SPKI algorithm OID"
+    }
+    oid_b = bytes_slice(spki_der, tlv[1], tlv[2])
+    alg_rem = tlv[2]
+
+    oid_ed25519 = hex_to_bytes("2b6570")
+    oid_ec_pub = hex_to_bytes("2a8648ce3d0201")
+    oid_p256 = hex_to_bytes("2a8648ce3d030107")
+    oid_p384 = hex_to_bytes("2b81040022")
+    oid_rsa = hex_to_bytes("2a864886f70d010101")
+    oid_dsa = hex_to_bytes("2a8648ce380401")
+    oid_mldsa65 = hex_to_bytes("608648016503040312")
+    oid_mldsa87 = hex_to_bytes("608648016503040313")
+    oid_slhdsa256f = hex_to_bytes("608648016503040319")
+
+    key_kind = 0
+    if ct_eq_bytes(oid_b, oid_ed25519) {
+        if alg_rem != alg_end {
+            fail "x509: unexpected parameters for Ed25519 SPKI"
+        }
+        key_kind = 1
+    } elif ct_eq_bytes(oid_b, oid_ec_pub) {
+        if (not _x509_der_tlv(spki_der, alg_rem, alg_end, tlv)) or ((tlv[0] != 0x06) or (tlv[2] != alg_end)) {
+            fail "x509: malformed EC curve OID in SPKI"
+        }
+        curve_oid = bytes_slice(spki_der, tlv[1], tlv[2])
+        if ct_eq_bytes(curve_oid, oid_p256) {
+            key_kind = 2
+        } elif ct_eq_bytes(curve_oid, oid_p384) {
+            key_kind = 3
+        } else {
+            fail "x509: unsupported EC curve in SPKI"
+        }
+    } elif ct_eq_bytes(oid_b, oid_rsa) {
+        if (not _x509_der_tlv(spki_der, alg_rem, alg_end, tlv)) or ((tlv[0] != 0x05) or ((tlv[1] != tlv[2]) or (tlv[2] != alg_end))) {
+            fail "x509: RSA SPKI requires NULL parameters"
+        }
+        key_kind = 4
+    } elif ct_eq_bytes(oid_b, oid_mldsa65) {
+        if alg_rem != alg_end {
+            fail "x509: unexpected parameters for ML-DSA-65 SPKI"
+        }
+        key_kind = 5
+    } elif ct_eq_bytes(oid_b, oid_mldsa87) {
+        if alg_rem != alg_end {
+            fail "x509: unexpected parameters for ML-DSA-87 SPKI"
+        }
+        key_kind = 6
+    } elif ct_eq_bytes(oid_b, oid_slhdsa256f) {
+        if alg_rem != alg_end {
+            fail "x509: unexpected parameters for SLH-DSA-SHA2-256f SPKI"
+        }
+        key_kind = 7
+    } elif ct_eq_bytes(oid_b, oid_dsa) {
+        fail "x509: deprecated DSA public key algorithm rejected"
+    } else {
+        fail "x509: unsupported SPKI public key algorithm"
+    }
+
+    # subjectPublicKey ::= BIT STRING (0x03)
+    if (not _x509_der_tlv(spki_der, spki_p, spki_end, tlv)) or ((tlv[0] != 0x03) or (tlv[2] != spki_end)) {
+        fail "x509: malformed subjectPublicKey BIT STRING"
+    }
+    bs_s = tlv[1]
+    bs_e = tlv[2]
+    if ((bs_e - bs_s) < 2) or (bytes_get(spki_der, bs_s) != 0) {
+        fail "x509: invalid subjectPublicKey unused bits"
+    }
+    pub_raw = bytes_slice(spki_der, bs_s + 1, bs_e)
+
+    if key_kind == 1 {
+        if len(pub_raw) != 32 {
+            fail "x509: invalid Ed25519 public key length"
+        }
+        ints_set(out_kind, 0, 1)
+        return pub_raw
+    } elif key_kind == 2 {
+        if (len(pub_raw) != 65) or (bytes_get(pub_raw, 0) != 0x04) {
+            fail "x509: invalid P-256 uncompressed public key"
+        }
+        ints_set(out_kind, 0, 2)
+        return pub_raw
+    } elif key_kind == 3 {
+        if (len(pub_raw) != 97) or (bytes_get(pub_raw, 0) != 0x04) {
+            fail "x509: invalid P-384 uncompressed public key"
+        }
+        ints_set(out_kind, 0, 3)
+        return pub_raw
+    } elif key_kind == 5 {
+        if len(pub_raw) != 1952 {
+            fail "x509: invalid ML-DSA-65 public key length"
+        }
+        t1_or = 0
+        for i in 32..1952 { t1_or = t1_or | bytes_get(pub_raw, i) }
+        if t1_or == 0 {
+            fail "x509: degenerate all-zero ML-DSA-65 public key"
+        }
+        ints_set(out_kind, 0, 5)
+        return pub_raw
+    } elif key_kind == 6 {
+        if len(pub_raw) != 2592 {
+            fail "x509: invalid ML-DSA-87 public key length"
+        }
+        t1_or = 0
+        for i in 32..2592 { t1_or = t1_or | bytes_get(pub_raw, i) }
+        if t1_or == 0 {
+            fail "x509: degenerate all-zero ML-DSA-87 public key"
+        }
+        ints_set(out_kind, 0, 6)
+        return pub_raw
+    } elif key_kind == 7 {
+        if (len(pub_raw) != 64) or bytes_is_all_zero(pub_raw) {
+            fail "x509: invalid or degenerate SLH-DSA-SHA2-256f public key"
+        }
+        ints_set(out_kind, 0, 7)
+        return pub_raw
+    }
+
+    # RSA: RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }
+    rn = len(pub_raw)
+    if (not _x509_der_tlv(pub_raw, 0, rn, tlv)) or ((tlv[0] != 0x30) or (tlv[2] != rn)) {
+        fail "x509: malformed RSAPublicKey SEQUENCE"
+    }
+    rp = tlv[1]
+    rend = tlv[2]
+
+    # modulus INTEGER
+    if (not _x509_der_tlv(pub_raw, rp, rend, tlv)) or (tlv[0] != 0x02) {
+        fail "x509: malformed RSA modulus INTEGER"
+    }
+    ms = tlv[1]
+    me = tlv[2]
+    rp = me
+    if not _x509_check_der_int(pub_raw, ms, me) {
+        fail "x509: non-minimal RSA modulus INTEGER"
+    }
+    if (bytes_get(pub_raw, ms) & 0x80) != 0 {
+        fail "x509: negative RSA modulus"
+    }
+    if bytes_get(pub_raw, ms) == 0 {
+        ms += 1
+    }
+    mlen = me - ms
+    if (mlen < 256) or (mlen > 512) {
+        fail "x509: RSA modulus size outside 2048..4096 bits"
+    }
+    if bytes_get(pub_raw, ms) == 0 {
+        fail "x509: leading zero in RSA modulus"
+    }
+    if (mlen == 256) and (bytes_get(pub_raw, ms) < 0x80) {
+        fail "x509: RSA modulus must be at least 2048 bits"
+    }
+    if (bytes_get(pub_raw, me - 1) & 1) == 0 {
+        fail "x509: even RSA modulus rejected"
+    }
+    mod_be = bytes_slice(pub_raw, ms, me)
+
+    # publicExponent INTEGER
+    if (not _x509_der_tlv(pub_raw, rp, rend, tlv)) or ((tlv[0] != 0x02) or (tlv[2] != rend)) {
+        fail "x509: malformed RSA publicExponent INTEGER"
+    }
+    es = tlv[1]
+    ee = tlv[2]
+    if not _x509_check_der_int(pub_raw, es, ee) {
+        fail "x509: non-minimal RSA exponent INTEGER"
+    }
+    if (bytes_get(pub_raw, es) & 0x80) != 0 {
+        fail "x509: negative RSA exponent"
+    }
+    if (bytes_get(pub_raw, es) == 0) and ((ee - es) > 1) {
+        es += 1
+    }
+    elen = ee - es
+    if (elen < 1) or (elen > 8) {
+        fail "x509: RSA exponent length out of bounds"
+    }
+    if (bytes_get(pub_raw, ee - 1) & 1) == 0 {
+        fail "x509: even RSA exponent rejected"
+    }
+    if (elen == 1) and (bytes_get(pub_raw, es) < 3) {
+        fail "x509: RSA exponent must be >= 3"
+    }
+    for i in es..ee {
+        bytes_push(out_aux, bytes_get(pub_raw, i))
+    }
+    ints_set(out_kind, 0, 4)
+    return mod_be
+}
+
+# -----------------------------------------------------------------------------
+# 6. X.509 Certificate Record & Strict RFC 5280 DER Parser
+# -----------------------------------------------------------------------------
+
+record X509Cert {
+    version: int = 0
+    not_before_unix: int = 0
+    not_after_unix: int = 0
+    is_ca: bool = false
+    has_pathlen: bool = false
+    pathlen: int = 0
+    has_key_usage: bool = false
+    ku_digital_sig: bool = false
+    ku_key_cert_sign: bool = false
+    has_san: bool = false
+    has_eku: bool = false
+    eku_server_auth: bool = false
+    tbs_raw: bytes
+    issuer_raw: bytes
+    subject_raw: bytes
+    spki_raw: bytes
+    sig_alg_raw: bytes
+    sig_val: bytes
+    san_raw: bytes
+    common_name: str = ""
+}
+
+fn _x509_empty_cert() X509Cert {
+    eb = bytes_new(1)
+    return X509Cert(
+        version: 0,
+        not_before_unix: 0,
+        not_after_unix: 0,
+        is_ca: false,
+        has_pathlen: false,
+        pathlen: 0,
+        has_key_usage: false,
+        ku_digital_sig: false,
+        ku_key_cert_sign: false,
+        has_san: false,
+        has_eku: false,
+        eku_server_auth: false,
+        tbs_raw: eb,
+        issuer_raw: eb,
+        subject_raw: eb,
+        spki_raw: eb,
+        sig_alg_raw: eb,
+        sig_val: eb,
+        san_raw: eb,
+        common_name: ""
+    )
+}
+
+fn _x509_extract_cn(buf: bytes, name_s: int, name_e: int) str ! str {
+    # Walks Name SEQUENCE { SET (RDN) { SEQUENCE { OID, value } } } for CN (2.5.4.3 = 550403)
+    oid_cn = hex_to_bytes("550403")
+    tlv = ints_new(4)
+    cn = ""
+    p = name_s
+    for p < name_e {
+        if (not _x509_der_tlv(buf, p, name_e, tlv)) or (tlv[0] != 0x31) {
+            fail "x509: malformed RDN SET in Name"
+        }
+        rdn_p = tlv[1]
+        rdn_e = tlv[2]
+        p = rdn_e
+        if rdn_p >= rdn_e {
+            fail "x509: empty RDN SET in Name"
+        }
+        for rdn_p < rdn_e {
+            if (not _x509_der_tlv(buf, rdn_p, rdn_e, tlv)) or (tlv[0] != 0x30) {
+                fail "x509: malformed AttributeTypeAndValue SEQUENCE in Name"
+            }
+            atv_p = tlv[1]
+            atv_e = tlv[2]
+            rdn_p = atv_e
+            if (not _x509_der_tlv(buf, atv_p, atv_e, tlv)) or (tlv[0] != 0x06) {
+                fail "x509: malformed AttributeType OID in Name"
+            }
+            oid_s = tlv[1]
+            oid_e = tlv[2]
+            atv_p = oid_e
+            if (not _x509_der_tlv(buf, atv_p, atv_e, tlv)) or (tlv[2] != atv_e) {
+                fail "x509: malformed AttributeValue in Name"
+            }
+            vtag = tlv[0]
+            vs = tlv[1]
+            ve = tlv[2]
+            if ((oid_e - oid_s) == 3) and ct_eq_bytes(bytes_slice(buf, oid_s, oid_e), oid_cn) {
+                if ((vtag == 0x0C) or (vtag == 0x13)) or ((vtag == 0x16) or (vtag == 0x14)) {
+                    for k in vs..ve {
+                        if bytes_get(buf, k) == 0 {
+                            fail "x509: NUL byte in Subject CommonName"
+                        }
+                    }
+                    cn = str_slice(buf, vs, ve)
+                }
+            }
+        }
+    }
+    return cn
+}
+
+fn _x509_seen_oid_check_and_add(seen: bytes, oid_b: bytes) bool {
+    # Returns true if oid_b was ALREADY seen, otherwise appends [u16_be(len) || oid_b] and returns false.
+    n = len(seen)
+    pos = 0
+    olen = len(oid_b)
+    for pos < n {
+        el = _x509_read_be16(seen, pos)
+        pos += 2
+        if el == olen {
+            same = true
+            for i in 0..el {
+                if bytes_get(seen, pos + i) != bytes_get(oid_b, i) {
+                    same = false
+                    break
+                }
+            }
+            if same { return true }
+        }
+        pos += el
+    }
+    _x509_push_be16(seen, olen)
+    for i in 0..olen {
+        bytes_push(seen, bytes_get(oid_b, i))
+    }
+    return false
+}
+
+fn _x509_parse_extensions(buf: bytes, ext_s: int, ext_e: int, flags: [int]) int ! str {
+    # flags layout (len >= 11):
+    #   [0]=is_ca, [1]=has_pathlen, [2]=pathlen,
+    #   [3]=has_ku, [4]=ku_dig_sig, [5]=ku_cert_sign,
+    #   [6]=has_san, [7]=has_eku, [8]=eku_server_auth,
+    #   [9]=san_start, [10]=san_end
+    tlv = ints_new(4)
+    if (not _x509_der_tlv(buf, ext_s, ext_e, tlv)) or ((tlv[0] != 0x30) or (tlv[2] != ext_e)) {
+        fail "x509: malformed Extensions SEQUENCE"
+    }
+    p = tlv[1]
+    seq_e = tlv[2]
+    if p >= seq_e {
+        fail "x509: empty Extensions SEQUENCE"
+    }
+
+    oid_bc = hex_to_bytes("551d13")
+    oid_ku = hex_to_bytes("551d0f")
+    oid_san = hex_to_bytes("551d11")
+    oid_eku = hex_to_bytes("551d25")
+    oid_server_auth = hex_to_bytes("2b06010505070301")
+    oid_any_eku = hex_to_bytes("551d2500")
+
+    seen = bytes_new((ext_e - ext_s) + 64)
+    count = 0
+
+    for p < seq_e {
+        if (not _x509_der_tlv(buf, p, seq_e, tlv)) or (tlv[0] != 0x30) {
+            fail "x509: malformed Extension SEQUENCE"
+        }
+        xp = tlv[1]
+        xe = tlv[2]
+        p = xe
+
+        # extnID OBJECT IDENTIFIER
+        if (not _x509_der_tlv(buf, xp, xe, tlv)) or (tlv[0] != 0x06) {
+            fail "x509: malformed Extension OID"
+        }
+        if tlv[1] >= tlv[2] {
+            fail "x509: empty Extension OID"
+        }
+        oid_b = bytes_slice(buf, tlv[1], tlv[2])
+        xp = tlv[2]
+
+        if _x509_seen_oid_check_and_add(seen, oid_b) {
+            fail "x509: duplicate certificate extension OID"
+        }
+
+        # Optional critical BOOLEAN DEFAULT FALSE
+        is_crit = false
+        if not _x509_der_tlv(buf, xp, xe, tlv) {
+            fail "x509: truncated Extension body"
+        }
+        if tlv[0] == 0x01 {
+            if (tlv[2] - tlv[1]) != 1 {
+                fail "x509: invalid Extension critical BOOLEAN length"
+            }
+            bv = bytes_get(buf, tlv[1])
+            if bv == 0xFF {
+                is_crit = true
+            } elif bv == 0x00 {
+                is_crit = false
+            } else {
+                fail "x509: non-DER BOOLEAN value in Extension critical flag"
+            }
+            xp = tlv[2]
+            if not _x509_der_tlv(buf, xp, xe, tlv) {
+                fail "x509: missing Extension extnValue OCTET STRING"
+            }
+        }
+
+        # extnValue OCTET STRING
+        if (tlv[0] != 0x04) or (tlv[2] != xe) {
+            fail "x509: malformed Extension extnValue OCTET STRING"
+        }
+        vs = tlv[1]
+        ve = tlv[2]
+
+        if ct_eq_bytes(oid_b, oid_bc) {
+            # BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER OPTIONAL }
+            if (not _x509_der_tlv(buf, vs, ve, tlv)) or ((tlv[0] != 0x30) or (tlv[2] != ve)) {
+                fail "x509: malformed basicConstraints SEQUENCE"
+            }
+            bp = tlv[1]
+            be = tlv[2]
+            ca_flag = 0
+            if bp < be {
+                if not _x509_der_tlv(buf, bp, be, tlv) {
+                    fail "x509: truncated basicConstraints field"
+                }
+                if tlv[0] == 0x01 {
+                    if (tlv[2] - tlv[1]) != 1 {
+                        fail "x509: invalid basicConstraints cA BOOLEAN length"
+                    }
+                    cv = bytes_get(buf, tlv[1])
+                    if cv == 0xFF {
+                        ca_flag = 1
+                    } elif cv == 0x00 {
+                        ca_flag = 0
+                    } else {
+                        fail "x509: non-DER basicConstraints cA BOOLEAN"
+                    }
+                    bp = tlv[2]
+                    if bp < be {
+                        if not _x509_der_tlv(buf, bp, be, tlv) {
+                            fail "x509: truncated basicConstraints pathLenConstraint"
+                        }
+                    }
+                }
+                if bp < be {
+                    if (tlv[0] != 0x02) or (tlv[2] != be) {
+                        fail "x509: malformed basicConstraints pathLenConstraint"
+                    }
+                    if ca_flag == 0 {
+                        fail "x509: pathLenConstraint set when basicConstraints cA is FALSE"
+                    }
+                    pl = try _x509_parse_nonneg_small_int(buf, tlv[1], tlv[2]) with "parsing pathLenConstraint"
+                    ints_set(flags, 1, 1)
+                    ints_set(flags, 2, pl)
+                }
+            }
+            ints_set(flags, 0, ca_flag)
+        } elif ct_eq_bytes(oid_b, oid_ku) {
+            # KeyUsage ::= BIT STRING (RFC 5280 Sec 4.2.1.3: 1..2 value bytes, >= 1 bit set)
+            if (not _x509_der_tlv(buf, vs, ve, tlv)) or ((tlv[0] != 0x03) or (tlv[2] != ve)) {
+                fail "x509: malformed keyUsage BIT STRING"
+            }
+            ks = tlv[1]
+            ke = tlv[2]
+            if not _x509_check_der_bitstring(buf, ks, ke) {
+                fail "x509: invalid keyUsage BIT STRING encoding"
+            }
+            ku_vlen = (ke - ks) - 1
+            if (ku_vlen < 1) or (ku_vlen > 2) {
+                fail "x509: invalid keyUsage BIT STRING length"
+            }
+            b0 = bytes_get(buf, ks + 1)
+            b1 = 0
+            if ku_vlen == 2 {
+                b1 = bytes_get(buf, ks + 2)
+            }
+            if (b0 | b1) == 0 {
+                fail "x509: keyUsage BIT STRING must assert at least one bit"
+            }
+            ints_set(flags, 3, 1)
+            if (b0 & 0x80) != 0 { ints_set(flags, 4, 1) }
+            if (b0 & 0x04) != 0 { ints_set(flags, 5, 1) }
+        } elif ct_eq_bytes(oid_b, oid_san) {
+            # SubjectAltName ::= GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName
+            if (not _x509_der_tlv(buf, vs, ve, tlv)) or ((tlv[0] != 0x30) or (tlv[2] != ve)) {
+                fail "x509: malformed subjectAltName SEQUENCE"
+            }
+            ss = tlv[1]
+            se = tlv[2]
+            if ss >= se {
+                fail "x509: empty subjectAltName SEQUENCE"
+            }
+            # Validate all GeneralName TLVs inside SAN
+            sp = ss
+            for sp < se {
+                if not _x509_der_tlv(buf, sp, se, tlv) {
+                    fail "x509: malformed GeneralName entry in subjectAltName"
+                }
+                sp = tlv[2]
+            }
+            ints_set(flags, 6, 1)
+            ints_set(flags, 9, ss)
+            ints_set(flags, 10, se)
+        } elif ct_eq_bytes(oid_b, oid_eku) {
+            # ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF KeyPurposeId
+            if (not _x509_der_tlv(buf, vs, ve, tlv)) or ((tlv[0] != 0x30) or (tlv[2] != ve)) {
+                fail "x509: malformed extKeyUsage SEQUENCE"
+            }
+            ep = tlv[1]
+            ee = tlv[2]
+            if ep >= ee {
+                fail "x509: empty extKeyUsage SEQUENCE"
+            }
+            ints_set(flags, 7, 1)
+            for ep < ee {
+                if (not _x509_der_tlv(buf, ep, ee, tlv)) or (tlv[0] != 0x06) {
+                    fail "x509: malformed OID in extKeyUsage"
+                }
+                kp = bytes_slice(buf, tlv[1], tlv[2])
+                if ct_eq_bytes(kp, oid_server_auth) or ct_eq_bytes(kp, oid_any_eku) {
+                    ints_set(flags, 8, 1)
+                }
+                ep = tlv[2]
+            }
+        } else {
+            if is_crit {
+                fail "x509: unrecognized critical certificate extension"
+            }
+        }
+        count += 1
+    }
+    return count
+}
+
+fn x509_parse_cert(cert_der: bytes) X509Cert ! str {
+    n = len(cert_der)
+    if n < 32 {
+        fail "x509: certificate DER too short"
+    }
+    tlv = ints_new(4)
+
+    # Outer Certificate ::= SEQUENCE consuming exact byte length
+    if (not _x509_der_tlv(cert_der, 0, n, tlv)) or ((tlv[0] != 0x30) or (tlv[2] != n)) {
+        fail "x509: malformed outer Certificate SEQUENCE"
+    }
+    cert_p = tlv[1]
+    cert_end = tlv[2]
+
+    # tbsCertificate ::= SEQUENCE
+    tbs_start = cert_p
+    if (not _x509_der_tlv(cert_der, cert_p, cert_end, tlv)) or (tlv[0] != 0x30) {
+        fail "x509: malformed tbsCertificate SEQUENCE"
+    }
+    p = tlv[1]
+    tbs_end = tlv[2]
+    tbs_raw = bytes_slice(cert_der, tbs_start, tbs_end)
+
+    # outer signatureAlgorithm ::= AlgorithmIdentifier (SEQUENCE)
+    outer_sa_start = tbs_end
+    if (not _x509_der_tlv(cert_der, outer_sa_start, cert_end, tlv)) or (tlv[0] != 0x30) {
+        fail "x509: malformed outer signatureAlgorithm SEQUENCE"
+    }
+    outer_sa_end = tlv[2]
+    outer_sig_alg = bytes_slice(cert_der, outer_sa_start, outer_sa_end)
+
+    # outer signatureValue ::= BIT STRING consuming exact outer SEQUENCE
+    if (not _x509_der_tlv(cert_der, outer_sa_end, cert_end, tlv)) or ((tlv[0] != 0x03) or (tlv[2] != cert_end)) {
+        fail "x509: malformed outer signatureValue BIT STRING"
+    }
+    sv_s = tlv[1]
+    sv_e = tlv[2]
+    if (not _x509_check_der_bitstring(cert_der, sv_s, sv_e)) or ((sv_e - sv_s) < 2) {
+        fail "x509: invalid outer signatureValue BIT STRING"
+    }
+    if bytes_get(cert_der, sv_s) != 0 {
+        fail "x509: non-zero unused bits in signatureValue"
+    }
+    sig_val = bytes_slice(cert_der, sv_s + 1, sv_e)
+
+    # --- Inside tbsCertificate ---
+    # Optional [0] EXPLICIT version INTEGER (DEFAULT v1 = 0)
+    version = 0
+    if not _x509_der_tlv(cert_der, p, tbs_end, tlv) {
+        fail "x509: truncated tbsCertificate"
+    }
+    if tlv[0] == 0xA0 {
+        v_end = tlv[2]
+        if (not _x509_der_tlv(cert_der, tlv[1], v_end, tlv)) or ((tlv[0] != 0x02) or (tlv[2] != v_end)) {
+            fail "x509: malformed X.509 version INTEGER"
+        }
+        vlen = tlv[2] - tlv[1]
+        if vlen != 1 {
+            fail "x509: unsupported X.509 version encoding"
+        }
+        version = bytes_get(cert_der, tlv[1])
+        if (version < 0) or (version > 2) {
+            fail "x509: unknown X.509 certificate version"
+        }
+        p = v_end
+        if not _x509_der_tlv(cert_der, p, tbs_end, tlv) {
+            fail "x509: missing serialNumber"
+        }
+    }
+
+    # serialNumber ::= INTEGER (non-empty)
+    if (tlv[0] != 0x02) or (tlv[1] >= tlv[2]) {
+        fail "x509: malformed serialNumber INTEGER"
+    }
+    p = tlv[2]
+
+    # tbs.signature ::= AlgorithmIdentifier (SEQUENCE)
+    tbs_sa_start = p
+    if (not _x509_der_tlv(cert_der, p, tbs_end, tlv)) or (tlv[0] != 0x30) {
+        fail "x509: malformed tbs.signature AlgorithmIdentifier"
+    }
+    tbs_sa_end = tlv[2]
+    tbs_sig_alg = bytes_slice(cert_der, tbs_sa_start, tbs_sa_end)
+    if not ct_eq_bytes(tbs_sig_alg, outer_sig_alg) {
+        fail "x509: tbs.signature AlgorithmIdentifier mismatch with outer signatureAlgorithm"
+    }
+    p = tbs_sa_end
+
+    # issuer ::= Name (SEQUENCE, non-empty per RFC 5280 Sec 4.1.2.4)
+    iss_start = p
+    if (not _x509_der_tlv(cert_der, p, tbs_end, tlv)) or (tlv[0] != 0x30) {
+        fail "x509: malformed issuer Name SEQUENCE"
+    }
+    if tlv[1] >= tlv[2] {
+        fail "x509: empty issuer Name SEQUENCE"
+    }
+    iss_end = tlv[2]
+    issuer_raw = bytes_slice(cert_der, iss_start, iss_end)
+    p = iss_end
+
+    # validity ::= Validity (SEQUENCE { notBefore Time, notAfter Time })
+    if (not _x509_der_tlv(cert_der, p, tbs_end, tlv)) or (tlv[0] != 0x30) {
+        fail "x509: malformed validity SEQUENCE"
+    }
+    val_p = tlv[1]
+    val_end = tlv[2]
+    p = val_end
+    t_out = ints_new(2)
+    val_p = try _x509_parse_time(cert_der, val_p, val_end, t_out) with "parsing notBefore"
+    not_before = t_out[0]
+    val_p = try _x509_parse_time(cert_der, val_p, val_end, t_out) with "parsing notAfter"
+    not_after = t_out[0]
+    if val_p != val_end {
+        fail "x509: trailing data in Validity SEQUENCE"
+    }
+    if not_after < not_before {
+        fail "x509: certificate notAfter precedes notBefore"
+    }
+
+    # subject ::= Name (SEQUENCE)
+    subj_start = p
+    if (not _x509_der_tlv(cert_der, p, tbs_end, tlv)) or (tlv[0] != 0x30) {
+        fail "x509: malformed subject Name SEQUENCE"
+    }
+    subj_s = tlv[1]
+    subj_end = tlv[2]
+    subject_raw = bytes_slice(cert_der, subj_start, subj_end)
+    common_name = try _x509_extract_cn(cert_der, subj_s, subj_end) with "parsing subject Name"
+    p = subj_end
+
+    # subjectPublicKeyInfo ::= SEQUENCE
+    spki_start = p
+    if (not _x509_der_tlv(cert_der, p, tbs_end, tlv)) or (tlv[0] != 0x30) {
+        fail "x509: malformed subjectPublicKeyInfo SEQUENCE"
+    }
+    spki_end = tlv[2]
+    spki_raw = bytes_slice(cert_der, spki_start, spki_end)
+    p = spki_end
+
+    # Optional fields: [1] issuerUniqueID (v2/v3), [2] subjectUniqueID (v2/v3), [3] extensions (v3 only)
+    ext_flags = ints_new(12)
+    san_raw = bytes_new(1)
+
+    if p < tbs_end {
+        if not _x509_der_tlv(cert_der, p, tbs_end, tlv) {
+            fail "x509: malformed trailing field in tbsCertificate"
+        }
+        if tlv[0] == 0x81 {
+            if version < 1 {
+                fail "x509: issuerUniqueID forbidden in v1 certificate"
+            }
+            if not _x509_check_der_bitstring(cert_der, tlv[1], tlv[2]) {
+                fail "x509: invalid issuerUniqueID BIT STRING"
+            }
+            p = tlv[2]
+            if p < tbs_end {
+                if not _x509_der_tlv(cert_der, p, tbs_end, tlv) {
+                    fail "x509: malformed field after issuerUniqueID"
+                }
+            }
+        }
+        if (p < tbs_end) and (tlv[0] == 0x82) {
+            if version < 1 {
+                fail "x509: subjectUniqueID forbidden in v1 certificate"
+            }
+            if not _x509_check_der_bitstring(cert_der, tlv[1], tlv[2]) {
+                fail "x509: invalid subjectUniqueID BIT STRING"
+            }
+            p = tlv[2]
+            if p < tbs_end {
+                if not _x509_der_tlv(cert_der, p, tbs_end, tlv) {
+                    fail "x509: malformed field after subjectUniqueID"
+                }
+            }
+        }
+        if p < tbs_end {
+            if tlv[0] != 0xA3 {
+                fail "x509: unexpected tag in tbsCertificate"
+            }
+            if version != 2 {
+                fail "x509: extensions only permitted in X.509 v3 certificates"
+            }
+            if tlv[2] != tbs_end {
+                fail "x509: trailing data after extensions in tbsCertificate"
+            }
+            _ec = try _x509_parse_extensions(cert_der, tlv[1], tlv[2], ext_flags) with "parsing X.509 extensions"
+            if ext_flags[6] != 0 {
+                san_raw = bytes_slice(cert_der, ext_flags[9], ext_flags[10])
+            }
+            p = tlv[2]
+        }
+    }
+
+    if p != tbs_end {
+        fail "x509: trailing bytes in tbsCertificate"
+    }
+
+    return X509Cert(
+        version: version,
+        not_before_unix: not_before,
+        not_after_unix: not_after,
+        is_ca: ext_flags[0] != 0,
+        has_pathlen: ext_flags[1] != 0,
+        pathlen: ext_flags[2],
+        has_key_usage: ext_flags[3] != 0,
+        ku_digital_sig: ext_flags[4] != 0,
+        ku_key_cert_sign: ext_flags[5] != 0,
+        has_san: ext_flags[6] != 0,
+        has_eku: ext_flags[7] != 0,
+        eku_server_auth: ext_flags[8] != 0,
+        tbs_raw: tbs_raw,
+        issuer_raw: issuer_raw,
+        subject_raw: subject_raw,
+        spki_raw: spki_raw,
+        sig_alg_raw: outer_sig_alg,
+        sig_val: sig_val,
+        san_raw: san_raw,
+        common_name: common_name
+    )
+}
+
+fn x509_extract_spki(cert_der: bytes, out_kind: [int], out_aux: bytes) bytes ! str {
+    cert = try x509_parse_cert(cert_der) with "parsing certificate for SPKI"
+    return try _x509_extract_spki_inner(cert.spki_raw, out_kind, out_aux) with "extracting SPKI"
+}
+
+# Fast Subject Name extractor for scanning large CA trust bundles (e.g. 112+ roots)
+fn _x509_quick_subject(cert_der: bytes) bytes {
+    n = len(cert_der)
+    if n < 32 { return bytes_new(1) }
+    tlv = ints_new(4)
+    if (not _x509_der_tlv(cert_der, 0, n, tlv)) or ((tlv[0] != 0x30) or (tlv[2] != n)) {
+        return bytes_new(1)
+    }
+    if (not _x509_der_tlv(cert_der, tlv[1], tlv[2], tlv)) or (tlv[0] != 0x30) {
+        return bytes_new(1)
+    }
+    p = tlv[1]
+    tbs_end = tlv[2]
+    if not _x509_der_tlv(cert_der, p, tbs_end, tlv) { return bytes_new(1) }
+    if tlv[0] == 0xA0 {
+        p = tlv[2]
+        if not _x509_der_tlv(cert_der, p, tbs_end, tlv) { return bytes_new(1) }
+    }
+    # serial
+    if tlv[0] != 0x02 { return bytes_new(1) }
+    p = tlv[2]
+    # sig alg
+    if (not _x509_der_tlv(cert_der, p, tbs_end, tlv)) or (tlv[0] != 0x30) { return bytes_new(1) }
+    p = tlv[2]
+    # issuer
+    if (not _x509_der_tlv(cert_der, p, tbs_end, tlv)) or (tlv[0] != 0x30) { return bytes_new(1) }
+    p = tlv[2]
+    # validity
+    if (not _x509_der_tlv(cert_der, p, tbs_end, tlv)) or (tlv[0] != 0x30) { return bytes_new(1) }
+    p = tlv[2]
+    # subject
+    subj_start = p
+    if (not _x509_der_tlv(cert_der, p, tbs_end, tlv)) or (tlv[0] != 0x30) { return bytes_new(1) }
+    return bytes_slice(cert_der, subj_start, tlv[2])
+}
+
+# -----------------------------------------------------------------------------
+# 7. X.509 Cryptographic Signature Verification
+# -----------------------------------------------------------------------------
+
+fn _x509_parse_hash_alg_id(buf: bytes, lo: int, hi: int) int ! str {
+    # Parses AlgorithmIdentifier for SHA-256 / SHA-384 / SHA-512 (optional NULL param)
+    tlv = ints_new(4)
+    if (not _x509_der_tlv(buf, lo, hi, tlv)) or ((tlv[0] != 0x30) or (tlv[2] != hi)) {
+        fail "x509: malformed hash AlgorithmIdentifier SEQUENCE"
+    }
+    p = tlv[1]
+    e = tlv[2]
+    if (not _x509_der_tlv(buf, p, e, tlv)) or (tlv[0] != 0x06) {
+        fail "x509: malformed hash OID"
+    }
+    oid_b = bytes_slice(buf, tlv[1], tlv[2])
+    rem = tlv[2]
+    if rem < e {
+        if (not _x509_der_tlv(buf, rem, e, tlv)) or ((tlv[0] != 0x05) or ((tlv[1] != tlv[2]) or (tlv[2] != e))) {
+            fail "x509: invalid hash AlgorithmIdentifier parameters"
+        }
+    }
+    if ct_eq_bytes(oid_b, hex_to_bytes("608648016503040201")) { return 256 }
+    if ct_eq_bytes(oid_b, hex_to_bytes("608648016503040202")) { return 384 }
+    if ct_eq_bytes(oid_b, hex_to_bytes("608648016503040203")) { return 512 }
+    fail "x509: unsupported or weak RSASSA-PSS hash algorithm"
+}
+
+fn _x509_parse_pss_params(buf: bytes, lo: int, hi: int) int ! str {
+    # Parses RSASSA-PSS-params SEQUENCE; returns 256, 384, or 512 if consistent with rsa_pss_verify
+    tlv = ints_new(4)
+    if (not _x509_der_tlv(buf, lo, hi, tlv)) or ((tlv[0] != 0x30) or (tlv[2] != hi)) {
+        fail "x509: malformed RSASSA-PSS-params SEQUENCE"
+    }
+    p = tlv[1]
+    e = tlv[2]
+    hash_alg = 0
+    mgf_hash = 0
+    salt_len = -1
+    last_tag = -1
+    sub_tlv = ints_new(4)
+
+    for p < e {
+        if not _x509_der_tlv(buf, p, e, tlv) {
+            fail "x509: truncated RSASSA-PSS-params field"
+        }
+        tag = tlv[0]
+        if tag <= last_tag {
+            fail "x509: out-of-order or duplicate tag in RSASSA-PSS-params"
+        }
+        last_tag = tag
+        fs = tlv[1]
+        fe = tlv[2]
+        p = fe
+
+        if tag == 0xA0 {
+            hash_alg = try _x509_parse_hash_alg_id(buf, fs, fe) with "parsing PSS hashAlgorithm"
+        } elif tag == 0xA1 {
+            # maskGenAlgorithm ::= AlgorithmIdentifier { id-mgf1, hashAlgorithm }
+            if (not _x509_der_tlv(buf, fs, fe, sub_tlv)) or ((sub_tlv[0] != 0x30) or (sub_tlv[2] != fe)) {
+                fail "x509: malformed PSS maskGenAlgorithm"
+            }
+            mp = sub_tlv[1]
+            me = sub_tlv[2]
+            if (not _x509_der_tlv(buf, mp, me, sub_tlv)) or (sub_tlv[0] != 0x06) {
+                fail "x509: malformed PSS MGF OID"
+            }
+            if not ct_eq_bytes(bytes_slice(buf, sub_tlv[1], sub_tlv[2]), hex_to_bytes("2a864886f70d010108")) {
+                fail "x509: unsupported PSS MGF (only MGF1 supported)"
+            }
+            mgf_hash = try _x509_parse_hash_alg_id(buf, sub_tlv[2], me) with "parsing PSS MGF1 hash"
+        } elif tag == 0xA2 {
+            if (not _x509_der_tlv(buf, fs, fe, sub_tlv)) or ((sub_tlv[0] != 0x02) or (sub_tlv[2] != fe)) {
+                fail "x509: malformed PSS saltLength"
+            }
+            salt_len = try _x509_parse_nonneg_small_int(buf, sub_tlv[1], sub_tlv[2]) with "parsing PSS saltLength"
+        } elif tag == 0xA3 {
+            if (not _x509_der_tlv(buf, fs, fe, sub_tlv)) or ((sub_tlv[0] != 0x02) or (sub_tlv[2] != fe)) {
+                fail "x509: malformed PSS trailerField"
+            }
+            tf = try _x509_parse_nonneg_small_int(buf, sub_tlv[1], sub_tlv[2]) with "parsing PSS trailerField"
+            if tf != 1 {
+                fail "x509: unsupported PSS trailerField"
+            }
+        } else {
+            fail "x509: unexpected tag in RSASSA-PSS-params"
+        }
+    }
+
+    if (hash_alg != 256) and ((hash_alg != 384) and (hash_alg != 512)) {
+        fail "x509: RSASSA-PSS missing or weak hashAlgorithm"
+    }
+    if mgf_hash != hash_alg {
+        fail "x509: RSASSA-PSS MGF1 hash must match hashAlgorithm"
+    }
+    want_salt = hash_alg / 8
+    if salt_len != want_salt {
+        fail "x509: RSASSA-PSS saltLength must equal hash length"
+    }
+    return hash_alg
+}
+
+fn _x509_verify_parsed_sig(child: X509Cert, issuer: X509Cert) bool ! str {
+    kind_out = ints_new(2)
+    rsa_exp = bytes_new(16)
+    issuer_pub = try _x509_extract_spki_inner(issuer.spki_raw, kind_out, rsa_exp) with "extracting issuer SPKI"
+    key_kind = kind_out[0]
+
+    # Parse child.sig_alg_raw
+    sa = child.sig_alg_raw
+    sn = len(sa)
+    tlv = ints_new(4)
+    if (not _x509_der_tlv(sa, 0, sn, tlv)) or ((tlv[0] != 0x30) or (tlv[2] != sn)) {
+        fail "x509: malformed signatureAlgorithm SEQUENCE"
+    }
+    ap = tlv[1]
+    ae = tlv[2]
+    if (not _x509_der_tlv(sa, ap, ae, tlv)) or (tlv[0] != 0x06) {
+        fail "x509: malformed signatureAlgorithm OID"
+    }
+    oid_b = bytes_slice(sa, tlv[1], tlv[2])
+    rem = tlv[2]
+
+    oid_ed25519 = hex_to_bytes("2b6570")
+    oid_ecdsa_256 = hex_to_bytes("2a8648ce3d040302")
+    oid_ecdsa_384 = hex_to_bytes("2a8648ce3d040303")
+    oid_rsa_256 = hex_to_bytes("2a864886f70d01010b")
+    oid_rsa_384 = hex_to_bytes("2a864886f70d01010c")
+    oid_rsa_512 = hex_to_bytes("2a864886f70d01010d")
+    oid_rsa_pss = hex_to_bytes("2a864886f70d01010a")
+    oid_mldsa65 = hex_to_bytes("608648016503040312")
+    oid_mldsa87 = hex_to_bytes("608648016503040313")
+    oid_slhdsa256f = hex_to_bytes("608648016503040319")
+    oid_dsa_sha1 = hex_to_bytes("2a8648ce380403")
+    oid_dsa_sha224 = hex_to_bytes("608648016503040301")
+    oid_dsa_sha256 = hex_to_bytes("608648016503040302")
+
+    if ct_eq_bytes(oid_b, oid_mldsa65) {
+        if rem != ae {
+            fail "x509: unexpected parameters for ML-DSA-65 signatureAlgorithm"
+        }
+        if key_kind != 5 { return false }
+        if len(child.sig_val) != 3309 { return false }
+        return ml_dsa_65_verify(issuer_pub, child.tbs_raw, bytes_new(0), child.sig_val)
+    }
+
+    if ct_eq_bytes(oid_b, oid_mldsa87) {
+        if rem != ae {
+            fail "x509: unexpected parameters for ML-DSA-87 signatureAlgorithm"
+        }
+        if key_kind != 6 { return false }
+        if len(child.sig_val) != 4627 { return false }
+        return ml_dsa_87_verify(issuer_pub, child.tbs_raw, bytes_new(0), child.sig_val)
+    }
+
+    if ct_eq_bytes(oid_b, oid_slhdsa256f) {
+        if rem != ae {
+            fail "x509: unexpected parameters for SLH-DSA-SHA2-256f signatureAlgorithm"
+        }
+        if key_kind != 7 { return false }
+        if len(child.sig_val) != 49856 { return false }
+        return slh_dsa_sha2_256f_verify(issuer_pub, child.tbs_raw, bytes_new(0), child.sig_val)
+    }
+
+    if (ct_eq_bytes(oid_b, oid_dsa_sha1) or ct_eq_bytes(oid_b, oid_dsa_sha224)) or ct_eq_bytes(oid_b, oid_dsa_sha256) {
+        fail "x509: deprecated DSA signature algorithm rejected"
+    }
+
+    if ct_eq_bytes(oid_b, oid_ed25519) {
+        if rem != ae {
+            fail "x509: unexpected parameters for Ed25519 signatureAlgorithm"
+        }
+        if key_kind != 1 { return false }
+        if len(child.sig_val) != 64 { return false }
+        return ed25519_verify(issuer_pub, child.tbs_raw, child.sig_val)
+    }
+
+    if ct_eq_bytes(oid_b, oid_ecdsa_256) {
+        if rem != ae {
+            fail "x509: unexpected parameters for ecdsa-with-SHA256"
+        }
+        h32 = sha256_bytes(child.tbs_raw)
+        if key_kind == 2 {
+            r = bytes_new(40)
+            s = bytes_new(40)
+            ok_s = true
+            _w = _x509_parse_ecdsa_sig(child.sig_val, 32, r, s) catch _e {
+                ok_s = false
+                0
+            }
+            if not ok_s { return false }
+            return ecdsa_p256_verify(issuer_pub, h32, r, s)
+        } elif key_kind == 3 {
+            r = bytes_new(56)
+            s = bytes_new(56)
+            ok_s = true
+            _w = _x509_parse_ecdsa_sig(child.sig_val, 48, r, s) catch _e {
+                ok_s = false
+                0
+            }
+            if not ok_s { return false }
+            return ecdsa_p384_verify(issuer_pub, h32, r, s)
+        }
+        return false
+    }
+
+    if ct_eq_bytes(oid_b, oid_ecdsa_384) {
+        if rem != ae {
+            fail "x509: unexpected parameters for ecdsa-with-SHA384"
+        }
+        h48 = sha384_bytes(child.tbs_raw)
+        if key_kind == 3 {
+            r = bytes_new(56)
+            s = bytes_new(56)
+            ok_s = true
+            _w = _x509_parse_ecdsa_sig(child.sig_val, 48, r, s) catch _e {
+                ok_s = false
+                0
+            }
+            if not ok_s { return false }
+            return ecdsa_p384_verify(issuer_pub, h48, r, s)
+        } elif key_kind == 2 {
+            r = bytes_new(40)
+            s = bytes_new(40)
+            ok_s = true
+            _w = _x509_parse_ecdsa_sig(child.sig_val, 32, r, s) catch _e {
+                ok_s = false
+                0
+            }
+            if not ok_s { return false }
+            # FIPS 186-4: leftmost 256 bits of SHA-384 digest for P-256
+            return ecdsa_p256_verify(issuer_pub, bytes_slice(h48, 0, 32), r, s)
+        }
+        return false
+    }
+
+    rsa_hash = 0
+    if ct_eq_bytes(oid_b, oid_rsa_256) {
+        rsa_hash = 256
+    } elif ct_eq_bytes(oid_b, oid_rsa_384) {
+        rsa_hash = 384
+    } elif ct_eq_bytes(oid_b, oid_rsa_512) {
+        rsa_hash = 512
+    }
+
+    if rsa_hash != 0 {
+        # RFC 4055: NULL parameter (05 00) or omitted
+        if rem < ae {
+            if (not _x509_der_tlv(sa, rem, ae, tlv)) or ((tlv[0] != 0x05) or ((tlv[1] != tlv[2]) or (tlv[2] != ae))) {
+                fail "x509: invalid RSA signatureAlgorithm parameters"
+            }
+        }
+        if key_kind != 4 { return false }
+        digest = sha256_bytes(child.tbs_raw)
+        if rsa_hash == 384 {
+            digest = sha384_bytes(child.tbs_raw)
+        } elif rsa_hash == 512 {
+            digest = sha512_bytes(child.tbs_raw)
+        }
+        return rsa_pkcs1v15_verify(issuer_pub, rsa_exp, rsa_hash, digest, child.sig_val)
+    }
+
+    if ct_eq_bytes(oid_b, oid_rsa_pss) {
+        if rem >= ae {
+            fail "x509: missing RSASSA-PSS parameters"
+        }
+        pss_hash = try _x509_parse_pss_params(sa, rem, ae) with "parsing RSASSA-PSS parameters"
+        if key_kind != 4 { return false }
+        digest = sha256_bytes(child.tbs_raw)
+        if pss_hash == 384 {
+            digest = sha384_bytes(child.tbs_raw)
+        } elif pss_hash == 512 {
+            digest = sha512_bytes(child.tbs_raw)
+        }
+        return rsa_pss_verify(issuer_pub, rsa_exp, pss_hash, digest, child.sig_val)
+    }
+
+    fail "x509: unsupported or weak signature algorithm"
+}
+
+fn x509_verify_cert_sig(child_der: bytes, issuer_der: bytes) bool ! str {
+    child = try x509_parse_cert(child_der) with "parsing child certificate"
+    issuer = try x509_parse_cert(issuer_der) with "parsing issuer certificate"
+    return try _x509_verify_parsed_sig(child, issuer) with "verifying certificate signature"
+}
+
+# -----------------------------------------------------------------------------
+# 7b. PQC & USG / NSA CNSA 2.0 Certificate Policy Gate (Phase PQC-2)
+# -----------------------------------------------------------------------------
+
+priv pure fn _x509_rsa_bit_len(mod_be: bytes) int {
+    n = len(mod_be)
+    if n <= 0 { return 0 }
+    b0 = bytes_get(mod_be, 0)
+    top = 0
+    for k in 0..8 {
+        if ((b0 >> k) & 1) != 0 { top = k + 1 }
+    }
+    return ((n - 1) * 8) + top
+}
+
+priv fn _x509_classify_sig_alg(sa: bytes) int {
+    # Returns: 1=Ed25519, 2=ECDSA-SHA256, 3=ECDSA-SHA384, 4=RSA-SHA256, 5=RSA-SHA384,
+    #          6=RSA-SHA512, 7=RSA-PSS-256, 8=RSA-PSS-384, 9=RSA-PSS-512,
+    #          10=ML-DSA-65, 11=ML-DSA-87, 12=SLH-DSA-SHA2-256f, 13=DSA, 0=unknown/invalid.
+    sn = len(sa)
+    tlv = ints_new(4)
+    if (not _x509_der_tlv(sa, 0, sn, tlv)) or ((tlv[0] != 0x30) or (tlv[2] != sn)) {
+        return 0
+    }
+    ap = tlv[1]
+    ae = tlv[2]
+    if (not _x509_der_tlv(sa, ap, ae, tlv)) or (tlv[0] != 0x06) {
+        return 0
+    }
+    oid_b = bytes_slice(sa, tlv[1], tlv[2])
+    rem = tlv[2]
+
+    if ct_eq_bytes(oid_b, hex_to_bytes("2b6570")) {
+        if rem != ae { return 0 }
+        return 1
+    }
+    if ct_eq_bytes(oid_b, hex_to_bytes("2a8648ce3d040302")) {
+        if rem != ae { return 0 }
+        return 2
+    }
+    if ct_eq_bytes(oid_b, hex_to_bytes("2a8648ce3d040303")) {
+        if rem != ae { return 0 }
+        return 3
+    }
+    if ct_eq_bytes(oid_b, hex_to_bytes("2a864886f70d01010b")) {
+        if rem < ae {
+            if (not _x509_der_tlv(sa, rem, ae, tlv)) or ((tlv[0] != 0x05) or ((tlv[1] != tlv[2]) or (tlv[2] != ae))) {
+                return 0
+            }
+        }
+        return 4
+    }
+    if ct_eq_bytes(oid_b, hex_to_bytes("2a864886f70d01010c")) {
+        if rem < ae {
+            if (not _x509_der_tlv(sa, rem, ae, tlv)) or ((tlv[0] != 0x05) or ((tlv[1] != tlv[2]) or (tlv[2] != ae))) {
+                return 0
+            }
+        }
+        return 5
+    }
+    if ct_eq_bytes(oid_b, hex_to_bytes("2a864886f70d01010d")) {
+        if rem < ae {
+            if (not _x509_der_tlv(sa, rem, ae, tlv)) or ((tlv[0] != 0x05) or ((tlv[1] != tlv[2]) or (tlv[2] != ae))) {
+                return 0
+            }
+        }
+        return 6
+    }
+    if ct_eq_bytes(oid_b, hex_to_bytes("2a864886f70d01010a")) {
+        if rem >= ae { return 0 }
+        ph = _x509_parse_pss_params(sa, rem, ae) catch _e { 0 }
+        if ph == 256 { return 7 }
+        if ph == 384 { return 8 }
+        if ph == 512 { return 9 }
+        return 0
+    }
+    if ct_eq_bytes(oid_b, hex_to_bytes("608648016503040312")) {
+        if rem != ae { return 0 }
+        return 10
+    }
+    if ct_eq_bytes(oid_b, hex_to_bytes("608648016503040313")) {
+        if rem != ae { return 0 }
+        return 11
+    }
+    if ct_eq_bytes(oid_b, hex_to_bytes("608648016503040319")) {
+        if rem != ae { return 0 }
+        return 12
+    }
+    if (ct_eq_bytes(oid_b, hex_to_bytes("2a8648ce380403")) or ct_eq_bytes(oid_b, hex_to_bytes("608648016503040301"))) or ct_eq_bytes(oid_b, hex_to_bytes("608648016503040302")) {
+        return 13
+    }
+    return 0
+}
+
+priv fn _x509_classify_spki(spki_der: bytes, out_rsa_bits: [int]) int {
+    # Returns: 1=Ed25519, 2=P-256, 3=P-384, 4=RSA (bits in out_rsa_bits[0]),
+    #          5=ML-DSA-65, 6=ML-DSA-87, 7=SLH-DSA-SHA2-256f, 8=DSA, 0=unknown/invalid.
+    ints_set(out_rsa_bits, 0, 0)
+    n = len(spki_der)
+    tlv = ints_new(4)
+    if (not _x509_der_tlv(spki_der, 0, n, tlv)) or ((tlv[0] != 0x30) or (tlv[2] != n)) {
+        return 0
+    }
+    if (not _x509_der_tlv(spki_der, tlv[1], tlv[2], tlv)) or (tlv[0] != 0x30) {
+        return 0
+    }
+    if (not _x509_der_tlv(spki_der, tlv[1], tlv[2], tlv)) or (tlv[0] != 0x06) {
+        return 0
+    }
+    oid_b = bytes_slice(spki_der, tlv[1], tlv[2])
+    if ct_eq_bytes(oid_b, hex_to_bytes("2a8648ce380401")) {
+        return 8
+    }
+    k_out = ints_new(2)
+    rsa_exp = bytes_new(16)
+    ok = true
+    pub = _x509_extract_spki_inner(spki_der, k_out, rsa_exp) catch _e {
+        ok = false
+        bytes_new(1)
+    }
+    if not ok { return 0 }
+    kk = k_out[0]
+    if kk == 4 {
+        ints_set(out_rsa_bits, 0, _x509_rsa_bit_len(pub))
+    }
+    return kk
+}
+
+# Fail-closed PQC & USG/CNSA 2.0 certificate policy verifier.
+#   POLICY_NIST (1):        rejects DSA/unknown; allows Ed25519, ECDSA P-256/P-384, RSA>=2048, ML-DSA-65/87, SLH-DSA-256f.
+#   POLICY_USG_EO14412 (2): rejects DSA, Ed25519, ECDSA-P256, RSA<3072, and SHA-256 RSA/ECDSA; allows P-384/RSA>=3072/ML-DSA/SLH-DSA.
+#   POLICY_CNSA20 (3):      requires BOTH SPKI and signatureAlgorithm to be ML-DSA-87 or SLH-DSA-SHA2-256f (rejects all classical + ML-DSA-65).
+fn x509_check_pqc_policy(cert: X509Cert, policy_id: int) bool ! str {
+    if (policy_id != POLICY_NIST) and ((policy_id != POLICY_USG_EO14412) and (policy_id != POLICY_CNSA20)) {
+        fail "x509 policy: unknown policy_id"
+    }
+    sa_kind = _x509_classify_sig_alg(cert.sig_alg_raw)
+    rsa_bits = ints_new(2)
+    spki_kind = _x509_classify_spki(cert.spki_raw, rsa_bits)
+
+    if (sa_kind == 13) or (spki_kind == 8) {
+        fail "x509 policy: deprecated DSA algorithm rejected"
+    }
+    if (sa_kind == 0) or (spki_kind == 0) {
+        fail "x509 policy: unsupported or malformed certificate algorithm"
+    }
+
+    if policy_id == POLICY_NIST {
+        if (spki_kind == 4) and (rsa_bits[0] < 2048) {
+            fail "x509 policy(NIST): RSA key size < 2048 bits rejected"
+        }
+        return true
+    }
+
+    if policy_id == POLICY_USG_EO14412 {
+        if (spki_kind == 1) or (sa_kind == 1) {
+            fail "x509 policy(USG-EO14412): Ed25519 rejected"
+        }
+        if (spki_kind == 2) or (sa_kind == 2) {
+            fail "x509 policy(USG-EO14412): ECDSA P-256 / SHA-256 rejected"
+        }
+        if (spki_kind == 4) and (rsa_bits[0] < 3072) {
+            fail "x509 policy(USG-EO14412): RSA < 3072 bits rejected"
+        }
+        if (sa_kind == 4) or (sa_kind == 7) {
+            fail "x509 policy(USG-EO14412): RSA-SHA256 signature rejected"
+        }
+        return true
+    }
+
+    # POLICY_CNSA20 (3): strict Level 5 PQC only (ML-DSA-87 or SLH-DSA-SHA2-256f)
+    spki_cnsa = (spki_kind == 6) or (spki_kind == 7)
+    sa_cnsa = (sa_kind == 11) or (sa_kind == 12)
+    if (not spki_cnsa) or (not sa_cnsa) {
+        fail "x509 policy(CNSA-2.0): requires ML-DSA-87 or SLH-DSA-SHA2-256f"
+    }
+    return true
+}
+
+# -----------------------------------------------------------------------------
+# 8. Strict Hostname / SAN Matching (RFC 6125)
+# -----------------------------------------------------------------------------
+
+pure fn _x509_ascii_lower(c: int) int {
+    if (c >= 65) and (c <= 90) { return c + 32 }
+    return c
+}
+
+pure fn _x509_is_ldh(c: int) bool {
+    if (c >= 97) and (c <= 122) { return true }
+    if (c >= 65) and (c <= 90) { return true }
+    if (c >= 48) and (c <= 57) { return true }
+    if c == 45 { return true }
+    return false
+}
+
+pure fn _x509_hex_val(c: int) int {
+    if (c >= 48) and (c <= 57) { return c - 48 }
+    if (c >= 97) and (c <= 102) { return (c - 97) + 10 }
+    if (c >= 65) and (c <= 70) { return (c - 65) + 10 }
+    return -1
+}
+
+pure fn _x509_has_ipv6_chars(s: str) bool {
+    n = len(s)
+    for i in 0..n {
+        c = str_byte(s, i)
+        if ((c == 58) or (c == 91)) or (c == 93) {
+            return true
+        }
+    }
+    return false
+}
+
+fn _x509_normalize_host(s: str) bytes ! str {
+    n = len(s)
+    if (n == 0) or (n > 255) {
+        fail "x509: invalid hostname length"
+    }
+    # Strip at most one trailing dot
+    eff = n
+    if (eff > 1) and (str_byte(s, eff - 1) == 46) {
+        eff -= 1
+    }
+    if eff == 0 {
+        fail "x509: empty hostname"
+    }
+    out = bytes_new(eff + 8)
+    label_len = 0
+    prev_c = 0
+    for i in 0..eff {
+        c = str_byte(s, i)
+        if c == 46 {
+            if label_len == 0 {
+                fail "x509: empty label in hostname"
+            }
+            if prev_c == 45 {
+                fail "x509: trailing hyphen in hostname label"
+            }
+            label_len = 0
+            prev_c = 46
+            bytes_push(out, 46)
+        } else {
+            if not _x509_is_ldh(c) {
+                fail "x509: invalid non-LDH character in hostname"
+            }
+            if (label_len == 0) and (c == 45) {
+                fail "x509: leading hyphen in hostname label"
+            }
+            label_len += 1
+            if label_len > 63 {
+                fail "x509: hostname label exceeds 63 bytes"
+            }
+            prev_c = c
+            bytes_push(out, _x509_ascii_lower(c))
+        }
+    }
+    if label_len == 0 {
+        fail "x509: trailing empty label in hostname"
+    }
+    if prev_c == 45 {
+        fail "x509: trailing hyphen in hostname label"
+    }
+    return out
+}
+
+fn _x509_try_parse_ipv4(host: bytes, out_ip4: bytes) bool {
+    # Strict canonical dotted-quad IPv4 (no leading zeros like "01.2.3.4")
+    n = len(host)
+    if (n < 7) or (n > 15) { return false }
+    oct = 0
+    val = 0
+    dlen = 0
+    tmp = ints_new(4)
+    for i in 0..n {
+        c = bytes_get(host, i)
+        if c == 46 {
+            if (dlen == 0) or (oct >= 3) { return false }
+            ints_set(tmp, oct, val)
+            oct += 1
+            val = 0
+            dlen = 0
+        } elif (c >= 48) and (c <= 57) {
+            if (dlen == 1) and (val == 0) { return false }
+            val = (val * 10) + (c - 48)
+            dlen += 1
+            if val > 255 { return false }
+        } else {
+            return false
+        }
+    }
+    if (dlen == 0) or (oct != 3) { return false }
+    ints_set(tmp, 3, val)
+    for i in 0..4 {
+        bytes_push(out_ip4, tmp[i] & 255)
+    }
+    return true
+}
+
+fn _x509_try_parse_ipv6(s: str, out_ip16: bytes) bool {
+    # Strict RFC 4291 / RFC 5952 IPv6 literal parser (accepts optional [...] wrapper)
+    n = len(s)
+    lo = 0
+    hi = n
+    if (n >= 2) and ((str_byte(s, 0) == 91) and (str_byte(s, n - 1) == 93)) {
+        lo = 1
+        hi = n - 1
+    }
+    eff = hi - lo
+    if (eff < 2) or (eff > 45) { return false }
+
+    has_colon = false
+    for k in lo..hi {
+        if str_byte(s, k) == 58 {
+            has_colon = true
+            break
+        }
+    }
+    if not has_colon { return false }
+
+    head = ints_new(8)
+    tail = ints_new(8)
+    head_len = 0
+    tail_len = 0
+    seen_dcolon = false
+    i = lo
+
+    if str_byte(s, i) == 58 {
+        if ((i + 1) >= hi) or (str_byte(s, i + 1) != 58) {
+            return false
+        }
+        seen_dcolon = true
+        i += 2
+    }
+
+    v4_in = bytes_new(64)
+    ip4 = bytes_new(8)
+
+    for i < hi {
+        j = i
+        has_dot = false
+        for (j < hi) and (str_byte(s, j) != 58) {
+            if str_byte(s, j) == 46 {
+                has_dot = true
+            }
+            j += 1
+        }
+        if has_dot {
+            if j != hi { return false }
+            bytes_clear(v4_in)
+            for k in i..hi {
+                bytes_push(v4_in, str_byte(s, k))
+            }
+            bytes_clear(ip4)
+            if not _x509_try_parse_ipv4(v4_in, ip4) {
+                return false
+            }
+            w0 = (bytes_get(ip4, 0) << 8) | bytes_get(ip4, 1)
+            w1 = (bytes_get(ip4, 2) << 8) | bytes_get(ip4, 3)
+            if not seen_dcolon {
+                if (head_len + 2) > 8 { return false }
+                ints_set(head, head_len, w0)
+                ints_set(head, head_len + 1, w1)
+                head_len += 2
+            } else {
+                if (tail_len + 2) > 8 { return false }
+                ints_set(tail, tail_len, w0)
+                ints_set(tail, tail_len + 1, w1)
+                tail_len += 2
+            }
+            i = hi
+            break
+        }
+
+        glen = j - i
+        if (glen < 1) or (glen > 4) { return false }
+        val = 0
+        for k in i..j {
+            hv = _x509_hex_val(str_byte(s, k))
+            if hv < 0 { return false }
+            val = (val << 4) | hv
+        }
+        if not seen_dcolon {
+            if head_len >= 8 { return false }
+            ints_set(head, head_len, val)
+            head_len += 1
+        } else {
+            if tail_len >= 8 { return false }
+            ints_set(tail, tail_len, val)
+            tail_len += 1
+        }
+
+        i = j
+        if i < hi {
+            # Consume ':'
+            i += 1
+            if i == hi { return false }
+            if str_byte(s, i) == 58 {
+                if seen_dcolon { return false }
+                seen_dcolon = true
+                i += 1
+            }
+        }
+    }
+
+    if seen_dcolon {
+        total = head_len + tail_len
+        if total >= 8 { return false }
+        zeros = 8 - total
+        for k in 0..head_len {
+            _x509_push_be16(out_ip16, head[k])
+        }
+        for _z in 0..zeros {
+            _x509_push_be16(out_ip16, 0)
+        }
+        for k in 0..tail_len {
+            _x509_push_be16(out_ip16, tail[k])
+        }
+        return true
+    }
+
+    if head_len != 8 { return false }
+    for k in 0..8 {
+        _x509_push_be16(out_ip16, head[k])
+    }
+    return true
+}
+
+fn _x509_match_dns_pattern(raw_pat: bytes, norm_host: bytes) bool ! str {
+    pn = len(raw_pat)
+    if (pn == 0) or (pn > 255) { return false }
+
+    # Reject NUL bytes explicitly (blocks null-prefix cert spoofing)
+    for i in 0..pn {
+        if bytes_get(raw_pat, i) == 0 {
+            fail "x509: NUL byte in certificate DNS name"
+        }
+    }
+
+    # Reject leading or trailing dots in cert SAN dNSName
+    if (bytes_get(raw_pat, 0) == 46) or (bytes_get(raw_pat, pn - 1) == 46) {
+        return false
+    }
+
+    pat = bytes_new(pn + 8)
+    is_wild = false
+    start = 0
+    if (pn >= 2) and ((bytes_get(raw_pat, 0) == 42) and (bytes_get(raw_pat, 1) == 46)) {
+        is_wild = true
+        bytes_push(pat, 42)
+        bytes_push(pat, 46)
+        start = 2
+    }
+
+    label_len = 0
+    prev_c = 0
+    rem_dots = 0
+    for i in start..pn {
+        c = bytes_get(raw_pat, i)
+        if c == 46 {
+            if (label_len == 0) or (prev_c == 45) { return false }
+            label_len = 0
+            prev_c = 46
+            rem_dots += 1
+            bytes_push(pat, 46)
+        } else {
+            if not _x509_is_ldh(c) { return false }
+            if (label_len == 0) and (c == 45) { return false }
+            label_len += 1
+            if label_len > 63 { return false }
+            prev_c = c
+            bytes_push(pat, _x509_ascii_lower(c))
+        }
+    }
+    if (label_len == 0) or (prev_c == 45) { return false }
+
+    if not is_wild {
+        return ct_eq_bytes(pat, norm_host)
+    }
+
+    # RFC 6125 Sec 6.4.3: wildcard MUST be entire leftmost label ONLY ("*.a.b"),
+    # and remainder after "*." must contain at least one dot (rejects "*.com" etc.)
+    if (pn < 5) or (rem_dots < 1) { return false }
+
+    # Find first dot in norm_host (single-label match only!)
+    hn = len(norm_host)
+    first_dot = -1
+    for i in 0..hn {
+        if bytes_get(norm_host, i) == 46 {
+            first_dot = i
+            break
+        }
+    }
+    if first_dot < 1 { return false }
+
+    pat_rem_len = pn - 2
+    host_rem_len = hn - (first_dot + 1)
+    if pat_rem_len != host_rem_len { return false }
+    for i in 0..pat_rem_len {
+        if bytes_get(pat, 2 + i) != bytes_get(norm_host, (first_dot + 1) + i) {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn _x509_is_all_digits_dots(b: bytes) bool {
+    n = len(b)
+    if n == 0 { return false }
+    has_digit = false
+    for i in 0..n {
+        c = bytes_get(b, i)
+        if (c >= 48) and (c <= 57) {
+            has_digit = true
+        } elif c != 46 {
+            return false
+        }
+    }
+    return has_digit
+}
+
+fn _x509_match_hostname_parsed(cert: X509Cert, hostname: str) bool ! str {
+    if len(hostname) == 0 {
+        fail "x509: empty target hostname"
+    }
+
+    # 1. Detect IPv6 literals FIRST (never fall through to dNSName or CN!)
+    ip16 = bytes_new(20)
+    is_ipv6 = false
+    if _x509_has_ipv6_chars(hostname) {
+        if not _x509_try_parse_ipv6(hostname, ip16) {
+            fail "x509: invalid IPv6 address literal"
+        }
+        is_ipv6 = true
+    }
+
+    # 2. Detect IPv4 BEFORE stripping any trailing dot (rejects "1.2.3.4." matching IPv4 SAN!)
+    ip4 = bytes_new(8)
+    is_ipv4 = false
+    if not is_ipv6 {
+        is_ipv4 = _x509_try_parse_ipv4(str_to_bytes(hostname), ip4)
+    }
+
+    norm_host = bytes_new(1)
+    if (not is_ipv4) and (not is_ipv6) {
+        norm_host = try _x509_normalize_host(hostname) with "normalizing target hostname"
+        # F3-10: Never allow trailing-dot IPv4 (e.g. "192.0.2.1.") or all-digits-and-dots
+        # literals to fall through into dNSName / wildcard / CN matching!
+        ip4_chk = bytes_new(8)
+        if _x509_try_parse_ipv4(norm_host, ip4_chk) or _x509_is_all_digits_dots(norm_host) {
+            fail "x509: numeric/IPv4 literal cannot match dNSName or have trailing dot"
+        }
+    }
+
+    if cert.has_san {
+        san = cert.san_raw
+        sn = len(san)
+        tlv = ints_new(4)
+        p = 0
+        for p < sn {
+            if not _x509_der_tlv(san, p, sn, tlv) {
+                fail "x509: malformed GeneralName in SAN"
+            }
+            tag = tlv[0]
+            vs = tlv[1]
+            ve = tlv[2]
+            p = ve
+
+            if is_ipv6 {
+                # iPAddress ::= [7] IMPLICIT OCTET STRING (tag 0x87, 16 bytes for IPv6)
+                if (tag == 0x87) and ((ve - vs) == 16) {
+                    cand = bytes_slice(san, vs, ve)
+                    if ct_eq_bytes(cand, ip16) {
+                        return true
+                    }
+                }
+            } elif is_ipv4 {
+                # iPAddress ::= [7] IMPLICIT OCTET STRING (tag 0x87, 4 bytes for IPv4)
+                if (tag == 0x87) and ((ve - vs) == 4) {
+                    cand = bytes_slice(san, vs, ve)
+                    if ct_eq_bytes(cand, ip4) {
+                        return true
+                    }
+                }
+            } else {
+                # dNSName ::= [2] IMPLICIT IA5String (tag 0x82)
+                if tag == 0x82 {
+                    cand = bytes_slice(san, vs, ve)
+                    matched = try _x509_match_dns_pattern(cand, norm_host) with "matching SAN dNSName"
+                    if matched {
+                        return true
+                    }
+                }
+            }
+        }
+        # RFC 6125 Sec 6.4.4: NEVER fall back to CN when SAN extension is present
+        return false
+    }
+
+    # No SAN extension present: never match IPv4 or IPv6 against CN
+    if is_ipv4 or is_ipv6 { return false }
+    if len(cert.common_name) == 0 { return false }
+    return try _x509_match_dns_pattern(str_to_bytes(cert.common_name), norm_host) with "matching Subject CommonName"
+}
+
+fn x509_match_hostname(cert_der: bytes, hostname: str) bool ! str {
+    cert = try x509_parse_cert(cert_der) with "parsing certificate for hostname match"
+    return try _x509_match_hostname_parsed(cert, hostname) with "matching hostname"
+}
+
+# -----------------------------------------------------------------------------
+# 9. Full X.509 CA Chain Verification (RFC 5280)
+# -----------------------------------------------------------------------------
+
+fn _x509_verify_dfs_policy(cur: X509Cert, chain_packed: bytes, num_chain: int, roots_packed: bytes, now_unix_s: int, visited_mask: int, steps: int, ca_depth: int, budget: [int], policy_id: int) int {
+    if steps >= 8 {
+        return -2
+    }
+    if budget[0] <= 0 {
+        return -1
+    }
+    ints_set(budget, 0, budget[0] - 1)
+
+    rlen = len(roots_packed)
+    # 1. Check ALL trust anchors in roots_packed whose subject_raw == cur.issuer_raw FIRST
+    rp = 0
+    for rp < rlen {
+        dlen = _x509_read_be32(roots_packed, rp)
+        rp += 4
+        root_der = bytes_slice(roots_packed, rp, rp + dlen)
+        rp += dlen
+
+        root_subj = _x509_quick_subject(root_der)
+        if not ct_eq_bytes(root_subj, cur.issuer_raw) {
+            continue
+        }
+
+        ok_root = true
+        root = x509_parse_cert(root_der) catch _e {
+            ok_root = false
+            _x509_empty_cert()
+        }
+        if not ok_root { continue }
+        if policy_id > 0 {
+            pol_ok = x509_check_pqc_policy(root, policy_id) catch _e { false }
+            if not pol_ok { continue }
+        }
+        if (now_unix_s < root.not_before_unix) or (now_unix_s > root.not_after_unix) {
+            continue
+        }
+        if (root.version == 2) and (not root.is_ca) {
+            continue
+        }
+        if root.has_key_usage and (not root.ku_key_cert_sign) {
+            continue
+        }
+        if root.has_eku and (not root.eku_server_auth) {
+            continue
+        }
+        if root.has_pathlen and (ca_depth > root.pathlen) {
+            continue
+        }
+        sig_ok = _x509_verify_parsed_sig(cur, root) catch _e { false }
+        if sig_ok {
+            return steps + 1
+        }
+    }
+
+    # 2. Search ALL matching unvisited server-sent intermediates (1..num_chain) with backtracking
+    hit_depth_limit = false
+    empty_b = bytes_new(1)
+    for idx in 1..num_chain {
+        bit = 1 << idx
+        if (visited_mask & bit) != 0 {
+            continue
+        }
+        ok_get = true
+        inter_der = x509_pack_get(chain_packed, idx) catch _e {
+            ok_get = false
+            empty_b
+        }
+        if not ok_get { continue }
+        inter_subj = _x509_quick_subject(inter_der)
+        if not ct_eq_bytes(inter_subj, cur.issuer_raw) {
+            continue
+        }
+
+        ok_inter = true
+        inter = x509_parse_cert(inter_der) catch _e {
+            ok_inter = false
+            _x509_empty_cert()
+        }
+        if not ok_inter { continue }
+        if policy_id > 0 {
+            pol_ok = x509_check_pqc_policy(inter, policy_id) catch _e { false }
+            if not pol_ok { continue }
+        }
+        if (now_unix_s < inter.not_before_unix) or (now_unix_s > inter.not_after_unix) {
+            continue
+        }
+        # Intermediate CA MUST have basicConstraints cA == true
+        if not inter.is_ca {
+            continue
+        }
+        if inter.has_key_usage and (not inter.ku_key_cert_sign) {
+            continue
+        }
+        if inter.has_eku and (not inter.eku_server_auth) {
+            continue
+        }
+        if inter.has_pathlen and (ca_depth > inter.pathlen) {
+            continue
+        }
+        sig_ok = _x509_verify_parsed_sig(cur, inter) catch _e { false }
+        if not sig_ok {
+            continue
+        }
+
+        # RFC 5280 Sec 6.1.4(l): self-issued intermediate certificates do NOT count against pathLenConstraint
+        next_ca_depth = ca_depth
+        if not ct_eq_bytes(inter.subject_raw, inter.issuer_raw) {
+            next_ca_depth = ca_depth + 1
+        }
+        res = _x509_verify_dfs_policy(inter, chain_packed, num_chain, roots_packed, now_unix_s, visited_mask | bit, steps + 1, next_ca_depth, budget, policy_id)
+        if res > 0 {
+            return res
+        }
+        if res == -2 {
+            hit_depth_limit = true
+        }
+    }
+
+    if hit_depth_limit {
+        return -2
+    }
+    return -1
+}
+
+fn _x509_verify_chain_inner(chain_packed: bytes, ca_bundle_pem: str, hostname: str, now_unix_s: int, policy_id: int) int ! str {
+    if now_unix_s <= 0 {
+        fail "x509: verification timestamp must be positive"
+    }
+    num_chain = try x509_pack_count(chain_packed) with "reading server certificate chain"
+    if (num_chain < 1) or (num_chain > 16) {
+        fail "x509: certificate chain count must be between 1 and 16"
+    }
+
+    # Step A: Leaf Certificate Checks
+    leaf_der = try x509_pack_get(chain_packed, 0) with "reading leaf certificate"
+    leaf = try x509_parse_cert(leaf_der) with "parsing leaf certificate"
+    if policy_id > 0 {
+        _ = try x509_check_pqc_policy(leaf, policy_id) with "checking leaf certificate PQC policy"
+    }
+    if (now_unix_s < leaf.not_before_unix) or (now_unix_s > leaf.not_after_unix) {
+        fail "x509: leaf certificate is expired or not yet valid"
+    }
+    host_ok = try _x509_match_hostname_parsed(leaf, hostname) with "verifying leaf hostname"
+    if not host_ok {
+        fail "x509: leaf certificate does not match target hostname"
+    }
+    if leaf.has_eku and (not leaf.eku_server_auth) {
+        fail "x509: leaf certificate extKeyUsage does not permit serverAuth"
+    }
+    if leaf.has_key_usage and (not leaf.ku_digital_sig) {
+        fail "x509: leaf certificate keyUsage lacks digitalSignature"
+    }
+
+    # Step B: Trust Store Decoding + Direct Trust Check
+    roots_packed = try x509_pem_to_der_list(ca_bundle_pem) with "decoding CA trust bundle PEM"
+    num_roots = try x509_pack_count(roots_packed) with "validating CA trust bundle"
+    if num_roots < 1 {
+        fail "x509: CA trust bundle contains no certificates"
+    }
+
+    rlen = len(roots_packed)
+    rpos = 0
+    for rpos < rlen {
+        dlen = _x509_read_be32(roots_packed, rpos)
+        rpos += 4
+        if dlen == len(leaf_der) {
+            root_der = bytes_slice(roots_packed, rpos, rpos + dlen)
+            if ct_eq_bytes(leaf_der, root_der) {
+                return 1
+            }
+        }
+        rpos += dlen
+    }
+
+    # Step C: Chain Building (Leaf -> Trusted Root, bounded DFS with backtracking, max depth 8)
+    budget = ints_new(1)
+    ints_set(budget, 0, 64)
+    res = _x509_verify_dfs_policy(leaf, chain_packed, num_chain, roots_packed, now_unix_s, 1, 0, 0, budget, policy_id)
+    if res > 0 {
+        return res
+    }
+    if res == -2 {
+        fail "x509: certificate chain exceeds maximum depth (8)"
+    }
+    fail "x509: unable to verify certificate chain to any trusted root CA"
+}
+
+fn x509_verify_chain(chain_packed: bytes, ca_bundle_pem: str, hostname: str, now_unix_s: int) int ! str {
+    return try _x509_verify_chain_inner(chain_packed, ca_bundle_pem, hostname, now_unix_s, 0)
+}
+
+fn x509_verify_chain_pqc(chain_packed: bytes, ca_bundle_pem: str, hostname: str, now_unix_s: int, policy_id: int) int ! str {
+    if (policy_id != POLICY_NIST) and ((policy_id != POLICY_USG_EO14412) and (policy_id != POLICY_CNSA20)) {
+        fail "x509 policy: unknown policy_id"
+    }
+    return try _x509_verify_chain_inner(chain_packed, ca_bundle_pem, hostname, now_unix_s, policy_id)
+}

@@ -1,0 +1,603 @@
+# std/async.spar — Zero-Libc Linux `epoll` Reactor, `select`, & Deterministic Simulation
+# Works both in production (real kernel epoll + timerfd + non-blocking pipes under --sandbox)
+# and under `spar sim --seed=<N>` (virtualized monotonic clock, seeded PRNG, fault injection).
+# Import with: `use std/async allow alloc, clock`
+
+allow alloc
+allow clock
+
+# -----------------------------------------------------------------------------
+# 1. Zero-Libc `epoll` Multiplexers (`select`) & Kernel/Virtual Sleep
+# -----------------------------------------------------------------------------
+
+fn epoll_select2(fd_a: int, fd_b: int, timeout_ms: int) int {
+    # Waits on two FDs simultaneously via Linux epoll_pwait (EPOLLIN = 1).
+    # Returns 0 if fd_a ready, 1 if fd_b ready, -1 on timeout or error.
+    ep = epoll_new()
+    if ep < 0 { return -1 }
+    defer { _c = fd_close(ep) }
+    _a1 = epoll_add(ep, fd_a, 1)
+    _a2 = epoll_add(ep, fd_b, 1)
+    out = ints_new(4)
+    n = epoll_wait(ep, out, timeout_ms)
+    if n <= 0 { return -1 }
+    if out[0] == fd_a { return 0 }
+    if out[0] == fd_b { return 1 }
+    return -1
+}
+
+fn epoll_select_many(fds: [int], timeout_ms: int) int {
+    # Returns index i in 0..len(fds) of first readable fd, or -1 on timeout.
+    cnt = len(fds)
+    if cnt <= 0 { return -1 }
+    ep = epoll_new()
+    if ep < 0 { return -1 }
+    defer { _c = fd_close(ep) }
+    for i in 0..cnt {
+        _a = epoll_add(ep, fds[i], 1)
+    }
+    out = ints_new(32)
+    n = epoll_wait(ep, out, timeout_ms)
+    if n <= 0 { return -1 }
+    hit = out[0]
+    for i in 0..cnt {
+        if fds[i] == hit { return i }
+    }
+    return -1
+}
+
+fn async_sleep_ms(ms: int) {
+    # Instant virtual clock advance under `spar sim`, zero-busy-wait kernel timerfd otherwise.
+    if ms <= 0 { return }
+    if sim_is_active() {
+        _t = sim_advance_ms(ms)
+        return
+    }
+    tfd = timer_new(ms)
+    if tfd < 0 { return }
+    defer { _c = fd_close(tfd) }
+    ep = epoll_new()
+    if ep < 0 { return }
+    defer { _c2 = fd_close(ep) }
+    _a = epoll_add(ep, tfd, 1)
+    out = ints_new(2)
+    _n = epoll_wait(ep, out, ms + 500)
+    _d = fd_drain(tfd)
+}
+
+# -----------------------------------------------------------------------------
+# 2. FoundationDB-Style Deterministic Network & Fault Simulator (`SimNet`)
+# -----------------------------------------------------------------------------
+# Compact flat queue up to 64 in-flight messages:
+#   q_deliver[i] = delivery timestamp (ms)
+#   q_src[i], q_dst[i], q_val[i], q_active[i]
+#   faults: drop_pct (0..100), max_jitter_ms, partitioned_node (-1 = none)
+
+record SimNet {
+    drop_pct: int
+    max_jitter_ms: int
+    part_node: int
+    sent: int
+    dropped: int
+    delivered: int
+    q_deliver: [int]
+    q_src: [int]
+    q_dst: [int]
+    q_val: [int]
+    q_active: [int]
+
+    fn init(dp: int, mj: int) {
+        drop_pct = dp
+        max_jitter_ms = mj
+        part_node = -1
+        sent = 0
+        dropped = 0
+        delivered = 0
+        q_deliver = ints_new(64)
+        q_src = ints_new(64)
+        q_dst = ints_new(64)
+        q_val = ints_new(64)
+        q_active = ints_new(64)
+        for i in 0..64 { ints_set(q_active, i, 0) }
+    }
+
+    fn send(src_node: int, dst_node: int, payload: int, base_lat_ms: int) bool {
+        sent += 1
+        if (part_node >= 0) and ((src_node == part_node) or (dst_node == part_node)) {
+            dropped += 1
+            return false
+        }
+        if drop_pct > 0 {
+            roll = sim_rand() % 100
+            if roll < drop_pct {
+                dropped += 1
+                return false
+            }
+        }
+        jitter = 0
+        if max_jitter_ms > 0 {
+            jitter = sim_rand() % (max_jitter_ms + 1)
+        }
+        deliver_at = sim_now_ms() + base_lat_ms + jitter
+        for i in 0..64 {
+            if q_active[i] == 0 {
+                ints_set(q_deliver, i, deliver_at)
+                ints_set(q_src, i, src_node)
+                ints_set(q_dst, i, dst_node)
+                ints_set(q_val, i, payload)
+                ints_set(q_active, i, 1)
+                return true
+            }
+        }
+        dropped += 1
+        return false
+    }
+
+    fn set_partition(node_id: int) {
+        part_node = node_id
+    }
+
+    fn heal_partition() {
+        part_node = -1
+    }
+
+    fn poll_next(out_msg: [int]) bool {
+        # Pops earliest message due at or before sim_now_ms() into out_msg=[src, dst, val].
+        now = sim_now_ms()
+        best = -1
+        best_t = 0
+        for i in 0..64 {
+            if q_active[i] == 1 {
+                dt = q_deliver[i]
+                if dt <= now {
+                    if (best < 0) or (dt < best_t) {
+                        best = i
+                        best_t = dt
+                    }
+                }
+            }
+        }
+        if best < 0 { return false }
+        ints_set(q_active, best, 0)
+        ints_set(out_msg, 0, q_src[best])
+        ints_set(out_msg, 1, q_dst[best])
+        ints_set(out_msg, 2, q_val[best])
+        delivered += 1
+        return true
+    }
+
+    fn advance_to_next_event() int {
+        # Fast-forwards virtual clock directly to the next scheduled message (0ms wall time!).
+        best_t = -1
+        for i in 0..64 {
+            if q_active[i] == 1 {
+                dt = q_deliver[i]
+                if (best_t < 0) or (dt < best_t) {
+                    best_t = dt
+                }
+            }
+        }
+        if best_t < 0 { return -1 }
+        now = sim_now_ms()
+        if best_t > now {
+            _n = sim_advance_ms(best_t - now)
+        }
+        return sim_now_ms()
+    }
+}
+
+# -----------------------------------------------------------------------------
+# 3. Zero-Libc Linux `io_uring` Batched Async Reactor (`IoRing`)
+# -----------------------------------------------------------------------------
+# Implements the certified TLA+ state machine in docs/formal/io_uring_lifecycle.tla:
+#   - Lifecycle: UNINIT(0) -> PROBING(1) -> { URING_READY(2) -> DRAINING(4) -> CLOSED(5),
+#                                             EPOLL_FALLBACK(3) -> CLOSED(5) }
+#   - BoundedInFlight: 0 <= cq_head <= sq_tail and (sq_tail - cq_head) <= ring_cap
+#   - NoBufferUAF: READ/WRITE require tracked buf_id >= 0; kernel SQEs use unique internal
+#     request tokens so caller user_data collisions/NOPs can NEVER prematurely release a
+#     kernel-owned buffer; free_buf() refuses (-16 EBUSY) while IN_FLIGHT/CANCEL_PENDING.
+#     Safety contract: callers MUST NOT resize/reallocate (e.g. bytes_push) a `bytes` buffer
+#     while its `buf_id` is IN_FLIGHT until `reap()` returns it to ALLOCATED.
+#   - MonotonicFallback: ENOSYS/EPERM/SECCOMP permanently latches EPOLL_FALLBACK
+#   - CleanCloseNoLeaks: close() refuses (-16 EBUSY) until all SQEs are reaped & buffers freed
+
+const IORING_STATE_UNINIT = 0
+const IORING_STATE_PROBING = 1
+const IORING_STATE_URING_READY = 2
+const IORING_STATE_EPOLL_FALLBACK = 3
+const IORING_STATE_DRAINING = 4
+const IORING_STATE_CLOSED = 5
+
+const IORING_BUF_FREE = 0
+const IORING_BUF_ALLOCATED = 1
+const IORING_BUF_IN_FLIGHT = 2
+const IORING_BUF_CANCEL_PENDING = 3
+const IORING_BUF_CQE_READY = 4
+
+const IORING_DENY_NONE = 0
+const IORING_DENY_ENOSYS = 1
+const IORING_DENY_EPERM = 2
+const IORING_DENY_SECCOMP = 3
+
+const IORING_OP_NOP = 0
+const IORING_OP_READ = 1
+const IORING_OP_WRITE = 2
+const IORING_OP_POLL_ADD = 3
+
+# meta[0..13] layout:
+#   0: ring_state       1: ring_id (-1 if closed/fallback)   2: epoll_fd (-1 if none)
+#   3: ring_cap         4: fallback_latched (0/1)            5: fallback_reason (0..3)
+#   6: sq_pending       7: sq_tail                           8: cq_head
+#   9: buf_cap         10: fb_cnt                           11: fb_cqe_cnt
+#  12: fb_draining     13: req_cursor
+
+record IoRing {
+    priv meta: [int]
+    priv buf_state: [int]
+    priv req_used: [int]
+    priv req_caller_ud: [int]
+    priv req_buf_id: [int]
+    priv dummy_buf: bytes
+    priv fb_op: [int]
+    priv fb_fd: [int]
+    priv fb_arg: [int]
+    priv fb_ud: [int]
+    priv fb_cqe_ud: [int]
+    priv fb_cqe_res: [int]
+
+    fn state() int { return meta[0] }
+    fn is_uring() bool { return meta[0] == IORING_STATE_URING_READY or meta[0] == IORING_STATE_DRAINING }
+    fn is_fallback() bool { return meta[4] == 1 }
+    fn fallback_reason_code() int { return meta[5] }
+    fn capacity() int { return meta[3] }
+    fn pending_submit() int { return meta[6] }
+    fn in_flight() int {
+        if meta[0] == IORING_STATE_EPOLL_FALLBACK { return meta[10] + meta[11] }
+        return meta[7] - meta[8]
+    }
+    fn buf_status(buf_id: int) int {
+        if buf_id < 0 or buf_id >= meta[9] { return -22 }
+        return buf_state[buf_id]
+    }
+
+    fn reprobe_attempt() int {
+        # MonotonicFallback invariant: once fallback is latched, URING_READY is forbidden.
+        if meta[4] == 1 { return -1 }
+        if meta[0] == IORING_STATE_URING_READY { return 0 }
+        return -22
+    }
+
+    fn alloc_buf() int {
+        if meta[0] != IORING_STATE_URING_READY { return -16 }
+        bc = meta[9]
+        for i in 0..bc {
+            if buf_state[i] == IORING_BUF_FREE {
+                ints_set(buf_state, i, IORING_BUF_ALLOCATED)
+                return i
+            }
+        }
+        return -11
+    }
+
+    fn free_buf(buf_id: int) int {
+        if buf_id < 0 or buf_id >= meta[9] { return -22 }
+        st_b = buf_state[buf_id]
+        if (st_b == IORING_BUF_IN_FLIGHT or st_b == IORING_BUF_CANCEL_PENDING) or st_b == IORING_BUF_CQE_READY {
+            return -16
+        }
+        if st_b != IORING_BUF_ALLOCATED { return -22 }
+        ints_set(buf_state, buf_id, IORING_BUF_FREE)
+        return 0
+    }
+
+    fn prep_rw(buf_id: int, op: int, fd: int, buf: bytes, len_or_ev: int, user_data: int) int {
+        rs = meta[0]
+        if rs == IORING_STATE_EPOLL_FALLBACK {
+            if meta[12] == 1 { return -16 }
+            if op != IORING_OP_NOP and op != IORING_OP_POLL_ADD { return -38 }
+            if buf_id >= 0 { return -22 }
+            if op == IORING_OP_POLL_ADD and fd < 0 { return -22 }
+            cnt = meta[10]
+            if (cnt + meta[11]) >= len(fb_cqe_ud) or cnt >= len(fb_op) { return -11 }
+            ints_set(fb_op, cnt, op)
+            ints_set(fb_fd, cnt, fd)
+            ints_set(fb_arg, cnt, len_or_ev)
+            ints_set(fb_ud, cnt, user_data)
+            ints_set(meta, 10, cnt + 1)
+            return 0
+        }
+        if rs != IORING_STATE_URING_READY { return -16 }
+        if (meta[7] - meta[8]) >= meta[3] { return -11 }
+        # NoBufferUAF: READ and WRITE MUST carry a valid tracked buffer handle (buf_id >= 0)
+        if (op == IORING_OP_READ or op == IORING_OP_WRITE) and buf_id < 0 { return -22 }
+        if buf_id >= 0 {
+            if buf_id >= meta[9] { return -22 }
+            if buf_state[buf_id] != IORING_BUF_ALLOCATED { return -16 }
+        }
+        # Allocate a unique internal request slot so caller user_data collisions can NEVER unlock a buffer
+        rcap = len(req_used)
+        cur = meta[13]
+        req_id = -1
+        for k in 0..rcap {
+            idx = (cur + k) % rcap
+            if req_used[idx] == 0 {
+                req_id = idx
+                break
+            }
+        }
+        if req_id < 0 { return -11 }
+        rc = uring_prep_rw(meta[1], op, fd, buf, len_or_ev, req_id)
+        if rc < 0 { return rc }
+        ints_set(req_used, req_id, 1)
+        ints_set(req_caller_ud, req_id, user_data)
+        ints_set(req_buf_id, req_id, buf_id)
+        ints_set(meta, 13, (req_id + 1) % rcap)
+        if buf_id >= 0 {
+            ints_set(buf_state, buf_id, IORING_BUF_IN_FLIGHT)
+        }
+        ints_set(meta, 7, meta[7] + 1)
+        ints_set(meta, 6, meta[6] + 1)
+        return 0
+    }
+
+    fn prep_nop(user_data: int) int {
+        return prep_rw(-1, IORING_OP_NOP, -1, dummy_buf, 0, user_data)
+    }
+
+    fn prep_poll_add(fd: int, events: int, user_data: int) int {
+        return prep_rw(-1, IORING_OP_POLL_ADD, fd, dummy_buf, events, user_data)
+    }
+
+    fn submit_wait(min_complete: int) int {
+        rs = meta[0]
+        if min_complete < 0 { return -22 }
+        if rs == IORING_STATE_EPOLL_FALLBACK {
+            cnt = meta[10]
+            if min_complete > cnt + meta[11] { return -22 }
+            ep = meta[2]
+            out_ev = ints_new(4)
+            cqe_n = meta[11]
+            cqe_cap = len(fb_cqe_ud)
+            done = 0
+            for i in 0..cnt {
+                if cqe_n >= cqe_cap { break }
+                op = fb_op[i]
+                ud = fb_ud[i]
+                res = 0
+                if op == IORING_OP_POLL_ADD {
+                    f = fb_fd[i]
+                    ev = fb_arg[i]
+                    if ev <= 0 { ev = 1 }
+                    if ep >= 0 {
+                        add_rc = epoll_add(ep, f, ev)
+                        if add_rc < 0 {
+                            res = add_rc
+                        } else {
+                            tmo = 0
+                            if min_complete > cqe_n { tmo = 200 }
+                            rn = epoll_wait(ep, out_ev, tmo)
+                            _d = epoll_del(ep, f)
+                            if rn > 0 { res = ev }
+                            elif rn < 0 { res = rn }
+                            else { res = 0 }
+                        }
+                    } else {
+                        res = -38
+                    }
+                }
+                ints_set(fb_cqe_ud, cqe_n, ud)
+                ints_set(fb_cqe_res, cqe_n, res)
+                cqe_n += 1
+                done += 1
+            }
+            rem = cnt - done
+            for j in 0..rem {
+                ints_set(fb_op, j, fb_op[done + j])
+                ints_set(fb_fd, j, fb_fd[done + j])
+                ints_set(fb_arg, j, fb_arg[done + j])
+                ints_set(fb_ud, j, fb_ud[done + j])
+            }
+            ints_set(meta, 10, rem)
+            ints_set(meta, 11, cqe_n)
+            return done
+        }
+        if rs != IORING_STATE_URING_READY and rs != IORING_STATE_DRAINING { return -9 }
+        inflight = meta[7] - meta[8]
+        if min_complete > inflight { return -22 }
+        to_sub = meta[6]
+        rc = uring_submit_wait(meta[1], to_sub, min_complete)
+        if rc >= 0 {
+            new_pend = to_sub - rc
+            if new_pend < 0 { new_pend = 0 }
+            ints_set(meta, 6, new_pend)
+        }
+        return rc
+    }
+
+    fn reap(out_ud_res: [int], max_n: int) int {
+        rs = meta[0]
+        if max_n <= 0 { return 0 }
+        cap_pairs = len(out_ud_res) / 2
+        if cap_pairs <= 0 { return 0 }
+        lim = max_n
+        if lim > cap_pairs { lim = cap_pairs }
+        if rs == IORING_STATE_EPOLL_FALLBACK {
+            avail = meta[11]
+            n = avail
+            if n > lim { n = lim }
+            for i in 0..n {
+                ints_set(out_ud_res, i * 2, fb_cqe_ud[i])
+                ints_set(out_ud_res, i * 2 + 1, fb_cqe_res[i])
+            }
+            rem = avail - n
+            for j in 0..rem {
+                ints_set(fb_cqe_ud, j, fb_cqe_ud[n + j])
+                ints_set(fb_cqe_res, j, fb_cqe_res[n + j])
+            }
+            ints_set(meta, 11, rem)
+            return n
+        }
+        if rs != IORING_STATE_URING_READY and rs != IORING_STATE_DRAINING { return -9 }
+        n = uring_reap(meta[1], out_ud_res, lim)
+        if n > 0 {
+            ints_set(meta, 8, meta[8] + n)
+            rcap = len(req_used)
+            bc = meta[9]
+            for i in 0..n {
+                rid_tok = out_ud_res[i * 2]
+                if (rid_tok >= 0 and rid_tok < rcap) and req_used[rid_tok] == 1 {
+                    ints_set(out_ud_res, i * 2, req_caller_ud[rid_tok])
+                    bid = req_buf_id[rid_tok]
+                    ints_set(req_used, rid_tok, 0)
+                    ints_set(req_buf_id, rid_tok, -1)
+                    if bid >= 0 and bid < bc {
+                        st_b = buf_state[bid]
+                        if st_b == IORING_BUF_IN_FLIGHT or st_b == IORING_BUF_CANCEL_PENDING {
+                            ints_set(buf_state, bid, IORING_BUF_ALLOCATED)
+                        }
+                    }
+                }
+            }
+        }
+        return n
+    }
+
+    fn begin_drain() int {
+        rs = meta[0]
+        if rs == IORING_STATE_URING_READY {
+            ints_set(meta, 0, IORING_STATE_DRAINING)
+            return 0
+        }
+        if rs == IORING_STATE_DRAINING { return 0 }
+        if rs == IORING_STATE_EPOLL_FALLBACK {
+            ints_set(meta, 12, 1)
+            return 0
+        }
+        return -22
+    }
+
+    fn close() int {
+        rs = meta[0]
+        if rs == IORING_STATE_CLOSED { return -9 }
+        bc = meta[9]
+        for b in 0..bc {
+            if buf_state[b] != IORING_BUF_FREE { return -16 }
+        }
+        if rs == IORING_STATE_EPOLL_FALLBACK {
+            if meta[10] != 0 or meta[11] != 0 { return -16 }
+            if meta[2] >= 0 {
+                _ec = fd_close(meta[2])
+                ints_set(meta, 2, -1)
+            }
+            ints_set(meta, 0, IORING_STATE_CLOSED)
+            return 0
+        }
+        if rs == IORING_STATE_DRAINING or rs == IORING_STATE_URING_READY {
+            if meta[7] != meta[8] or meta[6] != 0 { return -16 }
+            ints_set(meta, 0, IORING_STATE_DRAINING)
+            rc = uring_close(meta[1])
+            ints_set(meta, 1, -1)
+            ints_set(meta, 0, IORING_STATE_CLOSED)
+            return rc
+        }
+        return -22
+    }
+}
+
+priv fn _ioring_pow2_cap(entries: int) int {
+    e = entries
+    if e < 2 { e = 2 }
+    if e > 4096 { e = 4096 }
+    p = 2
+    for _ in 0..12 {
+        if p >= e or p >= 4096 { break }
+        p = p * 2
+    }
+    return p
+}
+
+priv fn _ioring_init_common(cap: int, force_deny: int) IoRing {
+    meta = ints_new(14)
+    for i in 0..14 { ints_set(meta, i, 0) }
+    ints_set(meta, 0, IORING_STATE_PROBING)
+    ints_set(meta, 1, -1)
+    ints_set(meta, 2, -1)
+    ints_set(meta, 3, cap)
+    bcap = cap
+    if bcap > 256 { bcap = 256 }
+    ints_set(meta, 9, bcap)
+    buf_state = ints_new(bcap)
+    for i in 0..bcap {
+        ints_set(buf_state, i, IORING_BUF_FREE)
+    }
+    req_used = ints_new(cap)
+    req_caller_ud = ints_new(cap)
+    req_buf_id = ints_new(cap)
+    for i in 0..cap {
+        ints_set(req_used, i, 0)
+        ints_set(req_caller_ud, i, 0)
+        ints_set(req_buf_id, i, -1)
+    }
+    dummy_buf = bytes_new(1)
+    fb_cap = bcap
+    if fb_cap < 8 { fb_cap = 8 }
+    fb_op = ints_new(fb_cap)
+    fb_fd = ints_new(fb_cap)
+    fb_arg = ints_new(fb_cap)
+    fb_ud = ints_new(fb_cap)
+    fb_cqe_ud = ints_new(fb_cap)
+    fb_cqe_res = ints_new(fb_cap)
+
+    if force_deny > 0 {
+        ints_set(meta, 0, IORING_STATE_EPOLL_FALLBACK)
+        ints_set(meta, 4, 1)
+        r = force_deny
+        if r < IORING_DENY_ENOSYS or r > IORING_DENY_SECCOMP { r = IORING_DENY_SECCOMP }
+        ints_set(meta, 5, r)
+        ep = epoll_new()
+        ints_set(meta, 2, ep)
+    } else {
+        rid = uring_setup(cap)
+        if rid >= 0 {
+            ints_set(meta, 0, IORING_STATE_URING_READY)
+            ints_set(meta, 1, rid)
+        } else {
+            ints_set(meta, 0, IORING_STATE_EPOLL_FALLBACK)
+            ints_set(meta, 4, 1)
+            reason = IORING_DENY_SECCOMP
+            if rid == -38 { reason = IORING_DENY_ENOSYS }
+            elif (rid == -1 or rid == -13) or (rid == -24 or rid == -12) { reason = IORING_DENY_EPERM }
+            ints_set(meta, 5, reason)
+            ep = epoll_new()
+            ints_set(meta, 2, ep)
+        }
+    }
+
+    return IoRing(
+        meta: meta,
+        buf_state: buf_state,
+        req_used: req_used,
+        req_caller_ud: req_caller_ud,
+        req_buf_id: req_buf_id,
+        dummy_buf: dummy_buf,
+        fb_op: fb_op,
+        fb_fd: fb_fd,
+        fb_arg: fb_arg,
+        fb_ud: fb_ud,
+        fb_cqe_ud: fb_cqe_ud,
+        fb_cqe_res: fb_cqe_res
+    )
+}
+
+fn io_ring_open(entries: int) IoRing {
+    # Probes Linux io_uring (entries rounded up to power-of-two in [2, 4096]).
+    # On ENOSYS/EPERM/Seccomp denial (or macOS/Windows), latches EPOLL_FALLBACK monotonically.
+    return _ioring_init_common(_ioring_pow2_cap(entries), 0)
+}
+
+fn io_ring_open_fallback(entries: int, deny_reason: int) IoRing {
+    # Opens an IoRing directly in monotonic EPOLL_FALLBACK mode for testing & constrained envs.
+    r = deny_reason
+    if r < IORING_DENY_ENOSYS or r > IORING_DENY_SECCOMP { r = IORING_DENY_SECCOMP }
+    return _ioring_init_common(_ioring_pow2_cap(entries), r)
+}

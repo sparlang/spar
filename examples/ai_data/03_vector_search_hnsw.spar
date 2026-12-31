@@ -1,0 +1,95 @@
+# Step 3: Pure-Spar HNSW vector search backed by contiguous Tensor embeddings
+# Run with: `./bin/spar run --sandbox examples/ai_data/03_vector_search_hnsw.spar`
+allow stdout
+allow alloc
+
+use std/vec allow alloc
+
+fn make_vec6(a: float, b: float, c: float, d: float, e: float, f: float) Tensor {
+    v = tensor_zeros(1, 6)
+    tensor_set(v, 0, 0, a)
+    tensor_set(v, 0, 1, b)
+    tensor_set(v, 0, 2, c)
+    tensor_set(v, 0, 3, d)
+    tensor_set(v, 0, 4, e)
+    tensor_set(v, 0, 5, f)
+    return v
+}
+
+fn run_query(idx: HnswIndex, titles: [str], label: str, q: Tensor, k: int) {
+    out_ids = ints_new(k)
+    out_dists = tensor_zeros(1, k)
+    found = idx.search_topk(q, k, out_ids, out_dists)
+    print("Query: \"{label}\" (top-{found} cosine matches)")
+    for i in 0..found {
+        doc_id = out_ids[i]
+        dist = tensor_get(out_dists, 0, i)
+        sim = 1.0 - dist
+        title = titles[doc_id]
+        print("  #{i + 1} [doc {doc_id}] {title} (dist={dist}, sim={sim})")
+    }
+    tensor_free(out_dists)
+}
+
+run {
+    print("=== Step 3: HNSW Vector Search (RAG Retrieval) ===")
+
+    # 6-dim topic embeddings: [security, crypto, memory, tables, ai_infer, distributed]
+    titles: [str] = [
+        "Kernel Sandboxing with Landlock & Seccomp-BPF",
+        "Post-Quantum Signatures with NIST FIPS 204 ML-DSA-65",
+        "Scoped Arenas & Zero-GC Deterministic Reclamation",
+        "Arrow-Compatible Columnar Tables & CSV Quarantine",
+        "Zero-C Vector Retrieval & Post-Quantum Signed Provenance",
+        "Deterministic Distributed Mesh Replay with spar sim"
+    ]
+
+    idx = HnswIndex(
+        dim: 0,
+        max_n: 0,
+        m_cap: 0,
+        ef_search: 0,
+        metric: 0,
+        count: 0,
+        entry_node: -1,
+        top_layer: 0,
+        rng_state: 1,
+        vecs: tensor_zeros(1, 1),
+        adj: ints_new(1),
+        deg: ints_new(1),
+        node_lvl: ints_new(1)
+    )
+    # dim=6, capacity=32, M=8, ef_search=24, metric=1 (Cosine distance)
+    idx.init(6, 32, 8, 24, 1)
+
+    e0 = make_vec6(0.95, 0.20, 0.15, 0.05, 0.05, 0.10)
+    e1 = make_vec6(0.45, 0.96, 0.05, 0.05, 0.10, 0.10)
+    e2 = make_vec6(0.15, 0.05, 0.97, 0.25, 0.20, 0.05)
+    e3 = make_vec6(0.05, 0.05, 0.20, 0.96, 0.30, 0.10)
+    e4 = make_vec6(0.10, 0.25, 0.15, 0.25, 0.95, 0.15)
+    e5 = make_vec6(0.15, 0.20, 0.10, 0.10, 0.35, 0.95)
+
+    _ = idx.insert(e0)
+    _ = idx.insert(e1)
+    _ = idx.insert(e2)
+    _ = idx.insert(e3)
+    _ = idx.insert(e4)
+    _ = idx.insert(e5)
+    print("Indexed {idx.count} technical documents into 6-D Cosine HNSW index.")
+
+    q_sec = make_vec6(0.75, 0.85, 0.05, 0.05, 0.05, 0.10)
+    run_query(idx, titles, "sandboxed post-quantum security", q_sec, 3)
+
+    q_ai = make_vec6(0.05, 0.15, 0.15, 0.65, 0.85, 0.20)
+    run_query(idx, titles, "local model weights & data tables", q_ai, 3)
+
+    idx.destroy()
+    tensor_free(e0)
+    tensor_free(e1)
+    tensor_free(e2)
+    tensor_free(e3)
+    tensor_free(e4)
+    tensor_free(e5)
+    tensor_free(q_sec)
+    tensor_free(q_ai)
+}

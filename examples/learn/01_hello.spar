@@ -1,0 +1,7 @@
+# Step 1: Hello, Spar!
+# Every program starts with zero permissions; `allow stdout` permits printing.
+allow stdout
+
+run {
+    print("Hello, Spar!")
+}

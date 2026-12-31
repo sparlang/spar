@@ -1,0 +1,2230 @@
+# std/mesh.spar — Zero-C Typed Binary Wire Protocol, Content-Addressed Weight Sync
+#                 & Deterministic Fault-Tolerant Pipeline Simulator
+# Built on std/crypto (SHA-256 + constant-time equality) and std/async (SimNet + spar sim).
+# Import with: `use std/mesh allow net.listen, net.connect, alloc, clock`
+
+allow net.listen
+allow net.connect
+allow alloc
+allow clock
+
+use std/crypto allow alloc
+use std/async allow alloc, clock
+use std/quic allow alloc
+
+# -----------------------------------------------------------------------------
+# 1. Binary Wire Framing (`MeshFrame`, Zero JSON Overhead)
+# -----------------------------------------------------------------------------
+# Wire layout (48B fixed prefix + payload_len bytes):
+#   [0..4]   4B magic "SPMS" (0x53, 0x50, 0x4D, 0x53)
+#   [4]      1B kind (1=RECORD_DATA, 2=TENSOR_F64, 3=SPAROW_CHUNK, 4=ACK, 5=NACK)
+#   [5]      1B flags (default 0)
+#   [6]      1B version (0 = SPMS v1 unauthenticated SHA-256, 2 = SPMS v2 HMAC-SHA256 authenticated)
+#   [7]      1B reserved (0x00)
+#   [8..12]  4B seq (big-endian u32)
+#   [12..16] 4B payload_len (big-endian u32)
+#   [16..48] 32B digest: sha256(header[0..16] || payload) for v1, or hmac_sha256(key, header[0..16] || payload) for v2
+#   [48..]   payload bytes
+
+pure fn mesh_kind_record() int { return 1 }
+
+pure fn mesh_kind_tensor() int { return 2 }
+
+pure fn mesh_kind_sparow_chunk() int { return 3 }
+
+pure fn mesh_kind_ack() int { return 4 }
+
+pure fn mesh_kind_nack() int { return 5 }
+
+pure fn _m_lsr64(x: int, n: int) int {
+    if n == 0 { return x }
+    mask = 0x7FFFFFFFFFFFFFFF >> (n - 1)
+    return (x >> n) & mask
+}
+
+pure fn _m_load_be32(b: bytes, off: int) int {
+    b0 = bytes_get(b, off) << 24
+    b1 = bytes_get(b, off + 1) << 16
+    b2 = bytes_get(b, off + 2) << 8
+    b3 = bytes_get(b, off + 3)
+    return (b0 | b1) | (b2 | b3)
+}
+
+pure fn _m_load_be64(b: bytes, off: int) int {
+    hi = _m_load_be32(b, off)
+    lo = _m_load_be32(b, off + 4)
+    return (hi << 32) | lo
+}
+
+fn _m_push_be32(out: bytes, v: int) {
+    bytes_push(out, (v >> 24) & 255)
+    bytes_push(out, (v >> 16) & 255)
+    bytes_push(out, (v >> 8) & 255)
+    bytes_push(out, v & 255)
+}
+
+fn _m_push_be64(out: bytes, v: int) {
+    _m_push_be32(out, _m_lsr64(v, 32) & 0xFFFFFFFF)
+    _m_push_be32(out, v & 0xFFFFFFFF)
+}
+
+pure fn _m_check_magic(raw: bytes) bool {
+    if len(raw) < 4 { return false }
+    m0 = bytes_get(raw, 0) == 0x53
+    m1 = bytes_get(raw, 1) == 0x50
+    m2 = bytes_get(raw, 2) == 0x4D
+    m3 = bytes_get(raw, 3) == 0x53
+    return (m0 and m1) and (m2 and m3)
+}
+
+fn mesh_encode_frame_with_flags(kind: int, flags: int, seq: int, payload: bytes) bytes {
+    plen = len(payload)
+    hash_in = bytes_new((16 + plen) + 16)
+    # 4B magic "SPMS"
+    bytes_push(hash_in, 0x53)
+    bytes_push(hash_in, 0x50)
+    bytes_push(hash_in, 0x4D)
+    bytes_push(hash_in, 0x53)
+    # 1B kind, 1B flags, 2B reserved
+    bytes_push(hash_in, kind & 255)
+    bytes_push(hash_in, flags & 255)
+    bytes_push(hash_in, 0)
+    bytes_push(hash_in, 0)
+    # 4B seq, 4B payload_len
+    _m_push_be32(hash_in, seq)
+    _m_push_be32(hash_in, plen)
+    # Append payload for SHA-256(header || payload)
+    for i in 0..plen {
+        bytes_push(hash_in, bytes_get(payload, i))
+    }
+    digest = sha256_bytes(hash_in)
+
+    out = bytes_new((48 + plen) + 16)
+    for i in 0..16 {
+        bytes_push(out, bytes_get(hash_in, i))
+    }
+    for i in 0..32 {
+        bytes_push(out, bytes_get(digest, i))
+    }
+    for i in 0..plen {
+        bytes_push(out, bytes_get(payload, i))
+    }
+    return out
+}
+
+fn mesh_encode_frame(kind: int, seq: int, payload: bytes) bytes {
+    return mesh_encode_frame_with_flags(kind, 0, seq, payload)
+}
+
+fn mesh_encode_ack(seq: int) bytes {
+    empty = bytes_new(1)
+    return mesh_encode_frame(4, seq, empty)
+}
+
+fn mesh_encode_nack(seq: int, reason_code: int) bytes {
+    body = bytes_new(8)
+    _m_push_be32(body, reason_code)
+    return mesh_encode_frame(5, seq, body)
+}
+
+fn mesh_decode_frame(raw: bytes, out_meta: [int]) bytes ! str {
+    n = len(raw)
+    if n < 48 {
+        fail "mesh frame too short (expected >= 48 bytes)"
+    }
+    if not _m_check_magic(raw) {
+        fail "invalid mesh frame magic (expected SPMS)"
+    }
+    kind = bytes_get(raw, 4)
+    flags = bytes_get(raw, 5)
+    ver = bytes_get(raw, 6)
+    res = bytes_get(raw, 7)
+    if (ver != 0) or (res != 0) {
+        fail "mesh frame version mismatch (expected unauthenticated SPMS v1)"
+    }
+    if (kind < 1) or (kind > 5) {
+        fail "invalid mesh frame kind"
+    }
+    seq = _m_load_be32(raw, 8)
+    plen = _m_load_be32(raw, 12)
+    if (plen < 0) or (plen > 67108864) {
+        fail "mesh: payload length out of 64 MiB bound"
+    }
+    if (kind == 4) and (plen != 0) {
+        fail "mesh: ACK frame must have empty payload"
+    }
+    if n != (48 + plen) {
+        fail "mesh frame exact length mismatch"
+    }
+
+    got_tag = bytes_slice(raw, 16, 48)
+    hash_in = bytes_new((16 + plen) + 16)
+    for i in 0..16 {
+        bytes_push(hash_in, bytes_get(raw, i))
+    }
+    for i in 0..plen {
+        bytes_push(hash_in, bytes_get(raw, 48 + i))
+    }
+    exp_tag = sha256_bytes(hash_in)
+    if not ct_eq_bytes(got_tag, exp_tag) {
+        fail "mesh frame SHA-256 integrity verification failed"
+    }
+
+    if len(out_meta) < 3 {
+        fail "mesh_decode_frame: out_meta requires at least 3 slots"
+    }
+    ints_set(out_meta, 0, kind)
+    ints_set(out_meta, 1, seq)
+    ints_set(out_meta, 2, plen)
+    if len(out_meta) >= 4 {
+        ints_set(out_meta, 3, flags)
+    }
+    return bytes_slice(raw, 48, 48 + plen)
+}
+
+record MeshFrame {
+    kind: int = 1
+    flags: int = 0
+    seq: int = 0
+    payload: bytes
+
+    fn init(k: int, fl: int, s: int, data: bytes) {
+        kind = k
+        flags = fl
+        seq = s
+        payload = data
+    }
+
+    fn payload_len() int {
+        return len(payload)
+    }
+
+    fn encode() bytes {
+        return mesh_encode_frame_with_flags(kind, flags, seq, payload)
+    }
+}
+
+fn mesh_encode_frame_auth(kind: int, seq_id: int, payload: bytes, key: bytes) bytes ! str {
+    if len(key) == 0 {
+        fail "mesh: empty auth key"
+    }
+    if (kind < 1) or (kind > 5) {
+        fail "mesh: invalid frame kind"
+    }
+    if (seq_id < 0) or (seq_id > 4294967295) {
+        fail "mesh: seq_id out of u32 range"
+    }
+    plen = len(payload)
+    if (plen < 0) or (plen > 67108864) {
+        fail "mesh: payload length out of 64 MiB bound"
+    }
+    if (kind == 4) and (plen != 0) {
+        fail "mesh: ACK frame must have empty payload"
+    }
+    mac_in = bytes_new((16 + plen) + 16)
+    # 4B magic "SPMS"
+    bytes_push(mac_in, 0x53)
+    bytes_push(mac_in, 0x50)
+    bytes_push(mac_in, 0x4D)
+    bytes_push(mac_in, 0x53)
+    # 1B kind, 1B flags, 1B version=2 (HMAC-SHA256 authenticated), 1B reserved=0
+    bytes_push(mac_in, kind & 255)
+    bytes_push(mac_in, 0)
+    bytes_push(mac_in, 2)
+    bytes_push(mac_in, 0)
+    # 4B seq_id, 4B payload_len
+    _m_push_be32(mac_in, seq_id)
+    _m_push_be32(mac_in, plen)
+    # Append payload for HMAC-SHA256(key, header[0..16] || payload)
+    for i in 0..plen {
+        bytes_push(mac_in, bytes_get(payload, i))
+    }
+    tag = hmac_sha256(key, mac_in)
+    if len(tag) != 32 {
+        fail "mesh: internal HMAC-SHA256 tag length error"
+    }
+
+    out = bytes_new((48 + plen) + 16)
+    for i in 0..16 {
+        bytes_push(out, bytes_get(mac_in, i))
+    }
+    for i in 0..32 {
+        bytes_push(out, bytes_get(tag, i))
+    }
+    for i in 0..plen {
+        bytes_push(out, bytes_get(payload, i))
+    }
+    return out
+}
+
+fn mesh_decode_frame_auth(frame: bytes, key: bytes) MeshFrame ! str {
+    if len(key) == 0 {
+        fail "mesh: empty auth key"
+    }
+    n = len(frame)
+    if n < 48 {
+        fail "mesh frame too short (expected >= 48 bytes)"
+    }
+    if not _m_check_magic(frame) {
+        fail "invalid mesh frame magic (expected SPMS)"
+    }
+    kind = bytes_get(frame, 4)
+    flags = bytes_get(frame, 5)
+    ver = bytes_get(frame, 6)
+    res = bytes_get(frame, 7)
+    if (ver != 2) or (res != 0) {
+        fail "mesh: expected authenticated SPMS v2 frame"
+    }
+    if flags != 0 {
+        fail "mesh: non-zero flags in authenticated SPMS v2 frame"
+    }
+    if (kind < 1) or (kind > 5) {
+        fail "invalid mesh frame kind"
+    }
+    seq = _m_load_be32(frame, 8)
+    plen = _m_load_be32(frame, 12)
+    if (plen < 0) or (plen > 67108864) {
+        fail "mesh: payload length out of 64 MiB bound"
+    }
+    if (kind == 4) and (plen != 0) {
+        fail "mesh: ACK frame must have empty payload"
+    }
+    if n != (48 + plen) {
+        fail "mesh frame exact length mismatch"
+    }
+
+    mac_in = bytes_new((16 + plen) + 16)
+    for i in 0..16 {
+        bytes_push(mac_in, bytes_get(frame, i))
+    }
+    for i in 0..plen {
+        bytes_push(mac_in, bytes_get(frame, 48 + i))
+    }
+    exp_tag = hmac_sha256(key, mac_in)
+    if len(exp_tag) != 32 {
+        fail "mesh: internal HMAC-SHA256 tag length error"
+    }
+    # Constant-time 32-byte MAC verification (no early exit)
+    diff = 0
+    for i in 0..32 {
+        diff = diff | (bytes_get(frame, 16 + i) ^ bytes_get(exp_tag, i))
+    }
+    if diff != 0 {
+        fail "mesh frame HMAC-SHA256 authentication failed"
+    }
+
+    payload = bytes_slice(frame, 48, 48 + plen)
+    return MeshFrame(kind: kind, flags: flags, seq: seq, payload: payload)
+}
+
+# -----------------------------------------------------------------------------
+# 2. Zero-Copy Contiguous `Tensor` Serialization (IEEE-754 Exact f64 Bits)
+# -----------------------------------------------------------------------------
+# Payload layout: [4B be32 rows][4B be32 cols][rows * cols * 8B be64 IEEE-754 f64]
+
+pure fn _m_f64_to_bits(x: float) int {
+    # NaN check
+    if x != x {
+        return (0x7FF80000 << 32)
+    }
+    if x == 0.0 {
+        return 0
+    }
+    sign = 0
+    v = x
+    if v < 0.0 {
+        sign = 1
+        v = 0.0 - v
+    }
+    # Infinity check (v == v * 0.5 for nonzero finite is impossible)
+    if v == (v * 0.5) {
+        return (sign << 63) | (0x7FF << 52)
+    }
+
+    p2_2 = 4.0
+    p2_4 = 16.0
+    p2_8 = 256.0
+    p2_16 = 65536.0
+    p2_32 = p2_16 * p2_16
+    p2_64 = p2_32 * p2_32
+    p2_128 = p2_64 * p2_64
+    p2_256 = p2_128 * p2_128
+    p2_512 = p2_256 * p2_256
+
+    m2_2 = 0.25
+    m2_4 = 0.0625
+    m2_8 = m2_4 * m2_4
+    m2_16 = m2_8 * m2_8
+    m2_32 = m2_16 * m2_16
+    m2_64 = m2_32 * m2_32
+    m2_128 = m2_64 * m2_64
+    m2_256 = m2_128 * m2_128
+    m2_512 = m2_256 * m2_256
+
+    p52 = ((1 << 52) as float)
+
+    # Check subnormal threshold: 2^-1022 = m2_512 * m2_256 * m2_128 * m2_64 * m2_32 * m2_16 * m2_8 * m2_4 * m2_2
+    min_norm = (((m2_512 * m2_256) * (m2_128 * m2_64)) * ((m2_32 * m2_16) * (m2_8 * m2_4))) * m2_2
+    if v < min_norm {
+        # Scale up by 2^1022 sequentially to avoid intermediate overflow
+        s = (((v * p2_512) * p2_256) * p2_128) * ((((p2_64 * p2_32) * p2_16) * p2_8) * (p2_4 * p2_2))
+        mant_sub = (((s * p52) + 0.5) as int) & 0xFFFFFFFFFFFFF
+        return (sign << 63) | mant_sub
+    }
+
+    exp = 0
+    if v >= 2.0 {
+        if v >= p2_512 {
+            v = v * m2_512
+            exp += 512
+        }
+        if v >= p2_256 {
+            v = v * m2_256
+            exp += 256
+        }
+        if v >= p2_128 {
+            v = v * m2_128
+            exp += 128
+        }
+        if v >= p2_64 {
+            v = v * m2_64
+            exp += 64
+        }
+        if v >= p2_32 {
+            v = v * m2_32
+            exp += 32
+        }
+        if v >= p2_16 {
+            v = v * m2_16
+            exp += 16
+        }
+        if v >= p2_8 {
+            v = v * m2_8
+            exp += 8
+        }
+        if v >= p2_4 {
+            v = v * m2_4
+            exp += 4
+        }
+        if v >= p2_2 {
+            v = v * m2_2
+            exp += 2
+        }
+        if v >= 2.0 {
+            v = v * 0.5
+            exp += 1
+        }
+    } elif v < 1.0 {
+        if v < m2_512 {
+            v = v * p2_512
+            exp -= 512
+        }
+        if v < m2_256 {
+            v = v * p2_256
+            exp -= 256
+        }
+        if v < m2_128 {
+            v = v * p2_128
+            exp -= 128
+        }
+        if v < m2_64 {
+            v = v * p2_64
+            exp -= 64
+        }
+        if v < m2_32 {
+            v = v * p2_32
+            exp -= 32
+        }
+        if v < m2_16 {
+            v = v * p2_16
+            exp -= 16
+        }
+        if v < m2_8 {
+            v = v * p2_8
+            exp -= 8
+        }
+        if v < m2_4 {
+            v = v * p2_4
+            exp -= 4
+        }
+        if v < m2_2 {
+            v = v * p2_2
+            exp -= 2
+        }
+        if v < 0.5 {
+            v = v * 2.0
+            exp -= 1
+        }
+        if v < 1.0 {
+            v = v * 2.0
+            exp -= 1
+        }
+    }
+
+    mant = (((v - 1.0) * p52) as int) & 0xFFFFFFFFFFFFF
+    biased = (exp + 1023) & 0x7FF
+    return ((sign << 63) | (biased << 52)) | mant
+}
+
+pure fn _m_bits_to_f64(bits: int) float {
+    sign = (bits >> 63) & 1
+    exp_raw = _m_lsr64(bits, 52) & 0x7FF
+    mant = bits & 0xFFFFFFFFFFFFF
+    if (exp_raw == 0) and (mant == 0) {
+        return 0.0
+    }
+
+    p2_2 = 4.0
+    p2_4 = 16.0
+    p2_8 = 256.0
+    p2_16 = 65536.0
+    p2_32 = p2_16 * p2_16
+    p2_64 = p2_32 * p2_32
+    p2_128 = p2_64 * p2_64
+    p2_256 = p2_128 * p2_128
+    p2_512 = p2_256 * p2_256
+
+    if exp_raw == 0x7FF {
+        inf = p2_512 * p2_512
+        if mant == 0 {
+            if sign == 1 { return 0.0 - inf }
+            return inf
+        }
+        return inf - inf
+    }
+
+    m2_2 = 0.25
+    m2_4 = 0.0625
+    m2_8 = m2_4 * m2_4
+    m2_16 = m2_8 * m2_8
+    m2_32 = m2_16 * m2_16
+    m2_64 = m2_32 * m2_32
+    m2_128 = m2_64 * m2_64
+    m2_256 = m2_128 * m2_128
+    m2_512 = m2_256 * m2_256
+
+    p52 = ((1 << 52) as float)
+    v = 0.0
+    exp = 0
+    if exp_raw == 0 {
+        v = (mant as float) / p52
+        exp = -1022
+    } else {
+        v = 1.0 + ((mant as float) / p52)
+        exp = exp_raw - 1023
+    }
+
+    if exp > 0 {
+        e = exp
+        if (e & 512) != 0 { v = v * p2_512 }
+        if (e & 256) != 0 { v = v * p2_256 }
+        if (e & 128) != 0 { v = v * p2_128 }
+        if (e & 64) != 0 { v = v * p2_64 }
+        if (e & 32) != 0 { v = v * p2_32 }
+        if (e & 16) != 0 { v = v * p2_16 }
+        if (e & 8) != 0 { v = v * p2_8 }
+        if (e & 4) != 0 { v = v * p2_4 }
+        if (e & 2) != 0 { v = v * p2_2 }
+        if (e & 1) != 0 { v = v * 2.0 }
+    } elif exp < 0 {
+        e = 0 - exp
+        if (e & 512) != 0 { v = v * m2_512 }
+        if (e & 256) != 0 { v = v * m2_256 }
+        if (e & 128) != 0 { v = v * m2_128 }
+        if (e & 64) != 0 { v = v * m2_64 }
+        if (e & 32) != 0 { v = v * m2_32 }
+        if (e & 16) != 0 { v = v * m2_16 }
+        if (e & 8) != 0 { v = v * m2_8 }
+        if (e & 4) != 0 { v = v * m2_4 }
+        if (e & 2) != 0 { v = v * m2_2 }
+        if (e & 1) != 0 { v = v * 0.5 }
+    }
+    if sign == 1 { return 0.0 - v }
+    return v
+}
+
+fn mesh_pack_tensor(t: Tensor) bytes {
+    rows = tensor_rows(t)
+    cols = tensor_cols(t)
+    total = rows * cols
+    out = bytes_new((8 + (total * 8)) + 16)
+    _m_push_be32(out, rows)
+    _m_push_be32(out, cols)
+    for r in 0..rows {
+        for c in 0..cols {
+            bits = _m_f64_to_bits(tensor_get(t, r, c))
+            _m_push_be64(out, bits)
+        }
+    }
+    return out
+}
+
+fn mesh_unpack_tensor(b: bytes) Tensor ! str {
+    n = len(b)
+    if n < 8 {
+        fail "packed tensor buffer too short (expected >= 8 bytes)"
+    }
+    rows = _m_load_be32(b, 0)
+    cols = _m_load_be32(b, 4)
+    if ((rows <= 0) or (cols <= 0)) or ((rows > 1000000) or (cols > 1000000)) {
+        fail "packed tensor dimensions out of valid range"
+    }
+    total = rows * cols
+    exp_len = 8 + (total * 8)
+    if n != exp_len {
+        fail "packed tensor byte length mismatch"
+    }
+    t = tensor_zeros(rows, cols)
+    off = 8
+    for r in 0..rows {
+        for c in 0..cols {
+            bits = _m_load_be64(b, off)
+            tensor_set(t, r, c, _m_bits_to_f64(bits))
+            off += 8
+        }
+    }
+    return t
+}
+
+# -----------------------------------------------------------------------------
+# 3. Live TCP Framed Peer Exchange & Content-Addressed Artifact Verification
+# -----------------------------------------------------------------------------
+
+fn _mesh_read_exact(fd: int, want: int) bytes ! str {
+    if want < 0 {
+        fail "mesh_read_exact: negative byte count"
+    }
+    if want == 0 {
+        return bytes_new(1)
+    }
+    out = bytes_new(want)
+    for len(out) < want {
+        rem = want - len(out)
+        step = rem
+        if step > 65536 { step = 65536 }
+        chunk = tcp_read_bytes(fd, step)
+        clen = len(chunk)
+        if clen <= 0 {
+            fail "mesh unexpected EOF from peer socket (or timeout)"
+        }
+        for i in 0..clen {
+            bytes_push(out, bytes_get(chunk, i))
+        }
+    }
+    return out
+}
+
+fn mesh_connect_ipv4(ip_nbo: int, port: int) int ! str {
+    if (port < 1) or (port > 65535) {
+        fail "mesh_connect_ipv4: invalid port"
+    }
+    fd = tcp_connect_ipv4(ip_nbo, port)
+    if fd < 0 {
+        fail "mesh_connect_ipv4: tcp_connect_ipv4 failed"
+    }
+    return fd
+}
+
+priv fn _m_grow_bytes(old_b: bytes, new_cap: int) bytes {
+    nbuf = bytes_new(new_cap)
+    olen = len(old_b)
+    if olen > 0 { bytes_copy_slice(nbuf, old_b, 0, olen) }
+    return nbuf
+}
+
+fn mesh_set_timeout(fd: int, timeout_ms: int) int ! str {
+    if fd < 0 {
+        fail "mesh_set_timeout: invalid socket descriptor"
+    }
+    if timeout_ms <= 0 {
+        fail "mesh: timeout_ms must be > 0"
+    }
+    rc = tcp_set_timeout(fd, timeout_ms)
+    if rc < 0 {
+        fail "mesh_set_timeout: tcp_set_timeout failed"
+    }
+    return rc
+}
+
+fn mesh_clear_timeout(fd: int) int ! str {
+    if fd < 0 {
+        fail "mesh_clear_timeout: invalid socket descriptor"
+    }
+    rc = tcp_set_timeout(fd, 0)
+    if rc < 0 {
+        fail "mesh_clear_timeout: tcp_set_timeout failed"
+    }
+    return rc
+}
+
+fn mesh_send_frame(fd: int, frame: bytes) int ! str {
+    flen = len(frame)
+    if flen < 48 {
+        fail "mesh_send_frame: frame smaller than 48-byte header"
+    }
+    sent = 0
+    for sent < flen {
+        nw = tcp_write_slice(fd, frame, sent, flen - sent)
+        if nw <= 0 {
+            fail "mesh_send_frame: short TCP socket write"
+        }
+        sent += nw
+    }
+    return sent
+}
+
+fn mesh_recv_frame(fd: int, out_meta: [int]) bytes ! str {
+    hdr_and_tag = try _mesh_read_exact(fd, 48) with "reading 48-byte mesh frame header"
+    if not _m_check_magic(hdr_and_tag) {
+        fail "mesh_recv_frame: invalid SPMS magic on wire"
+    }
+    hdr_kind = bytes_get(hdr_and_tag, 4)
+    hdr_ver = bytes_get(hdr_and_tag, 6)
+    hdr_res = bytes_get(hdr_and_tag, 7)
+    if (hdr_ver != 0) or (hdr_res != 0) {
+        fail "mesh_recv_frame: version mismatch (expected unauthenticated SPMS v1)"
+    }
+    if (hdr_kind < 1) or (hdr_kind > 5) {
+        fail "mesh_recv_frame: invalid mesh frame kind"
+    }
+    plen = _m_load_be32(hdr_and_tag, 12)
+    if (plen < 0) or (plen > 67108864) {
+        fail "mesh_recv_frame: payload length out of 64 MiB bound"
+    }
+    if (hdr_kind == 4) and (plen != 0) {
+        fail "mesh_recv_frame: ACK frame must have empty payload"
+    }
+    raw = bytes_new((48 + plen) + 16)
+    for i in 0..48 {
+        bytes_push(raw, bytes_get(hdr_and_tag, i))
+    }
+    if plen > 0 {
+        body = try _mesh_read_exact(fd, plen) with "reading mesh frame payload"
+        for i in 0..plen {
+            bytes_push(raw, bytes_get(body, i))
+        }
+    }
+    return try mesh_decode_frame(raw, out_meta) with "verifying received mesh frame"
+}
+
+fn mesh_send_frame_auth(fd: int, kind: int, seq_id: int, payload: bytes, key: bytes) int ! str {
+    frame = try mesh_encode_frame_auth(kind, seq_id, payload, key) with "encoding authenticated mesh frame"
+    return try mesh_send_frame(fd, frame) with "sending authenticated mesh frame"
+}
+
+fn mesh_recv_frame_auth(fd: int, key: bytes) MeshFrame ! str {
+    if len(key) == 0 {
+        fail "mesh: empty auth key"
+    }
+    hdr_and_tag = try _mesh_read_exact(fd, 48) with "reading 48-byte authenticated mesh frame header"
+    if not _m_check_magic(hdr_and_tag) {
+        fail "mesh_recv_frame_auth: invalid SPMS magic on wire"
+    }
+    hdr_kind = bytes_get(hdr_and_tag, 4)
+    hdr_flags = bytes_get(hdr_and_tag, 5)
+    hdr_ver = bytes_get(hdr_and_tag, 6)
+    hdr_res = bytes_get(hdr_and_tag, 7)
+    if (hdr_ver != 2) or (hdr_res != 0) {
+        fail "mesh_recv_frame_auth: expected authenticated SPMS v2 frame"
+    }
+    if hdr_flags != 0 {
+        fail "mesh_recv_frame_auth: non-zero flags in authenticated SPMS v2 frame"
+    }
+    if (hdr_kind < 1) or (hdr_kind > 5) {
+        fail "mesh_recv_frame_auth: invalid mesh frame kind"
+    }
+    plen = _m_load_be32(hdr_and_tag, 12)
+    if (plen < 0) or (plen > 67108864) {
+        fail "mesh_recv_frame_auth: payload length out of 64 MiB bound"
+    }
+    if (hdr_kind == 4) and (plen != 0) {
+        fail "mesh_recv_frame_auth: ACK frame must have empty payload"
+    }
+    raw = bytes_new((48 + plen) + 16)
+    for i in 0..48 {
+        bytes_push(raw, bytes_get(hdr_and_tag, i))
+    }
+    if plen > 0 {
+        body = try _mesh_read_exact(fd, plen) with "reading authenticated mesh frame payload"
+        for i in 0..plen {
+            bytes_push(raw, bytes_get(body, i))
+        }
+    }
+    return try mesh_decode_frame_auth(raw, key) with "verifying received authenticated mesh frame"
+}
+
+fn mesh_recv_frame_timeout(fd: int, timeout_ms: int) MeshFrame ! str {
+    if timeout_ms <= 0 {
+        fail "mesh: timeout_ms must be > 0"
+    }
+    _rc = try mesh_set_timeout(fd, timeout_ms) with "setting mesh receive timeout"
+    meta = ints_new(4)
+    payload = try mesh_recv_frame(fd, meta) with "receiving mesh frame with timeout"
+    return MeshFrame(kind: meta[0], flags: meta[3], seq: meta[1], payload: payload)
+}
+
+fn mesh_recv_frame_auth_timeout(fd: int, key: bytes, timeout_ms: int) MeshFrame ! str {
+    if len(key) == 0 {
+        fail "mesh: empty auth key"
+    }
+    if timeout_ms <= 0 {
+        fail "mesh: timeout_ms must be > 0"
+    }
+    _rc = try mesh_set_timeout(fd, timeout_ms) with "setting authenticated mesh receive timeout"
+    return try mesh_recv_frame_auth(fd, key) with "receiving authenticated mesh frame with timeout"
+}
+
+fn mesh_artifact_sha256_hex(data: bytes) str {
+    return bytes_to_hex(sha256_bytes(data))
+}
+
+fn mesh_verify_artifact(data: bytes, expected_sha256_hex: str) bool {
+    if len(expected_sha256_hex) != 64 {
+        return false
+    }
+    exp_digest = hex_to_bytes(expected_sha256_hex)
+    if len(exp_digest) != 32 {
+        return false
+    }
+    got_digest = sha256_bytes(data)
+    return ct_eq_bytes(got_digest, exp_digest)
+}
+
+fn mesh_artifact_blake3_hex(data: bytes) str {
+    return bytes_to_hex(blake3_bytes(data))
+}
+
+fn mesh_verify_artifact_blake3(data: bytes, expected_blake3_hex: str) bool {
+    if len(expected_blake3_hex) != 64 {
+        return false
+    }
+    exp_digest = hex_to_bytes(expected_blake3_hex)
+    if len(exp_digest) != 32 {
+        return false
+    }
+    got_digest = blake3_bytes(data)
+    return ct_eq_bytes(got_digest, exp_digest)
+}
+
+fn mesh_send_tensor(fd: int, seq: int, t: Tensor) int ! str {
+    packed = mesh_pack_tensor(t)
+    frame = mesh_encode_frame(2, seq, packed)
+    return try mesh_send_frame(fd, frame) with "sending TENSOR_F64 mesh frame"
+}
+
+fn mesh_recv_tensor(fd: int, out_meta: [int]) Tensor ! str {
+    payload = try mesh_recv_frame(fd, out_meta) with "receiving TENSOR_F64 mesh frame"
+    if out_meta[0] != 2 {
+        fail "mesh_recv_tensor: expected TENSOR_F64 frame kind (2)"
+    }
+    return try mesh_unpack_tensor(payload) with "unpacking TENSOR_F64 payload"
+}
+
+fn mesh_send_sparow_chunked(fd: int, data: bytes, chunk_size: int, window_cap: int) int ! str {
+    # Streams a .sparow weight artifact in SPAROW_CHUNK (kind 3) frames.
+    # When window_cap > 0, enforces bounded backpressure by awaiting an ACK frame
+    # after every window_cap chunks (and at the final partial window).
+    csize = chunk_size
+    if csize <= 0 { csize = 4096 }
+    if csize > 67108864 { csize = 67108864 }
+    total = len(data)
+    chunks_sent = 0
+    in_window = 0
+    off = 0
+    ack_meta = ints_new(4)
+    if total == 0 {
+        frame = mesh_encode_frame(3, 0, bytes_new(1))
+        _nw = try mesh_send_frame(fd, frame) with "sending empty SPAROW_CHUNK frame"
+        chunks_sent = 1
+        if window_cap > 0 {
+            _ab = try mesh_recv_frame(fd, ack_meta) with "awaiting SPAROW_CHUNK window ACK"
+            if ack_meta[0] != 4 {
+                fail "mesh_send_sparow_chunked: expected ACK frame (4)"
+            }
+            if ack_meta[1] != 0 {
+                fail "mesh_send_sparow_chunked: ACK sequence mismatch"
+            }
+            if ack_meta[2] != 0 {
+                fail "mesh_send_sparow_chunked: unexpected non-empty ACK payload"
+            }
+        }
+        return chunks_sent
+    }
+    for off < total {
+        rem = total - off
+        take = csize
+        if take > rem { take = rem }
+        end = off + take
+        chunk = bytes_slice(data, off, end)
+        seq = chunks_sent
+        frame = mesh_encode_frame(3, seq, chunk)
+        _nw = try mesh_send_frame(fd, frame) with "sending SPAROW_CHUNK frame"
+        chunks_sent += 1
+        in_window += 1
+        off = end
+        if (window_cap > 0) and ((in_window >= window_cap) or (off >= total)) {
+            _ab = try mesh_recv_frame(fd, ack_meta) with "awaiting bounded-window ACK"
+            if ack_meta[0] != 4 {
+                fail "mesh_send_sparow_chunked: peer rejected chunk window (non-ACK)"
+            }
+            if ack_meta[1] != seq {
+                fail "mesh_send_sparow_chunked: ACK sequence mismatch"
+            }
+            if ack_meta[2] != 0 {
+                fail "mesh_send_sparow_chunked: unexpected non-empty ACK payload"
+            }
+            in_window = 0
+        }
+    }
+    return chunks_sent
+}
+
+fn mesh_recv_sparow_chunked(fd: int, num_chunks: int, expected_sha256_hex: str, ack_window: int) bytes ! str {
+    if num_chunks <= 0 {
+        fail "mesh_recv_sparow_chunked: num_chunks must be positive"
+    }
+    max_total = 67108864
+    if num_chunks > 65536 {
+        fail "mesh: chunked artifact exceeds 64MB limit"
+    }
+    cap = 16384
+    out = bytes_new(cap)
+    meta = ints_new(4)
+    in_window = 0
+    for c in 0..num_chunks {
+        chunk = try mesh_recv_frame(fd, meta) with "receiving SPAROW_CHUNK frame"
+        if meta[0] != 3 {
+            fail "mesh_recv_sparow_chunked: expected SPAROW_CHUNK frame kind (3)"
+        }
+        if meta[1] != c {
+            fail "mesh_recv_sparow_chunked: out-of-order chunk sequence"
+        }
+        clen = len(chunk)
+        if (num_chunks > 1) and (clen == 0) {
+            fail "mesh: empty chunk in non-empty transfer"
+        }
+        olen = len(out)
+        if (clen > max_total) or (olen > (max_total - clen)) {
+            fail "mesh: chunked artifact exceeds 64MB limit"
+        }
+        if (olen + clen) > cap {
+            new_cap = ((cap * 2) + clen) + 4096
+            if new_cap > max_total { new_cap = max_total }
+            out = _m_grow_bytes(out, new_cap)
+            cap = new_cap
+        }
+        for i in 0..clen {
+            bytes_push(out, bytes_get(chunk, i))
+        }
+        in_window += 1
+        if (ack_window > 0) and ((in_window >= ack_window) or ((c + 1) >= num_chunks)) {
+            ack = mesh_encode_ack(c)
+            _nw = try mesh_send_frame(fd, ack) with "sending SPAROW_CHUNK window ACK"
+            in_window = 0
+        }
+    }
+    if not mesh_verify_artifact(out, expected_sha256_hex) {
+        fail "mesh_recv_sparow_chunked: content-addressed SHA-256 verification failed"
+    }
+    return out
+}
+
+fn mesh_send_sparow_tcp_auth(fd: int, data: bytes, chunk_size: int, key: bytes) int ! str {
+    if len(key) == 0 {
+        fail "mesh: empty auth key"
+    }
+    total = len(data)
+    max_total = 67108864
+    if (total < 0) or (total > max_total) {
+        fail "mesh_send_sparow_tcp_auth: artifact exceeds 64 MiB limit"
+    }
+    csize = chunk_size
+    if csize <= 0 { csize = 4096 }
+    if csize > max_total { csize = max_total }
+    num_chunks = 0
+    if total > 0 {
+        num_chunks = ((total + csize) - 1) / csize
+    }
+    if num_chunks > 65536 {
+        fail "mesh_send_sparow_tcp_auth: chunk count exceeds 65536 limit"
+    }
+    digest = sha256_bytes(data)
+    manifest = bytes_new(48)
+    _m_push_be32(manifest, total)
+    _m_push_be32(manifest, num_chunks)
+    for i in 0..32 {
+        bytes_push(manifest, bytes_get(digest, i))
+    }
+    _mnw = try mesh_send_frame_auth(fd, 1, 0, manifest, key) with "sending authenticated SPAROW manifest"
+
+    chunks_sent = 0
+    off = 0
+    for off < total {
+        rem = total - off
+        take = csize
+        if take > rem { take = rem }
+        end = off + take
+        chunk = bytes_slice(data, off, end)
+        _nw = try mesh_send_frame_auth(fd, 3, chunks_sent, chunk, key) with "sending authenticated SPAROW_CHUNK frame"
+        chunks_sent += 1
+        off = end
+    }
+    return chunks_sent
+}
+
+fn mesh_recv_sparow_tcp_auth(fd: int, key: bytes) bytes ! str {
+    if len(key) == 0 {
+        fail "mesh: empty auth key"
+    }
+    hdr_frame = try mesh_recv_frame_auth(fd, key) with "receiving authenticated SPAROW manifest"
+    if (hdr_frame.kind != 1) or (hdr_frame.seq != 0) {
+        fail "mesh_recv_sparow_tcp_auth: expected authenticated manifest frame"
+    }
+    if len(hdr_frame.payload) != 40 {
+        fail "mesh_recv_sparow_tcp_auth: invalid manifest payload length"
+    }
+    total = _m_load_be32(hdr_frame.payload, 0)
+    num_chunks = _m_load_be32(hdr_frame.payload, 4)
+    exp_sha = bytes_slice(hdr_frame.payload, 8, 40)
+    max_total = 67108864
+    if (total < 0) or (total > max_total) {
+        fail "mesh_recv_sparow_tcp_auth: artifact exceeds 64 MiB limit"
+    }
+    if (num_chunks < 0) or (num_chunks > 65536) {
+        fail "mesh_recv_sparow_tcp_auth: chunk count exceeds 65536 limit"
+    }
+    if (total == 0) and (num_chunks != 0) {
+        fail "mesh_recv_sparow_tcp_auth: invalid chunk count for empty artifact"
+    }
+    if (total > 0) and (num_chunks == 0) {
+        fail "mesh_recv_sparow_tcp_auth: zero chunks for non-empty artifact"
+    }
+    if (total > 0) and (num_chunks > total) {
+        fail "mesh_recv_sparow_tcp_auth: chunk count exceeds total byte length"
+    }
+
+    cap = 16384
+    if total < cap { cap = total }
+    if cap < 16 { cap = 16 }
+    out = bytes_new(cap)
+    for c in 0..num_chunks {
+        cf = try mesh_recv_frame_auth(fd, key) with "receiving authenticated SPAROW_CHUNK frame"
+        if cf.kind != 3 {
+            fail "mesh_recv_sparow_tcp_auth: expected SPAROW_CHUNK frame kind (3)"
+        }
+        if cf.seq != c {
+            fail "mesh_recv_sparow_tcp_auth: out-of-order chunk sequence"
+        }
+        clen = len(cf.payload)
+        if clen == 0 {
+            fail "mesh: empty chunk in non-empty transfer"
+        }
+        olen = len(out)
+        if (clen > total) or (olen > (total - clen)) {
+            fail "mesh_recv_sparow_tcp_auth: chunk payload exceeds manifest total length"
+        }
+        if (olen + clen) > cap {
+            new_cap = ((cap * 2) + clen) + 4096
+            if new_cap > total { new_cap = total }
+            out = _m_grow_bytes(out, new_cap)
+            cap = new_cap
+        }
+        for i in 0..clen {
+            bytes_push(out, bytes_get(cf.payload, i))
+        }
+    }
+    if len(out) != total {
+        fail "mesh_recv_sparow_tcp_auth: received byte length mismatch"
+    }
+    got_sha = sha256_bytes(out)
+    if not ct_eq_bytes(got_sha, exp_sha) {
+        fail "mesh_recv_sparow_tcp_auth: artifact SHA-256 verification failed"
+    }
+    return out
+}
+
+# -----------------------------------------------------------------------------
+# 4. Deterministic Fault-Tolerant 3-Stage Pipeline Simulator (`MeshSimPipe`)
+# -----------------------------------------------------------------------------
+# Integrates with std/async `SimNet` and `spar sim --seed=<N>`:
+#   Stage 0 (Producer) -> Stage 1 (Relay/Compute, bounded cap) -> Stage 2 (Sink, bounded cap)
+#   Models bounded backpressure buffers, NACK stalls, packet drops, jitter,
+#   transient node partition + heal, and automatic timeout/NACK retries.
+
+pure fn _m_min_pos(cur: int, cand: int) int {
+    if cand < 0 { return cur }
+    if (cur < 0) or (cand < cur) { return cand }
+    return cur
+}
+
+record MeshSimPipe {
+    cap: int = 3
+    drop_pct: int = 25
+    max_jitter_ms: int = 40
+    part_node: int = -1
+    part_start_ms: int = 0
+    part_end_ms: int = 0
+    lat_01_ms: int = 10
+    lat_12_ms: int = 20
+    s1_proc_ms: int = 18
+    s2_proc_ms: int = 24
+    retry_timeout_ms: int = 120
+    retry_backoff_ms: int = 25
+    sent: int = 0
+    retries: int = 0
+    delivered: int = 0
+    backpressure_stalls: int = 0
+    nacks: int = 0
+    net_dropped: int = 0
+    sim_elapsed_ms: int = 0
+    trace_hash: int = 0
+
+    fn init(buf_cap: int, dp: int, mj: int) {
+        cap = buf_cap
+        if cap < 1 { cap = 1 }
+        drop_pct = dp
+        max_jitter_ms = mj
+        part_node = -1
+        part_start_ms = 0
+        part_end_ms = 0
+        lat_01_ms = 10
+        lat_12_ms = 20
+        s1_proc_ms = 18
+        s2_proc_ms = 24
+        retry_timeout_ms = 120
+        retry_backoff_ms = 25
+        sent = 0
+        retries = 0
+        delivered = 0
+        backpressure_stalls = 0
+        nacks = 0
+        net_dropped = 0
+        sim_elapsed_ms = 0
+        trace_hash = 0
+    }
+
+    fn set_stage_latencies(l01: int, l12: int, p1: int, p2: int) {
+        lat_01_ms = l01
+        lat_12_ms = l12
+        s1_proc_ms = p1
+        s2_proc_ms = p2
+    }
+
+    fn set_partition_window(node_id: int, start_ms: int, end_ms: int) {
+        part_node = node_id
+        part_start_ms = start_ms
+        part_end_ms = end_ms
+    }
+
+    fn set_retry_policy(timeout_ms: int, backoff_ms: int) {
+        retry_timeout_ms = timeout_ms
+        retry_backoff_ms = backoff_ms
+    }
+
+    fn run (num_items: int) int {
+        sent = 0
+        retries = 0
+        delivered = 0
+        backpressure_stalls = 0
+        nacks = 0
+        net_dropped = 0
+        sim_elapsed_ms = 0
+        trace_hash = 0
+
+        if (num_items <= 0) or (not sim_is_active()) {
+            return 0
+        }
+
+        net = SimNet(drop_pct: 0, max_jitter_ms: 0, part_node: -1, sent: 0, dropped: 0, delivered: 0, q_deliver: ints_new(1), q_src: ints_new(1), q_dst: ints_new(1), q_val: ints_new(1), q_active: ints_new(1))
+        net.init(drop_pct, max_jitter_ms)
+
+        # Per-item state arrays:
+        #   s0_state: 0=unstarted, 1=in_flight_to_s1, 2=acked_by_s1
+        #   s1_state: 0=absent, 1=processing, 2=in_flight_to_s2, 3=acked_by_s2
+        #   s2_state: 0=absent, 1=processing, 2=delivered
+        s0_state = ints_new(num_items)
+        s0_deadline = ints_new(num_items)
+        s1_seen = ints_new(num_items)
+        s1_state = ints_new(num_items)
+        s1_ready_at = ints_new(num_items)
+        s1_deadline = ints_new(num_items)
+        s2_seen = ints_new(num_items)
+        s2_state = ints_new(num_items)
+        s2_done_at = ints_new(num_items)
+
+        for i in 0..num_items {
+            ints_set(s0_state, i, 0)
+            ints_set(s0_deadline, i, 0)
+            ints_set(s1_seen, i, 0)
+            ints_set(s1_state, i, 0)
+            ints_set(s1_ready_at, i, 0)
+            ints_set(s1_deadline, i, 0)
+            ints_set(s2_seen, i, 0)
+            ints_set(s2_state, i, 0)
+            ints_set(s2_done_at, i, 0)
+        }
+
+        t0 = sim_now_ms()
+        p_start = t0 + part_start_ms
+        p_end = t0 + part_end_ms
+        part_active = false
+        part_healed = false
+
+        s0_next = 0
+        s0_inflight = 0
+        s1_occ = 0
+        s2_occ = 0
+
+        # Allow Stage 0 window slightly above cap so Stage 1's bounded buffer triggers
+        # realistic backpressure NACK stalls under load while staying inside SimNet's 64-slot queue.
+        s0_win = cap + 2
+        if s0_win > 16 { s0_win = 16 }
+
+        msg = ints_new(3)
+        steps = 0
+        max_steps = (num_items * 500) + 4000
+
+        for (delivered < num_items) and (steps < max_steps) {
+            steps += 1
+            now = sim_now_ms()
+
+            # 1. Transient partition lifecycle
+            if ((part_node >= 0) and (not part_active)) and ((not part_healed) and ((now >= p_start) and (now < p_end))) {
+                net.set_partition(part_node)
+                part_active = true
+            }
+            if part_active and (now >= p_end) {
+                net.heal_partition()
+                part_active = false
+                part_healed = true
+            }
+
+            # 2. Deliver all due packets from SimNet
+            for net.poll_next(msg) {
+                dst = msg[1]
+                val = msg[2]
+                kind = (val >> 24) & 255
+                seq = val & 0xFFFFFF
+                if (seq >= 0) and (seq < num_items) {
+                    if (dst == 1) and (kind == 2) {
+                        # Stage 1 receives TENSOR_F64 from Stage 0
+                        if s1_seen[seq] == 1 {
+                            # Duplicate after dropped ACK: re-ACK without double-buffering
+                            _a = net.send(1, 0, (4 << 24) | seq, lat_01_ms)
+                        } elif s1_occ >= cap {
+                            # Bounded buffer full -> backpressure stall + NACK
+                            backpressure_stalls += 1
+                            nacks += 1
+                            _n = net.send(1, 0, (5 << 24) | seq, lat_01_ms)
+                        } else {
+                            ints_set(s1_seen, seq, 1)
+                            ints_set(s1_state, seq, 1)
+                            ints_set(s1_ready_at, seq, now + s1_proc_ms)
+                            s1_occ += 1
+                            _a = net.send(1, 0, (4 << 24) | seq, lat_01_ms)
+                        }
+                    } elif (dst == 0) and (kind == 4) {
+                        # Stage 0 receives ACK from Stage 1
+                        if s0_state[seq] == 1 {
+                            ints_set(s0_state, seq, 2)
+                            s0_inflight -= 1
+                        }
+                    } elif (dst == 0) and (kind == 5) {
+                        # Stage 0 receives NACK from Stage 1 -> schedule backed-off retry
+                        if s0_state[seq] == 1 {
+                            cand_dl = now + retry_backoff_ms
+                            if cand_dl < s0_deadline[seq] {
+                                ints_set(s0_deadline, seq, cand_dl)
+                            }
+                        }
+                    } elif (dst == 2) and (kind == 2) {
+                        # Stage 2 receives TENSOR_F64 from Stage 1
+                        if s2_seen[seq] == 1 {
+                            _a = net.send(2, 1, (4 << 24) | seq, lat_12_ms)
+                        } elif s2_occ >= cap {
+                            backpressure_stalls += 1
+                            nacks += 1
+                            _n = net.send(2, 1, (5 << 24) | seq, lat_12_ms)
+                        } else {
+                            ints_set(s2_seen, seq, 1)
+                            ints_set(s2_state, seq, 1)
+                            ints_set(s2_done_at, seq, now + s2_proc_ms)
+                            s2_occ += 1
+                            _a = net.send(2, 1, (4 << 24) | seq, lat_12_ms)
+                        }
+                    } elif (dst == 1) and (kind == 4) {
+                        # Stage 1 receives ACK from Stage 2 -> release bounded buffer slot
+                        if s1_state[seq] == 2 {
+                            ints_set(s1_state, seq, 3)
+                            s1_occ -= 1
+                        }
+                    } elif (dst == 1) and (kind == 5) {
+                        # Stage 1 receives NACK from Stage 2 -> schedule backed-off retry
+                        if s1_state[seq] == 2 {
+                            cand_dl = now + retry_backoff_ms
+                            if cand_dl < s1_deadline[seq] {
+                                ints_set(s1_deadline, seq, cand_dl)
+                            }
+                        }
+                    }
+                }
+            }
+
+            # 3. Drain completed Stage 2 items -> end-to-end delivery accounting
+            for seq in 0..num_items {
+                if (s2_state[seq] == 1) and (s2_done_at[seq] <= now) {
+                    ints_set(s2_state, seq, 2)
+                    s2_occ -= 1
+                    delivered += 1
+                    rel_t = now - t0
+                    trace_hash = (((trace_hash * 31) + (seq * 997)) + rel_t) % 1000000007
+                }
+            }
+
+            if delivered >= num_items {
+                break
+            }
+
+            # 4. Stage 1 forward ready items & retry timed-out/NACKed items to Stage 2
+            for seq in 0..num_items {
+                if (s1_state[seq] == 1) and (s1_ready_at[seq] <= now) {
+                    ints_set(s1_state, seq, 2)
+                    ints_set(s1_deadline, seq, now + retry_timeout_ms)
+                    sent += 1
+                    _ok = net.send(1, 2, (2 << 24) | seq, lat_12_ms)
+                } elif (s1_state[seq] == 2) and (s1_deadline[seq] <= now) {
+                    ints_set(s1_deadline, seq, now + retry_timeout_ms)
+                    retries += 1
+                    sent += 1
+                    _ok = net.send(1, 2, (2 << 24) | seq, lat_12_ms)
+                }
+            }
+
+            # 5. Stage 0 launch new micro-batches within bounded in-flight window
+            for (s0_next < num_items) and (s0_inflight < s0_win) {
+                seq = s0_next
+                s0_next += 1
+                ints_set(s0_state, seq, 1)
+                ints_set(s0_deadline, seq, now + retry_timeout_ms)
+                s0_inflight += 1
+                sent += 1
+                _ok = net.send(0, 1, (2 << 24) | seq, lat_01_ms)
+            }
+
+            # 6. Stage 0 retry timed-out or NACKed items
+            for seq in 0..num_items {
+                if (s0_state[seq] == 1) and (s0_deadline[seq] <= now) {
+                    ints_set(s0_deadline, seq, now + retry_timeout_ms)
+                    retries += 1
+                    sent += 1
+                    _ok = net.send(0, 1, (2 << 24) | seq, lat_01_ms)
+                }
+            }
+
+            # 7. Fast-forward virtual clock to earliest scheduled event (0ms wall time!)
+            next_t = -1
+            if ((part_node >= 0) and (not part_active)) and ((not part_healed) and (p_start > now)) {
+                next_t = _m_min_pos(next_t, p_start)
+            }
+            if part_active and (p_end > now) {
+                next_t = _m_min_pos(next_t, p_end)
+            }
+            for seq in 0..num_items {
+                if s2_state[seq] == 1 {
+                    next_t = _m_min_pos(next_t, s2_done_at[seq])
+                }
+                if s1_state[seq] == 1 {
+                    next_t = _m_min_pos(next_t, s1_ready_at[seq])
+                } elif s1_state[seq] == 2 {
+                    next_t = _m_min_pos(next_t, s1_deadline[seq])
+                }
+                if s0_state[seq] == 1 {
+                    next_t = _m_min_pos(next_t, s0_deadline[seq])
+                }
+            }
+            for qi in 0..64 {
+                if net.q_active[qi] == 1 {
+                    next_t = _m_min_pos(next_t, net.q_deliver[qi])
+                }
+            }
+            if next_t < 0 {
+                break
+            }
+            if next_t > now {
+                _adv = sim_advance_ms(next_t - now)
+            } else {
+                _adv = sim_advance_ms(1)
+            }
+        }
+
+        net_dropped = net.dropped
+        sim_elapsed_ms = sim_now_ms() - t0
+        return delivered
+    }
+}
+
+# -----------------------------------------------------------------------------
+# 6. Mutually Authenticated PQC Peer Tunnels (ML-DSA-65 / CNSA 2.0 ML-DSA-87)
+#    & Framed RPC Layered Atop `std/quic` (L1 `priv` Encapsulation)
+# -----------------------------------------------------------------------------
+
+const MESH_PQC_PHASE_HANDSHAKE: int = 0
+const MESH_PQC_PHASE_AUTH_WAIT: int = 1
+const MESH_PQC_PHASE_AUTH_OK: int = 2
+const MESH_PQC_PHASE_CLOSED: int = 3
+
+const MESH_AUTH_ML_DSA_65: int = 1
+const MESH_AUTH_ML_DSA_87: int = 2
+
+const MESH_RPC_REQ: int = 1
+const MESH_RPC_RESP: int = 2
+const MESH_RPC_ERR: int = 3
+
+record MeshRpcFrame {
+    kind: int
+    req_id: int
+    method: str
+    payload: bytes
+}
+
+# L1 `priv` handle: external callers cannot read secret keys, mutate auth state,
+# or forge/with-copy a `MeshPqcTunnel` (compile-time E0504).
+record MeshPqcTunnel {
+    priv qc: QuicConn
+    priv st: [int] # [0]=is_server, [1]=phase, [2]=local_auth_sent, [3]=remote_auth_ok,
+    # [4]=auth_sid, [5]=next_req_id, [6]=local_rpc_sid, [7]=destroyed, [8]=last_req_id,
+    # [9]=auth_alg (1=ML-DSA-65, 2=ML-DSA-87)
+    priv local_id: str
+    priv remote_id_buf: bytes
+    priv local_pk: bytes
+    priv local_sk: bytes
+    priv pinned_peer_pk: bytes
+    priv mauth_rx: bytes
+    priv rpc_rx_c: bytes # client-initiated RPC stream 4 RX buffer
+    priv rpc_rx_s: bytes # server-initiated RPC stream 1 RX buffer
+}
+
+priv pure fn _mp_zeroize(b: bytes) {
+    n = len(b)
+    for i in 0..n { bytes_set(b, i, 0) }
+}
+
+priv fn _mp_clone(src: bytes) bytes {
+    n = len(src)
+    out = bytes_new(n + 8)
+    if n > 0 { bytes_copy_slice(out, src, 0, n) }
+    return out
+}
+
+priv fn _mp_clone_slice(src: bytes, lo: int, hi: int) bytes {
+    n = hi - lo
+    if n <= 0 { return bytes_new(0) }
+    out = bytes_new(n + 8)
+    bytes_copy_slice(out, src, lo, hi)
+    return out
+}
+
+priv pure fn _mp_str_has_nul(s: str) bool {
+    n = len(s)
+    for i in 0..n {
+        if str_byte(s, i) == 0 { return true }
+    }
+    return false
+}
+
+priv pure fn _mp_bytes_has_nul_range(b: bytes, lo: int, hi: int) bool {
+    for i in lo..hi {
+        if bytes_get(b, i) == 0 { return true }
+    }
+    return false
+}
+
+priv pure fn _mp_valid_label(s: str) bool {
+    n = len(s)
+    if (n <= 0) or (n > 255) { return false }
+    if _mp_str_has_nul(s) { return false }
+    return true
+}
+
+priv pure fn _mp_valid_mldsa_pk(pk: bytes) bool {
+    if len(pk) != 1952 { return false }
+    t1_or = 0
+    for i in 32..1952 {
+        t1_or = t1_or | bytes_get(pk, i)
+    }
+    return t1_or != 0
+}
+
+priv pure fn _mp_valid_mldsa87_pk(pk: bytes) bool {
+    if len(pk) != 2592 { return false }
+    t1_or = 0
+    for i in 32..2592 {
+        t1_or = t1_or | bytes_get(pk, i)
+    }
+    return t1_or != 0
+}
+
+priv fn _mp_push_str(out: bytes, s: str) {
+    n = len(s)
+    for i in 0..n { bytes_push(out, str_byte(s, i)) }
+}
+
+priv fn _mp_mauth_ctx() bytes {
+    out = bytes_new(24)
+    _mp_push_str(out, "SPAR.MESH.MAUTH.V1")
+    return out
+}
+
+priv fn _mp_pct_ctx() bytes {
+    out = bytes_new(24)
+    _mp_push_str(out, "SPAR.MESH.PCT.V1")
+    return out
+}
+
+priv fn _mp_zero32() bytes {
+    z = bytes_new(32)
+    for _ in 0..32 { bytes_push(z, 0) }
+    return z
+}
+
+priv fn _mp_validate_keypair(pk: bytes, sk: bytes) bool {
+    if (not _mp_valid_mldsa_pk(pk)) or (len(sk) != 4032) { return false }
+    if bytes_is_all_zero(sk) { return false }
+    rho_pk = _mp_clone_slice(pk, 0, 32)
+    rho_sk = _mp_clone_slice(sk, 0, 32)
+    if not ct_eq_bytes(rho_pk, rho_sk) { return false }
+    tr_pk = shake256_bytes(pk, 64)
+    tr_sk = _mp_clone_slice(sk, 64, 128)
+    if not ct_eq_bytes(tr_pk, tr_sk) { return false }
+    # FIPS 204 Pairwise Consistency Test (PCT) under distinct domain-separated context
+    pct_msg = bytes_new(24)
+    _mp_push_str(pct_msg, "SPAR.MESH.PCT.V1")
+    pct_ctx = _mp_pct_ctx()
+    pct_sig = ml_dsa_65_sign(sk, pct_msg, pct_ctx, _mp_zero32()) catch _e { bytes_new(0) }
+    if len(pct_sig) != 3309 { return false }
+    return ml_dsa_65_verify(pk, pct_msg, pct_ctx, pct_sig)
+}
+
+priv fn _mp_validate_keypair_mldsa87(pk: bytes, sk: bytes) bool {
+    if (not _mp_valid_mldsa87_pk(pk)) or (len(sk) != 4896) { return false }
+    if bytes_is_all_zero(sk) { return false }
+    rho_pk = _mp_clone_slice(pk, 0, 32)
+    rho_sk = _mp_clone_slice(sk, 0, 32)
+    if not ct_eq_bytes(rho_pk, rho_sk) { return false }
+    tr_pk = shake256_bytes(pk, 64)
+    tr_sk = _mp_clone_slice(sk, 64, 128)
+    if not ct_eq_bytes(tr_pk, tr_sk) { return false }
+    pct_msg = bytes_new(24)
+    _mp_push_str(pct_msg, "SPAR.MESH.PCT.V1")
+    pct_ctx = _mp_pct_ctx()
+    pct_sig = ml_dsa_87_sign(sk, pct_msg, pct_ctx, _mp_zero32()) catch _e { bytes_new(0) }
+    if len(pct_sig) != 4627 { return false }
+    return ml_dsa_87_verify(pk, pct_msg, pct_ctx, pct_sig)
+}
+
+priv fn _mp_compute_mauth_digest(role: int, ekm32: bytes, sender_id: str, sender_pk: bytes, peer_pk: bytes) bytes {
+    sid_len = len(sender_id)
+    spk_len = len(sender_pk)
+    ppk_len = len(peer_pk)
+    total = (((18 + 1) + 32) + (4 + sid_len)) + ((4 + spk_len) + (4 + ppk_len))
+    pre = bytes_new(total + 16)
+    _mp_push_str(pre, "SPAR.MESH.MAUTH.V1")
+    bytes_push(pre, role & 255)
+    bytes_copy_slice(pre, ekm32, 0, 32)
+    _m_push_be32(pre, sid_len)
+    _mp_push_str(pre, sender_id)
+    _m_push_be32(pre, spk_len)
+    if spk_len > 0 { bytes_copy_slice(pre, sender_pk, 0, spk_len) }
+    _m_push_be32(pre, ppk_len)
+    if ppk_len > 0 { bytes_copy_slice(pre, peer_pk, 0, ppk_len) }
+    out = blake3_bytes(pre)
+    _mp_zeroize(pre)
+    return out
+}
+
+priv fn _mp_mauth_ekm(qc: QuicConn) bytes ! str {
+    empty = bytes_new(0)
+    return try quic_export_keying_material(qc, "EXPORTER-spar-mesh-pqc-mauth-v1", empty, 32)
+}
+
+priv fn _mp_public_channel_binding(qc: QuicConn) bytes ! str {
+    empty = bytes_new(0)
+    return try quic_export_keying_material(qc, "EXPORTER-spar-mesh-pqc-cb-v1", empty, 32)
+}
+
+priv fn _mp_new_common(is_server: int, qc: QuicConn, local_id: str, local_pk: bytes, local_sk: bytes, pinned_peer_pk: bytes) MeshPqcTunnel ! str {
+    if not _mp_valid_label(local_id) {
+        quic_close(qc)
+        fail "mesh_pqc: local_id must be 1..255 NUL-free bytes"
+    }
+    auth_alg = 0
+    if (len(local_pk) == 1952) and (len(local_sk) == 4032) {
+        if not _mp_valid_mldsa_pk(pinned_peer_pk) {
+            quic_close(qc)
+            fail "mesh_pqc: pinned_peer_pk must be a valid non-degenerate 1952-byte ML-DSA-65 pk"
+        }
+        auth_alg = MESH_AUTH_ML_DSA_65
+    } elif (len(local_pk) == 2592) and (len(local_sk) == 4896) {
+        if not _mp_valid_mldsa87_pk(pinned_peer_pk) {
+            quic_close(qc)
+            fail "mesh_pqc: pinned_peer_pk must be a valid non-degenerate 2592-byte ML-DSA-87 pk"
+        }
+        auth_alg = MESH_AUTH_ML_DSA_87
+    } else {
+        quic_close(qc)
+        fail "mesh_pqc: local keys must be ML-DSA-65 (1952B/4032B) or ML-DSA-87 (2592B/4896B)"
+    }
+    lpk = _mp_clone(local_pk)
+    lsk = _mp_clone(local_sk)
+    ppk = _mp_clone(pinned_peer_pk)
+    kp_ok = false
+    if auth_alg == MESH_AUTH_ML_DSA_87 {
+        kp_ok = _mp_validate_keypair_mldsa87(lpk, lsk)
+    } else {
+        kp_ok = _mp_validate_keypair(lpk, lsk)
+    }
+    if not kp_ok {
+        _mp_zeroize(lsk)
+        quic_close(qc)
+        fail "mesh_pqc: local ML-DSA keypair failed FIPS 204 pairwise consistency test"
+    }
+    st = ints_new(10)
+    ints_set(st, 0, is_server)
+    ints_set(st, 1, MESH_PQC_PHASE_HANDSHAKE)
+    ints_set(st, 2, 0)
+    ints_set(st, 3, 0)
+    ints_set(st, 4, -1)
+    # Odd req_ids (1, 3, 5, ...) for client; even req_ids (2, 4, 6, ...) for server (collision-free full-duplex RPC)
+    if is_server == 0 {
+        ints_set(st, 5, 1)
+    } else {
+        ints_set(st, 5, 2)
+    }
+    ints_set(st, 6, -1)
+    ints_set(st, 7, 0)
+    ints_set(st, 8, 0)
+    ints_set(st, 9, auth_alg)
+    return MeshPqcTunnel(
+        qc: qc,
+        st: st,
+        local_id: local_id,
+        remote_id_buf: bytes_new(64),
+        local_pk: lpk,
+        local_sk: lsk,
+        pinned_peer_pk: ppk,
+        mauth_rx: bytes_new(8192),
+        rpc_rx_c: bytes_new(4096),
+        rpc_rx_s: bytes_new(4096)
+    )
+}
+
+fn mesh_pqc_client_new(local_id: str, local_pk: bytes, local_sk: bytes, pinned_server_pk: bytes, dcid: bytes, scid: bytes) MeshPqcTunnel ! str {
+    qc = try quic_client_new(dcid, scid, 1048576, 524288)
+    _ = try quic_allow_external_auth_insecure(qc)
+    return try _mp_new_common(0, qc, local_id, local_pk, local_sk, pinned_server_pk)
+}
+
+fn mesh_pqc_server_new(local_id: str, local_pk: bytes, local_sk: bytes, pinned_client_pk: bytes, scid: bytes) MeshPqcTunnel ! str {
+    qc = try quic_server_new(scid, 1048576, 524288)
+    _ = try quic_allow_external_auth_insecure(qc)
+    return try _mp_new_common(1, qc, local_id, local_pk, local_sk, pinned_client_pk)
+}
+
+# CNSA 2.0 Level 5 mutually authenticated PQC tunnel (SecP384r1MLKEM1024 + AES-256-GCM + ML-DSA-87).
+fn mesh_pqc_client_new_cnsa20(local_id: str, local_pk2592: bytes, local_sk4896: bytes, pinned_server_pk2592: bytes, dcid: bytes, scid: bytes) MeshPqcTunnel ! str {
+    if ((len(local_pk2592) != 2592) or (len(local_sk4896) != 4896)) or (len(pinned_server_pk2592) != 2592) {
+        fail "mesh_pqc: CNSA 2.0 client requires ML-DSA-87 keys (2592B pk / 4896B sk)"
+    }
+    qc = try quic_client_new(dcid, scid, 1048576, 524288)
+    _ = try quic_set_cnsa20_profile(qc)
+    _ = try quic_allow_external_auth_insecure(qc)
+    return try _mp_new_common(0, qc, local_id, local_pk2592, local_sk4896, pinned_server_pk2592)
+}
+
+fn mesh_pqc_server_new_cnsa20(local_id: str, local_pk2592: bytes, local_sk4896: bytes, pinned_client_pk2592: bytes, scid: bytes) MeshPqcTunnel ! str {
+    if ((len(local_pk2592) != 2592) or (len(local_sk4896) != 4896)) or (len(pinned_client_pk2592) != 2592) {
+        fail "mesh_pqc: CNSA 2.0 server requires ML-DSA-87 keys (2592B pk / 4896B sk)"
+    }
+    qc = try quic_server_new(scid, 1048576, 524288)
+    _ = try quic_set_cnsa20_profile(qc)
+    _ = try quic_allow_external_auth_insecure(qc)
+    return try _mp_new_common(1, qc, local_id, local_pk2592, local_sk4896, pinned_client_pk2592)
+}
+
+pure fn mesh_pqc_auth_alg(tun: MeshPqcTunnel) int {
+    if len(tun.st) < 10 { return 0 }
+    return tun.st[9]
+}
+
+pure fn mesh_pqc_phase(tun: MeshPqcTunnel) int {
+    if (len(tun.st) < 9) or (tun.st[7] != 0) { return MESH_PQC_PHASE_CLOSED }
+    if quic_state(tun.qc) >= QUIC_STATE_DRAINING { return MESH_PQC_PHASE_CLOSED }
+    return tun.st[1]
+}
+
+pure fn mesh_pqc_is_authenticated(tun: MeshPqcTunnel) bool {
+    if len(tun.st) < 9 { return false }
+    return (tun.st[7] == 0) and ((tun.st[1] == MESH_PQC_PHASE_AUTH_OK) and (quic_state(tun.qc) == QUIC_STATE_ESTABLISHED))
+}
+
+fn mesh_pqc_remote_id(tun: MeshPqcTunnel) str {
+    if len(tun.remote_id_buf) == 0 { return "" }
+    return str_slice(tun.remote_id_buf, 0, len(tun.remote_id_buf))
+}
+
+fn mesh_pqc_channel_binding(tun: MeshPqcTunnel) bytes ! str {
+    if (len(tun.st) < 9) or (tun.st[7] != 0) {
+        fail "mesh_pqc: tunnel is closed"
+    }
+    return try _mp_public_channel_binding(tun.qc)
+}
+
+fn mesh_pqc_close(tun: MeshPqcTunnel) {
+    if len(tun.st) >= 9 {
+        ints_set(tun.st, 1, MESH_PQC_PHASE_CLOSED)
+        ints_set(tun.st, 7, 1)
+    }
+    _mp_zeroize(tun.local_sk)
+    bytes_clear(tun.local_sk)
+    _mp_zeroize(tun.mauth_rx)
+    bytes_clear(tun.mauth_rx)
+    _mp_zeroize(tun.rpc_rx_c)
+    bytes_clear(tun.rpc_rx_c)
+    _mp_zeroize(tun.rpc_rx_s)
+    bytes_clear(tun.rpc_rx_s)
+    bytes_clear(tun.remote_id_buf)
+    quic_close(tun.qc)
+}
+
+fn mesh_pqc_build_close(tun: MeshPqcTunnel, err_code: int, reason: str) bytes ! str {
+    if (len(tun.st) < 9) or (tun.st[7] != 0) {
+        fail "mesh_pqc: tunnel is closed"
+    }
+    pkt = try quic_build_close(tun.qc, err_code, reason)
+    mesh_pqc_close(tun)
+    return pkt
+}
+
+fn mesh_pqc_start_handshake(tun: MeshPqcTunnel) bytes ! str {
+    if (len(tun.st) < 9) or (tun.st[7] != 0) {
+        fail "mesh_pqc: tunnel is closed"
+    }
+    if tun.st[0] != 0 {
+        fail "mesh_pqc: only client may initiate handshake"
+    }
+    return try quic_client_start_handshake(tun.qc)
+}
+
+fn mesh_pqc_process_packet(tun: MeshPqcTunnel, pkt: bytes) bytes ! str {
+    if (len(tun.st) < 9) or (tun.st[7] != 0) {
+        fail "mesh_pqc: tunnel is closed"
+    }
+    resp = try quic_process_packet(tun.qc, pkt)
+    qst = quic_state(tun.qc)
+    if qst >= QUIC_STATE_DRAINING {
+        mesh_pqc_close(tun)
+        return resp
+    }
+    if (tun.st[1] == MESH_PQC_PHASE_HANDSHAKE) and (qst == QUIC_STATE_ESTABLISHED) {
+        ints_set(tun.st, 1, MESH_PQC_PHASE_AUTH_WAIT)
+    }
+    return resp
+}
+
+fn mesh_pqc_send_auth(tun: MeshPqcTunnel, rnd32: bytes) bytes ! str {
+    if (len(tun.st) < 9) or (tun.st[7] != 0) {
+        fail "mesh_pqc: tunnel is closed"
+    }
+    if quic_state(tun.qc) != QUIC_STATE_ESTABLISHED {
+        fail "mesh_pqc: QUIC Hybrid PQC handshake not yet ESTABLISHED"
+    }
+    if tun.st[2] != 0 {
+        fail "mesh_pqc: local mutual-auth proof already sent"
+    }
+    if len(rnd32) != 32 {
+        fail "mesh_pqc: rnd32 must be 32 bytes"
+    }
+    role = tun.st[0]
+    if (role == 1) and (quic_stream_state(tun.qc, 0) == QUIC_STREAM_IDLE) {
+        fail "mesh_pqc: server must receive client SPMA on stream 0 before sending auth"
+    }
+    ekm = try _mp_mauth_ekm(tun.qc)
+    digest = _mp_compute_mauth_digest(role, ekm, tun.local_id, tun.local_pk, tun.pinned_peer_pk)
+    _mp_zeroize(ekm)
+    auth_alg = tun.st[9]
+    pk_len = 1952
+    sig_len = 3309
+    spma_ver = 1
+    sig = bytes_new(0)
+    if auth_alg == MESH_AUTH_ML_DSA_87 {
+        pk_len = 2592
+        sig_len = 4627
+        spma_ver = 2
+        sig = ml_dsa_87_sign(tun.local_sk, digest, _mp_mauth_ctx(), rnd32) catch _e {
+            _mp_zeroize(digest)
+            bytes_new(0)
+        }
+    } else {
+        sig = ml_dsa_65_sign(tun.local_sk, digest, _mp_mauth_ctx(), rnd32) catch _e {
+            _mp_zeroize(digest)
+            bytes_new(0)
+        }
+    }
+    _mp_zeroize(digest)
+    if len(sig) != sig_len {
+        fail "mesh_pqc: ML-DSA mutual-auth signing failed"
+    }
+
+    # Encode canonical "SPMA" frame (v1=ML-DSA-65, v2=ML-DSA-87):
+    # [0..4] "SPMA", [4] ver, [5] role, [6..8] reserved=0,
+    # [8..12] u32 id_len, id, [..] u32 pk_len, pk, u32 sig_len, sig
+    id_len = len(tun.local_id)
+    wire = bytes_new((20 + id_len) + (pk_len + sig_len) + 16)
+    bytes_push(wire, 83)
+    bytes_push(wire, 80)
+    bytes_push(wire, 77)
+    bytes_push(wire, 65)
+    bytes_push(wire, spma_ver & 255)
+    bytes_push(wire, role & 255)
+    bytes_push(wire, 0)
+    bytes_push(wire, 0)
+    _m_push_be32(wire, id_len)
+    _mp_push_str(wire, tun.local_id)
+    _m_push_be32(wire, pk_len)
+    bytes_copy_slice(wire, tun.local_pk, 0, pk_len)
+    _m_push_be32(wire, sig_len)
+    bytes_copy_slice(wire, sig, 0, sig_len)
+
+    sid = tun.st[4]
+    if sid < 0 {
+        if role == 0 {
+            sid = try quic_open_stream(tun.qc)
+            if sid != 0 {
+                mesh_pqc_close(tun)
+                fail "mesh_pqc: unexpected auth control stream ID"
+            }
+        } else {
+            # Server replies on client-opened bidi control stream 0
+            sid = 0
+        }
+        ints_set(tun.st, 4, sid)
+    }
+    pkt = try quic_send_stream(tun.qc, sid, wire, true)
+    ints_set(tun.st, 2, 1)
+    if tun.st[3] == 1 {
+        ints_set(tun.st, 1, MESH_PQC_PHASE_AUTH_OK)
+    } else {
+        ints_set(tun.st, 1, MESH_PQC_PHASE_AUTH_WAIT)
+    }
+    return pkt
+}
+
+fn mesh_pqc_poll_auth(tun: MeshPqcTunnel) bool ! str {
+    if (len(tun.st) < 9) or (tun.st[7] != 0) {
+        fail "mesh_pqc: tunnel is closed"
+    }
+    qst = quic_state(tun.qc)
+    if qst >= QUIC_STATE_DRAINING {
+        mesh_pqc_close(tun)
+        fail "mesh_pqc: peer closed tunnel"
+    }
+    if tun.st[3] == 1 {
+        return true
+    }
+    if qst != QUIC_STATE_ESTABLISHED {
+        return false
+    }
+    chunk = quic_recv_stream(tun.qc, 0)
+    clen = len(chunk)
+    if clen > 0 {
+        if (len(tun.mauth_rx) + clen) > 12288 {
+            _mp_zeroize(chunk)
+            mesh_pqc_close(tun)
+            fail "mesh_pqc: oversized mutual-auth frame"
+        }
+        bytes_copy_slice(tun.mauth_rx, chunk, 0, clen)
+        _mp_zeroize(chunk)
+    }
+    sst = quic_stream_state(tun.qc, 0)
+    rem_fin = (sst == QUIC_STREAM_HALF_CLOSED_REMOTE) or (sst == QUIC_STREAM_CLOSED)
+    n = len(tun.mauth_rx)
+    if n < 12 {
+        if rem_fin {
+            mesh_pqc_close(tun)
+            fail "mesh_pqc: truncated SPMA frame before FIN"
+        }
+        return false
+    }
+    if ((bytes_get(tun.mauth_rx, 0) != 83) or (bytes_get(tun.mauth_rx, 1) != 80)) or ((bytes_get(tun.mauth_rx, 2) != 77) or (bytes_get(tun.mauth_rx, 3) != 65)) {
+        mesh_pqc_close(tun)
+        fail "mesh_pqc: invalid SPMA magic"
+    }
+    auth_alg = tun.st[9]
+    expect_ver = 1
+    expect_pk_len = 1952
+    expect_sig_len = 3309
+    if auth_alg == MESH_AUTH_ML_DSA_87 {
+        expect_ver = 2
+        expect_pk_len = 2592
+        expect_sig_len = 4627
+    }
+    ver = bytes_get(tun.mauth_rx, 4)
+    rem_role = bytes_get(tun.mauth_rx, 5)
+    rsv0 = bytes_get(tun.mauth_rx, 6)
+    rsv1 = bytes_get(tun.mauth_rx, 7)
+    expect_role = 1 - tun.st[0]
+    if ((ver != expect_ver) or (rem_role != expect_role)) or ((rsv0 != 0) or (rsv1 != 0)) {
+        mesh_pqc_close(tun)
+        fail "mesh_pqc: invalid SPMA version, role, or reserved header"
+    }
+    id_len = _m_load_be32(tun.mauth_rx, 8)
+    if (id_len <= 0) or (id_len > 255) {
+        mesh_pqc_close(tun)
+        fail "mesh_pqc: invalid remote peer_id length"
+    }
+    need_len = ((20 + id_len) + expect_pk_len) + expect_sig_len
+    if n < need_len {
+        if rem_fin {
+            mesh_pqc_close(tun)
+            fail "mesh_pqc: truncated SPMA frame before FIN"
+        }
+        return false
+    }
+    if n != need_len {
+        mesh_pqc_close(tun)
+        fail "mesh_pqc: trailing garbage in SPMA frame"
+    }
+    # Require remote FIN on stream 0 before accepting auth (prevents post-auth stream-0 stuffing)
+    if not rem_fin {
+        return false
+    }
+    pos = 12
+    if _mp_bytes_has_nul_range(tun.mauth_rx, pos, pos + id_len) {
+        mesh_pqc_close(tun)
+        fail "mesh_pqc: NUL byte in remote peer_id"
+    }
+    rem_id = str_slice(tun.mauth_rx, pos, pos + id_len)
+    pos += id_len
+
+    klen = _m_load_be32(tun.mauth_rx, pos)
+    pos += 4
+    if klen != expect_pk_len {
+        mesh_pqc_close(tun)
+        fail "mesh_pqc: invalid SPMA public key length"
+    }
+    wire_pk = _mp_clone_slice(tun.mauth_rx, pos, pos + expect_pk_len)
+    pos += expect_pk_len
+
+    slen = _m_load_be32(tun.mauth_rx, pos)
+    pos += 4
+    if slen != expect_sig_len {
+        mesh_pqc_close(tun)
+        fail "mesh_pqc: invalid SPMA signature length"
+    }
+    wire_sig = _mp_clone_slice(tun.mauth_rx, pos, pos + expect_sig_len)
+
+    # Check pinned_peer_pk BEFORE running expensive ML-DSA verification (DoS-safe ordering)
+    if not ct_eq_bytes(wire_pk, tun.pinned_peer_pk) {
+        mesh_pqc_close(tun)
+        fail "mesh_pqc: remote ML-DSA public key does not match pinned peer"
+    }
+    ekm = _mp_mauth_ekm(tun.qc) catch _e {
+        mesh_pqc_close(tun)
+        bytes_new(0)
+    }
+    if len(ekm) != 32 {
+        mesh_pqc_close(tun)
+        fail "mesh_pqc: failed to derive QUIC channel binding"
+    }
+    expect_digest = _mp_compute_mauth_digest(expect_role, ekm, rem_id, wire_pk, tun.local_pk)
+    _mp_zeroize(ekm)
+    sig_ok = false
+    if auth_alg == MESH_AUTH_ML_DSA_87 {
+        sig_ok = ml_dsa_87_verify(tun.pinned_peer_pk, expect_digest, _mp_mauth_ctx(), wire_sig)
+    } else {
+        sig_ok = ml_dsa_65_verify(tun.pinned_peer_pk, expect_digest, _mp_mauth_ctx(), wire_sig)
+    }
+    _mp_zeroize(expect_digest)
+    if not sig_ok {
+        mesh_pqc_close(tun)
+        fail "mesh_pqc: remote FIPS 204 ML-DSA signature verification failed"
+    }
+
+    bytes_clear(tun.remote_id_buf)
+    _mp_push_str(tun.remote_id_buf, rem_id)
+    _mp_zeroize(tun.mauth_rx)
+    bytes_clear(tun.mauth_rx)
+    ints_set(tun.st, 3, 1)
+    if tun.st[2] == 1 {
+        ints_set(tun.st, 1, MESH_PQC_PHASE_AUTH_OK)
+    }
+    return true
+}
+
+priv fn _mp_encode_rpc_wire(kind: int, req_id: int, method: str, payload: bytes) bytes ! str {
+    if (kind != MESH_RPC_REQ) and ((kind != MESH_RPC_RESP) and (kind != MESH_RPC_ERR)) {
+        fail "mesh_pqc: invalid RPC frame kind"
+    }
+    if req_id <= 0 {
+        fail "mesh_pqc: req_id must be >= 1"
+    }
+    mlen = len(method)
+    if (kind == MESH_RPC_REQ) and (mlen == 0) {
+        fail "mesh_pqc: RPC request method must be non-empty"
+    }
+    if (kind != MESH_RPC_REQ) and (mlen != 0) {
+        fail "mesh_pqc: RPC response/error must have empty method"
+    }
+    if (mlen > 255) or _mp_str_has_nul(method) {
+        fail "mesh_pqc: invalid RPC method (max 255 NUL-free bytes)"
+    }
+    plen = len(payload)
+    if plen > 262144 {
+        fail "mesh_pqc: RPC payload exceeds 256 KiB limit"
+    }
+    out = bytes_new(((24 + mlen) + plen) + 16)
+    bytes_push(out, 83)
+    bytes_push(out, 77)
+    bytes_push(out, 82)
+    bytes_push(out, 80)
+    bytes_push(out, 1)
+    bytes_push(out, kind & 255)
+    bytes_push(out, 0)
+    bytes_push(out, 0)
+    _m_push_be64(out, req_id)
+    _m_push_be32(out, mlen)
+    _m_push_be32(out, plen)
+    if mlen > 0 { _mp_push_str(out, method) }
+    if plen > 0 { bytes_copy_slice(out, payload, 0, plen) }
+    return out
+}
+
+priv fn _mp_ensure_local_rpc_stream(tun: MeshPqcTunnel) int ! str {
+    sid = tun.st[6]
+    if sid >= 0 { return sid }
+    sid = try quic_open_stream(tun.qc)
+    # Client opens stream 4 (after auth stream 0); server opens stream 1 (first server bidi stream)
+    expect_sid = 4
+    if tun.st[0] == 1 { expect_sid = 1 }
+    if sid != expect_sid {
+        fail "mesh_pqc: unexpected local RPC stream ID"
+    }
+    ints_set(tun.st, 6, sid)
+    return sid
+}
+
+priv pure fn _mp_reply_sid_for_req(req_id: int) int {
+    # Odd req_ids belong to client-initiated stream 4; even req_ids belong to server-initiated stream 1
+    if (req_id & 1) == 1 { return 4 }
+    return 1
+}
+
+fn mesh_pqc_rpc_call(tun: MeshPqcTunnel, method: str, payload: bytes) bytes ! str {
+    if not mesh_pqc_is_authenticated(tun) {
+        fail "mesh_pqc: cannot send RPC before mutual PQC authentication completes"
+    }
+    req_id = tun.st[5]
+    if req_id > (0x7FFFFFFFFFFFFFFF - 2) {
+        fail "mesh_pqc: req_id counter exhausted"
+    }
+    wire = try _mp_encode_rpc_wire(MESH_RPC_REQ, req_id, method, payload)
+    sid = try _mp_ensure_local_rpc_stream(tun)
+    pkt = try quic_send_stream(tun.qc, sid, wire, false)
+    ints_set(tun.st, 8, req_id)
+    ints_set(tun.st, 5, req_id + 2)
+    return pkt
+}
+
+fn mesh_pqc_rpc_reply(tun: MeshPqcTunnel, req_id: int, payload: bytes) bytes ! str {
+    if not mesh_pqc_is_authenticated(tun) {
+        fail "mesh_pqc: cannot send RPC reply before mutual PQC authentication completes"
+    }
+    wire = try _mp_encode_rpc_wire(MESH_RPC_RESP, req_id, "", payload)
+    sid = _mp_reply_sid_for_req(req_id)
+    return try quic_send_stream(tun.qc, sid, wire, false)
+}
+
+fn mesh_pqc_rpc_error(tun: MeshPqcTunnel, req_id: int, err_msg: str) bytes ! str {
+    if not mesh_pqc_is_authenticated(tun) {
+        fail "mesh_pqc: cannot send RPC error before mutual PQC authentication completes"
+    }
+    if len(err_msg) > 262144 {
+        fail "mesh_pqc: error message exceeds 256 KiB limit"
+    }
+    pay = bytes_new(len(err_msg) + 8)
+    _mp_push_str(pay, err_msg)
+    wire = try _mp_encode_rpc_wire(MESH_RPC_ERR, req_id, "", pay)
+    sid = _mp_reply_sid_for_req(req_id)
+    return try quic_send_stream(tun.qc, sid, wire, false)
+}
+
+pure fn mesh_pqc_rpc_last_req_id(tun: MeshPqcTunnel) int {
+    if len(tun.st) < 9 { return 0 }
+    return tun.st[8]
+}
+
+priv fn _mp_drain_stream_buf(tun: MeshPqcTunnel, sid: int, dst: bytes) int ! str {
+    chunk = quic_recv_stream(tun.qc, sid)
+    clen = len(chunk)
+    if clen > 0 {
+        if (len(dst) + clen) > 1048576 {
+            _mp_zeroize(chunk)
+            mesh_pqc_close(tun)
+            fail "mesh_pqc: RPC receive buffer exceeded 1 MiB limit"
+        }
+        bytes_copy_slice(dst, chunk, 0, clen)
+        _mp_zeroize(chunk)
+    }
+    return len(dst)
+}
+
+priv pure fn _mp_rpc_buf_ready_or_bad(buf: bytes) bool {
+    n = len(buf)
+    if n < 24 { return false }
+    if ((bytes_get(buf, 0) != 83) or (bytes_get(buf, 1) != 77)) or ((bytes_get(buf, 2) != 82) or (bytes_get(buf, 3) != 80)) {
+        return true
+    }
+    ver = bytes_get(buf, 4)
+    kind = bytes_get(buf, 5)
+    f0 = bytes_get(buf, 6)
+    f1 = bytes_get(buf, 7)
+    if (ver != 1) or (((f0 != 0) or (f1 != 0)) or ((kind != MESH_RPC_REQ) and ((kind != MESH_RPC_RESP) and (kind != MESH_RPC_ERR)))) {
+        return true
+    }
+    req_id = _m_load_be64(buf, 8)
+    if req_id <= 0 { return true }
+    mlen = _m_load_be32(buf, 16)
+    plen = _m_load_be32(buf, 20)
+    if (mlen < 0) or ((mlen > 255) or ((plen < 0) or (plen > 262144))) {
+        return true
+    }
+    if (kind == MESH_RPC_REQ) and (mlen == 0) { return true }
+    if (kind != MESH_RPC_REQ) and (mlen != 0) { return true }
+    return n >= ((24 + mlen) + plen)
+}
+
+fn mesh_pqc_rpc_has_frame(tun: MeshPqcTunnel) bool {
+    if not mesh_pqc_is_authenticated(tun) { return false }
+    nc = _mp_drain_stream_buf(tun, 4, tun.rpc_rx_c) catch _e { -1 }
+    if nc < 0 { return true }
+    ns = _mp_drain_stream_buf(tun, 1, tun.rpc_rx_s) catch _e { -1 }
+    if ns < 0 { return true }
+    if _mp_rpc_buf_ready_or_bad(tun.rpc_rx_c) { return true }
+    return _mp_rpc_buf_ready_or_bad(tun.rpc_rx_s)
+}
+
+priv fn _mp_rpc_pop_buf(tun: MeshPqcTunnel, buf: bytes) MeshRpcFrame ! str {
+    n = len(buf)
+    if n < 24 {
+        fail "mesh_pqc: incomplete RPC header"
+    }
+    if ((bytes_get(buf, 0) != 83) or (bytes_get(buf, 1) != 77)) or ((bytes_get(buf, 2) != 82) or (bytes_get(buf, 3) != 80)) {
+        mesh_pqc_close(tun)
+        fail "mesh_pqc: invalid SMRP magic"
+    }
+    ver = bytes_get(buf, 4)
+    kind = bytes_get(buf, 5)
+    f0 = bytes_get(buf, 6)
+    f1 = bytes_get(buf, 7)
+    if (ver != 1) or (((f0 != 0) or (f1 != 0)) or ((kind != MESH_RPC_REQ) and ((kind != MESH_RPC_RESP) and (kind != MESH_RPC_ERR)))) {
+        mesh_pqc_close(tun)
+        fail "mesh_pqc: invalid SMRP version, flags, or kind"
+    }
+    req_id = _m_load_be64(buf, 8)
+    if req_id <= 0 {
+        mesh_pqc_close(tun)
+        fail "mesh_pqc: invalid SMRP req_id (must be >= 1)"
+    }
+    mlen = _m_load_be32(buf, 16)
+    plen = _m_load_be32(buf, 20)
+    if (mlen < 0) or ((mlen > 255) or ((plen < 0) or (plen > 262144))) {
+        mesh_pqc_close(tun)
+        fail "mesh_pqc: SMRP method or payload length out of bounds"
+    }
+    if (kind == MESH_RPC_REQ) and (mlen == 0) {
+        mesh_pqc_close(tun)
+        fail "mesh_pqc: SMRP request missing method"
+    }
+    if (kind != MESH_RPC_REQ) and (mlen != 0) {
+        mesh_pqc_close(tun)
+        fail "mesh_pqc: SMRP response/error must not carry method"
+    }
+    need = (24 + mlen) + plen
+    if n < need {
+        fail "mesh_pqc: incomplete RPC frame"
+    }
+    if _mp_bytes_has_nul_range(buf, 24, 24 + mlen) {
+        mesh_pqc_close(tun)
+        fail "mesh_pqc: NUL byte in SMRP method"
+    }
+    meth = ""
+    if mlen > 0 { meth = str_slice(buf, 24, 24 + mlen) }
+    pay = _mp_clone_slice(buf, 24 + mlen, need)
+
+    # Shift any remaining pipelined bytes cleanly to front of buf
+    rem = n - need
+    if rem > 0 {
+        tail = _mp_clone_slice(buf, need, n)
+        _mp_zeroize(buf)
+        bytes_clear(buf)
+        bytes_copy_slice(buf, tail, 0, rem)
+        _mp_zeroize(tail)
+    } else {
+        _mp_zeroize(buf)
+        bytes_clear(buf)
+    }
+    return MeshRpcFrame(kind: kind, req_id: req_id, method: meth, payload: pay)
+}
+
+fn mesh_pqc_rpc_recv(tun: MeshPqcTunnel) MeshRpcFrame ! str {
+    if not mesh_pqc_is_authenticated(tun) {
+        fail "mesh_pqc: cannot receive RPC before mutual PQC authentication completes"
+    }
+    _ = try _mp_drain_stream_buf(tun, 4, tun.rpc_rx_c)
+    _ = try _mp_drain_stream_buf(tun, 1, tun.rpc_rx_s)
+    if _mp_rpc_buf_ready_or_bad(tun.rpc_rx_c) {
+        return try _mp_rpc_pop_buf(tun, tun.rpc_rx_c)
+    }
+    if _mp_rpc_buf_ready_or_bad(tun.rpc_rx_s) {
+        return try _mp_rpc_pop_buf(tun, tun.rpc_rx_s)
+    }
+    fail "mesh_pqc: incomplete RPC frame"
+}
+
+fn mesh_pqc_key_update(tun: MeshPqcTunnel) int ! str {
+    if not mesh_pqc_is_authenticated(tun) {
+        fail "mesh_pqc: key update requires authenticated tunnel"
+    }
+    return try quic_initiate_key_update(tun.qc)
+}
+
+fn mesh_pqc_send_ack(tun: MeshPqcTunnel) bytes ! str {
+    if (len(tun.st) < 9) or (tun.st[7] != 0) {
+        fail "mesh_pqc: tunnel is closed"
+    }
+    return try quic_send_ack(tun.qc)
+}
+
+fn mesh_pqc_on_pto_loss(tun: MeshPqcTunnel) bytes ! str {
+    if (len(tun.st) < 9) or (tun.st[7] != 0) {
+        fail "mesh_pqc: tunnel is closed"
+    }
+    return try quic_on_pto_loss(tun.qc)
+}
+
+fn mesh_pqc_send_credit(tun: MeshPqcTunnel, add_bytes: int) bytes ! str {
+    if not mesh_pqc_is_authenticated(tun) {
+        fail "mesh_pqc: flow credit requires authenticated tunnel"
+    }
+    if add_bytes <= 0 {
+        fail "mesh_pqc: add_bytes must be > 0"
+    }
+    # If RPC stream is active, replenish both conn & stream; otherwise replenish conn credit cleanly
+    if quic_stream_state(tun.qc, 4) != QUIC_STREAM_IDLE {
+        return try quic_send_flow_credit(tun.qc, 4, add_bytes, add_bytes)
+    }
+    if quic_stream_state(tun.qc, 1) != QUIC_STREAM_IDLE {
+        return try quic_send_flow_credit(tun.qc, 1, add_bytes, add_bytes)
+    }
+    return try quic_send_flow_credit(tun.qc, 4, add_bytes, 0)
+}

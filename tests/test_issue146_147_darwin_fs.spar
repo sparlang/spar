@@ -1,0 +1,365 @@
+# tests/test_issue146_147_darwin_fs.spar — Regression Suite for P0 Compiler Fixes
+# Verifies:
+#   1. ISSUE-146: `--shared` allows record methods named `tensor_rows` / `tensor_cols`
+#      across all 5 targets while still rejecting standalone `tensor_*` builtins (E0411).
+#   2. ISSUE-147: `--shared` `@export` `bytes` parameter wrapper sets `cap = len` (not 0)
+#      across all 5 targets so caller-owned output buffers succeed even with `bytes_view()`,
+#      while `bytes_view()` writes, NULL slices, and growing C-ABI `bytes` still trap 103.
+#   3. ASTRA HIGH #1: Darwin `--target=macos-arm64` `fs_*_nofollow` builtins emit kernel-atomic
+#      `_openat(AT_FDCWD=-2, path, flags|O_NOFOLLOW_ANY, mode)` via libSystem.B.dylib with
+#      0 raw `svc #0`, 0 invalid AArch64 instructions, and exact 33,300 B / 33,332 B minimal floors.
+
+allow stdout
+allow alloc
+allow env
+allow fs.read
+allow fs.write
+allow proc
+
+fn _t_assert(cond: bool, msg: str) {
+    if not cond {
+        print("FAIL: {msg}")
+        exit(1)
+    }
+}
+
+fn _t_str_to_bytes(s: str) bytes {
+    n = len(s)
+    b = bytes_new(n + 16)
+    for i in 0..n {
+        bytes_push(b, str_byte(s, i))
+    }
+    return b
+}
+
+pure fn _t_contains_str(hay: str, needle: str) bool {
+    hl = len(hay)
+    nl = len(needle)
+    if nl == 0 { return true }
+    if nl > hl { return false }
+    lim = (hl - nl) + 1
+    for i in 0..lim {
+        ok = true
+        for j in 0..nl {
+            if str_byte(hay, i + j) != str_byte(needle, j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+pure fn _t_bytes_has_seq(buf: bytes, pat: [int]) bool {
+    bl = len(buf)
+    pl = len(pat)
+    if pl == 0 { return true }
+    if pl > bl { return false }
+    lim = (bl - pl) + 1
+    for i in 0..lim {
+        ok = true
+        for j in 0..pl {
+            if bytes_get(buf, i + j) != pat[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+pure fn _t_bytes_has_cstr(buf: bytes, s: str) bool {
+    bl = len(buf)
+    sl = len(s)
+    need = sl + 1
+    if need > bl { return false }
+    lim = (bl - need) + 1
+    for i in 0..lim {
+        ok = true
+        for j in 0..sl {
+            if bytes_get(buf, i + j) != str_byte(s, j) {
+                ok = false
+                break
+            }
+        }
+        if ok and (bytes_get(buf, i + sl) == 0) { return true }
+    }
+    return false
+}
+
+pure fn _t_u32_le(buf: bytes, off: int) int {
+    b0 = bytes_get(buf, off)
+    b1 = bytes_get(buf, off + 1)
+    b2 = bytes_get(buf, off + 2)
+    b3 = bytes_get(buf, off + 3)
+    return ((b0 | (b1 << 8)) | (b2 << 16)) | (b3 << 24)
+}
+
+fn _t_bytes_has_u32_le(buf: bytes, word: int) bool {
+    pat = [word & 255, (word >> 8) & 255, (word >> 16) & 255, (word >> 24) & 255]
+    return _t_bytes_has_seq(buf, pat)
+}
+
+pure fn _t_strip_slash(s: str) str {
+    n = len(s)
+    if (n > 1) and ((str_byte(s, n - 1) == 47) or (str_byte(s, n - 1) == 92)) {
+        return str_slice(s, 0, n - 1)
+    }
+    return s
+}
+
+fn _t_write(path: str, s: str) {
+    _ = fs_unlink(path)
+    rc = fs_write_nofollow(path, _t_str_to_bytes(s))
+    _t_assert(rc >= 0, "write temp file {path}")
+}
+
+fn _t_run_cmd(bin: str, argv: [str], out_rc: [int]) str {
+    limits = ints_new(2)
+    ints_set(limits, 0, 512 * 1048576)
+    ints_set(limits, 1, 20)
+    ints_set(out_rc, 0, 0)
+    return sanitize(proc_exec(bin, argv, limits, out_rc))
+}
+
+fn _t_read_file(path: str) bytes {
+    raw = sanitize(fs_read_nofollow(path, 8 * 1048576))
+    _t_assert(len(raw) > 0, "read binary {path}")
+    return raw
+}
+
+fn test_issue146_and_147(spar_bin: str, work: str) {
+    sh_sp = "{work}/issue146_147_lib.spar"
+    sh_src = "allow alloc 1MB\n\nrecord Matrix \{\n    rows: int\n    cols: int\n    pure fn tensor_rows(scale: int) int \{\n        return rows * scale\n    \}\n    pure fn tensor_cols(scale: int) int \{\n        return cols * scale\n    \}\n\}\n\n@export\npure fn test_methods(r: int, c: int) int \{\n    m = Matrix(rows: r, cols: c)\n    return m.tensor_rows(10) + m.tensor_cols(1)\n\}\n\n@export\npure fn write_buf(out: bytes, v: int) int \{\n    ro = bytes_view(out, 0, len(out))\n    prev = bytes_get(ro, 0)\n    bytes_set(out, 0, v & 255)\n    bytes_set(out, len(out) - 1, (v + 1) & 255)\n    return prev\n\}\n\n@export\nfn bad_write_view(out: bytes) int \{\n    ro = bytes_view(out, 0, len(out))\n    bytes_set(ro, 0, 99)\n    return 0\n\}\n\n@export\nfn bad_grow_param(out: bytes) int \{\n    bytes_push(out, 77)\n    return len(out)\n\}\n\n@export\nfn internal_grow_ff() int \{\n    b = bytes_new(8)\n    for i in 0..8 \{\n        bytes_push(b, 255)\n    \}\n    for i in 0..200 \{\n        bytes_push(b, i & 255)\n    \}\n    return len(b)\n\}\n"
+    _t_write(sh_sp, sh_src)
+
+    targets = ["aarch64", "x86_64", "macos-arm64", "windows-x86_64", "windows-arm64"]
+    exts = [".so", ".so", ".dylib", ".dll", ".dll"]
+    rc = ints_new(1)
+
+    for ti in 0..5 {
+        tgt = targets[ti]
+        outp = "{work}/lib146_147_{tgt}{exts[ti]}"
+        _ = fs_unlink(outp)
+        bout = _t_run_cmd(spar_bin, [spar_bin, "build", "--target={tgt}", "--shared", sh_sp, "-o", outp], rc)
+        _t_assert(rc[0] == 0, "ISSUE-146/147 --shared build failed for {tgt}: {bout}")
+        raw = _t_read_file(outp)
+        if (ti == 0) or ((ti == 2) or (ti == 4)) {
+            # ARM64: str x11, [sp, #112] == 0xF9003BEB (cap = len in bytes trampoline)
+            _t_assert(_t_bytes_has_u32_le(raw, 0xF9003BEB), "ISSUE-147 {tgt} missing str x11, [sp, #112]")
+        } elif ti == 1 {
+            # Linux x86_64: mov [rsp+0x70], r11 == 4C 89 5C 24 70
+            _t_assert(_t_bytes_has_seq(raw, [0x4C, 0x89, 0x5C, 0x24, 0x70]), "ISSUE-147 x86_64 missing mov [rsp+0x70], r11")
+        } else {
+            # Windows x86_64: mov [rsp+0x60], r11 == 4C 89 5C 24 60
+            _t_assert(_t_bytes_has_seq(raw, [0x4C, 0x89, 0x5C, 0x24, 0x60]), "ISSUE-147 windows-x86_64 missing mov [rsp+0x60], r11")
+        }
+    }
+
+    # Negative ISSUE-146 check: standalone tensor_rows(t) builtin MUST still fail with E0411 under --shared
+    bad_sp = "{work}/bad_tensor_shared.spar"
+    bad_so = "{work}/bad_tensor_shared.so"
+    _t_write(bad_sp, "allow alloc\n@export\nfn f() int \{\n    t = tensor_zeros(2, 2)\n    return tensor_rows(t)\n\}\n")
+    _ = fs_unlink(bad_so)
+    bad_out = _t_run_cmd(spar_bin, [spar_bin, "build", "--shared", bad_sp, "-o", bad_so], rc)
+    _t_assert(rc[0] != 0, "ISSUE-146 standalone tensor_rows must fail under --shared")
+    _t_assert(_t_contains_str(bad_out, "E0411"), "ISSUE-146 standalone tensor_rows must emit E0411: {bad_out}")
+    _ = fs_unlink(bad_sp)
+    _ = fs_unlink(bad_so)
+
+    # Live dlopen() execution on native POSIX host (Linux aarch64/x86_64 or macOS arm64) via /usr/bin/python3 ctypes
+    if fs_stat_size("/usr/bin/python3") > 0 {
+        py_script = "{work}/verify_dlopen.py"
+        py_code = "import ctypes, os, platform, subprocess, sys\nwork = sys.argv[1]\nif sys.platform == 'darwin':\n    so = os.path.join(work, 'lib146_147_macos-arm64.dylib')\nelif platform.machine().lower() in ('x86_64', 'amd64'):\n    so = os.path.join(work, 'lib146_147_x86_64.so')\nelse:\n    so = os.path.join(work, 'lib146_147_aarch64.so')\nclass SparSlice(ctypes.Structure):\n    _fields_ = [('ptr', ctypes.c_void_p), ('len', ctypes.c_int64)]\nlib = ctypes.CDLL(so)\nlib.test_methods.argtypes = [ctypes.c_int64, ctypes.c_int64]\nlib.test_methods.restype = ctypes.c_int64\nassert lib.test_methods(3, 7) == 37\nlib.write_buf.argtypes = [ctypes.POINTER(SparSlice), ctypes.c_int64]\nlib.write_buf.restype = ctypes.c_int64\nbuf = (ctypes.c_ubyte * 4)(11, 22, 33, 44)\nsl = SparSlice(ctypes.addressof(buf), 4)\nprev = lib.write_buf(ctypes.byref(sl), 42)\nassert prev == 11 and list(buf) == [42, 22, 33, 43]\nlib.internal_grow_ff.argtypes = []\nlib.internal_grow_ff.restype = ctypes.c_int64\nassert lib.internal_grow_ff() == 208\nfor fn_name, is_null in [('bad_write_view', False), ('bad_grow_param', False), ('write_buf', True)]:\n    sub = 'import ctypes\\n'\n    sub += 'class S(ctypes.Structure):\\n    _fields_ = [(\"p\", ctypes.c_void_p), (\"l\", ctypes.c_int64)]\\n'\n    sub += 'lib = ctypes.CDLL(' + repr(so) + ')\\n'\n    if is_null:\n        sub += 'lib.' + fn_name + '.argtypes = [ctypes.POINTER(S), ctypes.c_int64]\\nlib.' + fn_name + '(None, 42)\\n'\n    else:\n        sub += 'lib.' + fn_name + '.argtypes = [ctypes.POINTER(S)]\\nb = (ctypes.c_ubyte * 4)(1, 2, 3, 4)\\ns = S(ctypes.addressof(b), 4)\\nlib.' + fn_name + '(ctypes.byref(s))\\n'\n    r = subprocess.run([sys.executable, '-c', sub])\n    assert r.returncode == 103, fn_name + ' expected rc=103 got ' + str(r.returncode)\nprint('DLOPEN_OK')\n"
+        _t_write(py_script, py_code)
+        pout = _t_run_cmd("/usr/bin/python3", ["/usr/bin/python3", py_script, work], rc)
+        _ = fs_unlink(py_script)
+        _t_assert(rc[0] == 0, "ISSUE-147 live dlopen failed (rc={rc[0]}): {pout}")
+        _t_assert(_t_contains_str(pout, "DLOPEN_OK"), "ISSUE-147 live dlopen missing DLOPEN_OK: {pout}")
+    }
+
+    _ = fs_unlink(sh_sp)
+    for ti in 0..5 {
+        _ = fs_unlink("{work}/lib146_147_{targets[ti]}{exts[ti]}")
+    }
+    print("  [PASS] ISSUE-146 & ISSUE-147: 5-target --shared build, cap=len machine code, E0411 guard & live dlopen()")
+}
+
+fn test_darwin_nofollow_openat(spar_bin: str, work: str) {
+    rc = ints_new(1)
+
+    # 1. Verify minimal macOS hello floors (33,300 B / 33,332 B) stay untouched with ZERO _openat import
+    h_sp = "{work}/hello_min.spar"
+    h_bin = "{work}/hello_min_mac"
+    h_sb = "{work}/hello_min_mac_sb"
+    _t_write(h_sp, "allow stdout\nrun \{\n    print(\"hello\")\n\}\n")
+    _ = fs_unlink(h_bin)
+    _ = fs_unlink(h_sb)
+    b1 = _t_run_cmd(spar_bin, [spar_bin, "build", "--target=macos-arm64", h_sp, "-o", h_bin], rc)
+    _t_assert(rc[0] == 0, "macos hello build failed: {b1}")
+    b2 = _t_run_cmd(spar_bin, [spar_bin, "build", "--target=macos-arm64", "--sandbox", h_sp, "-o", h_sb], rc)
+    _t_assert(rc[0] == 0, "macos hello --sandbox build failed: {b2}")
+    hb = _t_read_file(h_bin)
+    hsb = _t_read_file(h_sb)
+    _t_assert(len(hb) == 33300, "macos minimal hello regressed: got {len(hb)} B, want 33300 B")
+    _t_assert(len(hsb) == 33332, "macos minimal --sandbox hello regressed: got {len(hsb)} B, want 33332 B")
+    _t_assert(not _t_bytes_has_cstr(hb, "_openat"), "minimal macos hello must not import _openat")
+    _t_assert(not _t_bytes_has_cstr(hsb, "_openat"), "minimal macos --sandbox hello must not import _openat")
+    _ = fs_unlink(h_sp)
+    _ = fs_unlink(h_bin)
+    _ = fs_unlink(h_sb)
+
+    # 2. Cross-compile all 6 fs_*_nofollow builtins for macos-arm64 --sandbox
+    d_sp = "{work}/darwin_nofollow.spar"
+    d_bin = "{work}/darwin_nofollow_mac"
+    d_src = "allow stdout\nallow fs.read\nallow fs.write\nallow alloc 1MB\nrun \{\n    d = bytes_new(8)\n    bytes_push_str(d, \"hello\")\n    a = fs_write_nofollow(\"/tmp/a.txt\", d)\n    b = fs_create_excl_nofollow(\"/tmp/b.txt\", d)\n    c = fs_write_nofollow_mode(\"/tmp/c.txt\", d, 384)\n    e = fs_write_file_sync_mode(\"/tmp/e.txt\", d, 384)\n    r1 = fs_read_nofollow(\"/tmp/a.txt\", 64)\n    r2 = fs_read_range_nofollow(\"/tmp/a.txt\", 0, 64)\n    print(\"\{a\},\{b\},\{c\},\{e\},\{len(r1)\},\{len(r2)\}\")\n\}\n"
+    _t_write(d_sp, d_src)
+    _ = fs_unlink(d_bin)
+    bd = _t_run_cmd(spar_bin, [spar_bin, "build", "--target=macos-arm64", "--sandbox", d_sp, "-o", d_bin], rc)
+    _t_assert(rc[0] == 0, "macos fs_*_nofollow build failed: {bd}")
+    raw = _t_read_file(d_bin)
+    _t_assert(_t_bytes_has_cstr(raw, "_openat"), "macos fs_*_nofollow must import _openat")
+
+    # Parse Mach-O 64 header and extract __TEXT/__text section
+    _t_assert(_t_u32_le(raw, 0) == 0xFEEDFACF, "invalid Mach-O 64 magic")
+    ncmds = _t_u32_le(raw, 16)
+    off = 32
+    text_foff = -1
+    text_sz = 0
+    for _ci in 0..ncmds {
+        if (off + 8) > len(raw) { break }
+        cmd = _t_u32_le(raw, off)
+        cmdsz = _t_u32_le(raw, off + 4)
+        if cmd == 0x19 {
+            nsects = _t_u32_le(raw, off + 64)
+            soff = off + 72
+            for _si in 0..nsects {
+                if (soff + 80) > len(raw) { break }
+                if (((bytes_get(raw, soff) == 95) and (bytes_get(raw, soff + 1) == 95)) and
+                    ((bytes_get(raw, soff + 2) == 116) and (bytes_get(raw, soff + 3) == 101))) and
+                    (((bytes_get(raw, soff + 4) == 120) and (bytes_get(raw, soff + 5) == 116)) and
+                    (bytes_get(raw, soff + 6) == 0)) {
+                    text_sz = _t_u32_le(raw, soff + 40)
+                    text_foff = _t_u32_le(raw, soff + 48)
+                }
+                soff += 80
+            }
+        }
+        off += cmdsz
+    }
+    _t_assert((text_foff > 0) and (text_sz > 0), "Mach-O __text section not found")
+
+    # Verify 0 raw svc #0 instructions and presence of O_NOFOLLOW_ANY + AT_FDCWD=-2 in __text
+    has_nofol_any = false
+    has_at_fdcwd = false
+    text_buf = bytes_new(text_sz + 16)
+    i = 0
+    for i < text_sz {
+        w = _t_u32_le(raw, text_foff + i)
+        _t_assert((w & 0xFFE0001F) != 0xD4000001, "Mach-O __text contains raw svc #0 at {i}")
+        if w == 0xF2A40009 { has_nofol_any = true }
+        if w == 0x92800020 { has_at_fdcwd = true }
+        bytes_push(text_buf, w & 255)
+        bytes_push(text_buf, (w >> 8) & 255)
+        bytes_push(text_buf, (w >> 16) & 255)
+        bytes_push(text_buf, (w >> 24) & 255)
+        i += 4
+    }
+    _t_assert(has_nofol_any, "Darwin __text missing O_NOFOLLOW_ANY (0x20000000)")
+    _t_assert(has_at_fdcwd, "Darwin __text missing AT_FDCWD (-2)")
+
+    # Verify 0 invalid AArch64 instructions via objdump (Apple LLVM objdump on Darwin, GNU objdump on Linux)
+    if fs_stat_size("/usr/bin/objdump") > 0 {
+        if fs_stat_size("/usr/bin/sw_vers") > 0 {
+            od = _t_run_cmd("/usr/bin/objdump", ["/usr/bin/objdump", "-d", "--section=__text", d_bin], rc)
+            _t_assert(rc[0] == 0, "Apple objdump failed: {od}")
+            _t_assert(len(od) > 0, "Apple objdump returned empty disassembly")
+            _t_assert(not _t_contains_str(od, "<unknown>"), "Apple objdump found <unknown> insn in Darwin __text")
+            _t_assert(not _t_contains_str(od, ".inst"), "Apple objdump found invalid .inst in Darwin __text")
+            _t_assert(not _t_contains_str(od, "undefined"), "Apple objdump found undefined insn in Darwin __text")
+        } else {
+            tf = "{work}/darwin_text.bin"
+            _ = fs_unlink(tf)
+            wrc = fs_write_nofollow(tf, text_buf)
+            _t_assert(wrc == text_sz, "write darwin_text.bin")
+            od = _t_run_cmd("/usr/bin/objdump", ["/usr/bin/objdump", "-D", "-b", "binary", "-m", "aarch64", tf], rc)
+            _ = fs_unlink(tf)
+            _t_assert(rc[0] == 0, "objdump failed: {od}")
+            _t_assert(len(od) > 0, "objdump returned empty disassembly")
+            _t_assert(not _t_contains_str(od, ".inst"), "objdump found invalid .inst in Darwin __text")
+            _t_assert(not _t_contains_str(od, "undefined"), "objdump found undefined insn in Darwin __text")
+        }
+    }
+
+    _ = fs_unlink(d_sp)
+    _ = fs_unlink(d_bin)
+    print("  [PASS] ASTRA HIGH #1: Darwin _openat + O_NOFOLLOW_ANY + AT_FDCWD=-2, 0 svc #0, 0 invalid insns, 33300B/33332B floors intact")
+}
+
+fn test_issue148_proc_exec_io(spar_bin: str, work: str) {
+    # Build a tiny zero-libc pure-SparLang echo helper so proc_exec_io works even under --sandbox!
+    cat_sp = "{work}/tiny_cat_148.spar"
+    cat_bin = "{work}/tiny_cat_148"
+    _t_write(cat_sp, "allow stdin\nallow stdout\nallow alloc 1MB\nrun \{\n    b = sanitize(stdin_read_max(16384))\n    _ = stdout_write_bytes(b)\n\}\n")
+    _ = fs_unlink(cat_bin)
+    brc = ints_new(1)
+    bout = _t_run_cmd(spar_bin, [spar_bin, "build", cat_sp, "-o", cat_bin], brc)
+    _t_assert(brc[0] == 0, "ISSUE-148 tiny_cat build failed: {bout}")
+
+    # 1. Short stdin (< 4096 B): must write exact 6 bytes, NEVER 4096-byte heap overread!
+    in1 = bytes_new(16)
+    bytes_push_str(in1, "hello\n")
+    out1 = taint(bytes_new(1024))
+    err1 = taint(bytes_new(256))
+    rc1 = proc_exec_io(cat_bin, [cat_bin], [], work, in1, out1, err1)
+    so1 = sanitize(out1)
+    se1 = sanitize(err1)
+    _t_assert(rc1 == 0, "ISSUE-148 short proc_exec_io rc={rc1}")
+    _t_assert(len(so1) == 6, "ISSUE-148 short proc_exec_io overread: got len={len(so1)}, want 6")
+    _t_assert(len(se1) == 0, "ISSUE-148 short proc_exec_io unexpected stderr len={len(se1)}")
+    _t_assert((bytes_get(so1, 0) == 104) and (bytes_get(so1, 5) == 10), "ISSUE-148 short payload mismatch")
+
+    # 2. Multi-chunk stdin (> 4096 B): 5000 bytes across 4096 + 904 chunks
+    in2 = bytes_new(5024)
+    for i in 0..5000 {
+        bytes_push(in2, 65 + (i % 26))
+    }
+    out2 = taint(bytes_new(5024))
+    err2 = taint(bytes_new(256))
+    rc2 = proc_exec_io(cat_bin, [cat_bin], [], work, in2, out2, err2)
+    so2 = sanitize(out2)
+    _t_assert(rc2 == 0, "ISSUE-148 5000B proc_exec_io rc={rc2}")
+    _t_assert(len(so2) == 5000, "ISSUE-148 5000B proc_exec_io got len={len(so2)}, want 5000")
+    _t_assert((bytes_get(so2, 0) == 65) and (bytes_get(so2, 4999) == (65 + (4999 % 26))), "ISSUE-148 5000B payload mismatch")
+    _ = fs_unlink(cat_sp)
+    _ = fs_unlink(cat_bin)
+    print("  [PASS] ISSUE-148: proc_exec_io exact stdin chunking (6 B + 5000 B, zero 4096 B heap overread)")
+}
+
+run {
+    env_bin = sanitize(env_get("SPAR_BIN") or "")
+    spar_bin = "./bin/spar"
+    if len(env_bin) > 0 {
+        spar_bin = env_bin
+    }
+    env_tmp = sanitize(env_get("TMPDIR") or "")
+    if len(env_tmp) == 0 {
+        env_tmp = sanitize(env_get("TEMP") or "")
+    }
+    tmp_root = "/tmp"
+    if len(env_tmp) > 0 {
+        tmp_root = _t_strip_slash(env_tmp)
+    }
+    work = "{tmp_root}/spar_issue146_147_darwin_fs"
+    _ = fs_mkdir(work)
+    _t_assert(fs_stat_size(spar_bin) > 0, "{spar_bin} must exist")
+    _t_assert(fs_is_dir(work), "temp work dir must exist")
+    print("=== P0 Regression Suite: ISSUE-146, ISSUE-147, ISSUE-148 & Darwin Intermediate-Symlink FS ===")
+    test_issue146_and_147(spar_bin, work)
+    test_darwin_nofollow_openat(spar_bin, work)
+    test_issue148_proc_exec_io(spar_bin, work)
+    _ = fs_rmdir(work)
+    print("ALL P0 REGRESSION TESTS PASSED!")
+}

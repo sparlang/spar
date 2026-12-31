@@ -1,0 +1,435 @@
+# stage2_proto/emit_macho.spar — Target #7: Pure Zero-C Apple Silicon macOS Mach-O 64 Emitter
+# 100% PURE (0 allow, 0 heap alloc): imports `stage2_proto/ir`, `stage2_proto/emit_a64`, `stage2_proto/pce`.
+#
+# Emits signed, strict 16 KB W^X Apple Silicon ARM64 Mach-O 64 executables (`--target=macos-arm64`):
+#   - `MH_MAGIC_64` (0xFEEDFACF), `CPU_TYPE_ARM64` (0x0100000C), `MH_EXECUTE` (2), `MH_PIE` (0x00200085)
+#   - Segments: `__PAGEZERO` (4 GB, prot 0), `__TEXT` (16 KB aligned, R|X=5, `__text`+`__stubs`+`__cstring`),
+#     `__DATA_CONST` (16 KB, R|W=3, `SG_READ_ONLY`, `__got`), `__LINKEDIT` (R=1)
+#   - Links ONLY `/usr/lib/libSystem.B.dylib` (tree-shaken `_exit`, `_write`, `_mmap`; 0 raw `svc #0`; x18 untouched)
+#   - Modern `LC_DYLD_CHAINED_FIXUPS` (DYLD_CHAINED_PTR_64_OFFSET format 6) + `LC_BUILD_VERSION` (macOS 14.0)
+#   - Pure-Spar FIPS 180-4 SHA-256 ad-hoc `LC_CODE_SIGNATURE` (`CS_ADHOC|CS_LINKER_SIGNED`, 4096B page hashes)
+
+use stage2_proto/ir
+use stage2_proto/emit_a64
+use stage2_proto/pce
+
+pure fn m64_u32_be(out: bytes, v: int) {
+    bytes_push(out, (v >> 24) & 255)
+    bytes_push(out, (v >> 16) & 255)
+    bytes_push(out, (v >> 8) & 255)
+    bytes_push(out, v & 255)
+}
+
+pure fn m64_u64_be(out: bytes, v: int) {
+    m64_u32_be(out, (v >> 32) & 0xFFFFFFFF)
+    m64_u32_be(out, v & 0xFFFFFFFF)
+}
+
+pure fn m64_str16(out: bytes, s: str) {
+    n = len(s)
+    if n > 16 { n = 16 }
+    for i in 0..n {
+        bytes_push(out, str_byte(s, i))
+    }
+    for i in n..16 {
+        bytes_push(out, 0)
+    }
+}
+
+pure fn m64_str_raw(out: bytes, s: str) {
+    for i in 0..len(s) {
+        bytes_push(out, str_byte(s, i))
+    }
+}
+
+pure fn m64_sym_name(sid: int) str {
+    if sid == 0 { return "_exit" }
+    if sid == 1 { return "_write" }
+    if sid == 2 { return "_mmap" }
+    return "_munmap"
+}
+
+pure fn m64_sym_len(sid: int) int {
+    if sid == 0 { return 5 }
+    if sid == 1 { return 6 }
+    if sid == 2 { return 5 }
+    return 7
+}
+
+# Build strict 16 KB W^X Apple Silicon Mach-O 64 executable directly into `out` (0 heap alloc!).
+# Caller passes `ws: [int]` with `len(ws) >= 192` (ws[0..159] SHA-256 workspace, ws[160..167] digest out).
+# Returns 0 on success or positive error code on failure.
+pure fn s2_emit_macho64_a64(ir: SSA, ec: EmitCtx, code: bytes, out: bytes, ws: [int]) int {
+    if len(code) != 0 or len(out) != 0 or len(ec.ec_st) < 22 or len(ws) < 192 { return 9501 }
+    crc = s2_emit_a64_core(ir, ec, code, 1)
+    if crc != 0 { return crc }
+
+    main_fid = ir.meta[8]
+    sym_mask = ec.ec_st[11]
+    text_code_sz = ec.ec_st[12]
+    stubs_off = ec.ec_st[13]
+    got_cnt = ec.ec_st[14]
+    cstr_off = ec.ec_st[15]
+    main_off = ir.fn_code_off[main_fid]
+    if got_cnt < 1 or got_cnt > 4 { return 9502 }
+    if text_code_sz <= 0 or stubs_off != text_code_sz or cstr_off != (stubs_off + (got_cnt * 12)) { return 9502 }
+    if main_off < 0 or main_off >= text_code_sz or (main_off & 3) != 0 { return 9502 }
+
+    base_vaddr = 0x100000000
+    text_file_off = 0x500
+    stubs_sz = got_cnt * 12
+    cstr_sz = len(code) - cstr_off
+    if cstr_sz < 1 { return 9503 }
+
+    raw_text_end = text_file_off + len(code)
+    text_seg_size = ((raw_text_end + 16383) / 16384) * 16384
+    if text_seg_size <= 0 or text_seg_size > 0x40000000 { return 9504 }
+
+    dc_size = 16384
+    dc_vaddr = base_vaddr + text_seg_size
+    dc_file_off = text_seg_size
+    linkedit_vaddr = dc_vaddr + dc_size
+    linkedit_file_off = dc_file_off + dc_size
+
+    # Patch every 12-byte __stubs entry with exact ADRP x16, got@PAGE; LDR x16, [x16, got@PAGEOFF]; BR x16
+    for g in 0..got_cnt {
+        st_off = stubs_off + (g * 12)
+        pc_va = (base_vaddr + text_file_off) + st_off
+        got_va = dc_vaddr + (g * 8)
+        pdiff = (got_va >> 12) - (pc_va >> 12)
+        if pdiff < -1048576 or pdiff > 1048575 { return 9505 }
+        p_u32(code, st_off, i_adrp(16, pc_va, got_va))
+        p_u32(code, st_off + 4, i_ldr64(16, 16, got_va & 0xFFF))
+        p_u32(code, st_off + 8, i_br(16))
+    }
+
+    # Pre-compute exact LC_DYLD_CHAINED_FIXUPS layout (4 segments: PAGEZERO, TEXT, DATA_CONST, LINKEDIT)
+    # header (32 B) + starts_in_image (4 + 4*4 = 20 B) + starts_in_seg (24 B, 1 page) = 76 B
+    starts_off = 32
+    seg_starts_hdr_sz = 20
+    dc_seg_info_sz = 24
+    imports_off = starts_off + seg_starts_hdr_sz + dc_seg_info_sz
+    symbols_off = imports_off + (got_cnt * 4)
+    sym_pool_sz = 1
+    for s in 0..4 {
+        if (sym_mask & (1 << s)) != 0 {
+            sym_pool_sz += m64_sym_len(s) + 1
+        }
+    }
+    cf_sz_raw = symbols_off + sym_pool_sz
+    cf_sz = ((cf_sz_raw + 7) / 8) * 8
+
+    # __LINKEDIT layout: chained_fixups | exports_trie (8 B) | strtab (4 B) | align16 | LC_CODE_SIGNATURE
+    cf_off = linkedit_file_off
+    exp_off = cf_off + cf_sz
+    exp_sz = 8
+    sym_off = exp_off + exp_sz
+    str_off = sym_off
+    str_sz = 4
+    pre_cs = str_off + str_sz
+    codesig_off = ((pre_cs + 15) / 16) * 16
+    n_code_slots = (codesig_off + 4095) / 4096
+    cd_hdr_sz = 88
+    cd_ident_sz = 8
+    cd_hash_off = cd_hdr_sz + cd_ident_sz
+    cd_len = cd_hash_off + (n_code_slots * 32)
+    codesig_sz = 20 + cd_len
+    linkedit_filesz = (codesig_off + codesig_sz) - linkedit_file_off
+    linkedit_vmsz = ((linkedit_filesz + 16383) / 16384) * 16384
+
+    # 13 load commands: 72 + 312 + 152 + 72 + 16 + 16 + 24 + 80 + 32 + 24 + 24 + 56 + 16 = 896 B (+ 32 B hdr = 928 <= 0x500)
+    ncmds = 13
+    sizeofcmds = 896
+
+    # 1. mach_header_64 (32 B)
+    e_u32(out, 0xFEEDFACF)          # MH_MAGIC_64
+    e_u32(out, 0x0100000C)          # CPU_TYPE_ARM64
+    e_u32(out, 0)                   # CPU_SUBTYPE_ARM64_ALL
+    e_u32(out, 2)                   # MH_EXECUTE
+    e_u32(out, ncmds)
+    e_u32(out, sizeofcmds)
+    e_u32(out, 0x00200085)          # MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+    e_u32(out, 0)
+
+    # LC #1: __PAGEZERO (72 B)
+    e_u32(out, 0x19)
+    e_u32(out, 72)
+    m64_str16(out, "__PAGEZERO")
+    e_u64(out, 0)
+    e_u64(out, base_vaddr)
+    e_u64(out, 0)
+    e_u64(out, 0)
+    e_u32(out, 0)
+    e_u32(out, 0)
+    e_u32(out, 0)
+    e_u32(out, 0)
+
+    # LC #2: __TEXT (312 B, strict W^X R|X = 5, 3 sections: __text, __stubs, __cstring)
+    e_u32(out, 0x19)
+    e_u32(out, 312)
+    m64_str16(out, "__TEXT")
+    e_u64(out, base_vaddr)
+    e_u64(out, text_seg_size)
+    e_u64(out, 0)
+    e_u64(out, text_seg_size)
+    e_u32(out, 5)
+    e_u32(out, 5)
+    e_u32(out, 3)
+    e_u32(out, 0)
+    # Section __text
+    m64_str16(out, "__text")
+    m64_str16(out, "__TEXT")
+    e_u64(out, base_vaddr + text_file_off)
+    e_u64(out, text_code_sz)
+    e_u32(out, text_file_off)
+    e_u32(out, 2)
+    e_u32(out, 0)
+    e_u32(out, 0)
+    e_u32(out, 0x80000400)          # S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+    e_u32(out, 0)
+    e_u32(out, 0)
+    e_u32(out, 0)
+    # Section __stubs
+    m64_str16(out, "__stubs")
+    m64_str16(out, "__TEXT")
+    e_u64(out, (base_vaddr + text_file_off) + stubs_off)
+    e_u64(out, stubs_sz)
+    e_u32(out, text_file_off + stubs_off)
+    e_u32(out, 2)
+    e_u32(out, 0)
+    e_u32(out, 0)
+    e_u32(out, 0x80000408)          # S_SYMBOL_STUBS | S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+    e_u32(out, 0)
+    e_u32(out, 12)                  # reserved2 = stub size (12 B)
+    e_u32(out, 0)
+    # Section __cstring
+    m64_str16(out, "__cstring")
+    m64_str16(out, "__TEXT")
+    e_u64(out, (base_vaddr + text_file_off) + cstr_off)
+    e_u64(out, cstr_sz)
+    e_u32(out, text_file_off + cstr_off)
+    e_u32(out, 0)
+    e_u32(out, 0)
+    e_u32(out, 0)
+    e_u32(out, 2)                   # S_CSTRING_LITERALS
+    e_u32(out, 0)
+    e_u32(out, 0)
+    e_u32(out, 0)
+
+    # LC #3: __DATA_CONST (152 B, R|W = 3, SG_READ_ONLY = 0x10, 1 section: __got)
+    e_u32(out, 0x19)
+    e_u32(out, 152)
+    m64_str16(out, "__DATA_CONST")
+    e_u64(out, dc_vaddr)
+    e_u64(out, dc_size)
+    e_u64(out, dc_file_off)
+    e_u64(out, dc_size)
+    e_u32(out, 3)
+    e_u32(out, 3)
+    e_u32(out, 1)
+    e_u32(out, 0x10)                # SG_READ_ONLY
+    m64_str16(out, "__got")
+    m64_str16(out, "__DATA_CONST")
+    e_u64(out, dc_vaddr)
+    e_u64(out, got_cnt * 8)
+    e_u32(out, dc_file_off)
+    e_u32(out, 3)
+    e_u32(out, 0)
+    e_u32(out, 0)
+    e_u32(out, 6)                   # S_NON_LAZY_SYMBOL_POINTERS
+    e_u32(out, 0)
+    e_u32(out, 0)
+    e_u32(out, 0)
+
+    # LC #4: __LINKEDIT (72 B, R = 1)
+    e_u32(out, 0x19)
+    e_u32(out, 72)
+    m64_str16(out, "__LINKEDIT")
+    e_u64(out, linkedit_vaddr)
+    e_u64(out, linkedit_vmsz)
+    e_u64(out, linkedit_file_off)
+    e_u64(out, linkedit_filesz)
+    e_u32(out, 1)
+    e_u32(out, 1)
+    e_u32(out, 0)
+    e_u32(out, 0)
+
+    # LC #5: LC_DYLD_CHAINED_FIXUPS (0x80000034, 16 B)
+    e_u32(out, 0x80000034)
+    e_u32(out, 16)
+    e_u32(out, cf_off)
+    e_u32(out, cf_sz)
+
+    # LC #6: LC_DYLD_EXPORTS_TRIE (0x80000033, 16 B)
+    e_u32(out, 0x80000033)
+    e_u32(out, 16)
+    e_u32(out, exp_off)
+    e_u32(out, exp_sz)
+
+    # LC #7: LC_SYMTAB (0x02, 24 B)
+    e_u32(out, 2)
+    e_u32(out, 24)
+    e_u32(out, sym_off)
+    e_u32(out, 0)
+    e_u32(out, str_off)
+    e_u32(out, str_sz)
+
+    # LC #8: LC_DYSYMTAB (0x0B, 80 B)
+    e_u32(out, 11)
+    e_u32(out, 80)
+    for zi in 0..18 { e_u32(out, 0) }
+
+    # LC #9: LC_LOAD_DYLINKER (0x0E, 32 B) "/usr/lib/dyld"
+    e_u32(out, 14)
+    e_u32(out, 32)
+    e_u32(out, 12)
+    m64_str_raw(out, "/usr/lib/dyld")
+    for k in 0..7 { bytes_push(out, 0) }
+
+    # LC #10: LC_BUILD_VERSION (0x32, 24 B): PLATFORM_MACOS=1, minos=14.0.0, sdk=14.0.0
+    e_u32(out, 0x32)
+    e_u32(out, 24)
+    e_u32(out, 1)
+    e_u32(out, 0x000E0000)
+    e_u32(out, 0x000E0000)
+    e_u32(out, 0)
+
+    # LC #11: LC_MAIN (0x80000028, 24 B)
+    e_u32(out, 0x80000028)
+    e_u32(out, 24)
+    e_u64(out, text_file_off + ir.fn_code_off[main_fid])
+    e_u64(out, 0)
+
+    # LC #12: LC_LOAD_DYLIB (0x0C, 56 B) "/usr/lib/libSystem.B.dylib"
+    e_u32(out, 12)
+    e_u32(out, 56)
+    e_u32(out, 24)
+    e_u32(out, 2)
+    e_u32(out, 0x05470000)
+    e_u32(out, 0x00010000)
+    m64_str_raw(out, "/usr/lib/libSystem.B.dylib")
+    for k in 0..6 { bytes_push(out, 0) }
+
+    # LC #13: LC_CODE_SIGNATURE (0x1D, 16 B)
+    e_u32(out, 0x1D)
+    e_u32(out, 16)
+    e_u32(out, codesig_off)
+    e_u32(out, codesig_sz)
+
+    # Verify exact load-command size invariant before padding to text_file_off
+    if len(out) != (32 + sizeofcmds) { return 9506 }
+
+    # Emit __TEXT payload (16 KB aligned)
+    for len(out) < text_file_off { bytes_push(out, 0) }
+    clen = len(code)
+    for i in 0..clen { bytes_push(out, bytes_get(code, i)) }
+    for len(out) < text_seg_size { bytes_push(out, 0) }
+
+    # Emit __DATA_CONST payload: `got_cnt` DYLD_CHAINED_PTR_64_OFFSET bind entries, padded to 16 KB
+    for g in 0..got_cnt {
+        nxt = 0
+        if (g + 1) < got_cnt { nxt = 2 }  # next entry is +8 bytes = 2 * 4-byte stride
+        lo32 = g & 0xFFFFFF
+        hi32 = 0x80000000 | ((nxt & 0xFFF) << 19)
+        e_u32(out, lo32)
+        e_u32(out, hi32)
+    }
+    for len(out) < linkedit_file_off { bytes_push(out, 0) }
+
+    # Emit __LINKEDIT: dyld_chained_fixups_header (32 B)
+    e_u32(out, 0)                   # fixups_version = 0
+    e_u32(out, starts_off)
+    e_u32(out, imports_off)
+    e_u32(out, symbols_off)
+    e_u32(out, got_cnt)
+    e_u32(out, 1)                   # DYLD_CHAINED_IMPORT = 1
+    e_u32(out, 0)                   # symbols_format = 0 (uncompressed)
+    e_u32(out, 0)
+
+    # dyld_chained_starts_in_image (20 B: 4 segments; seg 2 = __DATA_CONST)
+    e_u32(out, 4)
+    e_u32(out, 0)
+    e_u32(out, 0)
+    e_u32(out, seg_starts_hdr_sz)
+    e_u32(out, 0)
+
+    # dyld_chained_starts_in_segment for __DATA_CONST (24 B, 1 page starting at offset 0)
+    e_u32(out, dc_seg_info_sz)
+    e_u16(out, 16384)               # page_size = 16 KB
+    e_u16(out, 6)                   # DYLD_CHAINED_PTR_64_OFFSET = 6
+    e_u64(out, text_seg_size)       # segment_offset = dc_file_off
+    e_u32(out, 0)                   # max_valid_pointer = 0
+    e_u16(out, 1)                   # page_count = 1
+    e_u16(out, 0)                   # page_start[0] = 0
+
+    # dyld_chained_import[got_cnt]: lib_ordinal=1 (libSystem.B.dylib), weak_import=0, name_offset
+    cur_noff = 1
+    for s in 0..4 {
+        if (sym_mask & (1 << s)) != 0 {
+            imp_val = 1 | ((cur_noff & 0x7FFFFF) << 9)
+            e_u32(out, imp_val)
+            cur_noff += m64_sym_len(s) + 1
+        }
+    }
+    # Symbol pool (leading NUL + NUL-terminated names) + pad to cf_sz
+    bytes_push(out, 0)
+    for s in 0..4 {
+        if (sym_mask & (1 << s)) != 0 {
+            m64_str_raw(out, m64_sym_name(s))
+            bytes_push(out, 0)
+        }
+    }
+    for len(out) < exp_off { bytes_push(out, 0) }
+
+    # Empty exports trie (8 B) + empty strtab (4 B) + align16 to codesig_off
+    for i in 0..8 { bytes_push(out, 0) }
+    for i in 0..4 { bytes_push(out, 0) }
+    for len(out) < codesig_off { bytes_push(out, 0) }
+
+    # Append Ad-Hoc LC_CODE_SIGNATURE (CS_SuperBlob + CS_CodeDirectory + SHA-256 4096B page hashes)
+    m64_u32_be(out, 0xFADE0CC0)     # CSMAGIC_EMBEDDED_SIGNATURE
+    m64_u32_be(out, codesig_sz)
+    m64_u32_be(out, 1)              # count = 1 (CodeDirectory)
+    m64_u32_be(out, 0)              # CSSLOT_CODEDIRECTORY
+    m64_u32_be(out, 20)             # offset = 20
+
+    m64_u32_be(out, 0xFADE0C02)     # CSMAGIC_CODEDIRECTORY
+    m64_u32_be(out, cd_len)
+    m64_u32_be(out, 0x00020400)     # version 2.4 (execSeg fields)
+    m64_u32_be(out, 0x00020002)     # CS_ADHOC | CS_LINKER_SIGNED
+    m64_u32_be(out, cd_hash_off)
+    m64_u32_be(out, cd_hdr_sz)      # identOffset
+    m64_u32_be(out, 0)              # nSpecialSlots = 0
+    m64_u32_be(out, n_code_slots)
+    m64_u32_be(out, codesig_off)    # codeLimit
+    bytes_push(out, 32)             # hashSize = 32 (SHA-256)
+    bytes_push(out, 2)              # hashType = CS_HASHTYPE_SHA256
+    bytes_push(out, 0)              # platform = 0
+    bytes_push(out, 12)             # pageSize = log2(4096) = 12
+    m64_u32_be(out, 0)              # spare2
+    m64_u32_be(out, 0)              # scatterOffset
+    m64_u32_be(out, 0)              # teamOffset
+    m64_u32_be(out, 0)              # spare3
+    m64_u64_be(out, 0)              # codeLimit64
+    m64_u64_be(out, 0)              # execSegBase
+    m64_u64_be(out, text_seg_size)  # execSegLimit
+    m64_u64_be(out, 1)              # execSegFlags = CS_EXECSEG_MAIN_BINARY
+
+    # Identifier "sparbin\0" (8 B)
+    m64_str_raw(out, "sparbin")
+    bytes_push(out, 0)
+
+    # Compute exact FIPS 180-4 SHA-256 of EVERY 4096-byte page in [0 .. codesig_off) (0 alloc!)
+    for slot in 0..n_code_slots {
+        p_off = slot * 4096
+        p_len = codesig_off - p_off
+        if p_len > 4096 { p_len = 4096 }
+        hrc = pce_sha256_slice(out, p_off, p_len, ws, 0, ws, 160)
+        if hrc != 0 { return 9507 }
+        for j in 0..8 {
+            m64_u32_be(out, ws[160 + j])
+        }
+    }
+    if len(out) != (codesig_off + codesig_sz) { return 9508 }
+    return 0
+}

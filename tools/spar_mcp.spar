@@ -1,0 +1,1339 @@
+# tools/spar_mcp.spar — Standalone Zero-C MCP v2 (Model Context Protocol) Server
+# Speaks line-delimited JSON-RPC 2.0 over stdio to enforce SparLang's design principles,
+# provide live compiler-verified stdlib documentation, expose canonical guides & diagnostics,
+# and run sandboxed inline code verification (`spar check` + `spar fmt` + `spar inspect` + `spar test`)
+# without adding 0 B of bloat to the self-hosted `bin/spar` compiler binary.
+
+allow stdin
+allow stdout
+allow alloc
+allow clock
+allow fs.read(".")
+allow fs.write("/tmp")
+
+# Portable workspace-relative compiler path (run spar_mcp from the Spar repo root;
+# for a global or macOS Seatbelt install, update allow fs.read(...), allow proc(...),
+# spar_bin_path(), and repo_root_fallback() to absolute paths).
+allow proc("bin/spar")
+
+use std/json
+use std/proc allow proc, alloc
+
+pure fn spar_bin_path() str {
+    return "bin/spar"
+}
+
+pure fn repo_root_fallback() str {
+    return "."
+}
+
+pure fn hex_digit_byte(v: int) int {
+    if v < 10 {
+        return 48 + v
+    }
+    return 87 + v
+}
+
+pure fn json_escaped_len(s: str) int {
+    n = len(s)
+    total = 0
+    for i in 0..n {
+        c = str_byte(s, i)
+        if (((c == 34) or (c == 92)) or ((c == 10) or (c == 13))) or (((c == 9) or (c == 8)) or (c == 12)) {
+            total += 2
+        } elif c < 32 {
+            total += 6
+        } else {
+            total += 1
+        }
+    }
+    return total
+}
+
+fn buf_push_str(buf: bytes, s: str) {
+    n = len(s)
+    for i in 0..n {
+        bytes_push(buf, str_byte(s, i))
+    }
+}
+
+fn buf_push_json_escaped(buf: bytes, s: str) {
+    n = len(s)
+    for i in 0..n {
+        c = str_byte(s, i)
+        if c == 34 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 34)
+        } elif c == 92 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 92)
+        } elif c == 10 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 110)
+        } elif c == 13 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 114)
+        } elif c == 9 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 116)
+        } elif c == 8 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 98)
+        } elif c == 12 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 102)
+        } elif c < 32 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 117)
+            bytes_push(buf, 48)
+            bytes_push(buf, 48)
+            bytes_push(buf, hex_digit_byte((c >> 4) & 15))
+            bytes_push(buf, hex_digit_byte(c & 15))
+        } else {
+            bytes_push(buf, c)
+        }
+    }
+}
+
+fn buf_push_json_str(buf: bytes, s: str) {
+    bytes_push(buf, 34)
+    buf_push_json_escaped(buf, s)
+    bytes_push(buf, 34)
+}
+
+fn buf_push_json_kv_str(buf: bytes, k: str, v: str) {
+    buf_push_json_str(buf, k)
+    bytes_push(buf, 58)
+    buf_push_json_str(buf, v)
+}
+
+fn buf_push_json_kv_int(buf: bytes, k: str, v: int) {
+    buf_push_json_str(buf, k)
+    bytes_push(buf, 58)
+    buf_push_str(buf, int_to_str(v))
+}
+
+fn buf_push_json_kv_bool(buf: bytes, k: str, v: bool) {
+    buf_push_json_str(buf, k)
+    bytes_push(buf, 58)
+    if v {
+        buf_push_str(buf, "true")
+    } else {
+        buf_push_str(buf, "false")
+    }
+}
+
+fn buf_push_utf8(buf: bytes, cp: int) int ! str {
+    if (cp <= 0) or (cp > 1114111) {
+        fail "unsupported unicode code point in json string"
+    }
+    if (cp >= 55296) and (cp <= 57343) {
+        fail "unpaired UTF-16 surrogate in json string"
+    }
+    if cp <= 127 {
+        bytes_push(buf, cp)
+        return 1
+    }
+    if cp <= 2047 {
+        bytes_push(buf, 192 | ((cp >> 6) & 31))
+        bytes_push(buf, 128 | (cp & 63))
+        return 2
+    }
+    if cp <= 65535 {
+        bytes_push(buf, 224 | ((cp >> 12) & 15))
+        bytes_push(buf, 128 | ((cp >> 6) & 63))
+        bytes_push(buf, 128 | (cp & 63))
+        return 3
+    }
+    bytes_push(buf, 240 | ((cp >> 18) & 7))
+    bytes_push(buf, 128 | ((cp >> 12) & 63))
+    bytes_push(buf, 128 | ((cp >> 6) & 63))
+    bytes_push(buf, 128 | (cp & 63))
+    return 4
+}
+
+# Linear O(L) JSON string unescaper backed by bytes_new (rejects NUL / \u0000 and unpaired surrogates)
+fn fast_json_unescape(doc: str, start: int, end: int) str ! str {
+    buf = bytes_new((end - start) + 16)
+    p = start
+    for p < end {
+        c = str_byte(doc, p)
+        if c == 0 {
+            fail "NUL byte rejected in json string"
+        }
+        if c == 92 {
+            p += 1
+            if p >= end {
+                fail "truncated json escape"
+            }
+            e = str_byte(doc, p)
+            if e == 34 {
+                bytes_push(buf, 34)
+                p += 1
+            } elif e == 92 {
+                bytes_push(buf, 92)
+                p += 1
+            } elif e == 47 {
+                bytes_push(buf, 47)
+                p += 1
+            } elif e == 110 {
+                bytes_push(buf, 10)
+                p += 1
+            } elif e == 114 {
+                bytes_push(buf, 13)
+                p += 1
+            } elif e == 116 {
+                bytes_push(buf, 9)
+                p += 1
+            } elif e == 98 {
+                bytes_push(buf, 8)
+                p += 1
+            } elif e == 102 {
+                bytes_push(buf, 12)
+                p += 1
+            } elif e == 117 {
+                cp = _json_parse_u4(doc, p + 1, end)
+                if cp <= 0 {
+                    fail "invalid or NUL \\u escape in json string"
+                }
+                if (cp >= 55296) and (cp <= 56319) {
+                    if (p + 10) >= end {
+                        fail "unpaired high surrogate in json string"
+                    }
+                    if (str_byte(doc, p + 5) != 92) or (str_byte(doc, p + 6) != 117) {
+                        fail "unpaired high surrogate in json string"
+                    }
+                    lo = _json_parse_u4(doc, p + 7, end)
+                    if (lo < 56320) or (lo > 57343) {
+                        fail "unpaired high surrogate in json string"
+                    }
+                    full = 65536 + (((cp - 55296) << 10) | (lo - 56320))
+                    _n4 = try buf_push_utf8(buf, full)
+                    p += 11
+                } elif (cp >= 56320) and (cp <= 57343) {
+                    fail "unpaired low surrogate in json string"
+                } else {
+                    _n1 = try buf_push_utf8(buf, cp)
+                    p += 5
+                }
+            } else {
+                fail "invalid json escape sequence"
+            }
+        } else {
+            bytes_push(buf, c)
+            p += 1
+        }
+    }
+    return str_slice(buf, 0, len(buf))
+}
+
+pure fn json_get_raw(doc: str, key: str) str ! str {
+    _ok = try json_validate_obj(doc) with "validating json object"
+    vpos = try _json_find_key_val_pos(doc, key) with "finding key"
+    vend = _json_skip_value(doc, vpos, 1)
+    if vend < 0 {
+        fail "malformed json value for key: " + key
+    }
+    return str_slice(doc, vpos, vend)
+}
+
+fn fast_json_get_str(doc: str, key: str) str ! str {
+    _ok = try json_validate_obj(doc) with "validating json object"
+    vpos = try _json_find_key_val_pos(doc, key) with "looking up string key"
+    if (vpos >= len(doc)) or (str_byte(doc, vpos) != 34) {
+        fail "expected string value for key: " + key
+    }
+    vend = _json_skip_str(doc, vpos)
+    if vend < 0 {
+        fail "malformed json string for key: " + key
+    }
+    return try fast_json_unescape(doc, vpos + 1, vend - 1) with "unescaping string value"
+}
+
+fn fast_json_opt_str(doc: str, key: str, default_val: str) str ! str {
+    _ok = try json_validate_obj(doc) with "validating json object"
+    vpos = _json_find_key_val_pos(doc, key) catch _e {
+        return default_val
+    }
+    if (vpos >= len(doc)) or (str_byte(doc, vpos) != 34) {
+        fail "expected string value for key: " + key
+    }
+    vend = _json_skip_str(doc, vpos)
+    if vend < 0 {
+        fail "malformed json string for key: " + key
+    }
+    return try fast_json_unescape(doc, vpos + 1, vend - 1) with "unescaping string value"
+}
+
+pure fn fast_json_has_key(doc: str, key: str) bool {
+    _v = _json_find_key_val_pos(doc, key) catch _e {
+        return false
+    }
+    return true
+}
+
+pure fn fast_json_opt_bool(doc: str, key: str, default_val: bool) bool ! str {
+    _ok = try json_validate_obj(doc) with "validating json object"
+    vpos = _json_find_key_val_pos(doc, key) catch _e {
+        return default_val
+    }
+    vend = _json_skip_value(doc, vpos, 1)
+    if vend < 0 {
+        fail "malformed json value for key: " + key
+    }
+    raw = str_slice(doc, vpos, vend)
+    if raw == "true" {
+        return true
+    }
+    if raw == "false" {
+        return false
+    }
+    fail "expected boolean for key: " + key
+}
+
+fn read_repo_file(rel_path: str) str ! str {
+    raw = fs_read(rel_path)
+    if len(raw) >= 0 {
+        return str_slice(raw, 0, len(raw))
+    }
+    raw2 = fs_read(repo_root_fallback() + "/" + rel_path)
+    if len(raw2) >= 0 {
+        return str_slice(raw2, 0, len(raw2))
+    }
+    fail "file not found: " + rel_path
+}
+
+pure fn has_nul_byte(s: str) bool {
+    n = len(s)
+    for i in 0..n {
+        if str_byte(s, i) == 0 {
+            return true
+        }
+    }
+    return false
+}
+
+pure fn extract_header_tag(content: str, prefix: str) str {
+    n = len(content)
+    plen = len(prefix)
+    pos = 0
+    for pos < n {
+        nl = pos
+        for (nl < n) and (str_byte(content, nl) != 10) {
+            nl += 1
+        }
+        line_len = nl - pos
+        if line_len >= plen {
+            head = str_slice(content, pos, pos + plen)
+            if head == prefix {
+                return str_trim(str_slice(content, pos + plen, nl))
+            }
+        }
+        if (line_len > 0) and (str_byte(content, pos) != 35) {
+            break
+        }
+        pos = nl + 1
+    }
+    return ""
+}
+
+pure fn str_contains_ci(haystack: str, needle: str) bool {
+    if len(needle) == 0 {
+        return true
+    }
+    hn = len(haystack)
+    nn = len(needle)
+    if nn > hn {
+        return false
+    }
+    limit = (hn - nn) + 1
+    for i in 0..limit {
+        matched = true
+        for j in 0..nn {
+            hc = str_byte(haystack, i + j)
+            nc = str_byte(needle, j)
+            if (hc >= 65) and (hc <= 90) {
+                hc += 32
+            }
+            if (nc >= 65) and (nc <= 90) {
+                nc += 32
+            }
+            if hc != nc {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    return false
+}
+
+fn guide_paths()[str] {
+    out = seq_new(16)
+    push(out, "guide/01_hello_sandbox.spar")
+    push(out, "guide/02_records_choices_errors.spar")
+    push(out, "guide/03_contracts_and_prove.spar")
+    push(out, "guide/04_generics_and_traits.spar")
+    push(out, "guide/05_secret_and_crypto.spar")
+    push(out, "guide/06_durable_kv_store.spar")
+    push(out, "guide/07_arrow_table_quarantine.spar")
+    push(out, "guide/08_https_pqc_and_x509.spar")
+    push(out, "guide/09_deterministic_sim_async.spar")
+    push(out, "guide/10_trace_and_visual_view.spar")
+    return out
+}
+
+pure fn is_valid_diag_code(code: str) bool {
+    if len(code) != 5 {
+        return false
+    }
+    c0 = str_byte(code, 0)
+    if ((c0 != 69) and (c0 != 87)) and (c0 != 80) {
+        return false
+    }
+    for i in 1..5 {
+        d = str_byte(code, i)
+        if (d < 48) or (d > 57) {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn is_safe_spar_path(p: str) bool {
+    n = len(p)
+    if (n < 6) or (n > 256) {
+        return false
+    }
+    c0 = str_byte(p, 0)
+    if ((c0 == 45) or (c0 == 47)) or (c0 == 92) {
+        return false
+    }
+    for i in 0..n {
+        c = str_byte(p, i)
+        if ((c <= 32) or (c >= 127)) or ((c == 92) or (c == 37)) {
+            return false
+        }
+    }
+    if str_index_of(p, "..") >= 0 {
+        return false
+    }
+    tail = str_slice(p, n - 5, n)
+    return tail == ".spar"
+}
+
+pure fn is_known_capability(cap: str) bool {
+    if (((cap == "stdout") or (cap == "stderr")) or ((cap == "stdin") or (cap == "alloc"))) or
+        ((cap == "clock") or (cap == "env")) {
+        return true
+    }
+    if (((cap == "fs.read") or (cap == "fs.write")) or ((cap == "net.listen") or (cap == "net.connect"))) or
+        ((cap == "proc") or (cap == "ffi")) {
+        return true
+    }
+    return false
+}
+
+# Strictly validates and canonicalizes a comma-separated max_allow capability ceiling.
+# Explicit "" or "pure" canonicalizes to "" (enforces 0 allow via --max-allow=).
+fn normalize_max_allow(raw: str) str ! str {
+    n = len(raw)
+    if n > 256 {
+        fail "invalid max_allow: exceeds 256 bytes"
+    }
+    if has_nul_byte(raw) {
+        fail "invalid max_allow: contains NUL byte"
+    }
+    trimmed = str_trim(raw)
+    if (len(trimmed) == 0) or (trimmed == "pure") {
+        return ""
+    }
+    tn = len(trimmed)
+    out = bytes_new(tn + 8)
+    start = 0
+    count = 0
+    for start <= tn {
+        comma = start
+        for (comma < tn) and (str_byte(trimmed, comma) != 44) {
+            comma += 1
+        }
+        tok = str_trim(str_slice(trimmed, start, comma))
+        if not is_known_capability(tok) {
+            fail "invalid capability in max_allow (allowed: pure,stdout,stderr,stdin,alloc,clock,env,fs.read,fs.write,net.listen,net.connect,proc,ffi): " + tok
+        }
+        if count > 0 {
+            bytes_push(out, 44)
+        }
+        buf_push_str(out, tok)
+        count += 1
+        if comma >= tn {
+            break
+        }
+        start = comma + 1
+    }
+    if count == 0 {
+        fail "invalid max_allow: empty capability list"
+    }
+    return str_slice(out, 0, len(out))
+}
+
+pure fn is_valid_std_module_name(m: str) bool {
+    n = len(m)
+    if (n == 0) or (n > 32) {
+        return false
+    }
+    for i in 0..n {
+        c = str_byte(m, i)
+        ok_lo = (c >= 97) and (c <= 122)
+        ok_dig = (c >= 48) and (c <= 57)
+        if ((not ok_lo) and (not ok_dig)) and (c != 95) {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn is_valid_ident(sym: str) bool {
+    n = len(sym)
+    if (n == 0) or (n > 128) {
+        return false
+    }
+    c0 = str_byte(sym, 0)
+    ok0 = (((c0 >= 65) and (c0 <= 90)) or ((c0 >= 97) and (c0 <= 122))) or (c0 == 95)
+    if not ok0 {
+        return false
+    }
+    for i in 1..n {
+        c = str_byte(sym, i)
+        ok_c = ((((c >= 65) and (c <= 90)) or ((c >= 97) and (c <= 122))) or ((c >= 48) and (c <= 57))) or (c == 95)
+        if not ok_c {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn is_valid_rpc_id(id_raw: str) bool {
+    n = len(id_raw)
+    if n == 0 {
+        return false
+    }
+    if id_raw == "null" {
+        return true
+    }
+    c0 = str_byte(id_raw, 0)
+    if c0 == 34 {
+        return _json_skip_str(id_raw, 0) == n
+    }
+    p = 0
+    if c0 == 45 {
+        p = 1
+        if p >= n {
+            return false
+        }
+    }
+    d0 = str_byte(id_raw, p)
+    if (d0 < 48) or (d0 > 57) {
+        return false
+    }
+    if (d0 == 48) and ((p + 1) < n) {
+        return false
+    }
+    for i in (p + 1)..n {
+        d = str_byte(id_raw, i)
+        if (d < 48) or (d > 57) {
+            return false
+        }
+    }
+    return true
+}
+
+# =============================================================================
+# Tool #1: spar_guide_list (linear O(L) bytes builder; 100% backward compatible)
+# =============================================================================
+
+fn tool_guide_list(query: str) str {
+    paths = guide_paths()
+    items = bytes_new(16384)
+    count = 0
+    for i in 0..len(paths) {
+        p = paths[i]
+        src = read_repo_file(p) catch _e { "" }
+        if len(src) == 0 {
+            continue
+        }
+        gid = extract_header_tag(src, "# @guide id:")
+        title = extract_header_tag(src, "# @title:")
+        tags = extract_header_tag(src, "# @tags:")
+        allows = extract_header_tag(src, "# @allows:")
+        anti = extract_header_tag(src, "# @antipattern:")
+        if len(query) > 0 {
+            hit = str_contains_ci(gid, query) or
+                (str_contains_ci(title, query) or str_contains_ci(tags, query))
+            if not hit {
+                continue
+            }
+        }
+        if count > 0 {
+            bytes_push(items, 44)
+        }
+        bytes_push(items, 123)
+        buf_push_json_kv_str(items, "id", gid)
+        bytes_push(items, 44)
+        buf_push_json_kv_str(items, "path", p)
+        bytes_push(items, 44)
+        buf_push_json_kv_str(items, "title", title)
+        bytes_push(items, 44)
+        buf_push_json_kv_str(items, "tags", tags)
+        bytes_push(items, 44)
+        buf_push_json_kv_str(items, "allows", allows)
+        bytes_push(items, 44)
+        buf_push_json_kv_str(items, "antipattern", anti)
+        bytes_push(items, 125)
+        count += 1
+    }
+    out = bytes_new(len(items) + 64)
+    bytes_push(out, 123)
+    buf_push_json_kv_int(out, "count", count)
+    buf_push_str(out, ",\"guides\":[")
+    buf_push_str(out, str_slice(items, 0, len(items)))
+    buf_push_str(out, "]\}")
+    return str_slice(out, 0, len(out))
+}
+
+# =============================================================================
+# Tool #2: spar_guide_get
+# =============================================================================
+
+fn tool_guide_get(want_id: str) str ! str {
+    if len(want_id) == 0 {
+        fail "missing required argument: id"
+    }
+    paths = guide_paths()
+    for i in 0..len(paths) {
+        p = paths[i]
+        src = read_repo_file(p) catch _e { "" }
+        if len(src) == 0 {
+            continue
+        }
+        gid = extract_header_tag(src, "# @guide id:")
+        if (gid == want_id) or (p == want_id) {
+            return src
+        }
+    }
+    fail "guide not found: " + want_id
+}
+
+# =============================================================================
+# Tool #3: spar_explain
+# =============================================================================
+
+fn tool_explain(code: str) str ! str {
+    if not is_valid_diag_code(code) {
+        fail "invalid diagnostic code (expected E0xxx, W1xxx, or P2xxx): " + code
+    }
+    rel = "docs/diagnostics/" + code + ".md"
+    return try read_repo_file(rel) with "loading diagnostic reference"
+}
+
+# =============================================================================
+# Tool #4: spar_check (100% backward compatible + optional strict & max_allow)
+# =============================================================================
+
+fn tool_spar_check(file_path: str, max_allow: str, has_max_allow: bool, strict: bool) str ! str {
+    if not is_safe_spar_path(file_path) {
+        fail "invalid .spar file path: " + file_path
+    }
+    clean_allow = ""
+    if has_max_allow {
+        clean_allow = try normalize_max_allow(max_allow) with "validating max_allow"
+    }
+    rc_box = ints_new(1)
+    argv = seq_new(8)
+    push(argv, "spar")
+    push(argv, "check")
+    push(argv, "--diag=json")
+    if strict {
+        push(argv, "--strict")
+    }
+    if has_max_allow {
+        push(argv, "--max-allow=" + clean_allow)
+    }
+    push(argv, file_path)
+    out = try proc_run_code(spar_bin_path(), argv, 512, 10, rc_box) with "running spar check"
+    trimmed_out = str_trim(out)
+    buf = bytes_new(json_escaped_len(trimmed_out) + 96)
+    bytes_push(buf, 123)
+    buf_push_json_kv_int(buf, "exit_code", rc_box[0])
+    bytes_push(buf, 44)
+    buf_push_json_kv_str(buf, "output", trimmed_out)
+    bytes_push(buf, 125)
+    return str_slice(buf, 0, len(buf))
+}
+
+# =============================================================================
+# Tool #5: spar_principles (Mission, Vision, Constitution & Anti-Patterns)
+# =============================================================================
+
+fn push_rule_item(buf: bytes, first: bool, text: str) bool {
+    if not first {
+        bytes_push(buf, 44)
+    }
+    buf_push_json_str(buf, text)
+    return false
+}
+
+fn tool_principles(topic_in: str) str ! str {
+    topic = str_trim(topic_in)
+    if len(topic) == 0 {
+        topic = "all"
+    }
+    valid_t = (((topic == "all") or (topic == "security")) or ((topic == "syntax") or (topic == "perf"))) or (topic == "anti_patterns")
+    if not valid_t {
+        fail "invalid topic (expected: all, security, syntax, perf, anti_patterns): " + topic
+    }
+
+    mission = "SparLang is a compiled, memory-safe, capability-sandboxed systems and AI language engineered for human + AI collaboration: Python readability, Go simplicity, bare-metal zero-C native performance, and kernel-enforced security in one self-hosted toolchain."
+
+    rules = bytes_new(16384)
+    md = bytes_new(16384)
+    bytes_push(rules, 91)
+    first = true
+
+    buf_push_str(md, "# SparLang Engineering Principles (topic: " + topic + ")\n\n")
+    buf_push_str(md, "**Mission:** " + mission + "\n\n")
+
+    if (topic == "all") or (topic == "security") {
+        buf_push_str(md, "## Security & Zero Ambient Authority\n")
+        r1 = "Pure by default (0 allow): files without allow declarations cannot touch files, sockets, processes, env vars, or clock."
+        r2 = "Least privilege & scoped capabilities: prefer allow fs.read(\"/exact/dir\"), allow fs.write(\"/exact/dir\"), allow proc(\"/exact/bin\"), and bounded allow alloc over unscoped allow. Remove unused allow (W1004)."
+        r3 = "Pure core stdlib: use std/path, use std/json, use std/test, use std/math, and use std/time require 0 allow; effectful modules require explicit delegation (use std/<mod> allow ..., E0406)."
+        r4 = "Never bypass or suppress E0401..E0410: @suppress requires a non-empty reason: and only applies to W1xxx/P2xxx, never security errors."
+        r5 = "Secrets & PQC: store keys/tokens in Secret (mlock + volatile zeroize + E0407 anti-leak), enforce --strict-pqc (E0408), cap capabilities with --max-allow=<csv> (E0409), use canonical scoped paths (E0410), and build/verify with --sandbox (Landlock+Seccomp / Seatbelt SBPL) fail-closed."
+        first = push_rule_item(rules, first, r1)
+        first = push_rule_item(rules, first, r2)
+        first = push_rule_item(rules, first, r3)
+        first = push_rule_item(rules, first, r4)
+        first = push_rule_item(rules, first, r5)
+        buf_push_str(md, "- " + r1 + "\n- " + r2 + "\n- " + r3 + "\n- " + r4 + "\n- " + r5 + "\n\n")
+    }
+
+    if (topic == "all") or (topic == "syntax") {
+        buf_push_str(md, "## Human & AI Readable Syntax + Contracts\n")
+        s1 = "One clean syntax: English keywords (and, or, not, fn, pure fn, record, choice, match, for, in, if, elif, else, try, catch, fail, defer, arena, given, ensure, check, example, run) with braced blocks and ZERO ;, ->, =>, ::, &, &mut, or 'a sigil noise."
+        s2 = "Logical types & auto-packing: use int, semantic ranged ints lo..hi, float, bool, str, bytes, [T], \{K: V\}, auto-packed record with inline check invariants, choice/match, and fallible T ! E with try ... with \"context\"."
+        s3 = "Executable intent inline: express preconditions (given), postconditions (ensure using it), record invariants (check), runnable example <fn> \{ ... \} blocks, and compile-time json_decode<T>(raw)."
+        s4 = "Zero hallucination rule: always query spar_stdlib_doc before calling std/* functions and verify snippets with spar_verify_code (strict: true)."
+        first = push_rule_item(rules, first, s1)
+        first = push_rule_item(rules, first, s2)
+        first = push_rule_item(rules, first, s3)
+        first = push_rule_item(rules, first, s4)
+        buf_push_str(md, "- " + s1 + "\n- " + s2 + "\n- " + s3 + "\n- " + s4 + "\n\n")
+    }
+
+    if (topic == "all") or (topic == "perf") {
+        buf_push_str(md, "## Zero-C Native Performance & Deterministic Memory\n")
+        p1 = "Own the whole toolchain: zero C, zero libc, zero LLVM, zero Xcode, zero MSVC. Preserve exact 4-platform W^X binary floors (680 B AArch64, 568 B x86_64, 33.3 KB macOS arm64, <= 4 KB Windows PE32+)."
+        p2 = "No benchmark hacks: never weaken runtime traps (101..106: overflow, div-by-zero, bounds/ring, contract/arena budget, example failure), W^X, or --sandbox for speed."
+        p3 = "Deterministic memory & replay: use arena <budget> \{ ... \} for O(1) bump-and-reclaim hot loops (avoids P2002), bytes_new + bytes_push instead of loop string concat (avoids P2001), LIFO defer for cleanup, Tensor for NEON/AVX2 math, and spar sim --seed=<N> for deterministic replay."
+        first = push_rule_item(rules, first, p1)
+        first = push_rule_item(rules, first, p2)
+        first = push_rule_item(rules, first, p3)
+        buf_push_str(md, "- " + p1 + "\n- " + p2 + "\n- " + p3 + "\n\n")
+    }
+
+    if (topic == "all") or (topic == "anti_patterns") {
+        buf_push_str(md, "## Anti-Patterns (Do NOT Generate This)\n")
+        a1 = "DO NOT generate C/Rust/Go/Python sigils or keywords: no semicolons (;), no -> or =>, no ::, no && / || / !x, no let/mut/func/def/struct/enum/import."
+        a2 = "DO NOT add broad or unused allow lines (e.g. allow proc, allow fs.write, allow ffi) to silence errors; diagnose with spar_explain and keep minimal --max-allow."
+        a3 = "DO NOT hallucinate stdlib function names or signatures; call spar_stdlib_doc first."
+        a4 = "DO NOT concatenate strings with + inside loops (P2001) or allocate unbounded heap buffers inside loops without arena <budget> (P2002)."
+        a5 = "DO NOT print, log, or interpolate Secret values (E0407), and do not use raw unchecked integers/strings where ranged ints lo..hi, given/ensure, or json_decode<T> apply."
+        a6 = "DO NOT ship unverified code or skip --sandbox / strict verification; always run spar_verify_code with strict: true and run_tests: true."
+        first = push_rule_item(rules, first, a1)
+        first = push_rule_item(rules, first, a2)
+        first = push_rule_item(rules, first, a3)
+        first = push_rule_item(rules, first, a4)
+        first = push_rule_item(rules, first, a5)
+        first = push_rule_item(rules, first, a6)
+        buf_push_str(md, "- " + a1 + "\n- " + a2 + "\n- " + a3 + "\n- " + a4 + "\n- " + a5 + "\n- " + a6 + "\n\n")
+    }
+
+    bytes_push(rules, 93)
+    buf_push_str(md, "## Recommended Verification Loop\n")
+    buf_push_str(md, "1. `spar_principles` -> align with constitution & least privilege\n")
+    buf_push_str(md, "2. `spar_stdlib_doc` -> fetch live compiler-verified stdlib signatures\n")
+    buf_push_str(md, "3. `spar_guide_get` -> inspect canonical runnable patterns\n")
+    buf_push_str(md, "4. `spar_verify_code` (`strict: true`, `max_allow`, `run_tests: true`) -> verify zero warnings, canonical formatting, exact effects, and passing examples\n")
+
+    rules_str = str_slice(rules, 0, len(rules))
+    md_str = str_slice(md, 0, len(md))
+    out = bytes_new((((json_escaped_len(topic) + json_escaped_len(mission)) + len(rules_str)) + json_escaped_len(md_str)) + 512)
+    bytes_push(out, 123)
+    buf_push_json_kv_str(out, "topic", topic)
+    bytes_push(out, 44)
+    buf_push_json_kv_str(out, "mission", mission)
+    buf_push_str(out, ",\"rules\":")
+    buf_push_str(out, rules_str)
+    buf_push_str(out, ",\"capabilities\":[\"stdout\",\"stdin\",\"alloc\",\"clock\",\"env\",\"fs.read\",\"fs.write\",\"net.listen\",\"net.connect\",\"proc\",\"ffi\"]")
+    buf_push_str(out, ",\"pure_stdlib\":[\"std/json\",\"std/math\",\"std/path\",\"std/test\",\"std/time\"]")
+    bytes_push(out, 44)
+    buf_push_json_kv_str(out, "markdown", md_str)
+    bytes_push(out, 125)
+    return str_slice(out, 0, len(out))
+}
+
+# =============================================================================
+# Tool #6: spar_stdlib_doc (32 std/* Catalog + Live `bin/spar doc --json`)
+# =============================================================================
+
+fn push_std_mod_entry(buf: bytes, first: bool, mod_name: str, allows: str, import_stmt: str, summary: str) bool {
+    if not first {
+        bytes_push(buf, 44)
+    }
+    bytes_push(buf, 123)
+    buf_push_json_kv_str(buf, "module", "std/" + mod_name)
+    bytes_push(buf, 44)
+    buf_push_json_kv_str(buf, "name", mod_name)
+    bytes_push(buf, 44)
+    buf_push_json_kv_str(buf, "allows", allows)
+    bytes_push(buf, 44)
+    buf_push_json_kv_str(buf, "import", import_stmt)
+    bytes_push(buf, 44)
+    buf_push_json_kv_str(buf, "summary", summary)
+    bytes_push(buf, 125)
+    return false
+}
+
+fn stdlib_catalog_json() str {
+    buf = bytes_new(16384)
+    buf_push_str(buf, "\{\"count\":30,\"modules\":[")
+    f = true
+    f = push_std_mod_entry(buf, f, "json", "pure", "use std/json", "RFC 8259 JSON validator, encoder, streaming scanner, and json_decode<T> runtime")
+    f = push_std_mod_entry(buf, f, "math", "pure", "use std/math", "Pure IEEE-754 f64 transcendental, trig, hyperbolic, erf, and numeric helpers")
+    f = push_std_mod_entry(buf, f, "path", "pure", "use std/path", "Zero-authority path normalization, join, basename, extname, and traversal guards")
+    f = push_std_mod_entry(buf, f, "test", "pure", "use std/test", "Pure assertions and deterministic boundary+PRNG property fuzzing")
+    f = push_std_mod_entry(buf, f, "time", "pure", "use std/time", "Pure proleptic Gregorian calendar, RFC 3339 parse/format, and duration math")
+    f = push_std_mod_entry(buf, f, "log", "stdout", "use std/log allow stdout", "Structured JSONL logging")
+    f = push_std_mod_entry(buf, f, "crypto", "alloc", "use std/crypto allow alloc", "Pure-Spar SHA-256/512, SHA-3/SHAKE, HMAC, HKDF, AES-GCM, ChaCha20-Poly1305, X25519, Ed25519, ML-KEM-768, ML-DSA-65")
+    f = push_std_mod_entry(buf, f, "csv", "alloc", "use std/csv allow alloc", "RFC 4180 CSV parser/encoder and tabular wrangling (select, filter, group, sort, join)")
+    f = push_std_mod_entry(buf, f, "ml", "alloc", "use std/ml allow alloc", "Deterministic scikit-learn + pre/post-training ML engine (Ridge, Logistic, KMeans++, k-NN, CART, AdamW, autograd layers, LoRA, DPO, AllReduce)")
+    f = push_std_mod_entry(buf, f, "regex", "alloc", "use std/regex allow alloc", "Linear-time ReDoS-immune Thompson NFA regular expression engine")
+    f = push_std_mod_entry(buf, f, "router", "alloc", "use std/router allow alloc", "Zero-network HTTP/1.1 server request parser, URL router, query parser, and response builder")
+    f = push_std_mod_entry(buf, f, "stats", "alloc", "use std/stats allow alloc", "Numerically stable descriptive stats, quantiles, Pearson/OLS regression, zscore, and softmax")
+    f = push_std_mod_entry(buf, f, "table", "alloc", "use std/table allow alloc", "Zero-copy columnar Arrow-style tables and quarantine validation")
+    f = push_std_mod_entry(buf, f, "vec", "alloc", "use std/vec allow alloc", "Dense vector math and similarity search")
+    f = push_std_mod_entry(buf, f, "x509", "alloc", "use std/x509 allow alloc", "X.509 PEM/DER certificate parser and chain verification")
+    f = push_std_mod_entry(buf, f, "async", "alloc, clock", "use std/async allow alloc, clock", "Structured concurrency, timers, and bounded channels")
+    f = push_std_mod_entry(buf, f, "cli", "env, alloc", "use std/cli allow env, alloc", "CLI flag and positional argument parser")
+    f = push_std_mod_entry(buf, f, "proc", "proc, alloc", "use std/proc allow proc, alloc", "Capability-attenuated argv-only subprocess execution with allow proc(\"/exact/path\")")
+    f = push_std_mod_entry(buf, f, "http", "net.connect, alloc", "use std/http allow net.connect, alloc", "HTTP/1.1 client with strict header validation")
+    f = push_std_mod_entry(buf, f, "tls", "net.connect, alloc", "use std/tls allow net.connect, alloc", "Pure-Spar TLS 1.3 and hybrid post-quantum X25519MLKEM768 client")
+    f = push_std_mod_entry(buf, f, "llm", "net.connect, alloc", "use std/llm allow net.connect, alloc", "Typed LLM HTTP API client and structured completion helpers")
+    f = push_std_mod_entry(buf, f, "dns", "net.connect, fs.read, alloc", "use std/dns allow net.connect, fs.read, alloc", "Native DNS resolver (A/AAAA/TXT/SRV)")
+    f = push_std_mod_entry(buf, f, "fs", "fs.read, fs.write, alloc", "use std/fs allow fs.read, fs.write, alloc", "Capability-scoped filesystem read/write/exists helpers")
+    f = push_std_mod_entry(buf, f, "kv", "fs.read, fs.write, alloc", "use std/kv allow fs.read, fs.write, alloc", "Durable crash-safe WAL key-value store")
+    f = push_std_mod_entry(buf, f, "provenance", "alloc, fs.read, fs.write", "use std/provenance allow alloc, fs.read, fs.write", "FIPS 204 ML-DSA-65 release provenance manifest signing and verification")
+    f = push_std_mod_entry(buf, f, "gen_arena", "alloc", "use std/gen_arena allow alloc", "O(1) generational handle arena and intrusive free-list with ABA-safe slot retirement")
+    f = push_std_mod_entry(buf, f, "https", "net.connect, fs.read, clock, alloc", "use std/https allow net.connect, fs.read, clock, alloc", "Full HTTPS client (DNS + TLS 1.3 + X.509 + HTTP/1.1)")
+    f = push_std_mod_entry(buf, f, "mesh", "net.listen, net.connect, alloc, clock", "use std/mesh allow net.listen, net.connect, alloc, clock", "Capability-scoped distributed mesh RPC and routing")
+    f = push_std_mod_entry(buf, f, "trace", "clock, alloc, fs.read, fs.write", "use std/trace allow clock, alloc, fs.read, fs.write", "Structured .spartrace binary execution recorder")
+    _f25 = push_std_mod_entry(buf, f, "view", "clock, alloc, fs.read, fs.write", "use std/view allow clock, alloc, fs.read, fs.write", "Interactive trace and telemetry view helpers")
+    buf_push_str(buf, "]\}")
+    return str_slice(buf, 0, len(buf))
+}
+
+fn stdlib_doc_markdown_fallback(rel_path: str, note: str) str ! str {
+    rc_box = ints_new(1)
+    argv_md = seq_new(8)
+    push(argv_md, "spar")
+    push(argv_md, "doc")
+    push(argv_md, rel_path)
+    md_out = try proc_run_code(spar_bin_path(), argv_md, 512, 10, rc_box) with "running spar doc"
+    if rc_box[0] != 0 {
+        fail "spar doc failed for " + rel_path
+    }
+    md_trimmed = str_trim(md_out)
+    mbuf = bytes_new(((json_escaped_len(rel_path) + json_escaped_len(note)) + json_escaped_len(md_trimmed)) + 128)
+    bytes_push(mbuf, 123)
+    buf_push_json_kv_str(mbuf, "module", rel_path)
+    bytes_push(mbuf, 44)
+    buf_push_json_kv_str(mbuf, "format", "markdown")
+    bytes_push(mbuf, 44)
+    buf_push_json_kv_str(mbuf, "note", note)
+    bytes_push(mbuf, 44)
+    buf_push_json_kv_str(mbuf, "doc", md_trimmed)
+    bytes_push(mbuf, 125)
+    return str_slice(mbuf, 0, len(mbuf))
+}
+
+fn tool_stdlib_doc(mod_in: str, sym_in: str) str ! str {
+    m = str_trim(mod_in)
+    sym = str_trim(sym_in)
+    if (len(m) == 0) or (m == "list") {
+        if len(sym) > 0 {
+            fail "symbol filter requires a specific stdlib module (not 'list')"
+        }
+        return stdlib_catalog_json()
+    }
+    if (len(m) > 4) and (str_slice(m, 0, 4) == "std/") {
+        m = str_slice(m, 4, len(m))
+    }
+    if (len(m) > 5) and (str_slice(m, len(m) - 5, len(m)) == ".spar") {
+        m = str_slice(m, 0, len(m) - 5)
+    }
+    if not is_valid_std_module_name(m) {
+        fail "invalid stdlib module name (expected [a-z0-9_], e.g. 'json' or 'std/crypto'): " + mod_in
+    }
+    if (len(sym) > 0) and (not is_valid_ident(sym)) {
+        fail "invalid symbol identifier (expected [A-Za-z_][A-Za-z0-9_]*): " + sym_in
+    }
+
+    rel_path = "std/" + m + ".spar"
+    probe = fs_read(rel_path)
+    if len(probe) < 0 {
+        fail "unknown stdlib module: " + rel_path + " (call spar_stdlib_doc with module='list' for all 32 modules)"
+    }
+
+    # std/crypto.spar full JSON exceeds the 65536 B pipe buffer; return its 40 KB Markdown reference
+    # unless a specific symbol is requested (single-symbol JSON is < 1 KB).
+    if (m == "crypto") and (len(sym) == 0) {
+        return try stdlib_doc_markdown_fallback(rel_path, "Full markdown API reference for std/crypto.spar; pass symbol for single-symbol JSON") with "loading markdown stdlib doc"
+    }
+
+    rc_box = ints_new(1)
+    argv = seq_new(8)
+    push(argv, "spar")
+    push(argv, "doc")
+    push(argv, "--json")
+    if len(sym) > 0 {
+        push(argv, "--symbol")
+        push(argv, sym)
+    }
+    push(argv, rel_path)
+    out = try proc_run_code(spar_bin_path(), argv, 512, 10, rc_box) with "running spar doc"
+    trimmed = str_trim(out)
+    if rc_box[0] != 0 {
+        if len(sym) > 0 {
+            fail "symbol not found in " + rel_path + ": " + sym
+        }
+        fail "spar doc failed for " + rel_path
+    }
+    is_valid_json = json_validate_obj(trimmed) catch _e { false }
+    if (len(out) >= 65536) or (not is_valid_json) {
+        return try stdlib_doc_markdown_fallback(rel_path, "Full markdown API reference (JSON exceeded 64 KiB pipe limit); pass symbol for single-symbol JSON") with "loading markdown stdlib doc"
+    }
+    return trimmed
+}
+
+# =============================================================================
+# Tool #7: spar_verify_code (Inline Check + Fmt + Inspect + Sandboxed Test)
+# =============================================================================
+
+pure fn is_safe_test_allowed(allowed: str) bool {
+    n = len(allowed)
+    if n == 0 {
+        return false
+    }
+    start = 0
+    count = 0
+    for start <= n {
+        comma = start
+        for (comma < n) and (str_byte(allowed, comma) != 44) {
+            comma += 1
+        }
+        tok = str_trim(str_slice(allowed, start, comma))
+        ok_tok = ((tok == "pure") or (tok == "stdout")) or ((tok == "alloc") or (tok == "clock"))
+        if not ok_tok {
+            return false
+        }
+        count += 1
+        if comma >= n {
+            break
+        }
+        start = comma + 1
+    }
+    return count > 0
+}
+
+fn tool_verify_code(code: str, max_allow: str, has_max_allow: bool, strict: bool, run_tests: bool, seq: int) str ! str {
+    if len(code) > 49152 {
+        fail "code exceeds maximum allowed inline size (49152 bytes)"
+    }
+    if has_nul_byte(code) {
+        fail "code contains forbidden NUL byte"
+    }
+    clean_allow = ""
+    if has_max_allow {
+        clean_allow = try normalize_max_allow(max_allow) with "validating max_allow"
+    }
+
+    pid = sys_getpid()
+    ts = clock_ns()
+    tmp_path = "/tmp/spar_mcp_" + int_to_str(pid) + "_" + int_to_str(ts) + "_" + int_to_str(seq) + ".spar"
+
+    src_buf = bytes_new(len(code) + 1)
+    buf_push_str(src_buf, code)
+    wrc = fs_write_file(tmp_path, src_buf)
+    if wrc < 0 {
+        _u0 = sys_unlink(tmp_path)
+        fail "failed to write ephemeral verification file"
+    }
+
+    # 1. spar check --format=agent [--strict] [--max-allow=<csv>] <tmp>
+    chk_rc = ints_new(1)
+    argv_chk = seq_new(8)
+    push(argv_chk, "spar")
+    push(argv_chk, "check")
+    push(argv_chk, "--format=agent")
+    if strict {
+        push(argv_chk, "--strict")
+    }
+    if has_max_allow {
+        push(argv_chk, "--max-allow=" + clean_allow)
+    }
+    push(argv_chk, tmp_path)
+    chk_err = ""
+    chk_out = proc_run_code(spar_bin_path(), argv_chk, 512, 10, chk_rc) catch e {
+        chk_err = err_root(e)
+        ""
+    }
+    if len(chk_err) > 0 {
+        _u1 = sys_unlink(tmp_path)
+        fail "running spar check failed: " + chk_err
+    }
+    ok = chk_rc[0] == 0
+    chk_trimmed = str_trim(chk_out)
+
+    # 2. spar fmt --check <tmp> (+ canonical auto-format snippet when unformatted)
+    fmt_rc = ints_new(1)
+    argv_fmt = seq_new(8)
+    push(argv_fmt, "spar")
+    push(argv_fmt, "fmt")
+    push(argv_fmt, "--check")
+    push(argv_fmt, tmp_path)
+    _fmt_out = proc_run_code(spar_bin_path(), argv_fmt, 512, 10, fmt_rc) catch _e {
+        ints_set(fmt_rc, 0, 1)
+        ""
+    }
+    formatted = fmt_rc[0] == 0
+    formatted_code = ""
+    if not formatted {
+        fmt_canon_rc = ints_new(1)
+        argv_fcanon = seq_new(8)
+        push(argv_fcanon, "spar")
+        push(argv_fcanon, "fmt")
+        push(argv_fcanon, tmp_path)
+        formatted_code = proc_run_code(spar_bin_path(), argv_fcanon, 512, 10, fmt_canon_rc) catch _e { "" }
+        if (fmt_canon_rc[0] != 0) or (len(formatted_code) >= 65536) {
+            formatted_code = ""
+        }
+    }
+
+    # 3. spar inspect --json <tmp> -> extract declared/inferred allowed effects
+    ins_rc = ints_new(1)
+    argv_ins = seq_new(8)
+    push(argv_ins, "spar")
+    push(argv_ins, "inspect")
+    push(argv_ins, "--json")
+    push(argv_ins, tmp_path)
+    ins_out = proc_run_code(spar_bin_path(), argv_ins, 512, 10, ins_rc) catch _e { "" }
+    allowed = ""
+    if (ins_rc[0] == 0) and (len(ins_out) > 0) {
+        allowed = fast_json_get_str(str_trim(ins_out), "allowed") catch _e { "" }
+    }
+
+    # 4. Optional kernel-sandboxed example test execution (positive allowlist: pure/stdout/alloc/clock only)
+    tests_ran = false
+    tests_passed = false
+    test_out = ""
+    if run_tests and ok {
+        tests_ran = true
+        if (ins_rc[0] != 0) or (not is_safe_test_allowed(allowed)) {
+            tests_passed = false
+            test_out = "refused run_tests: only pure/stdout/alloc/clock snippets may execute under run_tests"
+        } else {
+            tst_rc = ints_new(1)
+            argv_tst = seq_new(8)
+            push(argv_tst, "spar")
+            push(argv_tst, "test")
+            push(argv_tst, tmp_path)
+            t_err = ""
+            t_raw = proc_run_code(spar_bin_path(), argv_tst, 512, 5, tst_rc) catch e {
+                t_err = err_root(e)
+                ""
+            }
+            if len(t_err) > 0 {
+                tests_passed = false
+                test_out = t_err
+            } else {
+                tests_passed = tst_rc[0] == 0
+                test_out = str_trim(t_raw)
+                if (not tests_passed) and (len(test_out) == 0) {
+                    test_out = "example assertion or runtime trap failed (exit code " + int_to_str(tst_rc[0]) + ")"
+                }
+            }
+        }
+    }
+
+    # Always unlink ephemeral source file on every exit path
+    _u_final = sys_unlink(tmp_path)
+
+    # Assemble crisp structured JSON response
+    chk_is_obj = json_validate_obj(chk_trimmed) catch _e { false }
+    chk_need = len(chk_trimmed)
+    if not chk_is_obj {
+        chk_need = json_escaped_len(chk_trimmed) + 2
+    }
+    test_need = 4
+    if tests_ran {
+        test_need = json_escaped_len(test_out) + 2
+    }
+    fcode_need = 4
+    if len(formatted_code) > 0 {
+        fcode_need = json_escaped_len(formatted_code) + 2
+    }
+    res = bytes_new((((json_escaped_len(allowed) + chk_need) + test_need) + fcode_need) + 288)
+    bytes_push(res, 123)
+    buf_push_json_kv_bool(res, "ok", ok)
+    bytes_push(res, 44)
+    buf_push_json_kv_bool(res, "formatted", formatted)
+    buf_push_str(res, ",\"formatted_code\":")
+    if len(formatted_code) > 0 {
+        buf_push_json_str(res, formatted_code)
+    } else {
+        buf_push_str(res, "null")
+    }
+    bytes_push(res, 44)
+    buf_push_json_kv_bool(res, "strict", strict)
+    bytes_push(res, 44)
+    buf_push_json_kv_str(res, "allowed", allowed)
+    buf_push_str(res, ",\"tests_passed\":")
+    if tests_ran {
+        if tests_passed {
+            buf_push_str(res, "true")
+        } else {
+            buf_push_str(res, "false")
+        }
+    } else {
+        buf_push_str(res, "null")
+    }
+    buf_push_str(res, ",\"check_output\":")
+    if chk_is_obj {
+        buf_push_str(res, chk_trimmed)
+    } else {
+        buf_push_json_str(res, chk_trimmed)
+    }
+    buf_push_str(res, ",\"test_output\":")
+    if tests_ran {
+        buf_push_json_str(res, test_out)
+    } else {
+        buf_push_str(res, "null")
+    }
+    bytes_push(res, 125)
+    return str_slice(res, 0, len(res))
+}
+
+# =============================================================================
+# JSON-RPC 2.0 Framing & 7-Tool MCP Registry
+# =============================================================================
+
+fn rpc_ok(id_raw: str, result_json: str) str {
+    buf = bytes_new((len(id_raw) + len(result_json)) + 48)
+    buf_push_str(buf, "\{\"jsonrpc\":\"2.0\",\"id\":")
+    buf_push_str(buf, id_raw)
+    buf_push_str(buf, ",\"result\":")
+    buf_push_str(buf, result_json)
+    bytes_push(buf, 125)
+    return str_slice(buf, 0, len(buf))
+}
+
+fn rpc_err(id_raw: str, code: int, msg: str) str {
+    buf = bytes_new((len(id_raw) + json_escaped_len(msg)) + 96)
+    buf_push_str(buf, "\{\"jsonrpc\":\"2.0\",\"id\":")
+    buf_push_str(buf, id_raw)
+    buf_push_str(buf, ",\"error\":\{")
+    buf_push_json_kv_int(buf, "code", code)
+    bytes_push(buf, 44)
+    buf_push_json_kv_str(buf, "message", msg)
+    buf_push_str(buf, "\}\}")
+    return str_slice(buf, 0, len(buf))
+}
+
+fn mcp_tool_result(text: str, is_err: bool) str {
+    buf = bytes_new(json_escaped_len(text) + 96)
+    buf_push_str(buf, "\{\"content\":[\{\"type\":\"text\",")
+    buf_push_json_kv_str(buf, "text", text)
+    buf_push_str(buf, "\}],")
+    buf_push_json_kv_bool(buf, "isError", is_err)
+    bytes_push(buf, 125)
+    return str_slice(buf, 0, len(buf))
+}
+
+fn tools_list_json() str {
+    buf = bytes_new(8192)
+    buf_push_str(buf, "\{\"tools\":[")
+    buf_push_str(buf, "\{\"name\":\"spar_guide_list\",\"description\":\"List canonical verified Spar guides from guide/*.spar with metadata and antipatterns\",\"inputSchema\":\{\"type\":\"object\",\"properties\":\{\"query\":\{\"type\":\"string\",\"description\":\"Optional case-insensitive filter on id, title, or tags\"\}\}\}\},")
+    buf_push_str(buf, "\{\"name\":\"spar_guide_get\",\"description\":\"Retrieve full verified source code of a canonical Spar guide by id\",\"inputSchema\":\{\"type\":\"object\",\"properties\":\{\"id\":\{\"type\":\"string\",\"description\":\"Guide id (e.g. durable_kv_store)\"\}\},\"required\":[\"id\"]\}\},")
+    buf_push_str(buf, "\{\"name\":\"spar_explain\",\"description\":\"Retrieve external diagnostic documentation from docs/diagnostics/<code>.md\",\"inputSchema\":\{\"type\":\"object\",\"properties\":\{\"code\":\{\"type\":\"string\",\"description\":\"Diagnostic code (e.g. E0407, W1001, P2001)\"\}\},\"required\":[\"code\"]\}\},")
+    buf_push_str(buf, "\{\"name\":\"spar_check\",\"description\":\"Run bin/spar check --diag=json on a .spar source file in a sandboxed subprocess\",\"inputSchema\":\{\"type\":\"object\",\"properties\":\{\"file\":\{\"type\":\"string\",\"description\":\"Path to .spar file\"\},\"path\":\{\"type\":\"string\",\"description\":\"Optional alias for file\"\},\"max_allow\":\{\"type\":\"string\",\"description\":\"Optional comma-separated capability ceiling (e.g. stdout,alloc; empty or pure for 0 allow)\"\},\"strict\":\{\"type\":\"boolean\",\"description\":\"Treat warnings as errors (--strict)\"\}\},\"required\":[\"file\"]\}\},")
+    buf_push_str(buf, "\{\"name\":\"spar_principles\",\"description\":\"Return SparLang design principles, mission, least-privilege security checklist, and anti-pattern rules grounded in PRINCIPLES.md\",\"inputSchema\":\{\"type\":\"object\",\"properties\":\{\"topic\":\{\"type\":\"string\",\"enum\":[\"all\",\"security\",\"syntax\",\"perf\",\"anti_patterns\"],\"description\":\"Optional topic filter (default: all)\"\}\}\}\},")
+    buf_push_str(buf, "\{\"name\":\"spar_stdlib_doc\",\"description\":\"Fetch live compiler-verified stdlib module list or API signatures via bin/spar doc --json so LLMs never hallucinate std/* APIs\",\"inputSchema\":\{\"type\":\"object\",\"properties\":\{\"module\":\{\"type\":\"string\",\"description\":\"Stdlib module name (e.g. json, std/crypto) or 'list' for all 32 modules\"\},\"symbol\":\{\"type\":\"string\",\"description\":\"Optional exact function/record/choice identifier (e.g. ml_dsa_65_keygen)\"\}\}\}\},")
+    buf_push_str(buf, "\{\"name\":\"spar_verify_code\",\"description\":\"Verify an inline SparLang snippet in one call: spar check --format=agent, spar fmt --check, spar inspect --json, and optional sandboxed spar test\",\"inputSchema\":\{\"type\":\"object\",\"properties\":\{\"code\":\{\"type\":\"string\",\"description\":\"Inline SparLang source code (<= 49152 bytes)\"\},\"max_allow\":\{\"type\":\"string\",\"description\":\"Optional comma-separated capability ceiling (e.g. stdout,alloc; empty or pure for 0 allow)\"\},\"strict\":\{\"type\":\"boolean\",\"description\":\"Enforce --strict zero-warning checks (default: true)\"\},\"run_tests\":\{\"type\":\"boolean\",\"description\":\"Execute example blocks for pure/stdout/alloc/clock snippets inside inherited Landlock+Seccomp sandbox (default: false)\"\}\},\"required\":[\"code\"]\}\}")
+    buf_push_str(buf, "]\}")
+    return str_slice(buf, 0, len(buf))
+}
+
+fn handle_request(line: str, seq: int) str {
+    _v = json_validate_obj(line) catch _e {
+        return rpc_err("null", -32700, "Parse error: invalid JSON object")
+    }
+    method = fast_json_get_str(line, "method") catch _e { "" }
+    id_raw = json_get_raw(line, "id") catch _e { "" }
+
+    # JSON-RPC 2.0 notifications carry no id and expect no reply
+    if len(id_raw) == 0 {
+        return ""
+    }
+    if not is_valid_rpc_id(id_raw) {
+        return rpc_err("null", -32600, "Invalid Request: id must be a string, integer, or null")
+    }
+    if len(method) == 0 {
+        return rpc_err(id_raw, -32600, "Invalid Request: missing method")
+    }
+    if method == "initialize" {
+        res = "\{\"protocolVersion\":\"2024-11-05\",\"capabilities\":\{\"tools\":\{\}\},\"serverInfo\":\{\"name\":\"spar-mcp\",\"version\":\"0.2.0\"\}\}"
+        return rpc_ok(id_raw, res)
+    }
+    if method == "ping" {
+        return rpc_ok(id_raw, "\{\}")
+    }
+    if method == "tools/list" {
+        return rpc_ok(id_raw, tools_list_json())
+    }
+    if method == "tools/call" {
+        params = json_get_raw(line, "params") catch _e { "\{\}" }
+        _vp = json_validate_obj(params) catch _e {
+            return rpc_err(id_raw, -32602, "Invalid params: params must be a JSON object")
+        }
+        tname = fast_json_get_str(params, "name") catch _e { "" }
+        targs = json_get_raw(params, "arguments") catch _e { "\{\}" }
+        _va = json_validate_obj(targs) catch _e {
+            return rpc_err(id_raw, -32602, "Invalid params: arguments must be a JSON object")
+        }
+
+        if tname == "spar_guide_list" {
+            q = fast_json_opt_str(targs, "query", "") catch e {
+                return rpc_ok(id_raw, mcp_tool_result(err_root(e), true))
+            }
+            return rpc_ok(id_raw, mcp_tool_result(tool_guide_list(q), false))
+        }
+        if tname == "spar_guide_get" {
+            gid = fast_json_opt_str(targs, "id", "") catch e {
+                return rpc_ok(id_raw, mcp_tool_result(err_root(e), true))
+            }
+            body = tool_guide_get(gid) catch e {
+                return rpc_ok(id_raw, mcp_tool_result(err_root(e), true))
+            }
+            return rpc_ok(id_raw, mcp_tool_result(body, false))
+        }
+        if tname == "spar_explain" {
+            code = fast_json_opt_str(targs, "code", "") catch e {
+                return rpc_ok(id_raw, mcp_tool_result(err_root(e), true))
+            }
+            doc = tool_explain(code) catch e {
+                return rpc_ok(id_raw, mcp_tool_result(err_root(e), true))
+            }
+            return rpc_ok(id_raw, mcp_tool_result(doc, false))
+        }
+        if tname == "spar_check" {
+            fpath = fast_json_opt_str(targs, "file", "") catch e {
+                return rpc_ok(id_raw, mcp_tool_result(err_root(e), true))
+            }
+            if len(fpath) == 0 {
+                fpath = fast_json_opt_str(targs, "path", "") catch e {
+                    return rpc_ok(id_raw, mcp_tool_result(err_root(e), true))
+                }
+            }
+            max_a = fast_json_opt_str(targs, "max_allow", "__UNSET__") catch e {
+                return rpc_ok(id_raw, mcp_tool_result(err_root(e), true))
+            }
+            has_max_a = fast_json_has_key(targs, "max_allow") or (max_a != "__UNSET__")
+            strict_chk = fast_json_opt_bool(targs, "strict", false) catch e {
+                return rpc_ok(id_raw, mcp_tool_result(err_root(e), true))
+            }
+            res_chk = tool_spar_check(fpath, max_a, has_max_a, strict_chk) catch e {
+                return rpc_ok(id_raw, mcp_tool_result(err_root(e), true))
+            }
+            return rpc_ok(id_raw, mcp_tool_result(res_chk, false))
+        }
+        if tname == "spar_principles" {
+            topic = fast_json_opt_str(targs, "topic", "all") catch e {
+                return rpc_ok(id_raw, mcp_tool_result(err_root(e), true))
+            }
+            pdoc = tool_principles(topic) catch e {
+                return rpc_ok(id_raw, mcp_tool_result(err_root(e), true))
+            }
+            return rpc_ok(id_raw, mcp_tool_result(pdoc, false))
+        }
+        if tname == "spar_stdlib_doc" {
+            mod_name = fast_json_opt_str(targs, "module", "") catch e {
+                return rpc_ok(id_raw, mcp_tool_result(err_root(e), true))
+            }
+            sym_name = fast_json_opt_str(targs, "symbol", "") catch e {
+                return rpc_ok(id_raw, mcp_tool_result(err_root(e), true))
+            }
+            sdoc = tool_stdlib_doc(mod_name, sym_name) catch e {
+                return rpc_ok(id_raw, mcp_tool_result(err_root(e), true))
+            }
+            return rpc_ok(id_raw, mcp_tool_result(sdoc, false))
+        }
+        if tname == "spar_verify_code" {
+            src_code = fast_json_get_str(targs, "code") catch e {
+                return rpc_ok(id_raw, mcp_tool_result("missing or invalid required argument 'code': " + err_root(e), true))
+            }
+            v_allow = fast_json_opt_str(targs, "max_allow", "__UNSET__") catch e {
+                return rpc_ok(id_raw, mcp_tool_result(err_root(e), true))
+            }
+            v_has_allow = fast_json_has_key(targs, "max_allow") or (v_allow != "__UNSET__")
+            v_strict = fast_json_opt_bool(targs, "strict", true) catch e {
+                return rpc_ok(id_raw, mcp_tool_result(err_root(e), true))
+            }
+            v_tests = fast_json_opt_bool(targs, "run_tests", false) catch e {
+                return rpc_ok(id_raw, mcp_tool_result(err_root(e), true))
+            }
+            vres = tool_verify_code(src_code, v_allow, v_has_allow, v_strict, v_tests, seq) catch e {
+                return rpc_ok(id_raw, mcp_tool_result(err_root(e), true))
+            }
+            return rpc_ok(id_raw, mcp_tool_result(vres, false))
+        }
+        return rpc_err(id_raw, -32602, "Unknown tool: " + tname)
+    }
+    return rpc_err(id_raw, -32601, "Method not found: " + method)
+}
+
+run {
+    req_seq = 0
+    for true {
+        raw_line = stdin_read_line()
+        raw_len = len(raw_line)
+        if raw_len == 0 {
+            break
+        }
+        req_seq += 1
+        if (raw_len >= 65536) and (str_byte(raw_line, raw_len - 1) != 10) {
+            print(rpc_err("null", -32600, "Invalid Request: line exceeds 65536 byte transport cap"))
+            continue
+        }
+        trimmed = str_trim(raw_line)
+        if len(trimmed) == 0 {
+            continue
+        }
+        reply = handle_request(trimmed, req_seq)
+        if len(reply) > 0 {
+            print(reply)
+        }
+    }
+}

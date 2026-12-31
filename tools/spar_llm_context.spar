@@ -1,0 +1,2916 @@
+# tools/spar_llm_context.spar — Deterministic, compiler-backed LLM context & Agent Skill generator
+# Zero C, Zero Python, Zero LLVM — 0 B compiler bloat (lives strictly outside `bin/spar`).
+#
+# Synthesizes:
+#   - skills/sparlang/SKILL.md       (Portable Agent Skill)
+#   - llms.txt                       (Compact llmstxt.org entry index)
+#   - llms-full.txt                  (Complete drop-in context: skill + all std/* APIs + recipes)
+#   - editors/cursor/sparlang.mdc    (Cursor .mdc rule for **/*.spar)
+#
+# Live compiler sources queried (zero hallucinated APIs):
+#   - <spar> --version
+#   - <spar> doc --json std/<mod>.spar  (all std/*.spar modules, sorted)
+#   - <spar> guide list --json
+#   - <spar> guide export <id> --format=llm  (all verified recipes)
+#
+# Flags:
+#   --check            Regenerate in memory and fail non-zero if any target file drifted.
+#   --verify-snippets  Compile-check every ```spar snippet across all 4 files via `<spar> check --strict`.
+#   --spar=<path>      Override compiler binary path (default: $SPAR_BIN or ./bin/spar).
+#   --root=<dir>       Override repository root directory (default: .).
+#   -h, --help         Show usage and exit 0.
+
+allow stdout
+allow stderr
+allow alloc 128MB
+allow env
+allow fs.read
+allow fs.write
+allow proc
+allow rand
+
+use std/path_safe
+
+# =============================================================================
+# 1. Data Model
+# =============================================================================
+
+record DocField {
+    name: str
+    typ: str
+}
+
+record DocRecord {
+    name: str
+    packed_bytes: int
+    fields: [DocField]
+    checks: [str]
+    methods: [str]
+}
+
+record DocChoice {
+    name: str
+    variants: [str]
+}
+
+record DocFn {
+    name: str
+    signature: str
+    effects: [str]
+    given_list: [str]
+    ensure_list: [str]
+}
+
+record DocModule {
+    name: str
+    import_path: str
+    file_path: str
+    effects: [str]
+    records: [DocRecord]
+    choices: [DocChoice]
+    functions: [DocFn]
+    summary: str
+}
+
+record GuideEntry {
+    id: str
+    title: str
+    tags: str
+    allows: str
+    file: str
+    llm_export: str
+}
+
+record SnippetItem {
+    start_line: int
+    code: str
+}
+
+record GeneratedArtifact {
+    rel_path: str
+    full_path: str
+    content: str
+}
+
+record StrVal {
+    val: str
+    next_pos: int
+}
+
+record IntVal {
+    val: int
+    next_pos: int
+}
+
+record StrListVal {
+    items: [str]
+    next_pos: int
+}
+
+record FieldListVal {
+    items: [DocField]
+    next_pos: int
+}
+
+record RecordListVal {
+    items: [DocRecord]
+    next_pos: int
+}
+
+record ChoiceListVal {
+    items: [DocChoice]
+    next_pos: int
+}
+
+record OneRecordVal {
+    rec: DocRecord
+    next_pos: int
+}
+
+record OneChoiceVal {
+    ch: DocChoice
+    next_pos: int
+}
+
+record OneFnVal {
+    fn_item: DocFn
+    next_pos: int
+}
+
+record FnListVal {
+    items: [DocFn]
+    next_pos: int
+}
+
+# =============================================================================
+# 2. Pure String, Byte & Sorting Helpers
+# =============================================================================
+
+pure fn s_eq(a: str, b: str) bool {
+    na = len(a)
+    if na != len(b) { return false }
+    for i in 0..na {
+        if str_byte(a, i) != str_byte(b, i) { return false }
+    }
+    return true
+}
+
+pure fn s_lt(a: str, b: str) bool {
+    na = len(a)
+    nb = len(b)
+    m = na
+    if nb < m { m = nb }
+    for i in 0..m {
+        ca = str_byte(a, i)
+        cb = str_byte(b, i)
+        if ca != cb { return ca < cb }
+    }
+    return na < nb
+}
+
+pure fn s_starts_with(s: str, prefix: str) bool {
+    np = len(prefix)
+    if len(s) < np { return false }
+    for i in 0..np {
+        if str_byte(s, i) != str_byte(prefix, i) { return false }
+    }
+    return true
+}
+
+pure fn s_ends_with(s: str, suffix: str) bool {
+    ns = len(s)
+    nx = len(suffix)
+    if ns < nx { return false }
+    off = ns - nx
+    for i in 0..nx {
+        if str_byte(s, off + i) != str_byte(suffix, i) { return false }
+    }
+    return true
+}
+
+pure fn s_find_from(hay: str, needle: str, start: int) int {
+    hn = len(hay)
+    nn = len(needle)
+    if nn == 0 { return start }
+    if (start < 0) or (nn > hn) { return -1 }
+    if start > (hn - nn) { return -1 }
+    first = str_byte(needle, 0)
+    last = hn - nn
+    i = start
+    for i <= last {
+        pos = bytes_find_byte(hay, first, i)
+        if (pos < 0) or (pos > last) { return -1 }
+        ok = true
+        for j in 1..nn {
+            if str_byte(hay, pos + j) != str_byte(needle, j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return pos }
+        i = pos + 1
+    }
+    return -1
+}
+
+pure fn s_contains(hay: str, needle: str) bool {
+    return s_find_from(hay, needle, 0) >= 0
+}
+
+pure fn is_ws_byte(c: int) bool {
+    return ((c == 32) or (c == 9)) or ((c == 10) or (c == 13))
+}
+
+pure fn s_trim(s: str) str {
+    n = len(s)
+    lo = 0
+    for lo < n {
+        if not is_ws_byte(str_byte(s, lo)) { break }
+        lo += 1
+    }
+    hi = n
+    for hi > lo {
+        if not is_ws_byte(str_byte(s, hi - 1)) { break }
+        hi -= 1
+    }
+    return str_slice(s, lo, hi)
+}
+
+pure fn s_rstrip(s: str) str {
+    hi = len(s)
+    for hi > 0 {
+        if not is_ws_byte(str_byte(s, hi - 1)) { break }
+        hi -= 1
+    }
+    return str_slice(s, 0, hi)
+}
+
+fn s_normalize_crlf(s: str) str {
+    n = len(s)
+    if bytes_find_byte(s, 13, 0) < 0 { return s }
+    out = bytes_new(n + 1)
+    i = 0
+    for i < n {
+        c = str_byte(s, i)
+        if c == 13 {
+            _a = bytes_push(out, 10)
+            if ((i + 1) < n) and (str_byte(s, i + 1) == 10) {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            _b = bytes_push(out, c)
+            i += 1
+        }
+    }
+    return bytes_take_str(out)
+}
+
+fn s_to_lower_ascii(s: str) str {
+    n = len(s)
+    out = bytes_new(n + 1)
+    for i in 0..n {
+        c = str_byte(s, i)
+        if (c >= 65) and (c <= 90) {
+            _a = bytes_push(out, c + 32)
+        } else {
+            _b = bytes_push(out, c)
+        }
+    }
+    return bytes_take_str(out)
+}
+
+fn sanitize_md_cell(s: str) str {
+    n = len(s)
+    needs = false
+    for i in 0..n {
+        c = str_byte(s, i)
+        if ((c == 124) or (c == 10)) or (c == 13) {
+            needs = true
+            break
+        }
+    }
+    if not needs { return s }
+    out = bytes_new(n + 8)
+    for i in 0..n {
+        c = str_byte(s, i)
+        if c == 124 {
+            _a = bytes_push(out, 92)
+            _b = bytes_push(out, 124)
+        } elif (c == 10) or (c == 13) {
+            _c = bytes_push(out, 32)
+        } else {
+            _d = bytes_push(out, c)
+        }
+    }
+    return bytes_take_str(out)
+}
+
+fn rand_hex(nbytes: int) str ! str {
+    raw = bytes_new(nbytes)
+    rn = rand_bytes(raw, nbytes)
+    if (rn != nbytes) or (len(raw) != nbytes) {
+        fail "OS CSPRNG rand_bytes failed"
+    }
+    hex = "0123456789abcdef"
+    out = bytes_new((nbytes * 2) + 1)
+    for i in 0..nbytes {
+        b = bytes_get(raw, i)
+        _h1 = bytes_push(out, str_byte(hex, (b >> 4) & 15))
+        _h2 = bytes_push(out, str_byte(hex, b & 15))
+    }
+    return bytes_take_str(out)
+}
+
+fn b_nl(out: bytes) {
+    _n = bytes_push(out, 10)
+}
+
+fn b_line(out: bytes, s: str) {
+    _a = bytes_push_str(out, s)
+    _b = bytes_push(out, 10)
+}
+
+fn b_pad2(out: bytes, n: int) {
+    if (n >= 0) and (n < 10) {
+        _z = bytes_push(out, 48)
+    }
+    _v = bytes_push_int(out, n)
+}
+
+fn sort_strs(xs: [str])[str] {
+    n = len(xs)
+    out: [str] = []
+    for i in 0..n {
+        push(out, xs[i])
+    }
+    for i in 1..n {
+        key = out[i]
+        j = i - 1
+        for j >= 0 {
+            if not s_lt(key, out[j]) { break }
+            out[j + 1] = out[j]
+            j -= 1
+        }
+        out[j + 1] = key
+    }
+    return out
+}
+
+fn join_strs(xs: [str], sep: str) str {
+    n = len(xs)
+    if n == 0 { return "" }
+    if n == 1 { return xs[0] }
+    out = bytes_new(64)
+    for i in 0..n {
+        if i > 0 { _s = bytes_push_str(out, sep) }
+        _x = bytes_push_str(out, xs[i])
+    }
+    return bytes_take_str(out)
+}
+
+fn join_backticked(xs: [str], limit: int) str {
+    n = len(xs)
+    if (limit >= 0) and (limit < n) { n = limit }
+    if n == 0 { return "" }
+    out = bytes_new(64)
+    for i in 0..n {
+        if i > 0 { _s = bytes_push_str(out, ", ") }
+        _q1 = bytes_push(out, 96)
+        _x = bytes_push_str(out, xs[i])
+        _q2 = bytes_push(out, 96)
+    }
+    return bytes_take_str(out)
+}
+
+fn str_to_bytes_local(s: str) bytes {
+    out = bytes_new(len(s) + 1)
+    _w = bytes_push_str(out, s)
+    return out
+}
+
+pure fn validate_cli_path_str(s: str) str ! str {
+    n = len(s)
+    if (n == 0) or (n > 4096) {
+        fail "invalid path length"
+    }
+    if str_byte(s, 0) == 45 {
+        fail "path must not start with '-'"
+    }
+    if not path_cli_is_safe(s) {
+        fail "unsafe or malformed CLI path"
+    }
+    return s
+}
+
+pure fn validate_cli_path(raw: Tainted<str>) str ! str {
+    s = sanitize(raw)
+    return try validate_cli_path_str(s)
+}
+
+pure fn validate_guide_id(gid: str) str ! str {
+    n = len(gid)
+    if (n == 0) or (n > 128) {
+        fail "invalid guide id length"
+    }
+    if str_byte(gid, 0) == 45 {
+        fail "guide id must not start with '-'"
+    }
+    for i in 0..n {
+        c = str_byte(gid, i)
+        ok = ((((c >= 65) and (c <= 90)) or ((c >= 97) and (c <= 122))) or (((c >= 48) and (c <= 57)) or ((c == 95) or (c == 45))))
+        if not ok {
+            fail "guide id contains disallowed character"
+        }
+    }
+    return gid
+}
+
+pure fn sanitize_text(raw: Tainted<str>) str {
+    return sanitize(raw)
+}
+
+pure fn trim_trailing_slashes_safe(t: str) str {
+    nt = len(t)
+    for nt > 1 {
+        # Preserve Windows drive root like "C:\" or "C:/"
+        if (nt == 3) and (str_byte(t, 1) == 58) {
+            break
+        }
+        last = str_byte(t, nt - 1)
+        if (last != 47) and (last != 92) {
+            break
+        }
+        nt -= 1
+    }
+    return str_slice(t, 0, nt)
+}
+
+fn path_join_clean(base: str, rel: str) str {
+    nb = len(base)
+    if nb == 0 { return rel }
+    if (nb == 1) and (str_byte(base, 0) == 46) { return rel }
+    last = str_byte(base, nb - 1)
+    if (last == 47) or (last == 92) {
+        return base + rel
+    }
+    return base + "/" + rel
+}
+
+# =============================================================================
+# 3. Minimal RFC 8259 JSON Scanner (Objects + Arrays + Escapes)
+# =============================================================================
+
+pure fn j_ws(doc: str, pos: int) int {
+    n = len(doc)
+    p = pos
+    for p < n {
+        c = str_byte(doc, p)
+        if c > 32 { break }
+        if not is_ws_byte(c) { break }
+        p += 1
+    }
+    return p
+}
+
+pure fn j_hex_val(c: int) int {
+    if (c >= 48) and (c <= 57) { return c - 48 }
+    if (c >= 65) and (c <= 70) { return (c - 65) + 10 }
+    if (c >= 97) and (c <= 102) { return (c - 97) + 10 }
+    return -1
+}
+
+pure fn j_parse_u4(doc: str, pos: int) int {
+    if (pos + 4) > len(doc) { return -1 }
+    acc = 0
+    for i in 0..4 {
+        d = j_hex_val(str_byte(doc, pos + i))
+        if d < 0 { return -1 }
+        acc = (acc << 4) | d
+    }
+    return acc
+}
+
+fn j_push_utf8(out: bytes, cp: int) {
+    if cp < 128 {
+        _a = bytes_push(out, cp)
+    } elif cp < 2048 {
+        _b = bytes_push(out, 192 | (cp >> 6))
+        _c = bytes_push(out, 128 | (cp & 63))
+    } elif cp < 65536 {
+        _d = bytes_push(out, 224 | (cp >> 12))
+        _e = bytes_push(out, 128 | ((cp >> 6) & 63))
+        _f = bytes_push(out, 128 | (cp & 63))
+    } else {
+        _g = bytes_push(out, 240 | (cp >> 18))
+        _h = bytes_push(out, 128 | ((cp >> 12) & 63))
+        _i = bytes_push(out, 128 | ((cp >> 6) & 63))
+        _j = bytes_push(out, 128 | (cp & 63))
+    }
+}
+
+fn j_read_str(doc: str, pos: int) StrVal ! str {
+    n = len(doc)
+    p = j_ws(doc, pos)
+    if (p >= n) or (str_byte(doc, p) != 34) {
+        fail "json: expected string"
+    }
+    p += 1
+    start = p
+    # Fast path: scan to first '"', '\', or illegal C0 control byte (< 32)
+    has_esc = false
+    for p < n {
+        c = str_byte(doc, p)
+        if c < 32 {
+            fail "json: unescaped control character in string"
+        }
+        if c == 34 {
+            if not has_esc {
+                return StrVal(val: str_slice(doc, start, p), next_pos: p + 1)
+            }
+            break
+        }
+        if c == 92 {
+            has_esc = true
+            break
+        }
+        p += 1
+    }
+    if p >= n {
+        fail "json: unterminated string"
+    }
+    out = bytes_new(64)
+    if p > start {
+        _cp = bytes_copy_slice(out, doc, start, p)
+    }
+    for p < n {
+        c = str_byte(doc, p)
+        if c < 32 {
+            fail "json: unescaped control character in string"
+        }
+        if c == 34 {
+            return StrVal(val: bytes_take_str(out), next_pos: p + 1)
+        }
+        if c == 92 {
+            if (p + 1) >= n { fail "json: truncated escape" }
+            ec = str_byte(doc, p + 1)
+            if ec == 34 { _e1 = bytes_push(out, 34); p += 2 }
+            elif ec == 92 { _e2 = bytes_push(out, 92); p += 2 }
+            elif ec == 47 { _e3 = bytes_push(out, 47); p += 2 }
+            elif ec == 98 { _e4 = bytes_push(out, 8); p += 2 }
+            elif ec == 102 { _e5 = bytes_push(out, 12); p += 2 }
+            elif ec == 110 { _e6 = bytes_push(out, 10); p += 2 }
+            elif ec == 114 { _e7 = bytes_push(out, 13); p += 2 }
+            elif ec == 116 { _e8 = bytes_push(out, 9); p += 2 }
+            elif ec == 117 {
+                cp = j_parse_u4(doc, p + 2)
+                if cp < 0 { fail "json: invalid unicode escape" }
+                if cp == 0 { fail "json: NUL escape forbidden" }
+                if (cp >= 55296) and (cp <= 56319) {
+                    if ((p + 11) >= n) or ((str_byte(doc, p + 6) != 92) or (str_byte(doc, p + 7) != 117)) {
+                        fail "json: unpaired high surrogate"
+                    }
+                    lo = j_parse_u4(doc, p + 8)
+                    if (lo < 56320) or (lo > 57343) { fail "json: invalid low surrogate" }
+                    full_cp = 65536 + (((cp - 55296) << 10) | (lo - 56320))
+                    j_push_utf8(out, full_cp)
+                    p += 12
+                } elif (cp >= 56320) and (cp <= 57343) {
+                    fail "json: unpaired low surrogate"
+                } else {
+                    j_push_utf8(out, cp)
+                    p += 6
+                }
+            } else {
+                fail "json: unknown escape"
+            }
+        } else {
+            _ch = bytes_push(out, c)
+            p += 1
+        }
+    }
+    fail "json: unterminated string"
+}
+
+pure fn j_read_int(doc: str, pos: int) IntVal ! str {
+    n = len(doc)
+    p = j_ws(doc, pos)
+    if p >= n { fail "json: expected int" }
+    neg = false
+    if str_byte(doc, p) == 45 {
+        neg = true
+        p += 1
+    }
+    if p >= n { fail "json: expected digit" }
+    d0 = str_byte(doc, p)
+    if (d0 < 48) or (d0 > 57) { fail "json: invalid int" }
+    # Accumulate as negative to support full signed 64-bit range incl. INT64_MIN.
+    acc = 0
+    if d0 == 48 {
+        p += 1
+        if p < n {
+            d1 = str_byte(doc, p)
+            if (d1 >= 48) and (d1 <= 57) {
+                fail "json: leading zero in integer"
+            }
+        }
+    } else {
+        acc = 48 - d0
+        p += 1
+        lim_div = -922337203685477580
+        lim_rem = 7
+        if neg { lim_rem = 8 }
+        for p < n {
+            c = str_byte(doc, p)
+            if (c < 48) or (c > 57) { break }
+            d = c - 48
+            if acc <= lim_div {
+                if (acc < lim_div) or (d > lim_rem) {
+                    fail "json: integer overflow"
+                }
+            }
+            acc = (acc * 10) - d
+            p += 1
+        }
+    }
+    if not neg {
+        acc = 0 - acc
+    }
+    return IntVal(val: acc, next_pos: p)
+}
+
+pure fn j_skip_val(doc: str, pos: int, depth: int) int ! str {
+    if depth > 64 { fail "json: nesting depth exceeded" }
+    n = len(doc)
+    p = j_ws(doc, pos)
+    if p >= n { fail "json: unexpected eof" }
+    c = str_byte(doc, p)
+    if c == 34 {
+        p += 1
+        for p < n {
+            ch = str_byte(doc, p)
+            if ch < 32 { fail "json: unescaped control character" }
+            if ch == 34 { return p + 1 }
+            if ch == 92 {
+                if (p + 1) >= n { fail "json: truncated escape" }
+                p += 2
+            } else {
+                p += 1
+            }
+        }
+        fail "json: unterminated string"
+    }
+    if c == 123 {
+        p = j_ws(doc, p + 1)
+        if (p < n) and (str_byte(doc, p) == 125) { return p + 1 }
+        for p < n {
+            p = j_ws(doc, p)
+            if (p >= n) or (str_byte(doc, p) != 34) { fail "json: expected string key" }
+            p = try j_skip_val(doc, p, depth + 1)
+            p = j_ws(doc, p)
+            if (p >= n) or (str_byte(doc, p) != 58) { fail "json: expected ':'" }
+            p = try j_skip_val(doc, p + 1, depth + 1)
+            p = j_ws(doc, p)
+            if p >= n { fail "json: unterminated object" }
+            sep = str_byte(doc, p)
+            if sep == 125 { return p + 1 }
+            if sep != 44 { fail "json: expected ',' or closing brace" }
+            p = j_ws(doc, p + 1)
+        }
+        fail "json: unterminated object"
+    }
+    if c == 91 {
+        p = j_ws(doc, p + 1)
+        if (p < n) and (str_byte(doc, p) == 93) { return p + 1 }
+        for p < n {
+            p = try j_skip_val(doc, p, depth + 1)
+            p = j_ws(doc, p)
+            if p >= n { fail "json: unterminated array" }
+            sep = str_byte(doc, p)
+            if sep == 93 { return p + 1 }
+            if sep != 44 { fail "json: expected ',' or ']'" }
+            p = j_ws(doc, p + 1)
+        }
+        fail "json: unterminated array"
+    }
+    # Primitive: number (- or 0..9), true (t), false (f), null (n)
+    valid_prim = (((c == 45) or ((c >= 48) and (c <= 57))) or (((c == 116) or (c == 102)) or (c == 110)))
+    if not valid_prim {
+        fail "json: unexpected token"
+    }
+    start = p
+    for p < n {
+        ch = str_byte(doc, p)
+        if (is_ws_byte(ch) or (ch == 44)) or ((ch == 125) or (ch == 93)) {
+            if p == start { fail "json: empty primitive" }
+            return p
+        }
+        p += 1
+    }
+    if p == start { fail "json: empty primitive" }
+    return p
+}
+
+fn j_read_str_array(doc: str, pos: int) StrListVal ! str {
+    n = len(doc)
+    p = j_ws(doc, pos)
+    if (p >= n) or (str_byte(doc, p) != 91) {
+        fail "json: expected '['"
+    }
+    p = j_ws(doc, p + 1)
+    items: [str] = []
+    if (p < n) and (str_byte(doc, p) == 93) {
+        return StrListVal(items: items, next_pos: p + 1)
+    }
+    for p < n {
+        sv = try j_read_str(doc, p)
+        push(items, sv.val)
+        p = j_ws(doc, sv.next_pos)
+        if p >= n { fail "json: unterminated string array" }
+        sep = str_byte(doc, p)
+        if sep == 93 {
+            return StrListVal(items: items, next_pos: p + 1)
+        }
+        if sep != 44 { fail "json: expected ',' or ']'" }
+        p = j_ws(doc, p + 1)
+    }
+    fail "json: unterminated string array"
+}
+
+# =============================================================================
+# 4. Parsers for `spar doc --json` & `spar guide list --json`
+# =============================================================================
+
+fn parse_allowed_effects(doc: str, pos: int) StrListVal ! str {
+    n = len(doc)
+    p = j_ws(doc, pos)
+    if (p >= n) or (str_byte(doc, p) != 123) { fail "allowed: expected object" }
+    p = j_ws(doc, p + 1)
+    effects: [str] = []
+    if (p < n) and (str_byte(doc, p) == 125) {
+        return StrListVal(items: effects, next_pos: p + 1)
+    }
+    for p < n {
+        kv = try j_read_str(doc, p)
+        p = j_ws(doc, kv.next_pos)
+        if (p >= n) or (str_byte(doc, p) != 58) { fail "allowed: expected ':'" }
+        p = j_ws(doc, p + 1)
+        if s_eq(kv.val, "effects") {
+            ev = try j_read_str_array(doc, p)
+            effects = ev.items
+            p = ev.next_pos
+        } else {
+            p = try j_skip_val(doc, p, 1)
+        }
+        p = j_ws(doc, p)
+        if p >= n { fail "allowed: unterminated object" }
+        sep = str_byte(doc, p)
+        if sep == 125 { return StrListVal(items: effects, next_pos: p + 1) }
+        if sep != 44 { fail "allowed: expected ',' or closing brace" }
+        p = j_ws(doc, p + 1)
+    }
+    fail "allowed: unterminated object"
+}
+
+fn parse_fields_array(doc: str, pos: int) FieldListVal ! str {
+    n = len(doc)
+    p = j_ws(doc, pos)
+    if (p >= n) or (str_byte(doc, p) != 91) { fail "fields: expected '['" }
+    p = j_ws(doc, p + 1)
+    fields: [DocField] = []
+    if (p < n) and (str_byte(doc, p) == 93) {
+        return FieldListVal(items: fields, next_pos: p + 1)
+    }
+    for p < n {
+        p = j_ws(doc, p)
+        if (p >= n) or (str_byte(doc, p) != 123) { fail "field: expected object" }
+        p = j_ws(doc, p + 1)
+        fname = ""
+        ftyp = ""
+        if (p < n) and (str_byte(doc, p) == 125) {
+            p += 1
+        } else {
+            for p < n {
+                kv = try j_read_str(doc, p)
+                p = j_ws(doc, kv.next_pos)
+                if (p >= n) or (str_byte(doc, p) != 58) { fail "field: expected ':'" }
+                p = j_ws(doc, p + 1)
+                if s_eq(kv.val, "name") {
+                    sv = try j_read_str(doc, p)
+                    fname = sv.val
+                    p = sv.next_pos
+                } elif s_eq(kv.val, "type") {
+                    sv = try j_read_str(doc, p)
+                    ftyp = sv.val
+                    p = sv.next_pos
+                } else {
+                    p = try j_skip_val(doc, p, 2)
+                }
+                p = j_ws(doc, p)
+                if p >= n { fail "field: unterminated" }
+                sep = str_byte(doc, p)
+                if sep == 125 {
+                    p += 1
+                    break
+                }
+                if sep != 44 { fail "field: expected ',' or closing brace" }
+                p = j_ws(doc, p + 1)
+            }
+        }
+        push(fields, DocField(name: fname, typ: ftyp))
+        p = j_ws(doc, p)
+        if p >= n { fail "fields: unterminated array" }
+        asep = str_byte(doc, p)
+        if asep == 93 { return FieldListVal(items: fields, next_pos: p + 1) }
+        if asep != 44 { fail "fields: expected ',' or ']'" }
+        p = j_ws(doc, p + 1)
+    }
+    fail "fields: unterminated array"
+}
+
+fn format_method_label(msig: str, mname: str, meff: [str]) str {
+    out = bytes_new(128)
+    if len(msig) > 0 {
+        _a = bytes_push_str(out, msig)
+    } else {
+        _b = bytes_push_str(out, mname)
+    }
+    if len(meff) > 0 {
+        _c = bytes_push_str(out, "  # effects: ")
+        _d = bytes_push_str(out, join_strs(meff, ","))
+    }
+    return bytes_take_str(out)
+}
+
+fn format_top_fns(fnames: [str]) str {
+    out = bytes_new(128)
+    _a = bytes_push_str(out, join_backticked(fnames, 3))
+    if len(fnames) > 3 {
+        _b = bytes_push_str(out, " (+")
+        _c = bytes_push_int(out, len(fnames) - 3)
+        _d = bytes_push(out, 41)
+    }
+    return bytes_take_str(out)
+}
+
+fn parse_methods_array(doc: str, pos: int) StrListVal ! str {
+    n = len(doc)
+    p = j_ws(doc, pos)
+    if (p >= n) or (str_byte(doc, p) != 91) { fail "methods: expected '['" }
+    p = j_ws(doc, p + 1)
+    methods: [str] = []
+    if (p < n) and (str_byte(doc, p) == 93) {
+        return StrListVal(items: methods, next_pos: p + 1)
+    }
+    for p < n {
+        p = j_ws(doc, p)
+        if p >= n { fail "methods: unexpected eof" }
+        if str_byte(doc, p) == 34 {
+            sv = try j_read_str(doc, p)
+            push(methods, sv.val)
+            p = sv.next_pos
+        } elif str_byte(doc, p) == 123 {
+            p = j_ws(doc, p + 1)
+            mname = ""
+            msig = ""
+            meff: [str] = []
+            if (p < n) and (str_byte(doc, p) == 125) {
+                p += 1
+            } else {
+                for p < n {
+                    kv = try j_read_str(doc, p)
+                    p = j_ws(doc, kv.next_pos)
+                    if (p >= n) or (str_byte(doc, p) != 58) { fail "method: expected ':'" }
+                    p = j_ws(doc, p + 1)
+                    if s_eq(kv.val, "name") {
+                        sv = try j_read_str(doc, p)
+                        mname = sv.val
+                        p = sv.next_pos
+                    } elif s_eq(kv.val, "signature") {
+                        sv = try j_read_str(doc, p)
+                        msig = sv.val
+                        p = sv.next_pos
+                    } elif s_eq(kv.val, "effects") {
+                        ev = try j_read_str_array(doc, p)
+                        meff = ev.items
+                        p = ev.next_pos
+                    } else {
+                        p = try j_skip_val(doc, p, 2)
+                    }
+                    p = j_ws(doc, p)
+                    if p >= n { fail "method: unterminated" }
+                    sep = str_byte(doc, p)
+                    if sep == 125 {
+                        p += 1
+                        break
+                    }
+                    if sep != 44 { fail "method: expected ',' or closing brace" }
+                    p = j_ws(doc, p + 1)
+                }
+            }
+            if not s_starts_with(mname, "_") {
+                push(methods, format_method_label(msig, mname, meff))
+            }
+        } else {
+            p = try j_skip_val(doc, p, 2)
+        }
+        p = j_ws(doc, p)
+        if p >= n { fail "methods: unterminated array" }
+        asep = str_byte(doc, p)
+        if asep == 93 { return StrListVal(items: methods, next_pos: p + 1) }
+        if asep != 44 { fail "methods: expected ',' or ']'" }
+        p = j_ws(doc, p + 1)
+    }
+    fail "methods: unterminated array"
+}
+
+fn parse_one_record(doc: str, pos: int) OneRecordVal ! str {
+    n = len(doc)
+    p = j_ws(doc, pos)
+    if (p >= n) or (str_byte(doc, p) != 123) { fail "record: expected object" }
+    p = j_ws(doc, p + 1)
+    rname = ""
+    pbytes = 0
+    fields: [DocField] = []
+    checks: [str] = []
+    methods: [str] = []
+    if (p < n) and (str_byte(doc, p) == 125) {
+        p += 1
+    } else {
+        for p < n {
+            kv = try j_read_str(doc, p)
+            p = j_ws(doc, kv.next_pos)
+            if (p >= n) or (str_byte(doc, p) != 58) { fail "record: expected ':'" }
+            p = j_ws(doc, p + 1)
+            if s_eq(kv.val, "name") {
+                sv = try j_read_str(doc, p)
+                rname = sv.val
+                p = sv.next_pos
+            } elif s_eq(kv.val, "packed_bytes") {
+                iv = try j_read_int(doc, p)
+                pbytes = iv.val
+                p = iv.next_pos
+            } elif s_eq(kv.val, "fields") {
+                fv = try parse_fields_array(doc, p)
+                fields = fv.items
+                p = fv.next_pos
+            } elif s_eq(kv.val, "checks") {
+                cv = try j_read_str_array(doc, p)
+                checks = cv.items
+                p = cv.next_pos
+            } elif s_eq(kv.val, "methods") {
+                mv = try parse_methods_array(doc, p)
+                methods = mv.items
+                p = mv.next_pos
+            } else {
+                p = try j_skip_val(doc, p, 2)
+            }
+            p = j_ws(doc, p)
+            if p >= n { fail "record: unterminated" }
+            sep = str_byte(doc, p)
+            if sep == 125 {
+                p += 1
+                break
+            }
+            if sep != 44 { fail "record: expected ',' or closing brace" }
+            p = j_ws(doc, p + 1)
+        }
+    }
+    return OneRecordVal(rec: DocRecord(name: rname, packed_bytes: pbytes, fields: fields, checks: checks, methods: methods), next_pos: p)
+}
+
+fn parse_records_array(doc: str, pos: int) RecordListVal ! str {
+    n = len(doc)
+    p = j_ws(doc, pos)
+    if (p >= n) or (str_byte(doc, p) != 91) { fail "records: expected '['" }
+    p = j_ws(doc, p + 1)
+    recs: [DocRecord] = []
+    if (p < n) and (str_byte(doc, p) == 93) {
+        return RecordListVal(items: recs, next_pos: p + 1)
+    }
+    for p < n {
+        rv = try parse_one_record(doc, p)
+        if (len(rv.rec.name) > 0) and (not s_starts_with(rv.rec.name, "_")) {
+            push(recs, rv.rec)
+        }
+        p = j_ws(doc, rv.next_pos)
+        if p >= n { fail "records: unterminated array" }
+        asep = str_byte(doc, p)
+        if asep == 93 { return RecordListVal(items: recs, next_pos: p + 1) }
+        if asep != 44 { fail "records: expected ',' or ']'" }
+        p = j_ws(doc, p + 1)
+    }
+    fail "records: unterminated array"
+}
+
+fn parse_one_choice(doc: str, pos: int) OneChoiceVal ! str {
+    n = len(doc)
+    p = j_ws(doc, pos)
+    if (p >= n) or (str_byte(doc, p) != 123) { fail "choice: expected object" }
+    p = j_ws(doc, p + 1)
+    cname = ""
+    variants: [str] = []
+    if (p < n) and (str_byte(doc, p) == 125) {
+        p += 1
+    } else {
+        for p < n {
+            kv = try j_read_str(doc, p)
+            p = j_ws(doc, kv.next_pos)
+            if (p >= n) or (str_byte(doc, p) != 58) { fail "choice: expected ':'" }
+            p = j_ws(doc, p + 1)
+            if s_eq(kv.val, "name") {
+                sv = try j_read_str(doc, p)
+                cname = sv.val
+                p = sv.next_pos
+            } elif s_eq(kv.val, "variants") {
+                vv = try j_read_str_array(doc, p)
+                variants = vv.items
+                p = vv.next_pos
+            } else {
+                p = try j_skip_val(doc, p, 2)
+            }
+            p = j_ws(doc, p)
+            if p >= n { fail "choice: unterminated" }
+            sep = str_byte(doc, p)
+            if sep == 125 {
+                p += 1
+                break
+            }
+            if sep != 44 { fail "choice: expected ',' or closing brace" }
+            p = j_ws(doc, p + 1)
+        }
+    }
+    return OneChoiceVal(ch: DocChoice(name: cname, variants: variants), next_pos: p)
+}
+
+fn parse_choices_array(doc: str, pos: int) ChoiceListVal ! str {
+    n = len(doc)
+    p = j_ws(doc, pos)
+    if (p >= n) or (str_byte(doc, p) != 91) { fail "choices: expected '['" }
+    p = j_ws(doc, p + 1)
+    chs: [DocChoice] = []
+    if (p < n) and (str_byte(doc, p) == 93) {
+        return ChoiceListVal(items: chs, next_pos: p + 1)
+    }
+    for p < n {
+        cv = try parse_one_choice(doc, p)
+        if (len(cv.ch.name) > 0) and (not s_starts_with(cv.ch.name, "_")) {
+            push(chs, cv.ch)
+        }
+        p = j_ws(doc, cv.next_pos)
+        if p >= n { fail "choices: unterminated array" }
+        asep = str_byte(doc, p)
+        if asep == 93 { return ChoiceListVal(items: chs, next_pos: p + 1) }
+        if asep != 44 { fail "choices: expected ',' or ']'" }
+        p = j_ws(doc, p + 1)
+    }
+    fail "choices: unterminated array"
+}
+
+fn parse_one_fn(doc: str, pos: int) OneFnVal ! str {
+    n = len(doc)
+    p = j_ws(doc, pos)
+    if (p >= n) or (str_byte(doc, p) != 123) { fail "fn: expected object" }
+    p = j_ws(doc, p + 1)
+    fname = ""
+    fsig = ""
+    feff: [str] = []
+    fgiven: [str] = []
+    fensure: [str] = []
+    if (p < n) and (str_byte(doc, p) == 125) {
+        p += 1
+    } else {
+        for p < n {
+            kv = try j_read_str(doc, p)
+            p = j_ws(doc, kv.next_pos)
+            if (p >= n) or (str_byte(doc, p) != 58) { fail "fn: expected ':'" }
+            p = j_ws(doc, p + 1)
+            if s_eq(kv.val, "name") {
+                sv = try j_read_str(doc, p)
+                fname = sv.val
+                p = sv.next_pos
+            } elif s_eq(kv.val, "signature") {
+                sv = try j_read_str(doc, p)
+                fsig = sv.val
+                p = sv.next_pos
+            } elif s_eq(kv.val, "effects") {
+                ev = try j_read_str_array(doc, p)
+                feff = ev.items
+                p = ev.next_pos
+            } elif s_eq(kv.val, "given") {
+                gv = try j_read_str_array(doc, p)
+                fgiven = gv.items
+                p = gv.next_pos
+            } elif s_eq(kv.val, "ensure") {
+                env_v = try j_read_str_array(doc, p)
+                fensure = env_v.items
+                p = env_v.next_pos
+            } else {
+                p = try j_skip_val(doc, p, 2)
+            }
+            p = j_ws(doc, p)
+            if p >= n { fail "fn: unterminated" }
+            sep = str_byte(doc, p)
+            if sep == 125 {
+                p += 1
+                break
+            }
+            if sep != 44 { fail "fn: expected ',' or closing brace" }
+            p = j_ws(doc, p + 1)
+        }
+    }
+    return OneFnVal(fn_item: DocFn(name: fname, signature: fsig, effects: feff, given_list: fgiven, ensure_list: fensure), next_pos: p)
+}
+
+fn parse_functions_array(doc: str, pos: int) FnListVal ! str {
+    n = len(doc)
+    p = j_ws(doc, pos)
+    if (p >= n) or (str_byte(doc, p) != 91) { fail "functions: expected '['" }
+    p = j_ws(doc, p + 1)
+    fns: [DocFn] = []
+    if (p < n) and (str_byte(doc, p) == 93) {
+        return FnListVal(items: fns, next_pos: p + 1)
+    }
+    for p < n {
+        fv = try parse_one_fn(doc, p)
+        if (len(fv.fn_item.name) > 0) and (not s_starts_with(fv.fn_item.name, "_")) {
+            push(fns, fv.fn_item)
+        }
+        p = j_ws(doc, fv.next_pos)
+        if p >= n { fail "functions: unterminated array" }
+        asep = str_byte(doc, p)
+        if asep == 93 { return FnListVal(items: fns, next_pos: p + 1) }
+        if asep != 44 { fail "functions: expected ',' or ']'" }
+        p = j_ws(doc, p + 1)
+    }
+    fail "functions: unterminated array"
+}
+
+fn parse_doc_module(doc: str, mod_name: str, summary: str) DocModule ! str {
+    n = len(doc)
+    p = j_ws(doc, 0)
+    if (p >= n) or (str_byte(doc, p) != 123) { fail "doc: expected root object" }
+    p = j_ws(doc, p + 1)
+    effects: [str] = []
+    recs: [DocRecord] = []
+    chs: [DocChoice] = []
+    fns: [DocFn] = []
+    if (p < n) and (str_byte(doc, p) == 125) {
+        return DocModule(name: mod_name, import_path: "std/" + mod_name, file_path: "std/" + mod_name + ".spar", effects: effects, records: recs, choices: chs, functions: fns, summary: summary)
+    }
+    for p < n {
+        kv = try j_read_str(doc, p)
+        p = j_ws(doc, kv.next_pos)
+        if (p >= n) or (str_byte(doc, p) != 58) { fail "doc: expected ':'" }
+        p = j_ws(doc, p + 1)
+        if s_eq(kv.val, "allowed") {
+            av = try parse_allowed_effects(doc, p)
+            effects = av.items
+            p = av.next_pos
+        } elif s_eq(kv.val, "records") {
+            rv = try parse_records_array(doc, p)
+            recs = rv.items
+            p = rv.next_pos
+        } elif s_eq(kv.val, "choices") {
+            cv = try parse_choices_array(doc, p)
+            chs = cv.items
+            p = cv.next_pos
+        } elif s_eq(kv.val, "functions") {
+            fv = try parse_functions_array(doc, p)
+            fns = fv.items
+            p = fv.next_pos
+        } else {
+            p = try j_skip_val(doc, p, 1)
+        }
+        p = j_ws(doc, p)
+        if p >= n { fail "doc: unterminated root object" }
+        sep = str_byte(doc, p)
+        if sep == 125 {
+            if j_ws(doc, p + 1) != n {
+                fail "doc: trailing data after root object"
+            }
+            return DocModule(name: mod_name, import_path: "std/" + mod_name, file_path: "std/" + mod_name + ".spar", effects: effects, records: recs, choices: chs, functions: fns, summary: summary)
+        }
+        if sep != 44 { fail "doc: expected ',' or closing brace" }
+        p = j_ws(doc, p + 1)
+    }
+    fail "doc: unterminated root object"
+}
+
+fn parse_guide_list(doc: str)[GuideEntry] ! str {
+    n = len(doc)
+    p = j_ws(doc, 0)
+    if (p >= n) or (str_byte(doc, p) != 91) { fail "guide list: expected '['" }
+    p = j_ws(doc, p + 1)
+    guides: [GuideEntry] = []
+    if (p < n) and (str_byte(doc, p) == 93) {
+        if j_ws(doc, p + 1) != n { fail "guide list: trailing data after root array" }
+        return guides
+    }
+    for p < n {
+        p = j_ws(doc, p)
+        if (p >= n) or (str_byte(doc, p) != 123) { fail "guide item: expected object" }
+        p = j_ws(doc, p + 1)
+        gid = ""
+        gtitle = ""
+        gtags = ""
+        gallows = ""
+        gfile = ""
+        if (p < n) and (str_byte(doc, p) == 125) {
+            p += 1
+        } else {
+            for p < n {
+                kv = try j_read_str(doc, p)
+                p = j_ws(doc, kv.next_pos)
+                if (p >= n) or (str_byte(doc, p) != 58) { fail "guide item: expected ':'" }
+                p = j_ws(doc, p + 1)
+                if s_eq(kv.val, "id") {
+                    sv = try j_read_str(doc, p)
+                    gid = sv.val
+                    p = sv.next_pos
+                } elif s_eq(kv.val, "title") {
+                    sv = try j_read_str(doc, p)
+                    gtitle = sv.val
+                    p = sv.next_pos
+                } elif s_eq(kv.val, "tags") {
+                    sv = try j_read_str(doc, p)
+                    gtags = sv.val
+                    p = sv.next_pos
+                } elif s_eq(kv.val, "allows") {
+                    sv = try j_read_str(doc, p)
+                    gallows = sv.val
+                    p = sv.next_pos
+                } elif s_eq(kv.val, "file") {
+                    sv = try j_read_str(doc, p)
+                    gfile = sv.val
+                    p = sv.next_pos
+                } else {
+                    p = try j_skip_val(doc, p, 2)
+                }
+                p = j_ws(doc, p)
+                if p >= n { fail "guide item: unterminated" }
+                sep = str_byte(doc, p)
+                if sep == 125 {
+                    p += 1
+                    break
+                }
+                if sep != 44 { fail "guide item: expected ',' or closing brace" }
+                p = j_ws(doc, p + 1)
+            }
+        }
+        push(guides, GuideEntry(id: gid, title: gtitle, tags: gtags, allows: gallows, file: gfile, llm_export: ""))
+        p = j_ws(doc, p)
+        if p >= n { fail "guide list: unterminated array" }
+        asep = str_byte(doc, p)
+        if asep == 93 {
+            if j_ws(doc, p + 1) != n { fail "guide list: trailing data after root array" }
+            return guides
+        }
+        if asep != 44 { fail "guide list: expected ',' or ']'" }
+        p = j_ws(doc, p + 1)
+    }
+    fail "guide list: unterminated array"
+}
+
+# =============================================================================
+# 5. Curated Module Summaries & Header Fallback
+# =============================================================================
+
+pure fn module_summary(mod_name: str, fallback: str) str {
+    if s_eq(mod_name, "async") { return "Zero-C epoll/kqueue reactor, scope deadlines & SimNet" }
+    if s_eq(mod_name, "bigint") { return "Pure U128/u64 primality + arbitrary-precision BigInt, Montgomery CIOS & Miller-Rabin" }
+    if s_eq(mod_name, "cli") { return "CLI argument & environment helpers" }
+    if s_eq(mod_name, "crypto") { return "SHA-2/3, BLAKE3, AEAD, Ed25519, X25519, ML-KEM-768, ML-DSA-65" }
+    if s_eq(mod_name, "csv") { return "RFC 4180 CSV parser/encoder & tabular wrangling (select, filter, group, sort, join)" }
+    if s_eq(mod_name, "deflate") { return "Zero-C RFC 1950/1951/1952 DEFLATE, Zlib & Gzip compression/decompression + pure CRC32/Adler32 (`allow alloc`)" }
+    if s_eq(mod_name, "dfa") { return "Pure zero-alloc binary \"SDFA\" deterministic finite automaton builder, validator & O(1) evaluator (`0 allow`)" }
+    if s_eq(mod_name, "dns") { return "RFC 1035 DNS resolver over direct sockets" }
+    if s_eq(mod_name, "fixed") { return "Pure deterministic signed Q32.32 & Q48.16 fixed-point math with exact 128-bit mul/div/sqrt (`0 allow`)" }
+    if s_eq(mod_name, "fs") { return "Capability-scoped file read, write & exists helpers" }
+    if s_eq(mod_name, "gen_arena") { return "O(1) generational handle arena & intrusive free-list with overflow-safe slot retirement (`allow alloc`)" }
+    if s_eq(mod_name, "http") { return "Zero-C HTTP/1.1 client & message helpers" }
+    if s_eq(mod_name, "https") { return "Verified HTTPS client (DNS + TLS 1.3 + Hybrid PQC + CA)" }
+    if s_eq(mod_name, "json") { return "Pure RFC 8259 JSON encoder, validator & scanner (`0 allow`)" }
+    if s_eq(mod_name, "kv") { return "Durable embedded KV store (WAL + MemTable + SSTable)" }
+    if s_eq(mod_name, "llm") { return "Structured LLM inference & tool-calling client" }
+    if s_eq(mod_name, "log") { return "Structured JSONL logging (`stdout` only)" }
+    if s_eq(mod_name, "math") { return "Pure IEEE-754 f64 transcendentals, trig, hyperbolic & `erf` (`0 allow`)" }
+    if s_eq(mod_name, "mem") { return "Pure binary endianness, IEEE-754 F16/BF16/F32/F64 bit codecs, overlap-safe range ops & `RingCursor` (`0 allow`)" }
+    if s_eq(mod_name, "mesh") { return "Typed binary wire protocol, weight sync & mesh sim" }
+    if s_eq(mod_name, "ml") { return "Deterministic scikit-learn + pre/post-training ML engine (LoRA, DPO, AdamW, AllReduce)" }
+    if s_eq(mod_name, "path") { return "Pure POSIX path helpers & traversal guard (`0 allow`)" }
+    if s_eq(mod_name, "proc") { return "Capability-attenuated, argv-only subprocesses (no shell)" }
+    if s_eq(mod_name, "provenance") { return "FIPS 204 ML-DSA-65 & Ed25519 release provenance" }
+    if s_eq(mod_name, "regex") { return "Linear-time ReDoS-immune Thompson NFA regex engine (`allow alloc`)" }
+    if s_eq(mod_name, "router") { return "Zero-network HTTP/1.1 server parser, URL router & query engine (`allow alloc`)" }
+    if s_eq(mod_name, "stats") { return "Numerically stable descriptive stats, quantiles, OLS & softmax (`allow alloc`)" }
+    if s_eq(mod_name, "sync") { return "Lock-free `AtomicCounter`/`AtomicFlag`/`OnceFlag`, cyclic `SpinBarrier`, wait-free `SpscRingInt`/`SpscRingBytes` & `MpscQueue` (`allow alloc`)" }
+    if s_eq(mod_name, "table") { return "Arrow-compatible columnar tables & Quarantine ETL" }
+    if s_eq(mod_name, "test") { return "Pure assertions & deterministic property fuzzing (`0 allow`)" }
+    if s_eq(mod_name, "time") { return "Pure Gregorian calendar, RFC 3339 parse/format & durations (`0 allow`)" }
+    if s_eq(mod_name, "tls") { return "RFC 8446 TLS 1.3 + Hybrid PQC X25519MLKEM768" }
+    if s_eq(mod_name, "trace") { return "`.spartrace` v1.0 binary flight recorder & verifier" }
+    if s_eq(mod_name, "vec") { return "HNSW vector similarity search index" }
+    if s_eq(mod_name, "view") { return "Declarative visual notebook API over `.spartrace`" }
+    if s_eq(mod_name, "x509") { return "RFC 5280 / RFC 6125 X.509 certificate verifier" }
+    return fallback
+}
+
+pure fn llms_txt_summary(mod_name: str, fallback: str) str {
+    if s_eq(mod_name, "async") { return "epoll/kqueue reactor, scope & SimNet" }
+    if s_eq(mod_name, "bigint") { return "Pure BigInt, U128, Montgomery & Miller-Rabin" }
+    if s_eq(mod_name, "cli") { return "CLI args & env helpers" }
+    if s_eq(mod_name, "crypto") { return "BLAKE3, AEAD, Ed25519, ML-KEM-768, ML-DSA-65" }
+    if s_eq(mod_name, "csv") { return "RFC 4180 CSV & tabular wrangling" }
+    if s_eq(mod_name, "dns") { return "RFC 1035 DNS resolver" }
+    if s_eq(mod_name, "fs") { return "Scoped file read/write/exists" }
+    if s_eq(mod_name, "gen_arena") { return "O(1) generational handle arena & free-list" }
+    if s_eq(mod_name, "http") { return "HTTP/1.1 client & helpers" }
+    if s_eq(mod_name, "https") { return "Verified HTTPS (DNS+TLS 1.3+PQC+CA)" }
+    if s_eq(mod_name, "json") { return "Pure RFC 8259 JSON encoder/scanner" }
+    if s_eq(mod_name, "kv") { return "Durable KV store (WAL+SSTable)" }
+    if s_eq(mod_name, "llm") { return "Structured LLM & tool client" }
+    if s_eq(mod_name, "log") { return "Structured JSONL logging" }
+    if s_eq(mod_name, "math") { return "Pure IEEE-754 transcendentals & trig" }
+    if s_eq(mod_name, "mesh") { return "Binary wire protocol & mesh sim" }
+    if s_eq(mod_name, "ml") { return "Scikit-learn, AdamW, autograd, LoRA, DPO & AllReduce" }
+    if s_eq(mod_name, "path") { return "Pure POSIX paths & safety checks" }
+    if s_eq(mod_name, "proc") { return "Argv-only subprocesses (no shell)" }
+    if s_eq(mod_name, "provenance") { return "ML-DSA-65 & Ed25519 provenance" }
+    if s_eq(mod_name, "regex") { return "Linear-time ReDoS-immune Thompson NFA" }
+    if s_eq(mod_name, "router") { return "Zero-net HTTP/1.1 server & URL router" }
+    if s_eq(mod_name, "stats") { return "Stable stats, quantiles, OLS & softmax" }
+    if s_eq(mod_name, "sync") { return "Atomics, cyclic SpinBarrier, SPSC rings & MpscQueue" }
+    if s_eq(mod_name, "table") { return "Arrow tables & Quarantine ETL" }
+    if s_eq(mod_name, "test") { return "Pure assertions & property fuzzing" }
+    if s_eq(mod_name, "time") { return "Pure Gregorian calendar & RFC 3339" }
+    if s_eq(mod_name, "tls") { return "TLS 1.3 + Hybrid PQC X25519MLKEM768" }
+    if s_eq(mod_name, "trace") { return "`.spartrace` binary flight recorder" }
+    if s_eq(mod_name, "vec") { return "HNSW vector similarity index" }
+    if s_eq(mod_name, "view") { return "Visual notebook API over `.spartrace`" }
+    if s_eq(mod_name, "x509") { return "RFC 5280/6125 X.509 verifier" }
+    return fallback
+}
+
+pure fn parse_header_summary_text(src: str) str {
+    n = len(src)
+    pos = 0
+    line_idx = 0
+    for (pos < n) and (line_idx < 5) {
+        nl = bytes_find_byte(src, 10, pos)
+        end_pos = nl
+        if end_pos < 0 { end_pos = n }
+        line = s_trim(str_slice(src, pos, end_pos))
+        if s_starts_with(line, "#") {
+            p = 0
+            ln = len(line)
+            for (p < ln) and (str_byte(line, p) == 35) {
+                p += 1
+            }
+            rest = s_trim(str_slice(line, p, ln))
+            # Check for UTF-8 em-dash (0xE2 0x80 0x94)
+            rn = len(rest)
+            for i in 0..rn {
+                if ((i + 2) < rn) and ((str_byte(rest, i) == 226) and ((str_byte(rest, i + 1) == 128) and (str_byte(rest, i + 2) == 148))) {
+                    return s_trim(str_slice(rest, i + 3, rn))
+                }
+            }
+            return rest
+        }
+        if nl < 0 { break }
+        pos = nl + 1
+        line_idx += 1
+    }
+    return "Pure SparLang standard library module"
+}
+
+# =============================================================================
+# 6. Markdown Generators
+# =============================================================================
+
+fn format_allow_cell(effects: [str]) str {
+    if len(effects) == 0 { return "**pure (`0`)**" }
+    return join_backticked(effects, -1)
+}
+
+fn format_use_example(mod: DocModule) str {
+    if len(mod.effects) == 0 {
+        return "use " + mod.import_path
+    }
+    return "use " + mod.import_path + " allow " + join_strs(mod.effects, ", ")
+}
+
+fn count_total_fns(modules: [DocModule]) int {
+    tot = 0
+    for i in 0..len(modules) {
+        mod: DocModule = modules[i]
+        tot += len(mod.functions)
+    }
+    return tot
+}
+
+fn build_compact_std_table(modules: [DocModule]) str {
+    out = bytes_new(4096)
+    b_line(out, "| Module | Required `allow` | Key Types & Top Exported Functions |")
+    b_line(out, "| :--- | :--- | :--- |")
+    n = len(modules)
+    for i in 0..n {
+        mod: DocModule = modules[i]
+        parts: [str] = []
+        if len(mod.records) > 0 {
+            rnames: [str] = []
+            for r in 0..len(mod.records) {
+                rec: DocRecord = mod.records[r]
+                push(rnames, rec.name)
+            }
+            push(parts, "types: " + join_backticked(rnames, 3))
+        }
+        if len(mod.choices) > 0 {
+            cnames: [str] = []
+            for c in 0..len(mod.choices) {
+                ch: DocChoice = mod.choices[c]
+                push(cnames, ch.name)
+            }
+            push(parts, "choices: " + join_backticked(cnames, 2))
+        }
+        if len(mod.functions) > 0 {
+            fnames: [str] = []
+            for f in 0..len(mod.functions) {
+                fn_i: DocFn = mod.functions[f]
+                push(fnames, fn_i.name)
+            }
+            fn_str = format_top_fns(fnames)
+            push(parts, fn_str)
+        }
+        detail = mod.summary
+        if len(parts) > 0 {
+            detail = join_strs(parts, "; ")
+        }
+        _a = bytes_push_str(out, "| `")
+        _b = bytes_push_str(out, mod.import_path)
+        _c = bytes_push_str(out, "` | ")
+        _d = bytes_push_str(out, format_allow_cell(mod.effects))
+        _e = bytes_push_str(out, " | ")
+        _f = bytes_push_str(out, sanitize_md_cell(detail))
+        _g = bytes_push_str(out, " |")
+        if (i + 1) < n { b_nl(out) }
+    }
+    return bytes_take_str(out)
+}
+
+fn build_llms_txt_std_table(modules: [DocModule]) str {
+    out = bytes_new(4096)
+    b_line(out, "| Module | `allow` | Purpose |")
+    b_line(out, "| :--- | :--- | :--- |")
+    n = len(modules)
+    for i in 0..n {
+        mod: DocModule = modules[i]
+        eff = "pure"
+        if len(mod.effects) > 0 {
+            eff = join_strs(mod.effects, ", ")
+        }
+        desc = sanitize_md_cell(llms_txt_summary(mod.name, mod.summary))
+        _a = bytes_push_str(out, "| `")
+        _b = bytes_push_str(out, mod.import_path)
+        _c = bytes_push_str(out, "` | ")
+        _d = bytes_push_str(out, eff)
+        _e = bytes_push_str(out, " | ")
+        _f = bytes_push_str(out, desc)
+        _g = bytes_push_str(out, " |")
+        if (i + 1) < n { b_nl(out) }
+    }
+    return bytes_take_str(out)
+}
+
+fn build_full_std_reference(modules: [DocModule]) str {
+    out = bytes_new(65536)
+    sec = bytes_new(4096)
+    fb = bytes_new(256)
+    n = len(modules)
+    for i in 0..n {
+        mod: DocModule = modules[i]
+        bytes_clear(sec)
+        _h1 = bytes_push_str(sec, "### `")
+        _h2 = bytes_push_str(sec, mod.import_path)
+        _h3 = bytes_push_str(sec, "` (`")
+        _h4 = bytes_push_str(sec, mod.file_path)
+        _h5 = bytes_push_str(sec, "`)")
+        b_nl(sec)
+        b_nl(sec)
+        _p1 = bytes_push_str(sec, "- **Purpose:** ")
+        _p2 = bytes_push_str(sec, mod.summary)
+        b_nl(sec)
+        _c1 = bytes_push_str(sec, "- **Required capabilities:** ")
+        _c2 = bytes_push_str(sec, format_allow_cell(mod.effects))
+        b_nl(sec)
+        _u1 = bytes_push_str(sec, "- **Import syntax:** `")
+        _u2 = bytes_push_str(sec, format_use_example(mod))
+        _u3 = bytes_push(sec, 96)
+        b_nl(sec)
+        b_nl(sec)
+        if len(mod.records) > 0 {
+            b_line(sec, "**Records:**")
+            b_nl(sec)
+            for r in 0..len(mod.records) {
+                rec: DocRecord = mod.records[r]
+                bytes_clear(fb)
+                for fi in 0..len(rec.fields) {
+                    fld: DocField = rec.fields[fi]
+                    if fi > 0 { _cs = bytes_push_str(fb, ", ") }
+                    _fn = bytes_push_str(fb, fld.name)
+                    _cl = bytes_push_str(fb, ": ")
+                    _ft = bytes_push_str(fb, fld.typ)
+                }
+                _r1 = bytes_push_str(sec, "- `record ")
+                _r2 = bytes_push_str(sec, rec.name)
+                _r3 = bytes_push_str(sec, "` (")
+                _r4 = bytes_push_int(sec, rec.packed_bytes)
+                _r5 = bytes_push_str(sec, " B packed): `\{ ")
+                _r6 = bytes_push_str(sec, fb)
+                _r7 = bytes_push_str(sec, " \}`")
+                b_nl(sec)
+                for ci in 0..len(rec.checks) {
+                    _k1 = bytes_push_str(sec, "  - `check ")
+                    _k2 = bytes_push_str(sec, rec.checks[ci])
+                    _k3 = bytes_push(sec, 96)
+                    b_nl(sec)
+                }
+                for mi in 0..len(rec.methods) {
+                    _m1 = bytes_push_str(sec, "  - method: `")
+                    _m2 = bytes_push_str(sec, rec.methods[mi])
+                    _m3 = bytes_push(sec, 96)
+                    b_nl(sec)
+                }
+            }
+            b_nl(sec)
+        }
+        if len(mod.choices) > 0 {
+            b_line(sec, "**Choices:**")
+            b_nl(sec)
+            for ci in 0..len(mod.choices) {
+                ch: DocChoice = mod.choices[ci]
+                _ch1 = bytes_push_str(sec, "- `choice ")
+                _ch2 = bytes_push_str(sec, ch.name)
+                _ch3 = bytes_push_str(sec, "`: `")
+                _ch4 = bytes_push_str(sec, join_strs(ch.variants, ", "))
+                _ch5 = bytes_push(sec, 96)
+                b_nl(sec)
+            }
+            b_nl(sec)
+        }
+        if len(mod.functions) > 0 {
+            _ef1 = bytes_push_str(sec, "**Exported Functions (")
+            _ef2 = bytes_push_int(sec, len(mod.functions))
+            _ef3 = bytes_push_str(sec, "):**")
+            b_nl(sec)
+            b_nl(sec)
+            b_line(sec, "```text")
+            for fi in 0..len(mod.functions) {
+                fn_item: DocFn = mod.functions[fi]
+                _fs1 = bytes_push_str(sec, fn_item.signature)
+                has_ext = false
+                if len(fn_item.effects) > 0 {
+                    _ex1 = bytes_push_str(sec, "  # effects: ")
+                    _ex2 = bytes_push_str(sec, join_strs(fn_item.effects, ","))
+                    has_ext = true
+                }
+                if len(fn_item.given_list) > 0 {
+                    if has_ext { _sp1 = bytes_push_str(sec, " | ") } else { _sp2 = bytes_push_str(sec, "  # ") }
+                    _ex3 = bytes_push_str(sec, "given: ")
+                    _ex4 = bytes_push_str(sec, join_strs(fn_item.given_list, "; "))
+                    has_ext = true
+                }
+                if len(fn_item.ensure_list) > 0 {
+                    if has_ext { _sp3 = bytes_push_str(sec, " | ") } else { _sp4 = bytes_push_str(sec, "  # ") }
+                    _ex5 = bytes_push_str(sec, "ensure: ")
+                    _ex6 = bytes_push_str(sec, join_strs(fn_item.ensure_list, "; "))
+                }
+                b_nl(sec)
+            }
+            b_line(sec, "```")
+            b_nl(sec)
+        }
+        sec_str = s_rstrip(str_slice(sec, 0, len(sec)))
+        if i > 0 {
+            b_nl(out)
+            b_nl(out)
+        }
+        _w = bytes_push_str(out, sec_str)
+    }
+    return bytes_take_str(out)
+}
+
+fn build_guides_section(guides: [GuideEntry]) str {
+    out = bytes_new(16384)
+    n = len(guides)
+    for i in 0..n {
+        g: GuideEntry = guides[i]
+        if i > 0 {
+            b_nl(out)
+            b_nl(out)
+        }
+        _h1 = bytes_push_str(out, "### Recipe ")
+        b_pad2(out, i + 1)
+        _h2 = bytes_push_str(out, ": ")
+        _h3 = bytes_push_str(out, g.title)
+        _h4 = bytes_push_str(out, " (`")
+        _h5 = bytes_push_str(out, g.id)
+        _h6 = bytes_push_str(out, "`)")
+        b_nl(out)
+        b_nl(out)
+        _s1 = bytes_push_str(out, "- **Source:** [`")
+        _s2 = bytes_push_str(out, g.file)
+        _s3 = bytes_push_str(out, "`](")
+        _s4 = bytes_push_str(out, g.file)
+        _s5 = bytes_push_str(out, ") | **Allows:** `")
+        _s6 = bytes_push_str(out, g.allows)
+        _s7 = bytes_push_str(out, "` | **Tags:** ")
+        _s8 = bytes_push_str(out, g.tags)
+        b_nl(out)
+        b_nl(out)
+        fence = "```"
+        if s_contains(g.llm_export, "```") {
+            fence = "````"
+        }
+        _f1 = bytes_push_str(out, fence)
+        b_line(out, "spar")
+        b_line(out, g.llm_export)
+        _f2 = bytes_push_str(out, fence)
+    }
+    return bytes_take_str(out)
+}
+
+fn build_skill_body(version: str, modules: [DocModule], root_prefix: str) str {
+    total_fns = count_total_fns(modules)
+    nmods = len(modules)
+    std_table = build_compact_std_table(modules)
+    principles_link = root_prefix + "PRINCIPLES.md"
+    out = bytes_new(32768)
+
+    b_line(out, "# SparLang Principles-First Coding Skill")
+    b_nl(out)
+    b_line(out, "> **Compiler:** `" + version + "` | **Stdlib:** " + int_to_str(nmods) + " zero-C modules (" + int_to_str(total_fns) + " public fns) | **Targets:** Linux AArch64 (`680 B`), Linux `x86_64` (`568 B`), Apple Silicon macOS (`33.3 KB` + Seatbelt `--sandbox`), Windows `x86_64` PE32+ (`2,048 B`).")
+    b_nl(out)
+    b_line(out, "Apply this skill whenever writing, reviewing, or refactoring SparLang (`.spar`) code. Every rule below mirrors SparLang's live self-hosted compiler and [PRINCIPLES.md](" + principles_link + ") — **never invent syntax, keywords, or stdlib APIs**.")
+    b_nl(out)
+    b_line(out, "---")
+    b_nl(out)
+    b_line(out, "## 1. Non-Negotiable Principles, Mission & Vision (The Guardrails)")
+    b_nl(out)
+    b_line(out, "**Mission & Vision:** SparLang is a compiled, memory-safe, capability-sandboxed systems and AI language built for **human + AI collaboration** — Python readability, Go simplicity, bare-metal zero-C speed, and kernel-enforced security in one self-hosted toolchain.")
+    b_nl(out)
+    b_line(out, "1. **Zero-C / Zero-External-Toolchain:** Never emit C shims, `extern fn` FFI, `libc` calls, or shell commands (`sh -c`). Never suggest `gcc`, `clang`, `llvm`, Xcode, or MSVC. Use the " + int_to_str(nmods) + " pure-SparLang `std/*` modules first; for external binaries, use argv-only `std/proc` with an exact path (`allow proc(\"/usr/bin/exact\")`).")
+    b_line(out, "2. **Least-Privilege `allow` Discipline:** Default to `pure fn` (`0 allow`). Declare ONLY minimum capabilities actually used; ALWAYS prefer path-scoped `allow fs.read(\"/exact/dir\")`, `allow fs.write(\"/exact/dir\")`, `allow proc(\"/usr/bin/exact\")`, bounded `allow alloc 16MB`, and attenuated imports (`use std/log allow stdout`, `use std/fs allow fs.read, fs.write, alloc`). **NEVER** silence `E0401`/`E0406`/`E0407`/`E0408`/`E0409`/`E0410` with blanket `allow` or `@suppress` (security errors are unsuppressible).")
+    b_line(out, "3. **Contracts & Semantic Types First:** Encode invariants in ranged ints (`port: 1024..65535`), `record` `check`, `given`/`ensure`, exhaustive `choice`/`match`, `T ! E` + `try expr with \"ctx\"`, LIFO `defer`, `arena` slabs in hot loops, `Secret` (`mlock` + `secret_zero`, `E0407`) for keys/tokens, and compile-time `json_decode<T>` for JSON.")
+    b_line(out, "4. **One Canonical Way (Zero Footguns):** Parenthesize mixed arithmetic+bitwise and `and`+`or` (`E0201`), never chain comparisons (`a < b < c`), never mix `int + float` (`E0301`, use `as float`/`as int`), never mutate read-only params (`E0501`), escape literal braces in strings as `\\\{`/`\\\}`, and keep code formatted with `spar fmt`.")
+    b_line(out, "5. **Mandatory Verify Loop:** Before claiming `.spar` code is done, ALWAYS run:")
+    b_line(out, "   1. `spar fmt --check <file_or_dir>` (or `spar fmt -w <file_or_dir>` for recursive canonical formatting)")
+    b_line(out, "   2. `spar check --strict --strict-fmt --format=agent [--max-allow=<csv>] <file.spar>` (`W1008` enforces canonical format; add `--prove` for `given`/`ensure`)")
+    b_line(out, "   3. `spar test --sandbox <file.spar>` (or `spar run --sandbox <file.spar>`)")
+    b_line(out, "   4. When MCP (`spar_mcp`) is connected, use its 7 live tools instead of guessing: **`spar_principles`**, **`spar_stdlib_doc`**, **`spar_guide_list`**, **`spar_guide_get`**, **`spar_explain`**, **`spar_check`**, and **`spar_verify_code`**.")
+    b_nl(out)
+    b_line(out, "---")
+    b_nl(out)
+    b_line(out, "## 2. Exact Syntax & Type System Cheat Sheet")
+    b_nl(out)
+    b_line(out, "- **Types:** `int` (overflow-checked 64-bit; wrapping `+%`, `-%`, `*%`), `lo..hi` (auto-packed range), `float` (`f64`), `bool`, `str` (`\"hi \{x\}\"`, literal `\\\{` `\\\}`), `bytes`, `[T]`, `\{K: V\}`, `record`, `choice`, `T?` (`none`), `T ! E`, `Secret`, `Tensor`, `Chan`, `Chan?`.")
+    b_line(out, "- **Capabilities:** `allow stdout`, `allow stderr`, `allow stdin`, `allow alloc` / `allow alloc 16MB`, `allow clock`, `allow env`, `allow fs.read(\"/exact/dir\")`, `allow fs.write(\"/exact/dir\")`, `allow net.connect`, `allow net.listen`, `allow proc(\"/usr/bin/exact\")`.")
+    b_line(out, "- **Imports & Flow:** `use std/json` (pure) or `use std/fs allow fs.read, fs.write, alloc`; `if`/`elif`/`else`; one loop `for i in 0..n` / `for x in xs` / `for cond` / `for`; `#` comments; no semicolons, no `let`/`var`/`mut`, `and`/`or`/`not`, explicit `return`.")
+    b_line(out, "- **v0.6.2 Speed, Security & DX Built-ins:**")
+    b_line(out, "  - **Growable `bytes` & zero-copy `str_slice`:** `bytes_push(buf, b)` auto-grows capacity exponentially (arena-aware, `E0407` Secret-guarded); `bytes_push_str(buf, s)` appends an entire `str`/`bytes` in one call; `bytes_clear(buf)` (`0 allow`, `pure fn` safe) resets `len(buf)` to `0` in O(1) while preserving allocated capacity; `str_slice(s, lo, hi)` on immutable `str` is an O(1) zero-copy view (copying snapshot on mutable `bytes`).")
+    b_line(out, "  - **Zero-`allow` CLI arguments & 5/5 runtime read-only narrowing:** `arg_count()` and `arg_at(i)` require `0 allow` in `run \{\}` / impure `fn` (forbidden with `E0402` in `pure fn` and `E0503` in `parallel \{\}`; `env_get` remains strictly gated by `allow env`; `spar inspect --json` reports `\"reads_argv\": true|false`). `sandbox_restrict_read(dir: str) bool` (`allow fs.read`) stacks a monotonic runtime read-only subtree ratchet across **all 5 targets**: Linux (Landlock LSM), Windows `x86_64`/ARM64 (`GetFinalPathNameByHandleW` anti-junction guard), and Apple Silicon macOS (`.bss 0x803000` atomic spinlock + `_realpath` canonicalization with parent-only resolution on `O_NOFOLLOW`/`fs_lstat` calls).")
+    b_line(out, "  - **Actionable diagnostics & dead string DCE:** `E0110` (missing `run \{ ... \}` entry block in executable `spar build`/`spar run`), `E0111` (`use 'elif' instead of 'else if'` with zero cascading errors), `E0301` (`expected '<T>', got '<U>'`), `E0303`/`E0310`/`E0304` (offending symbol name), and `E0311` (`'<fn>': expected N, got M`) across human, JSON, compact, and agent formatters; dead string-literal pool DCE across all 5 targets + hot-first Linux Seccomp-BPF ordering.")
+    b_line(out, "- **v0.6.1 Native Concurrency, Bitwise, FS & Stderr Built-ins:**")
+    b_line(out, "  - **Lock-free MPMC channels (`Chan`) & 0..8-arg `parallel \{\}` (incl. `allow alloc` callees):** `chan_new(cap)` (`allow alloc`, power-of-two rounded), `chan_send(ch, v) bool`, `chan_recv(ch) int?`, `chan_try_send(ch, v) bool`, `chan_try_recv(ch) int?`, `chan_close(ch)`, `chan_len(ch) int`. `parallel \{ ... \}` accepts both `pure fn` AND thread-safe `allow alloc`-only `fn` callees (e.g. `std/bigint`, `std/json`, `std/crypto`, `bytes`/`str` builders; 0..8 args per branch; `> 8` args, `Result` returns, `arena`, or any non-`alloc` effect emits `E0503`; `pure fn` remains strictly zero-alloc).")
+    b_line(out, "  - **Pure hardware bit ops (`0 allow`):** `bit_popcount(x)`, `bit_clz(x)`, `bit_ctz(x)`, `bit_rotl(x, k)`, `bit_rotr(x, k)`, `bit_umul128_hi(a, b)` (single-instruction AArch64 / `x86_64` codegen).")
+    b_line(out, "  - **Native FS, zero-init bytes, buffered stdout, SIMD search/dot-product, zero-copy move & HW CRC32 (`v0.6.4`–`v0.6.16`):** `fs_list_dir(path) [str]` (`allow fs.read, alloc`, `O_NOFOLLOW`), `fs_list_dir_typed(path) [str]` (`allow fs.read, alloc`, `O_NOFOLLOW`, single-syscall `\"\{kind\}\\t\{size\}\\t\{name\}\"` where `kind` is `0=unknown, 1=file, 2=dir, 3=symlink/reparse, 4=other`, `size` is `-1` on Linux/macOS or 64-bit file size on Windows), `fs_lstat(path) [int]` (`allow fs.read, alloc`, single-syscall 8-int `[kind, size, dev, ino, mode, errno, mtime_sec, mtime_ns]` where `kind` is `0=err, 1=file, 2=dir, 3=symlink, 4=other`; Windows clamps pre-1970 `FILETIME` to `0, 0`), `fs_read_nofollow(path, max_bytes) bytes` (`allow fs.read, alloc`, TOCTOU-free `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` / `FILE_FLAG_OPEN_REPARSE_POINT` + `fstat`/`GetFileType`+`GetFileInformationByHandle` regular-file check + bounded read with 1-byte overshoot probe; `len >= 0` ok, `-1` I/O/invalid, `-2` symlink/reparse, `-3` dir/FIFO/pipe/device, `-4` `> max_bytes`), `fs_read_range_nofollow(path, offset, max_bytes) bytes` (`allow fs.read, alloc`, atomic `O_NOFOLLOW` + regular-file check + `pread64`/`_pread`/`SetFilePointerEx`+`ReadFile` reading at most `max_bytes` from `offset >= 0` without failing on `file_size > max_bytes`; `len >= 0` actual bytes read, `-1` I/O/invalid, `-2` symlink/reparse, `-3` dir/FIFO/device), `fs_write_nofollow(path, data) int` (`allow fs.write`, atomic no-follow open without pre-check `O_TRUNC` -> regular-file verify -> `ftruncate(0)`/`SetEndOfFile` -> full write loop; `>= 0` bytes written, `-1` I/O/invalid, `-2` symlink/reparse, `-3` dir/FIFO/device), `stdin_read_max(max_bytes) bytes` (`allow stdin, alloc`, bounded streaming EOF read with 1-byte overshoot probe; `len >= 0` ok, `-1` I/O/invalid, `-4` `> max_bytes`), `fs_is_dir(path) bool` (`O_NOFOLLOW`), `fs_is_symlink(path) bool`, `fs_stat_size(path) int` (`allow fs.read`, `O_NOFOLLOW`), `bytes_zeroed(n) bytes` (`allow alloc`, O(1) OS zero-pages outside `arena`), `bytes_take_str(b) str` (`allow alloc`, O(1) zero-copy NUL-terminated ownership transfer resetting `b` to empty `\{0,0,0\}`, arena-domain-safe, rejects `Secret`), `bytes_crc32_update(crc, buf, start, end_pos) int` (`pure fn`, `0 allow`, exclusive-end `[start, end_pos)` IEEE 802.3 CRC-32 on `bytes` or `str`, ARMv8 HW `CRC32X`/`CRC32B` + x64 4x unrolled table), `bytes_dot_i8(a, a_off, b, b_off, n) int` (`pure fn`, `0 allow`, 100% cross-ISA bit-exact signed `int8 * int8 -> int64` dot product using NEON `smull`/`sadalp` and baseline SSE2 `pmaddwd`/`paddq` with overflow-safe `trap 103` bounds checks, zero `i16`/`i32` overflow even on `-128 * -128`), `bytes_dot_q4_k_f64(w_q4k, w_off, x, nblocks) float` (`pure fn`, `0 allow`, hardware NEON `fcvt d,h`+`fmla.2d` / SSE2 `cvtdq2pd`+`mulpd` exact IEEE-754 `f64` GGML Q4_K superblock row dot product with overflow-safe `trap 103` bounds checks), `stderr_write(s)` / `eprint(s)` (`allow stderr`), `stdout_flush()` (`allow stdout` — `print`/`stdout_write` inside loops or `fn`s automatically use a tree-shaken 8 KiB `.bss` buffer with auto-flush barriers before exit/trap/stdin/stderr/proc/tcp), pure `0 allow` NEON/SSE2 16 B/iter search intrinsics on `str` or `bytes` (all 4 `*_range` forms uniformly clamp `start < 0 -> 0` and `end` to `len(buf)`): `bytes_find_byte(buf, byte_val, start) int`, `bytes_find_byte_range(buf, byte_val, start, end) int`, `bytes_find_any3(buf, c1, c2, c3, start) int`, `bytes_find_any3_range(buf, c1, c2, c3, start, end) int`, `bytes_find_json_esc(buf, start) int`, `bytes_find_json_esc_range(buf, start, end) int` (first byte `< 32` or `'\"'` or `'\\'`, UTF-8 safe), `bytes_find_non_ascii(buf, start) int`, `bytes_find_non_ascii_range(buf, start, end) int` (first byte `>= 0x80`), and tree-shaken `pure fn`-safe bulk/zero-alloc append intrinsics returning `int` (`bytes_appended`): `bytes_copy_slice(dst, src, start, end_pos) int` (exclusive-end `[start, end_pos)` clamped to `[0, len(src)]`, 32/16 B/iter NEON/SSE2 bulk copy, self-append `dst == src` safe) and `bytes_push_int(dst, v) int` (zero-alloc signed 64-bit decimal incl. `INT64_MIN`).")
+    b_line(out, "  - **Strict `push()` diagnostics (`v0.6.15`):** Multi-level nested record `push(a.b.c.xs, v)` automatically writes back reallocated sequence handles; `spar check --strict` emits `W1005` on bare `push(param_seq, v)` in functions that do not return `[T]`.")
+    b_line(out, "  - **Zero-alloc Ed25519 batch verify & CNSA 2.0 Level 5 PQC (`std/crypto`):** `ws = ed25519_workspace_new()` + pure zero-alloc `ed25519_verify_ws(pub32, msg, sig64, ws) bool` (usable directly inside multi-core `parallel \{\}` workers; legacy `ed25519_verify` streams SHA-512 in a constant 32 KB arena), plus pure-SparLang FIPS 203 `ML-KEM-1024`, FIPS 204 `ML-DSA-87`, and FIPS 205 `SLH-DSA-SHA2-256f`.")
+    b_line(out, "  - **TCP networking, SO_REUSEPORT, zero-copy slice write & Slowloris socket timeouts (`allow net.listen` / `allow net.connect`, `v0.7.0`):** `tcp_listen(port) int` (`TCP_NODELAY=1`, backlog `1024`), `tcp_listen_reuseport(port) int` (`SO_REUSEPORT` on Linux/macOS, `SO_REUSEADDR` on Windows for multi-worker `parallel \{\}` reactors), `tcp_accept(srv) int` (`TCP_NODELAY=1`), `tcp_connect(port) int`, `tcp_connect_ipv4(ip_net_u32: int, port: int) int` (packed network-order IPv4 `int`, e.g. `16777343` for `127.0.0.1`; rejects `str` with `E0301`), `tcp_set_nodelay(fd: int, enable: int) int`, `tcp_set_timeout(fd, timeout_ms) int` or `tcp_set_timeout(fd, recv_ms, send_ms) int` (`SO_RCVTIMEO`/`SO_SNDTIMEO` across all 5 targets, returns `0` or `-errno`), `tcp_read(fd, max_n) str`, `tcp_read_bytes(fd, max_n) bytes`, `tcp_read_into(fd, buf, max_n) int`, `tcp_write(fd, s) int`, `tcp_write_bytes(fd, b) int`, `tcp_write_slice(fd, buf, off, n) int` (zero-alloc bounds-checked slice write rejecting `Secret` via `E0407`), `tcp_close(fd) int`. Also pure `0 allow` `bytes_starts_with(buf, prefix) bool` (`str` or `bytes`).")
+    b_line(out, "  - **Zero-C WebAssembly 1.0 MVP + WASI Preview 1 (`--target=wasm32`, `v0.7.0`):** `spar build --target=wasm32 file.spar [-o out.wasm]` emits standalone `.wasm` binaries (default `a.wasm`) directly from SparLang with zero C/LLVM/wasm-ld. Pure `0 allow` modules emit **0 imports** (`43 B` minimal compute); `allow stdout` modules tree-shake WASI `wasi_snapshot_preview1.fd_write` (`136 B` minimal hello); `allow alloc` emits bump-allocator + `memory.grow`; checked `i64` overflow and bounds violations trap via `unreachable`. Fail-closed: rejects `fs.*`, `net.*`, `proc`, `ffi`, `extern fn`, `parallel`, `Chan`, and `Secret`.")
+    b_line(out, "  - **Hardware crypto & big integers:** Automatic CPUID/HWCAP SHA-256 acceleration (`sha256_hex` / `sha256_bytes`), plus reusable 0-effect `Sha256Ws` / `sha256_ws_new()` / `pure fn sha256_into(...)` for multi-core `parallel \{\}` hashing, and 100% pure `std/bigint` (`U128`, arbitrary-precision `BigInt`, Montgomery exponentiation, Stein GCD, Miller-Rabin).")
+    b_line(out, "  - **Field-indexed assignment & formatting:** Direct `rec.field[idx] = val` for map, `bytes`, and `[T]` record fields; multi-path & CRLF-tolerant `spar fmt --check <p1> <p2> ...` / `spar fmt -w <dir>`.")
+    b_nl(out)
+    b_line(out, "### Verified Patterns (All Checked by `spar check --strict`)")
+    b_nl(out)
+    b_line(out, "**Records, ranges, `check`, methods, `pure fn`, `given`/`ensure`, `example`, `for i in 0..n`:**")
+    b_line(out, "```spar")
+    b_line(out, "allow stdout")
+    b_nl(out)
+    b_line(out, "record ServerConfig \{")
+    b_line(out, "    port: 1024..65535 = 8080")
+    b_line(out, "    retries: 0..10 = 3")
+    b_line(out, "    check retries <= 10")
+    b_nl(out)
+    b_line(out, "    fn bump_retries() \{")
+    b_line(out, "        if retries < 10 \{")
+    b_line(out, "            retries += 1")
+    b_line(out, "        \}")
+    b_line(out, "    \}")
+    b_line(out, "\}")
+    b_nl(out)
+    b_line(out, "pure fn sum_prefix(n: int) int \{")
+    b_line(out, "    given n >= 0")
+    b_line(out, "    ensure it >= 0")
+    b_line(out, "    total = 0")
+    b_line(out, "    for i in 0..n \{")
+    b_line(out, "        total += i")
+    b_line(out, "    \}")
+    b_line(out, "    return total")
+    b_line(out, "\}")
+    b_nl(out)
+    b_line(out, "example sum_prefix \{")
+    b_line(out, "    sum_prefix(0) == 0")
+    b_line(out, "    sum_prefix(5) == 10")
+    b_line(out, "\}")
+    b_nl(out)
+    b_line(out, "run \{")
+    b_line(out, "    cfg = ServerConfig()")
+    b_line(out, "    cfg.bump_retries()")
+    b_line(out, "    print(\"port=\{cfg.port\} retries=\{cfg.retries\} sum=\{sum_prefix(5)\}\")")
+    b_line(out, "\}")
+    b_line(out, "```")
+    b_nl(out)
+    b_line(out, "**Exhaustive `choice`/`match`, `T ! E` (`fail`, `try ... with`, `or`, `catch`), and LIFO `defer`:**")
+    b_line(out, "```spar")
+    b_line(out, "allow stdout")
+    b_nl(out)
+    b_line(out, "choice Verdict \{")
+    b_line(out, "    Allow(int)")
+    b_line(out, "    Deny(int)")
+    b_line(out, "\}")
+    b_nl(out)
+    b_line(out, "pure fn parse_port(p: int) int ! str \{")
+    b_line(out, "    if (p < 1024) or (p > 65535) \{")
+    b_line(out, "        fail \"port out of range\"")
+    b_line(out, "    \}")
+    b_line(out, "    return p")
+    b_line(out, "\}")
+    b_nl(out)
+    b_line(out, "pure fn check_endpoint(p: int) int ! str \{")
+    b_line(out, "    port = try parse_port(p) with \"validating endpoint\"")
+    b_line(out, "    return port")
+    b_line(out, "\}")
+    b_nl(out)
+    b_line(out, "pure fn label_verdict(v: Verdict) str \{")
+    b_line(out, "    match v \{")
+    b_line(out, "        Allow(code) \{ return \"allow:\{code\}\" \}")
+    b_line(out, "        Deny(code) \{ return \"deny:\{code\}\" \}")
+    b_line(out, "    \}")
+    b_line(out, "    return \"unreachable\"")
+    b_line(out, "\}")
+    b_nl(out)
+    b_line(out, "run \{")
+    b_line(out, "    defer \{ print(\"done\") \}")
+    b_line(out, "    ok = check_endpoint(8443) or 8080")
+    b_line(out, "    fb = check_endpoint(80) catch err \{")
+    b_line(out, "        print(\"root=\{err_root(err)\}\")")
+    b_line(out, "        8080")
+    b_line(out, "    \}")
+    b_line(out, "    print(\"\{label_verdict(Allow(ok))\} fb=\{fb\}\")")
+    b_line(out, "\}")
+    b_line(out, "```")
+    b_nl(out)
+    b_line(out, "**Scoped `allow`, bounded `allow alloc`, `arena`, `use ... allow ...`, and `json_decode<T>`:**")
+    b_line(out, "```spar")
+    b_line(out, "allow stdout")
+    b_line(out, "allow alloc 16MB")
+    b_line(out, "allow fs.read(\"/tmp\")")
+    b_nl(out)
+    b_line(out, "use std/json")
+    b_line(out, "use std/log allow stdout")
+    b_nl(out)
+    b_line(out, "record JobSpec \{")
+    b_line(out, "    id: 1..100000")
+    b_line(out, "    name: str")
+    b_line(out, "    ok: bool")
+    b_line(out, "\}")
+    b_nl(out)
+    b_line(out, "pure fn decode_job(raw: str) JobSpec ! str \{")
+    b_line(out, "    return try json_decode<JobSpec>(raw) with \"decoding JobSpec\"")
+    b_line(out, "\}")
+    b_nl(out)
+    b_line(out, "run \{")
+    b_line(out, "    probe = fs_read(\"/tmp/spar_probe_missing\")")
+    b_line(out, "    raw = \"\\\{\" + json_kv_int(\"id\", 7) + \",\" + json_kv_str(\"name\", \"build\") + \",\" + json_kv_bool(\"ok\", true) + \"\\\}\"")
+    b_line(out, "    arena 16384 \{")
+    b_line(out, "        job = decode_job(raw) catch _e \{")
+    b_line(out, "            JobSpec(id: 1, name: \"fallback\", ok: false)")
+    b_line(out, "        \}")
+    b_line(out, "        log_info(\"probe_len=\{len(probe)\} id=\{job.id\} name=\{job.name\} ok=\{job.ok\}\")")
+    b_line(out, "    \}")
+    b_line(out, "\}")
+    b_line(out, "```")
+    b_nl(out)
+    b_line(out, "**`Secret` (`E0407` guard) and native `Tensor` (`tensor_zeros`, `tensor_clone`, `@`, `tensor_free`):**")
+    b_line(out, "```spar")
+    b_line(out, "allow stdout")
+    b_line(out, "allow alloc")
+    b_nl(out)
+    b_line(out, "use std/crypto allow alloc")
+    b_nl(out)
+    b_line(out, "run \{")
+    b_line(out, "    key_bytes = str_to_bytes(\"0123456789abcdef0123456789abcdef\")")
+    b_line(out, "    sec = secret_from_bytes(key_bytes)")
+    b_line(out, "    defer \{ _z = secret_zero(sec) \}")
+    b_line(out, "    digest = blake3_hex(\"spar-secret-demo\")")
+    b_nl(out)
+    b_line(out, "    a = tensor_zeros(2, 2)")
+    b_line(out, "    b = tensor_clone(a)")
+    b_line(out, "    tensor_set(a, 0, 0, 2.0)")
+    b_line(out, "    tensor_set(b, 0, 0, 3.0)")
+    b_line(out, "    prod = a @ b")
+    b_line(out, "    val = tensor_get(prod, 0, 0)")
+    b_line(out, "    tensor_free(a)")
+    b_line(out, "    tensor_free(b)")
+    b_line(out, "    tensor_free(prod)")
+    b_line(out, "    print(\"digest=\{str_slice(digest, 0, 12)\} secret_len=\{len(sec)\} prod00=\{val\}\")")
+    b_line(out, "\}")
+    b_line(out, "```")
+    b_nl(out)
+    b_line(out, "**Monomorphized generics `<T>` and static-dispatch `trait`/`impl`:**")
+    b_line(out, "```spar")
+    b_line(out, "allow stdout")
+    b_nl(out)
+    b_line(out, "trait Sized \{")
+    b_line(out, "    pure fn size() int")
+    b_line(out, "\}")
+    b_nl(out)
+    b_line(out, "record Packet \{")
+    b_line(out, "    bytes_n: int")
+    b_line(out, "\}")
+    b_nl(out)
+    b_line(out, "impl Sized for Packet \{")
+    b_line(out, "    pure fn size() int \{ return bytes_n \}")
+    b_line(out, "\}")
+    b_nl(out)
+    b_line(out, "pure fn total_size<T: Sized>(a: T, b: T) int \{")
+    b_line(out, "    return a.size() + b.size()")
+    b_line(out, "\}")
+    b_nl(out)
+    b_line(out, "run \{")
+    b_line(out, "    tot = total_size<Packet>(Packet(bytes_n: 64), Packet(bytes_n: 128))")
+    b_line(out, "    print(\"total=\{tot\}\")")
+    b_line(out, "\}")
+    b_line(out, "```")
+    b_nl(out)
+    b_line(out, "**v0.6.0 Lock-free MPMC `Chan`, persistent `parallel \{\}`, pure `bit_popcount`, and `eprint`:**")
+    b_line(out, "```spar")
+    b_line(out, "allow stdout")
+    b_line(out, "allow stderr")
+    b_line(out, "allow alloc 4MB")
+    b_nl(out)
+    b_line(out, "pure fn produce_bits(ch: Chan, n: int) int \{")
+    b_line(out, "    for i in 0..n \{")
+    b_line(out, "        _ok = chan_send(ch, bit_popcount(i))")
+    b_line(out, "    \}")
+    b_line(out, "    chan_close(ch)")
+    b_line(out, "    return n")
+    b_line(out, "\}")
+    b_nl(out)
+    b_line(out, "pure fn consume_sum(ch: Chan) int \{")
+    b_line(out, "    acc = 0")
+    b_line(out, "    for \{")
+    b_line(out, "        v = chan_recv(ch)")
+    b_line(out, "        if v == none \{")
+    b_line(out, "            break")
+    b_line(out, "        \}")
+    b_line(out, "        acc += v or 0")
+    b_line(out, "    \}")
+    b_line(out, "    return acc")
+    b_line(out, "\}")
+    b_nl(out)
+    b_line(out, "run \{")
+    b_line(out, "    ch = chan_new(64)")
+    b_line(out, "    parallel \{")
+    b_line(out, "        sent = produce_bits(ch, 16)")
+    b_line(out, "        total = consume_sum(ch)")
+    b_line(out, "    \}")
+    b_line(out, "    if sent != 16 \{")
+    b_line(out, "        eprint(\"short send\")")
+    b_line(out, "    \}")
+    b_line(out, "    print(\"sent=\{sent\} bits_sum=\{total\}\")")
+    b_line(out, "\}")
+    b_line(out, "```")
+    b_nl(out)
+    b_line(out, "---")
+    b_nl(out)
+    b_line(out, "## 3. Exact Error & Lint Repair Map")
+    b_nl(out)
+    b_line(out, "| Code | Meaning | Principled Fix |")
+    b_line(out, "| :--- | :--- | :--- |")
+    b_line(out, "| `E0201` | Ambiguous precedence or chained comparison | Parenthesize `((a & b) == 0)`, `(a and b) or c`, `(0 <= x) and (x < 10)` |")
+    b_line(out, "| `E0301` | Type mismatch (e.g. `int + float`) | Convert explicitly (`x as float` / `x as int`) or align types |")
+    b_line(out, "| `E0311` | Wrong call argument count | Match exact arity via `spar doc --json` / `spar_stdlib_doc` |")
+    b_line(out, "| `E0401` | Disallowed effect in file | Remove side effect or add minimal scoped `allow` |")
+    b_line(out, "| `E0402` | Side effect in `pure fn` | Keep function pure (move I/O to caller) or drop `pure` intentionally |")
+    b_line(out, "| `E0404` | `arena` exceeds `allow alloc <cap>` | Lower `arena` budget or raise `allow alloc <cap>` deliberately |")
+    b_line(out, "| `E0406` | Module exceeds granted capabilities | Delegate module's declared caps: `use std/fs allow fs.read, fs.write, alloc` |")
+    b_line(out, "| `E0407` | `Secret` printed, logged, or interpolated | Never print/format `Secret`; log only `len(sec)` or hash (unsuppressible) |")
+    b_line(out, "| `E0408` | Classical-only KEX or signature under `--strict-pqc` | Use `hybrid_kem_*` (`X25519+ML-KEM-768`), `https_fetch_get_pqc`, or FIPS 204 `ml_dsa_65_*` signatures |")
+    b_line(out, "| `E0409` | Exceeds `--max-allow=<csv>` ceiling | Refactor to satisfy caller's least-privilege policy ceiling |")
+    b_line(out, "| `E0410` | Invalid/broad scoped path in `allow(...)` | Use canonical absolute paths without `..` or root wildcards |")
+    b_line(out, "| `E0411` | Feature or capability unsupported on target backend | Remove the unsupported OS/target construct (e.g. `fs.*`/`net.*`/`parallel` on `wasm32`) or target a native OS |")
+    b_line(out, "| `E0501` | Mutating read-only parameter | Copy to local, return new value, or use a mutating `record` method |")
+    b_line(out, "| `E0502` | Receiver also passed to mutating method | Copy argument into separate local before calling method |")
+    b_line(out, "| `E0503` | Conflicting writes in `parallel \{ ... \}` | Bind each branch to a distinct local with independent inputs |")
+    b_line(out, "| `E0601` | Value outside range `lo..hi` | Validate/clamp input before construction or widen range legitimately |")
+    b_line(out, "| `E0603` | Sequence index out of bounds | Guard `(i >= 0) and (i < len(xs))` or iterate `for i in 0..len(xs)` |")
+    b_line(out, "| `E0604` | Division or modulo by zero | Guard divisor (`if d == 0 \{ fail ... \}`) or add `given d != 0` |")
+    b_line(out, "| `E0605` | `ensure` or trap counterexample (`--prove`) | Fix logic bug shown by counterexample or tighten `given` |")
+    b_line(out, "| `E0701` | Non-exhaustive `match` on `choice` | Handle every variant explicitly |")
+    b_line(out, "| `E0703` | Ignored fallible `T ! E` result | Handle via `try expr with \"ctx\"`, `or default`, or `catch e \{ ... \}` |")
+    b_line(out, "| `E0802` | Missing trait method in `impl` | Implement every method on the `trait` with matching purity |")
+    b_line(out, "| `E0803` | Type fails `<T: Trait>` bound | Implement `impl Trait for T \{ ... \}` or pass conforming type |")
+    b_line(out, "| `W1001` | Unused local variable | Remove binding or prefix with `_` |")
+    b_line(out, "| `W1002` | Unused `use` import | Delete unused `use` line |")
+    b_line(out, "| `W1003` | Ignored error/quarantine/resource | Handle explicitly and clean up with `defer` |")
+    b_line(out, "| `W1004` | Over-privileged unused `allow` | Delete unused `allow` line |")
+    b_line(out, "| `W1008` | Non-canonical formatting under `--strict-fmt` | Run `spar fmt -w <file_or_dir>` |")
+    b_line(out, "| `P2001` | Quadratic `s = s + ...` in loop | Use `bytes_new` + `bytes_push` + `str_slice(buf, 0, len(buf))` |")
+    b_line(out, "| `P2002` | Unbounded alloc in hot loop | Wrap loop body in `arena <budget> \{ ... \}` |")
+    b_nl(out)
+    b_line(out, "---")
+    b_nl(out)
+    b_line(out, "## 4. Compact " + int_to_str(nmods) + "-Module `std/*` Index (Live from `spar doc --json`)")
+    b_nl(out)
+    b_line(out, std_table)
+    b_nl(out)
+    b_line(out, "---")
+    b_nl(out)
+    b_line(out, "## 5. Anti-Patterns (\"Do NOT Generate This\")")
+    b_nl(out)
+    b_line(out, "| Habit (Python / Rust / Go / C) | Why It Fails | Idiomatic SparLang |")
+    b_line(out, "| :--- | :--- | :--- |")
+    b_line(out, "| `let x = 1` / `var` / `mut` | Not keywords | `x = 1` (`xs: [str] = []`) |")
+    b_line(out, "| Semicolons `x = 1;` | Syntax noise | Newline-delimited `x = 1` |")
+    b_line(out, "| `&&`, `||`, `!flag` | Rejected sigils | `and`, `or`, `not flag` |")
+    b_line(out, "| `while cond` / C `for (;;)` | One loop keyword only | `for cond \{ ... \}` / `for i in 0..n \{ ... \}` |")
+    b_line(out, "| `def f():` / `func` / `-> T` | Wrong fn syntax | `pure fn f(x: int) int \{ return x \}` |")
+    b_line(out, "| `import json` | Bypasses attenuation | `use std/json` / `use std/fs allow fs.read, fs.write, alloc` |")
+    b_line(out, "| `try/except` / `try \{\} catch` | Value-level `T ! E` only | `try f() with \"ctx\"` / `f() or 0` / `f() catch e \{ ... \}` |")
+    b_line(out, "| `null` / `nil` / `None` | Not valid keywords | `T?` with `none` or `choice` |")
+    b_line(out, "| `int + float` | `E0301` type mismatch | `(n as float) + 1.5` |")
+    b_line(out, "| `a & b == 0` / `a and b or c` / `0 <= x < 10` | `E0201` precedence/chain | `((a & b) == 0)` / `(a and b) or c` / `(0 <= x) and (x < 10)` |")
+    b_line(out, "| `\"\{\"` for JSON literal brace | Starts interpolation | `\"\\\{\"` or `json_decode<T>` |")
+    b_line(out, "| Blanket `allow fs.read` / `allow proc` / `allow ffi` | Ambient authority | `allow fs.read(\"/exact/dir\")`, `allow proc(\"/usr/bin/exact\")` |")
+    b_line(out, "| `@suppress(E0401)` / unused `allow` | Unsuppressible / `W1004` | Fix effect boundary; delete unused `allow` |")
+    b_line(out, "| `print(\"\{sec\}\")` | `E0407` Secret leak | `Secret` + `defer \{ _z = secret_zero(sec) \}`, never print |")
+    b_line(out, "| `extern \"libc.so.6\"` / `sh -c` | Violates Zero-C & safety | Pure `std/*` modules & argv-only `std/proc` |")
+    b_line(out, "| `s = s + x` / unbounded loop alloc | `P2001` / `P2002` | `bytes_new` + `bytes_push` + `str_slice(buf, 0, len(buf))` & `arena 16384 \{ ... \}` |")
+    return bytes_take_str(out)
+}
+
+fn generate_skill_md(version: str, modules: [DocModule]) str {
+    out = bytes_new(32768)
+    b_line(out, "---")
+    b_line(out, "name: sparlang")
+    b_line(out, "description: Write, review, refactor, and verify idiomatic SparLang (.spar) programs while upholding SparLang's zero-C, least-privilege capability, contract-first, and fail-closed security principles.")
+    b_line(out, "---")
+    b_nl(out)
+    _b = bytes_push_str(out, build_skill_body(version, modules, "../../"))
+    return bytes_take_str(out)
+}
+
+fn generate_llms_txt(version: str, modules: [DocModule], nguides: int) str {
+    std_table = build_llms_txt_std_table(modules)
+    total_fns = count_total_fns(modules)
+    nmods = len(modules)
+    out = bytes_new(8192)
+    b_line(out, "# SparLang")
+    b_nl(out)
+    b_line(out, "> Compiled, memory-safe, capability-sandboxed systems & AI language (`" + version + "`) — Python readability, Go simplicity, zero-C/zero-LLVM binaries on Linux AArch64 (`680 B`), Linux `x86_64` (`568 B`), macOS ARM64 (`33.3 KB` + Seatbelt), and Windows PE32+ (`2,048 B`).")
+    b_nl(out)
+    b_line(out, "## Principles, Mission & Vision")
+    b_nl(out)
+    b_line(out, "- **Zero-C:** Self-hosted 14-module (+ driver, 15-file) compiler; never emit C shims, `extern fn` FFI, or `sh -c`. Use the " + int_to_str(nmods) + " pure-SparLang `std/*` modules (" + int_to_str(total_fns) + " public fns).")
+    b_line(out, "- **Least-Privilege `allow`:** Pure by default (`0 allow`). Scope `allow fs.read(\"/dir\")`, `allow fs.write(\"/dir\")`, `allow proc(\"/usr/bin/exact\")`, `allow alloc 16MB`, and attenuated `use ... allow ...`. `--sandbox` enforces Landlock+Seccomp-BPF or Seatbelt SBPL.")
+    b_line(out, "- **Contracts, Concurrency & Types:** Ranged ints (`1024..65535`), `record` `check`, `given`/`ensure`, `choice`/`match`, `T ! E` + `try ... with`, `defer`, `Secret` (`E0407`), `arena`, `json_decode<T>`, lock-free MPMC `Chan` (`chan_new`/`chan_send`/`chan_recv`/`chan_close`) with persistent `parallel \{\}`, pure `bit_\{popcount,clz,ctz,rotl,rotr\}`, native `fs_list_dir`/`fs_is_dir`/`fs_stat_size`/`eprint`.")
+    b_line(out, "- **Verify:** `spar fmt --check <dir>` -> `spar check --strict --strict-fmt --format=agent` (`W1008`) -> `spar test --sandbox` (MCP: `spar_principles`, `spar_stdlib_doc`, `spar_guide_list`, `spar_guide_get`, `spar_explain`, `spar_check`, `spar_verify_code`).")
+    b_nl(out)
+    b_line(out, "## Core Syntax")
+    b_nl(out)
+    b_line(out, "English keywords (`and`/`or`/`not`, `pure fn`, `record`, `choice`, `match`, `for`), `#` comments, braced blocks, no `;`/`let`/`var`/`mut`, explicit `as float`/`as int`, parenthesized mixed ops (`E0201`), literal braces `\\\{`/`\\\}`.")
+    b_nl(out)
+    b_line(out, "```spar")
+    b_line(out, "allow stdout")
+    b_nl(out)
+    b_line(out, "record Config \{")
+    b_line(out, "    port: 1024..65535 = 8080")
+    b_line(out, "    check port >= 1024")
+    b_line(out, "\}")
+    b_nl(out)
+    b_line(out, "pure fn double_pos(n: int) int \{")
+    b_line(out, "    given n >= 0")
+    b_line(out, "    ensure it >= n")
+    b_line(out, "    return n * 2")
+    b_line(out, "\}")
+    b_nl(out)
+    b_line(out, "run \{")
+    b_line(out, "    cfg = Config()")
+    b_line(out, "    print(\"port=\{cfg.port\} val=\{double_pos(21)\}\")")
+    b_line(out, "\}")
+    b_line(out, "```")
+    b_nl(out)
+    b_line(out, "## Standard Library (" + int_to_str(nmods) + " Modules)")
+    b_nl(out)
+    b_line(out, std_table)
+    b_nl(out)
+    b_line(out, "## Links")
+    b_nl(out)
+    b_line(out, "- [llms-full.txt](llms-full.txt) — Full LLM context (skill + " + int_to_str(nmods) + " `std/*` APIs + " + int_to_str(nguides) + " recipes)")
+    b_line(out, "- [skills/sparlang/SKILL.md](skills/sparlang/SKILL.md) — Portable Agent Skill")
+    b_line(out, "- [editors/cursor/sparlang.mdc](editors/cursor/sparlang.mdc) — Cursor `.mdc` rule")
+    b_line(out, "- [PRINCIPLES.md](PRINCIPLES.md) — Design Constitution")
+    b_line(out, "- [README.md](README.md) — Overview & Benchmarks")
+    b_line(out, "- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Compiler & Runtime Architecture")
+    b_line(out, "- [docs/MCP_SETUP.md](docs/MCP_SETUP.md) — MCP Server Setup")
+    b_line(out, "- [examples/learn/](examples/learn/README.md) — 8-Step Tutorial")
+    return bytes_take_str(out)
+}
+
+fn generate_llms_full_txt(version: str, modules: [DocModule], guides: [GuideEntry]) str {
+    total_fns = count_total_fns(modules)
+    nmods = len(modules)
+    nguides = len(guides)
+    skill_body = build_skill_body(version, modules, "")
+    full_std = build_full_std_reference(modules)
+    guides_md = build_guides_section(guides)
+    out = bytes_new(262144)
+
+    b_line(out, "# SparLang — Complete Single-File LLM Context (`llms-full.txt`)")
+    b_nl(out)
+    b_line(out, "> Generated deterministically from `" + version + "` via `./bin/spar doc --json std/*.spar` (" + int_to_str(nmods) + " modules, " + int_to_str(total_fns) + " public functions) and `./bin/spar guide export <id> --format=llm` (" + int_to_str(nguides) + " verified recipes).")
+    b_line(out, "> Compact index: [llms.txt](llms.txt) | Portable Agent Skill: [skills/sparlang/SKILL.md](skills/sparlang/SKILL.md) | Constitution: [PRINCIPLES.md](PRINCIPLES.md)")
+    b_nl(out)
+    b_line(out, "---")
+    b_nl(out)
+    b_line(out, "## Part 1 — Principles, Syntax Cheat Sheet, Error Repair Map & Anti-Patterns")
+    b_nl(out)
+    _sb = bytes_push_str(out, skill_body)
+    b_nl(out)
+    b_line(out, "---")
+    b_nl(out)
+    b_line(out, "## Part 2 — Complete " + int_to_str(nmods) + "-Module `std/*` API Reference (Live Compiler Signatures)")
+    b_nl(out)
+    b_line(out, "Every record layout, required capability, and public function signature below is extracted directly from `./bin/spar doc --json std/<mod>.spar` (internal `_`-prefixed helpers omitted).")
+    b_nl(out)
+    b_line(out, full_std)
+    b_nl(out)
+    b_line(out, "---")
+    b_nl(out)
+    b_line(out, "## Part 3 — All " + int_to_str(nguides) + " Verified Idiomatic Recipes (Live from `spar guide export --format=llm`)")
+    b_nl(out)
+    b_line(out, guides_md)
+    return bytes_take_str(out)
+}
+
+fn generate_cursor_mdc(version: str, modules: [DocModule]) str {
+    pure_list: [str] = []
+    for i in 0..len(modules) {
+        mod: DocModule = modules[i]
+        if len(mod.effects) == 0 {
+            push(pure_list, mod.import_path)
+        }
+    }
+    pure_mods = join_backticked(pure_list, -1)
+    nmods = len(modules)
+    out = bytes_new(8192)
+    b_line(out, "---")
+    b_line(out, "description: SparLang (.spar) principles-first coding rules, exact syntax guardrails, anti-patterns, and verification loop.")
+    b_line(out, "globs: [\"**/*.spar\"]")
+    b_line(out, "alwaysApply: false")
+    b_line(out, "---")
+    b_nl(out)
+    b_line(out, "# SparLang Cursor Rules (`" + version + "`)")
+    b_nl(out)
+    b_line(out, "Follow these non-negotiable SparLang rules on every `.spar` file (full context: [llms-full.txt](../../llms-full.txt), skill: [skills/sparlang/SKILL.md](../../skills/sparlang/SKILL.md), constitution: [PRINCIPLES.md](../../PRINCIPLES.md)).")
+    b_nl(out)
+    b_line(out, "## 1. Non-Negotiable Principles")
+    b_line(out, "- **Zero-C / Zero-External-Toolchain:** Never emit C shims, `extern fn` FFI, `libc` calls, or shell commands (`sh -c`). Use SparLang's " + int_to_str(nmods) + " pure-SparLang `std/*` modules (100% pure `0 allow` core: " + pure_mods + ").")
+    b_line(out, "- **Least-Privilege `allow`:** Default to `pure fn` (`0 allow`). Declare only minimal capabilities: prefer `allow fs.read(\"/exact/dir\")`, `allow fs.write(\"/exact/dir\")`, `allow proc(\"/usr/bin/exact\")`, `allow alloc 16MB`, and attenuated imports (`use std/fs allow fs.read, fs.write, alloc`). Never silence `E0401`/`E0406`/`E0407`/`E0408`/`E0409`/`E0410` with blanket `allow` or `@suppress`.")
+    b_line(out, "- **Contracts, Concurrency & Semantic Types:** Encode invariants in ranged ints (`1024..65535`), `record` `check`, `given`/`ensure`, exhaustive `choice`/`match` (`E0701`), `T ! E` (`E0703`) + `try expr with \"ctx\"`, LIFO `defer`, `arena` in hot loops (`P2002`), `Secret` + `secret_zero` (`E0407`), compile-time `json_decode<T>`, lock-free MPMC `Chan` (`chan_new`/`chan_send`/`chan_recv`/`chan_close`) with persistent `parallel \{\}`, pure `bit_\{popcount,clz,ctz,rotl,rotr\}`, and native `fs_list_dir`/`fs_is_dir`/`fs_stat_size`/`eprint`.")
+    b_nl(out)
+    b_line(out, "## 2. Exact Syntax Guardrails & Anti-Patterns")
+    b_line(out, "- **Do NOT write:** `let`/`var`/`mut`, semicolons `;`, `&&`/`||`/`!`, `while`, `def`/`func`/`->`, `import`, `null`/`nil`/`None`, `try/except`, implicit `int + float`, chained comparisons `a < b < c`, unparenthesized `a & b == 0` or `a and b or c`, unescaped `\"\{` in JSON literals, or `s = s + x` in loops (`P2001`).")
+    b_line(out, "- **DO write:** `x = 1`, `and`/`or`/`not`, `for i in 0..n` / `for x in xs` / `for cond`, `pure fn f(x: int) int \{ return x \}`, `use std/json`, explicit `x as float`, explicit parens `((a & b) == 0)`, `\\\{`/`\\\}` for literal braces in strings, and `bytes_new` + `bytes_push` + `str_slice(buf, 0, len(buf))` for loop string building.")
+    b_nl(out)
+    b_line(out, "```spar")
+    b_line(out, "allow stdout")
+    b_line(out, "allow alloc 16MB")
+    b_nl(out)
+    b_line(out, "use std/json")
+    b_nl(out)
+    b_line(out, "record Health \{")
+    b_line(out, "    code: 100..599 = 200")
+    b_line(out, "    status: str")
+    b_line(out, "    check code >= 100")
+    b_line(out, "\}")
+    b_nl(out)
+    b_line(out, "pure fn parse_health(raw: str) Health ! str \{")
+    b_line(out, "    return try json_decode<Health>(raw) with \"parsing health payload\"")
+    b_line(out, "\}")
+    b_nl(out)
+    b_line(out, "run \{")
+    b_line(out, "    payload = \"\\\{\" + json_kv_int(\"code\", 200) + \",\" + json_kv_str(\"status\", \"ok\") + \"\\\}\"")
+    b_line(out, "    arena 16384 \{")
+    b_line(out, "        h = parse_health(payload) catch _e \{ Health(code: 500, status: \"err\") \}")
+    b_line(out, "        print(\"code=\{h.code\} status=\{h.status\}\")")
+    b_line(out, "    \}")
+    b_line(out, "\}")
+    b_line(out, "```")
+    b_nl(out)
+    b_line(out, "## 3. Mandatory Verification Loop")
+    b_line(out, "Before concluding any `.spar` change:")
+    b_line(out, "1. `spar fmt --check <file_or_dir>` (or `spar fmt -w <file_or_dir>` for recursive canonical formatting)")
+    b_line(out, "2. `spar check --strict --strict-fmt --format=agent [--max-allow=<csv>] <file.spar>` (`W1008` enforces canonical format; add `--prove` for `given`/`ensure`)")
+    b_line(out, "3. `spar test --sandbox <file.spar>` (or `spar run --sandbox <file.spar>`)")
+    b_line(out, "4. When `spar_mcp` is connected, use its 7 live tools (`spar_principles`, `spar_stdlib_doc`, `spar_guide_list`, `spar_guide_get`, `spar_explain`, `spar_check`, `spar_verify_code`) rather than guessing stdlib signatures.")
+    return bytes_take_str(out)
+}
+
+# =============================================================================
+# 7. Hygiene Guard, Snippet Extractor & First-Diff Reporter
+# =============================================================================
+
+fn find_hygiene_violation(content: str) str {
+    # Case-insensitive docs hygiene gate; assemble tokens dynamically to keep this file clean.
+    p_file = "file:" + "//"
+    p_home = "/" + "home/"
+    p_users = "/" + "users/"
+    p_win_users = "c:" + "\\users\\"
+    lp = "ne" + "o"
+    p_l0 = lp + "0"
+    p_l1 = lp + "1"
+    p_l2 = lp + "2"
+    p_ll = lp + "lang"
+    p_vm = lp + "vm"
+
+    n = len(content)
+    pos = 0
+    lineno = 1
+    for pos < n {
+        nl = bytes_find_byte(content, 10, pos)
+        end_pos = nl
+        if end_pos < 0 { end_pos = n }
+        line = s_to_lower_ascii(str_slice(content, pos, end_pos))
+        if s_contains(line, p_file) { return "L" + int_to_str(lineno) + ": forbidden file URI" }
+        if s_contains(line, p_home) { return "L" + int_to_str(lineno) + ": forbidden local home path" }
+        if s_contains(line, p_users) { return "L" + int_to_str(lineno) + ": forbidden local macOS user path" }
+        if s_contains(line, p_win_users) { return "L" + int_to_str(lineno) + ": forbidden local Windows user path" }
+        if s_contains(line, p_l0) { return "L" + int_to_str(lineno) + ": forbidden legacy token (0)" }
+        if s_contains(line, p_l1) { return "L" + int_to_str(lineno) + ": forbidden legacy token (1)" }
+        if s_contains(line, p_l2) { return "L" + int_to_str(lineno) + ": forbidden legacy token (2)" }
+        if s_contains(line, p_ll) { return "L" + int_to_str(lineno) + ": forbidden legacy token (lang)" }
+        if s_contains(line, p_vm) { return "L" + int_to_str(lineno) + ": forbidden legacy token (VM)" }
+        if nl < 0 { break }
+        pos = nl + 1
+        lineno += 1
+    }
+    return ""
+}
+
+fn extract_spar_snippets(text: str)[SnippetItem] ! str {
+    out: [SnippetItem] = []
+    n = len(text)
+    pos = 0
+    lineno = 1
+    in_block = false
+    close_fence = "```"
+    block_start_line = 0
+    buf = bytes_new(256)
+    for pos < n {
+        nl = bytes_find_byte(text, 10, pos)
+        end_pos = nl
+        if end_pos < 0 { end_pos = n }
+        raw_line = str_slice(text, pos, end_pos)
+        trimmed = s_trim(raw_line)
+        if not in_block {
+            if s_eq(trimmed, "```spar") {
+                in_block = true
+                close_fence = "```"
+                block_start_line = lineno + 1
+                bytes_clear(buf)
+            } elif s_eq(trimmed, "````spar") {
+                in_block = true
+                close_fence = "````"
+                block_start_line = lineno + 1
+                bytes_clear(buf)
+            }
+        } else {
+            if s_eq(trimmed, close_fence) {
+                in_block = false
+                code = str_slice(buf, 0, len(buf))
+                push(out, SnippetItem(start_line: block_start_line, code: code))
+            } else {
+                b_line(buf, raw_line)
+            }
+        }
+        if nl < 0 { break }
+        pos = nl + 1
+        lineno += 1
+    }
+    if in_block {
+        fail "unclosed fenced spar block starting at line " + int_to_str(block_start_line)
+    }
+    return out
+}
+
+pure fn find_first_diff_line(actual: str, expected: str) int {
+    na = len(actual)
+    ne = len(expected)
+    m = na
+    if ne < m { m = ne }
+    line = 1
+    for i in 0..m {
+        ca = str_byte(actual, i)
+        ce = str_byte(expected, i)
+        if ca != ce { return line }
+        if ca == 10 { line += 1 }
+    }
+    if na != ne { return line }
+    return 0
+}
+
+# =============================================================================
+# 8. Live Compiler Subprocess Driver & File I/O
+# =============================================================================
+
+fn run_spar_cmd(spar_bin: str, root: str, sub_args: [str], out_rc: [int]) str {
+    argv: [str] = [spar_bin]
+    for i in 0..len(sub_args) {
+        push(argv, sub_args[i])
+    }
+    env_vars: [str] = ["SPAR_HOME=" + root]
+    sysroot_raw = env_get("SystemRoot") or ""
+    sysroot = sanitize_text(sysroot_raw)
+    if len(sysroot) > 0 {
+        push(env_vars, "SystemRoot=" + sysroot)
+    }
+    path_raw = env_get("PATH") or ""
+    path_val = sanitize_text(path_raw)
+    if len(path_val) > 0 {
+        push(env_vars, "PATH=" + path_val)
+    }
+    limits = ints_new(2)
+    ints_set(limits, 0, 0)
+    ints_set(limits, 1, 60)
+    ints_set(out_rc, 0, 0)
+    raw = proc_exec_env(spar_bin, argv, env_vars, limits, out_rc)
+    return s_normalize_crlf(sanitize_text(raw))
+}
+
+fn run_spar_ok(spar_bin: str, root: str, sub_args: [str]) str ! str {
+    rc_box = ints_new(1)
+    out = run_spar_cmd(spar_bin, root, sub_args, rc_box)
+    if rc_box[0] != 0 {
+        fail spar_bin + " " + join_strs(sub_args, " ") + " failed (rc=" + int_to_str(rc_box[0]) + "): " + out
+    }
+    return out
+}
+
+fn discover_std_modules(root: str)[str] ! str {
+    std_dir = path_join_clean(root, "std")
+    st_dir = fs_lstat(std_dir)
+    if (len(st_dir) < 1) or (st_dir[0] != 2) {
+        fail "std directory missing or symlink: " + std_dir
+    }
+    entries = fs_list_dir_typed(std_dir)
+    if len(entries) == 0 {
+        fail "no std/*.spar modules found in " + std_dir
+    }
+    names: [str] = []
+    for i in 0..len(entries) {
+        ent = entries[i]
+        # Format: "<kind>\t<size>\t<name>"
+        t1 = bytes_find_byte(ent, 9, 0)
+        if t1 < 0 { continue }
+        t2 = bytes_find_byte(ent, 9, t1 + 1)
+        if t2 < 0 { continue }
+        kind_s = str_slice(ent, 0, t1)
+        fname = str_slice(ent, t2 + 1, len(ent))
+        if (not path_child_name_is_safe(fname)) or (not s_ends_with(fname, ".spar")) {
+            continue
+        }
+        is_reg = s_eq(kind_s, "1")
+        if (not is_reg) and s_eq(kind_s, "0") {
+            st_f = fs_lstat(path_join_clean(std_dir, fname))
+            if (len(st_f) >= 1) and (st_f[0] == 1) {
+                is_reg = true
+            }
+        }
+        if is_reg {
+            stem = str_slice(fname, 0, len(fname) - 5)
+            if len(stem) > 0 {
+                push(names, stem)
+            }
+        }
+    }
+    if len(names) == 0 {
+        fail "no .spar files found in " + std_dir
+    }
+    return sort_strs(names)
+}
+
+pure fn is_ident_char(c: int) bool {
+    return (((c >= 65) and (c <= 90)) or ((c >= 97) and (c <= 122))) or (((c >= 48) and (c <= 57)) or (c == 95))
+}
+
+pure fn extract_ident_after(line: str, off: int) str {
+    n = len(line)
+    p = off
+    for (p < n) and ((str_byte(line, p) == 32) or (str_byte(line, p) == 9)) { p += 1 }
+    start = p
+    for (p < n) and is_ident_char(str_byte(line, p)) { p += 1 }
+    return str_slice(line, start, p)
+}
+
+pure fn strip_decl_prefix(line: str) str {
+    s = s_trim(line)
+    if s_starts_with(s, "priv ") or s_starts_with(s, "priv\t") {
+        s = s_trim(str_slice(s, 5, len(s)))
+    } elif s_starts_with(s, "pub ") or s_starts_with(s, "pub\t") {
+        s = s_trim(str_slice(s, 4, len(s)))
+    }
+    return s
+}
+
+pure fn line_brace_delta(line: str) int {
+    # Count '{' / '}' outside double-quoted strings and '#' comments.
+    delta = 0
+    in_str = false
+    n = len(line)
+    i = 0
+    for i < n {
+        c = str_byte(line, i)
+        if in_str {
+            if c == 92 {
+                i += 2
+                continue
+            }
+            if c == 34 {
+                in_str = false
+            }
+        } else {
+            if c == 35 { break }
+            if c == 34 {
+                in_str = true
+            } elif c == 123 {
+                delta += 1
+            } elif c == 125 {
+                delta -= 1
+            }
+        }
+        i += 1
+    }
+    return delta
+}
+
+fn scan_public_top_symbols(src: str)[str] {
+    # Extract top-level (brace-depth 0) non-'_' record/choice/fn names in declaration order (deduplicated).
+    syms: [str] = []
+    n = len(src)
+    pos = 0
+    brace_depth = 0
+    for pos < n {
+        nl = bytes_find_byte(src, 10, pos)
+        end_pos = nl
+        if end_pos < 0 { end_pos = n }
+        line = str_slice(src, pos, end_pos)
+        if brace_depth == 0 {
+            s = strip_decl_prefix(line)
+            name = ""
+            if s_starts_with(s, "record ") or s_starts_with(s, "record\t") {
+                name = extract_ident_after(s, 7)
+            } elif s_starts_with(s, "choice ") or s_starts_with(s, "choice\t") {
+                name = extract_ident_after(s, 7)
+            } elif s_starts_with(s, "pure fn ") or s_starts_with(s, "pure fn\t") {
+                name = extract_ident_after(s, 8)
+            } elif s_starts_with(s, "fn ") or s_starts_with(s, "fn\t") {
+                name = extract_ident_after(s, 3)
+            }
+            if (len(name) > 0) and (not s_starts_with(name, "_")) {
+                dup = false
+                for k in 0..len(syms) {
+                    if s_eq(syms[k], name) {
+                        dup = true
+                        break
+                    }
+                }
+                if not dup {
+                    push(syms, name)
+                }
+            }
+        }
+        brace_depth += line_brace_delta(line)
+        if brace_depth < 0 { brace_depth = 0 }
+        if nl < 0 { break }
+        pos = nl + 1
+    }
+    return syms
+}
+
+fn parse_allowed_from_prefix(prefix: str)[str] ! str {
+    idx = s_find_from(prefix, "\"allowed\":", 0)
+    if idx < 0 {
+        fail "truncated doc prefix missing \"allowed\" section"
+    }
+    av = try parse_allowed_effects(prefix, idx + 10) with "parsing \"allowed\" section from doc prefix"
+    return av.items
+}
+
+fn collect_large_module_via_symbols(spar_bin: str, root: str, full_file: str, mname: str, summary: str, clean_src: str, doc_prefix: str) DocModule ! str {
+    effects = try parse_allowed_from_prefix(doc_prefix)
+    syms = scan_public_top_symbols(clean_src)
+    recs: [DocRecord] = []
+    chs: [DocChoice] = []
+    fns: [DocFn] = []
+    for i in 0..len(syms) {
+        sym = syms[i]
+        sym_json = try run_spar_ok(spar_bin, root, ["doc", "--json", "--symbol", sym, full_file]) with "querying spar doc --symbol " + sym
+        n = len(sym_json)
+        p = j_ws(sym_json, 0)
+        if (p >= n) or (str_byte(sym_json, p) != 123) { fail "symbol doc: expected object" }
+        p = j_ws(sym_json, p + 1)
+        kind = ""
+        data_pos = -1
+        closed = false
+        for p < n {
+            kv = try j_read_str(sym_json, p)
+            p = j_ws(sym_json, kv.next_pos)
+            if (p >= n) or (str_byte(sym_json, p) != 58) { fail "symbol doc: expected ':'" }
+            p = j_ws(sym_json, p + 1)
+            if s_eq(kv.val, "kind") {
+                sv = try j_read_str(sym_json, p)
+                kind = sv.val
+                p = sv.next_pos
+            } elif s_eq(kv.val, "data") {
+                data_pos = p
+                p = try j_skip_val(sym_json, p, 1)
+            } else {
+                p = try j_skip_val(sym_json, p, 1)
+            }
+            p = j_ws(sym_json, p)
+            if p >= n { fail "symbol doc: unterminated object" }
+            sep = str_byte(sym_json, p)
+            if sep == 125 {
+                if j_ws(sym_json, p + 1) != n { fail "symbol doc: trailing data" }
+                closed = true
+                break
+            }
+            if sep != 44 { fail "symbol doc: expected ',' or closing brace" }
+            p = j_ws(sym_json, p + 1)
+        }
+        if (not closed) or (data_pos < 0) {
+            fail "symbol doc: incomplete response for " + sym
+        }
+        if s_eq(kind, "record") {
+            rv = try parse_one_record(sym_json, data_pos)
+            push(recs, rv.rec)
+        } elif s_eq(kind, "choice") {
+            cv = try parse_one_choice(sym_json, data_pos)
+            push(chs, cv.ch)
+        } elif s_eq(kind, "function") {
+            fv = try parse_one_fn(sym_json, data_pos)
+            push(fns, fv.fn_item)
+        }
+    }
+    return DocModule(name: mname, import_path: "std/" + mname, file_path: "std/" + mname + ".spar", effects: effects, records: recs, choices: chs, functions: fns, summary: summary)
+}
+
+fn collect_stdlib(spar_bin: str, root: str)[DocModule] ! str {
+    mod_names = try discover_std_modules(root) with "discovering std/*.spar"
+    modules: [DocModule] = []
+    rc_box = ints_new(1)
+    for i in 0..len(mod_names) {
+        mname = mod_names[i]
+        rel_file = "std/" + mname + ".spar"
+        full_file = path_join_clean(root, rel_file)
+        raw_src = fs_read_nofollow(full_file, 16777216)
+        if len(raw_src) < 0 {
+            fail "failed to read regular file (nofollow): " + full_file
+        }
+        clean_src = s_normalize_crlf(sanitize_text(str_slice(raw_src, 0, len(raw_src))))
+        fallback = parse_header_summary_text(clean_src)
+        summary = module_summary(mname, fallback)
+        doc_json = run_spar_cmd(spar_bin, root, ["doc", "--json", full_file], rc_box)
+        if rc_box[0] == 0 {
+            parsed = parse_doc_module(doc_json, mname, summary) catch err {
+                if len(doc_json) >= 65000 {
+                    # Pipe buffer drained cleanly after 64 KiB cap; fall back to live per-symbol JSON.
+                    try collect_large_module_via_symbols(spar_bin, root, full_file, mname, summary, clean_src, doc_json) with "querying per-symbol spar doc for " + rel_file
+                } else {
+                    fail "parsing spar doc JSON for " + rel_file + ": " + err
+                }
+            }
+            push(modules, parsed)
+        } elif len(doc_json) >= 65000 {
+            # Large module (>64 KiB JSON) hit proc_exec pipe capture cap (SIGPIPE/-13 or Windows broken pipe).
+            parsed = try collect_large_module_via_symbols(spar_bin, root, full_file, mname, summary, clean_src, doc_json) with "querying per-symbol spar doc for " + rel_file
+            push(modules, parsed)
+        } else {
+            fail spar_bin + " doc --json " + full_file + " failed (rc=" + int_to_str(rc_box[0]) + "): " + doc_json
+        }
+    }
+    return modules
+}
+
+fn collect_guides(spar_bin: str, root: str)[GuideEntry] ! str {
+    list_json = try run_spar_ok(spar_bin, root, ["guide", "list", "--json"]) with "querying spar guide list"
+    guides = try parse_guide_list(list_json) with "parsing spar guide list JSON"
+    out: [GuideEntry] = []
+    for i in 0..len(guides) {
+        g: GuideEntry = guides[i]
+        safe_id = try validate_guide_id(g.id) with "validating guide id"
+        exported = s_trim(try run_spar_ok(spar_bin, root, ["guide", "export", safe_id, "--format=llm"]) with "exporting guide " + safe_id)
+        push(out, GuideEntry(id: safe_id, title: g.title, tags: g.tags, allows: g.allows, file: g.file, llm_export: exported))
+    }
+    return out
+}
+
+fn get_tmp_base() str ! str {
+    raw = env_get("TMPDIR") or ""
+    t = validate_cli_path(raw) or ""
+    if len(t) == 0 {
+        raw2 = env_get("TEMP") or ""
+        t = validate_cli_path(raw2) or ""
+    }
+    if len(t) == 0 {
+        raw3 = env_get("TMP") or ""
+        t = validate_cli_path(raw3) or ""
+    }
+    if len(t) == 0 { t = "/tmp" }
+    t = trim_trailing_slashes_safe(t)
+    if not fs_is_dir(t) {
+        fail "temporary directory is not a valid directory: " + t
+    }
+    return t
+}
+
+fn create_excl_temp_file(dir_path: str, prefix: str, suffix: str, raw: bytes) str ! str {
+    for attempt in 0..8 {
+        tok = try rand_hex(16)
+        cand = path_join_clean(dir_path, prefix + tok + suffix)
+        wrc = fs_create_excl_nofollow(cand, raw)
+        if wrc == len(raw) {
+            return cand
+        }
+        if wrc == -5 {
+            # EEXIST collision: retry with fresh 128-bit entropy
+            continue
+        }
+        if wrc >= 0 {
+            _u = fs_unlink(cand)
+            fail "short write creating exclusive temp file: " + cand
+        }
+        fail "failed to create exclusive temp file (rc=" + int_to_str(wrc) + "): " + cand
+    }
+    fail "exhausted retries creating exclusive temp file"
+}
+
+fn verify_all_snippets(spar_bin: str, root: str, artifacts: [GeneratedArtifact]) int ! str {
+    tmp_base = try get_tmp_base() with "resolving temp directory"
+    seen_codes: [str] = []
+    seen_rc: [int] = []
+    seen_out: [str] = []
+    rc_box = ints_new(1)
+    total_checked = 0
+    unique_checked = 0
+    fail_count = 0
+
+    for a in 0..len(artifacts) {
+        art: GeneratedArtifact = artifacts[a]
+        snips = try extract_spar_snippets(art.content) with "extracting spar snippets from " + art.rel_path
+        if len(snips) == 0 {
+            eprint("error: " + art.rel_path + ": expected at least 1 ```spar snippet, found 0")
+            fail_count += 1
+            continue
+        }
+        for si in 0..len(snips) {
+            sn: SnippetItem = snips[si]
+            total_checked += 1
+            found_idx = -1
+            for k in 0..len(seen_codes) {
+                if s_eq(seen_codes[k], sn.code) {
+                    found_idx = k
+                    break
+                }
+            }
+            rc = 0
+            combined = ""
+            if found_idx >= 0 {
+                rc = seen_rc[found_idx]
+                combined = seen_out[found_idx]
+            } else {
+                unique_checked += 1
+                snip_path = try create_excl_temp_file(tmp_base, "spar_llm_snip_", ".spar", str_to_bytes_local(sn.code))
+                combined = s_trim(run_spar_cmd(spar_bin, root, ["check", "--strict", snip_path], rc_box))
+                rc = rc_box[0]
+                _u = fs_unlink(snip_path)
+                push(seen_codes, sn.code)
+                push(seen_rc, rc)
+                push(seen_out, combined)
+            }
+            if ((rc != 0) or s_contains(combined, "warning[")) or s_contains(combined, "error[") {
+                eprint("error: " + art.rel_path + ":L" + int_to_str(sn.start_line) + " (snippet #" + int_to_str(si + 1) + ") failed `spar check --strict` (rc=" + int_to_str(rc) + "):")
+                eprint(combined)
+                fail_count += 1
+            }
+        }
+    }
+    if fail_count > 0 {
+        fail int_to_str(fail_count) + "/" + int_to_str(total_checked) + " snippet(s) failed `spar check --strict`"
+    }
+    print("[OK] Verified " + int_to_str(total_checked) + "/" + int_to_str(total_checked) + " embedded ```spar snippets (" + int_to_str(unique_checked) + " unique programs) with `spar check --strict` (0 errors, 0 warnings)")
+    return total_checked
+}
+
+fn ensure_real_dir(p: str) int ! str {
+    st = fs_lstat(p)
+    if (len(st) >= 1) and (st[0] == 3) {
+        fail "refused symlink directory: " + p
+    }
+    if (len(st) >= 1) and (st[0] == 2) {
+        return 0
+    }
+    rc = fs_mkdir(p)
+    if rc < 0 {
+        st2 = fs_lstat(p)
+        if (len(st2) >= 1) and (st2[0] == 2) {
+            return 0
+        }
+        fail "failed to create directory: " + p
+    }
+    return 0
+}
+
+fn ensure_parent_dirs(root: str) int ! str {
+    _m1 = try ensure_real_dir(path_join_clean(root, "skills"))
+    _m2 = try ensure_real_dir(path_join_clean(root, "skills/sparlang"))
+    _m3 = try ensure_real_dir(path_join_clean(root, "editors"))
+    _m4 = try ensure_real_dir(path_join_clean(root, "editors/cursor"))
+    return 0
+}
+
+fn write_file_atomic(target: str, content: str) int ! str {
+    st_tgt = fs_lstat(target)
+    if (len(st_tgt) >= 1) and ((st_tgt[0] == 3) or (st_tgt[0] == 2)) {
+        fail "refused symlink or directory write target: " + target
+    }
+    raw = str_to_bytes_local(content)
+    tmp_path = ""
+    created = false
+    for attempt in 0..8 {
+        tok = try rand_hex(8)
+        cand = target + ".spar_llm_" + tok + ".tmp"
+        wrc = fs_create_excl_nofollow(cand, raw)
+        if wrc == len(raw) {
+            tmp_path = cand
+            created = true
+            break
+        }
+        if wrc == -5 {
+            continue
+        }
+        if wrc >= 0 {
+            _u = fs_unlink(cand)
+            fail "short write for " + cand
+        }
+        fail "failed to create staging file (rc=" + int_to_str(wrc) + "): " + cand
+    }
+    if not created {
+        fail "exhausted retries creating staging file for " + target
+    }
+    rrc = fs_rename(tmp_path, target)
+    if rrc != 0 {
+        _u2 = fs_unlink(tmp_path)
+        fail "atomic rename failed for " + target
+    }
+    return len(raw)
+}
+
+fn print_usage() {
+    print("Usage: spar_llm_context [--check] [--verify-snippets] [--spar=<bin>] [--root=<dir>]")
+    print("")
+    print("Generates and verifies SparLang's 4 compiler-backed LLM context & Agent Skill artifacts:")
+    print("  - skills/sparlang/SKILL.md")
+    print("  - llms.txt")
+    print("  - llms-full.txt")
+    print("  - editors/cursor/sparlang.mdc")
+}
+
+# =============================================================================
+# 9. Built-In Unit Tests (`spar test tools/spar_llm_context.spar`)
+# =============================================================================
+
+example "spar_llm_context core pure helpers" {
+    s_eq("abc", "abc")
+    not s_eq("abc", "abd")
+    s_lt("async", "bigint")
+    not s_lt("x509", "async")
+    s_starts_with("std/json.spar", "std/")
+    s_ends_with("std/json.spar", ".spar")
+    s_eq(s_trim("  hello \r\n "), "hello")
+    s_eq(s_normalize_crlf("a\r\nb\rc"), "a\nb\nc")
+    s_eq(trim_trailing_slashes_safe("C:\\"), "C:\\")
+    s_eq(trim_trailing_slashes_safe("/tmp///"), "/tmp")
+    s_eq(trim_trailing_slashes_safe("/"), "/")
+    s_eq(sanitize_md_cell("a|b\nc"), "a\\|b c")
+    find_first_diff_line("a\nb\n", "a\nb\n") == 0
+    find_first_diff_line("a\nb\n", "a\nc\n") == 2
+}
+
+example "spar_llm_context redteam parser, hygiene & validation" {
+    s_eq(find_hygiene_violation("# Clean SparLang doc\nallow stdout\n"), "")
+    len(find_hygiene_violation("bad path: /" + "Users/alice/foo")) > 0
+    len(find_hygiene_violation("bad upper: FILE:" + "///etc/passwd")) > 0
+    len(find_hygiene_violation("bad win: C:" + "\\Users\\bob")) > 0
+    len(extract_spar_snippets("intro\n```spar\nallow stdout\nrun \{ print(1) \}\n```\ntail\n") or []) == 1
+    len(extract_spar_snippets("intro\n```spar\nallow stdout\n") catch _e { [] }) == 0
+    (j_read_int("-9223372036854775808", 0) catch _e { IntVal(val: 0, next_pos: -1) }).next_pos == 20
+    (j_read_int("9223372036854775808", 0) catch _e { IntVal(val: 0, next_pos: -1) }).next_pos == -1
+    (j_read_int("01", 0) catch _e { IntVal(val: 0, next_pos: -1) }).next_pos == -1
+    (j_read_str("\"\\uDC00\"", 0) catch _e { StrVal(val: "", next_pos: -1) }).next_pos == -1
+    (j_read_str("\"\\u0000\"", 0) catch _e { StrVal(val: "", next_pos: -1) }).next_pos == -1
+    (validate_cli_path_str("-flag") catch _e { "" }) == ""
+    (validate_cli_path_str("../etc") catch _e { "" }) == ""
+    (validate_guide_id("--raw") catch _e { "" }) == ""
+    len(scan_public_top_symbols("record A \{\n  fn inner() \{\}\n\}\n@ct\npure fn pub_fn(x: int) int \{\n  s = \"fn fake()\"\n\}\n")) == 2
+}
+
+# =============================================================================
+# 10. Main Entrypoint
+# =============================================================================
+
+run {
+    mode_check = false
+    mode_verify = false
+    raw_env_spar = env_get("SPAR_BIN") or ""
+    spar_bin = ""
+    if len(sanitize_text(raw_env_spar)) > 0 {
+        spar_bin = validate_cli_path(raw_env_spar) catch err {
+            eprint("error: invalid SPAR_BIN env path: " + err)
+            exit(2)
+        }
+    }
+    root = "."
+
+    argc = arg_count()
+    i = 1
+    for i < argc {
+        a = sanitize_text(arg_at(i))
+        if s_eq(a, "--check") {
+            mode_check = true
+        } elif s_eq(a, "--verify-snippets") {
+            mode_verify = true
+        } elif s_eq(a, "--help") or s_eq(a, "-h") {
+            print_usage()
+            exit(0)
+        } elif s_starts_with(a, "--spar=") {
+            spar_bin = validate_cli_path_str(str_slice(a, 7, len(a))) catch err {
+                eprint("error: invalid --spar path: " + err)
+                exit(2)
+            }
+        } elif s_eq(a, "--spar") {
+            if (i + 1) >= argc {
+                eprint("error: --spar requires a path")
+                exit(2)
+            }
+            i += 1
+            spar_bin = validate_cli_path(arg_at(i)) catch err {
+                eprint("error: invalid --spar path: " + err)
+                exit(2)
+            }
+        } elif s_starts_with(a, "--root=") {
+            root = validate_cli_path_str(str_slice(a, 7, len(a))) catch err {
+                eprint("error: invalid --root path: " + err)
+                exit(2)
+            }
+        } elif s_eq(a, "--root") {
+            if (i + 1) >= argc {
+                eprint("error: --root requires a directory")
+                exit(2)
+            }
+            i += 1
+            root = validate_cli_path(arg_at(i)) catch err {
+                eprint("error: invalid --root path: " + err)
+                exit(2)
+            }
+        } else {
+            eprint("error: unknown argument: " + a)
+            exit(2)
+        }
+        i += 1
+    }
+
+    if len(spar_bin) == 0 {
+        cand_posix = path_join_clean(root, "bin/spar")
+        st_p = fs_lstat(cand_posix)
+        if (len(st_p) >= 1) and ((st_p[0] == 1) or (st_p[0] == 3)) {
+            spar_bin = cand_posix
+        } else {
+            spar_bin = path_join_clean(root, "bin/spar.exe")
+        }
+    }
+    st_bin = fs_lstat(spar_bin)
+    if (len(st_bin) < 1) or ((st_bin[0] != 1) and (st_bin[0] != 3)) {
+        eprint("error: compiler binary not found at " + spar_bin)
+        exit(1)
+    }
+
+    version_raw = run_spar_ok(spar_bin, root, ["--version"]) catch err {
+        eprint("error: " + err)
+        exit(1)
+    }
+    version = s_trim(version_raw)
+
+    modules = collect_stdlib(spar_bin, root) catch err {
+        eprint("error: " + err)
+        exit(1)
+    }
+
+    guides = collect_guides(spar_bin, root) catch err {
+        eprint("error: " + err)
+        exit(1)
+    }
+
+    skill_md = generate_skill_md(version, modules)
+    llms_txt = generate_llms_txt(version, modules, len(guides))
+    llms_full = generate_llms_full_txt(version, modules, guides)
+    cursor_mdc = generate_cursor_mdc(version, modules)
+
+    artifacts: [GeneratedArtifact] = [
+        GeneratedArtifact(rel_path: "skills/sparlang/SKILL.md", full_path: path_join_clean(root, "skills/sparlang/SKILL.md"), content: skill_md),
+        GeneratedArtifact(rel_path: "llms.txt", full_path: path_join_clean(root, "llms.txt"), content: llms_txt),
+        GeneratedArtifact(rel_path: "editors/cursor/sparlang.mdc", full_path: path_join_clean(root, "editors/cursor/sparlang.mdc"), content: cursor_mdc),
+        GeneratedArtifact(rel_path: "llms-full.txt", full_path: path_join_clean(root, "llms-full.txt"), content: llms_full)
+    ]
+
+    # Docs hygiene gate across all 4 generated artifacts
+    hygiene_bad = 0
+    for k in 0..len(artifacts) {
+        art_h: GeneratedArtifact = artifacts[k]
+        v = find_hygiene_violation(art_h.content)
+        if len(v) > 0 {
+            eprint("error: docs hygiene violation in " + art_h.rel_path + ":" + v)
+            hygiene_bad += 1
+        }
+    }
+    if hygiene_bad > 0 {
+        exit(1)
+    }
+
+    if mode_verify {
+        _vc = verify_all_snippets(spar_bin, root, artifacts) catch err {
+            eprint("error: " + err)
+            exit(1)
+        }
+    }
+
+    if mode_check {
+        drift_cnt = 0
+        for k in 0..len(artifacts) {
+            art: GeneratedArtifact = artifacts[k]
+            disk_raw = fs_read_nofollow(art.full_path, 16777216)
+            if len(disk_raw) < 0 {
+                eprint("  - " + art.rel_path + " (missing or unreadable)")
+                drift_cnt += 1
+                continue
+            }
+            disk_str = s_normalize_crlf(sanitize_text(str_slice(disk_raw, 0, len(disk_raw))))
+            if not s_eq(disk_str, art.content) {
+                dline = find_first_diff_line(disk_str, art.content)
+                eprint("  - " + art.rel_path + " (drifted at line " + int_to_str(dline) + "; disk=" + int_to_str(len(disk_str)) + " B, generated=" + int_to_str(len(art.content)) + " B)")
+                drift_cnt += 1
+            }
+        }
+        if drift_cnt > 0 {
+            eprint("error: LLM context files are out of date; run `make llm-context`")
+            exit(1)
+        }
+        print("[OK] All 4 LLM context artifacts match live compiler output (zero drift)")
+        exit(0)
+    }
+
+    _ep = ensure_parent_dirs(root) catch err {
+        eprint("error: " + err)
+        exit(1)
+    }
+    for k in 0..len(artifacts) {
+        art: GeneratedArtifact = artifacts[k]
+        _wb = write_file_atomic(art.full_path, art.content) catch err {
+            eprint("error: " + err)
+            exit(1)
+        }
+    }
+
+    total_fns = count_total_fns(modules)
+    print("Generated 4 LLM context artifacts from `" + version + "` (" + int_to_str(len(modules)) + " std/* modules, " + int_to_str(total_fns) + " public fns, " + int_to_str(len(guides)) + " guides):")
+    for k in 0..len(artifacts) {
+        art: GeneratedArtifact = artifacts[k]
+        nb = len(art.content)
+        toks = (nb + 2) / 4
+        print("  - " + art.rel_path + " (" + int_to_str(nb) + " B, ~" + int_to_str(toks) + " tokens)")
+    }
+}

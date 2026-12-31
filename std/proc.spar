@@ -1,0 +1,40 @@
+# std/proc.spar — Capability-attenuated, argv-only subprocess execution
+# Zero `/bin/sh` shell surface, empty child envp, prlimit64 memory/CPU caps,
+# and compiled `allow proc("/exact/path")` allowlist enforcement.
+# Import with: `use std/proc allow proc, alloc`
+
+allow proc
+allow alloc
+
+fn proc_run_code(bin: str, argv: [str], mem_mb: int, cpu_sec: int, out_rc: [int]) str ! str {
+    if len(bin) == 0 {
+        fail "proc_run_code: empty executable path"
+    }
+    if len(argv) == 0 {
+        fail "proc_run_code: argv must contain at least argv[0]"
+    }
+    limits = ints_new(2)
+    mem_bytes = 0
+    if mem_mb > 0 { mem_bytes = mem_mb * 1048576 }
+    ints_set(limits, 0, mem_bytes)
+    ints_set(limits, 1, cpu_sec)
+    ints_set(out_rc, 0, 0)
+    out = proc_exec(bin, argv, limits, out_rc)
+    rc = out_rc[0]
+    if rc == -13 {
+        fail "proc capability denied by allow proc(...) allowlist: " + bin
+    }
+    if rc < 0 {
+        fail "subprocess terminated by signal or kernel error: " + bin
+    }
+    return out
+}
+
+fn proc_run(bin: str, argv: [str], mem_mb: int, cpu_sec: int) str ! str {
+    rc_box = ints_new(1)
+    out = try proc_run_code(bin, argv, mem_mb, cpu_sec, rc_box) with "spawning subprocess"
+    if rc_box[0] != 0 {
+        fail "subprocess exited non-zero (" + int_to_str(rc_box[0]) + "): " + bin
+    }
+    return out
+}

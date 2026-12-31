@@ -1,0 +1,50 @@
+allow stdout
+allow alloc
+allow clock
+allow env
+allow net.connect
+
+use std/http allow net.connect, alloc
+
+pure fn parse_pos_int(s: str) int {
+    acc = 0
+    for i in 0..len(s) {
+        c = str_byte(s, i)
+        if (c >= 48) and (c <= 57) {
+            acc = (acc * 10) + (c - 48)
+        }
+    }
+    return acc
+}
+
+run {
+    if arg_count() < 2 {
+        print("usage: http_client <port>")
+        exit(1)
+    }
+    port = parse_pos_int(arg_at(1))
+    n = 200
+    t0 = clock_ns()
+    total_bytes = 0
+    h = 2166136261
+    for i in 0..n {
+        arena 524288 {
+            body = http_get_local(port, "/health", "") catch _e { "" }
+            blen = len(body)
+            if blen == 0 {
+                print("HTTP_ERROR at {i}")
+                exit(1)
+            }
+            total_bytes = total_bytes + blen
+            for k in 0..blen {
+                b = str_byte(body, k)
+                h = (((h ^ b) * 16777619) & 0x7FFFFFFF)
+            }
+        }
+    }
+    t1 = clock_ns()
+    elapsed_us = (t1 - t0) / 1000
+    print("TOTAL_BYTES {total_bytes}")
+    print("CHECKSUM {h}")
+    print("ELAPSED_US {elapsed_us}")
+}

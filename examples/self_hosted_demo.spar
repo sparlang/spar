@@ -1,0 +1,30 @@
+allow stdout
+allow alloc
+allow clock
+
+pure fn fib(n: int) int {
+    if n <= 1 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+run {
+    print("Host: {sys_cores()} cores, {sys_ram_mb()} MB RAM")
+
+    cfg: {str: int} = {"port": 8080, "workers": sys_cores()}
+    cfg["timeout"] = 30
+    port = cfg["port"] or 3000
+    missing = cfg["absent"] or 9999
+    has_to = has(cfg, "timeout")
+    print("Map len={len(cfg)} port={port} missing={missing} has_timeout={has_to}")
+
+    xs = seq_new(16)
+    for i in 1..11 { push(xs, i) }
+    print("Growable seq len={len(xs)} sum={sum(xs)}")
+
+    big = ints_new(400000)
+    for i in 0..400000 { ints_set(big, i, i & 255) }
+    t0 = clock_ns()
+    tot = sum(big)
+    dt_us = (clock_ns() - t0) / 1000
+    print("NEON+MultiCore sum(400k)={tot} in {dt_us} us, fib(28)={fib(28)}")
+}

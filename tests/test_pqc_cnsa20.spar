@@ -1,0 +1,482 @@
+# tests/test_pqc_cnsa20.spar — Phase PQC-1 CNSA 2.0 Level 5 Cryptographic KAT & Adversarial Suite
+# Verifies bit-exact compliance against NIST SP 800-38D, OpenSSL SECP384R1, FIPS 203 ML-KEM-1024,
+# IANA 0x11ED SecP384r1MLKEM1024, FIPS 204 ML-DSA-87, and NIST ACVP FIPS 205 SLH-DSA-SHA2-256f.
+
+allow stdout
+allow alloc
+
+use std/crypto allow alloc
+
+fn _t_clone_flip(src: bytes, idx: int, mask: int) bytes {
+    n = len(src)
+    out = bytes_new(n + 16)
+    for i in 0..n { bytes_push(out, bytes_get(src, i)) }
+    bytes_set(out, idx, bytes_get(out, idx) ^ mask)
+    return out
+}
+
+fn _t_seq_bytes(start: int, count: int) bytes {
+    out = bytes_new(count + 16)
+    for i in 0..count { bytes_push(out, (start + i) & 255) }
+    return out
+}
+
+fn _t_assert(cond: bool, msg: str) {
+    if not cond {
+        print("FAIL: {msg}")
+        exit(1)
+    }
+}
+
+fn test_aes256_gcm() {
+    # NIST SP 800-38D Test Case 13: K=0^256, IV=0^96, AAD="", PT=""
+    k0 = bytes_zeroed(32)
+    iv0 = bytes_zeroed(12)
+    empty = bytes_new(1)
+    out13 = aes256_gcm_encrypt(k0, iv0, empty, empty) catch _e { bytes_new(0) }
+    _t_assert(len(out13) == 16, "AES-256-GCM TC13 len")
+    _t_assert(bytes_to_hex(out13) == "530f8afbc74536b9a963b4f1c4cb738b", "AES-256-GCM TC13 tag")
+    pt13 = aes256_gcm_decrypt(k0, iv0, empty, out13) catch _e { str_to_bytes("ERR") }
+    _t_assert(len(pt13) == 0, "AES-256-GCM TC13 decrypt")
+
+    # NIST SP 800-38D Test Case 14: K=0^256, IV=0^96, AAD="", PT=0^128
+    pt14_in = bytes_zeroed(16)
+    out14 = aes256_gcm_encrypt(k0, iv0, empty, pt14_in) catch _e { bytes_new(0) }
+    _t_assert(len(out14) == 32, "AES-256-GCM TC14 len")
+    _t_assert(bytes_to_hex(bytes_slice(out14, 0, 16)) == "cea7403d4d606b6e074ec5d3baf39d18", "AES-256-GCM TC14 ct")
+    _t_assert(bytes_to_hex(bytes_slice(out14, 16, 32)) == "d0d1c8a799996bf0265b98b5d48ab919", "AES-256-GCM TC14 tag")
+    pt14 = aes256_gcm_decrypt(k0, iv0, empty, out14) catch _e { bytes_new(0) }
+    _t_assert(ct_eq_bytes(pt14, pt14_in), "AES-256-GCM TC14 decrypt")
+
+    # NIST SP 800-38D Test Case 15: 64-byte PT, empty AAD
+    k15 = hex_to_bytes("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+    iv15 = hex_to_bytes("cafebabefacedbaddecaf888")
+    pt15_in = hex_to_bytes("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255")
+    out15 = aes256_gcm_encrypt(k15, iv15, empty, pt15_in) catch _e { bytes_new(0) }
+    _t_assert(len(out15) == 80, "AES-256-GCM TC15 len")
+    _t_assert(bytes_to_hex(bytes_slice(out15, 0, 64)) == "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad", "AES-256-GCM TC15 ct")
+    _t_assert(bytes_to_hex(bytes_slice(out15, 64, 80)) == "b094dac5d93471bdec1a502270e3cc6c", "AES-256-GCM TC15 tag")
+    pt15 = aes256_gcm_decrypt(k15, iv15, empty, out15) catch _e { bytes_new(0) }
+    _t_assert(ct_eq_bytes(pt15, pt15_in), "AES-256-GCM TC15 decrypt")
+
+    # NIST SP 800-38D Test Case 16: 60-byte PT + 20-byte AAD
+    aad16 = hex_to_bytes("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+    pt16_in = hex_to_bytes("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+    out16 = aes256_gcm_encrypt(k15, iv15, aad16, pt16_in) catch _e { bytes_new(0) }
+    _t_assert(len(out16) == 76, "AES-256-GCM TC16 len")
+    _t_assert(bytes_to_hex(bytes_slice(out16, 0, 60)) == "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662", "AES-256-GCM TC16 ct")
+    _t_assert(bytes_to_hex(bytes_slice(out16, 60, 76)) == "76fc6ece0f4e1768cddf8853bb2d551b", "AES-256-GCM TC16 tag")
+    pt16 = aes256_gcm_decrypt(k15, iv15, aad16, out16) catch _e { bytes_new(0) }
+    _t_assert(ct_eq_bytes(pt16, pt16_in), "AES-256-GCM TC16 decrypt")
+
+    # Fail-closed tamper checks: 1-bit flip in key, nonce, aad, ct, tag, and bad lengths
+    rej_k = false
+    _r1 = aes256_gcm_decrypt(_t_clone_flip(k15, 0, 1), iv15, aad16, out16) catch _e {
+        rej_k = true
+        bytes_new(0)
+    }
+    _t_assert(rej_k, "AES-256-GCM reject 1-bit key tamper")
+
+    rej_iv = false
+    _r2 = aes256_gcm_decrypt(k15, _t_clone_flip(iv15, 11, 1), aad16, out16) catch _e {
+        rej_iv = true
+        bytes_new(0)
+    }
+    _t_assert(rej_iv, "AES-256-GCM reject 1-bit nonce tamper")
+
+    rej_aad = false
+    _r3 = aes256_gcm_decrypt(k15, iv15, _t_clone_flip(aad16, 19, 1), out16) catch _e {
+        rej_aad = true
+        bytes_new(0)
+    }
+    _t_assert(rej_aad, "AES-256-GCM reject 1-bit AAD tamper")
+
+    rej_ct = false
+    _r4 = aes256_gcm_decrypt(k15, iv15, aad16, _t_clone_flip(out16, 0, 1)) catch _e {
+        rej_ct = true
+        bytes_new(0)
+    }
+    _t_assert(rej_ct, "AES-256-GCM reject 1-bit CT tamper")
+
+    rej_tag = false
+    _r5 = aes256_gcm_decrypt(k15, iv15, aad16, _t_clone_flip(out16, 75, 1)) catch _e {
+        rej_tag = true
+        bytes_new(0)
+    }
+    _t_assert(rej_tag, "AES-256-GCM reject 1-bit tag tamper")
+
+    rej_short = false
+    _r6 = aes256_gcm_decrypt(k15, iv15, aad16, bytes_zeroed(15)) catch _e {
+        rej_short = true
+        bytes_new(0)
+    }
+    _t_assert(rej_short, "AES-256-GCM reject <16B ct_and_tag")
+
+    rej_klen = false
+    _r7 = aes256_gcm_encrypt(bytes_zeroed(31), iv15, empty, empty) catch _e {
+        rej_klen = true
+        bytes_new(0)
+    }
+    _t_assert(rej_klen, "AES-256-GCM reject 31B key")
+
+    rej_ivlen = false
+    _r8 = aes256_gcm_encrypt(k15, bytes_zeroed(16), empty, empty) catch _e {
+        rej_ivlen = true
+        bytes_new(0)
+    }
+    _t_assert(rej_ivlen, "AES-256-GCM reject 16B nonce")
+
+    print("PASS: AES-256-GCM (NIST SP 800-38D TC13..TC16 + 8 tamper/bounds gates)")
+}
+
+fn test_ecdh_p384() {
+    # Live OpenSSL SECP384R1 differential vectors
+    priv_a = _t_seq_bytes(1, 48)
+    priv_b = _t_seq_bytes(0x51, 48)
+    pub_a = ecdh_p384_public_key(priv_a) catch _e { bytes_new(0) }
+    pub_b = ecdh_p384_public_key(priv_b) catch _e { bytes_new(0) }
+    _t_assert(len(pub_a) == 97, "ECDH P-384 pub_a len")
+    _t_assert(len(pub_b) == 97, "ECDH P-384 pub_b len")
+    _t_assert(bytes_to_hex(pub_a) == "04c76f2283dda95cd49b0ed9e733d2904474e37216f124e13d2c9ab4cf01021c49ad9cabb3d0b97499aef2f0ab313fa02826bc1f83451b5c8962a75caff73588d4400a6296436154fb343c393e91048a6c7bcbadc83cd8a5f26feae883156f92a1", "ECDH P-384 pub_a OpenSSL KAT")
+    _t_assert(bytes_to_hex(pub_b) == "043a860a21309191547654d50924258b60a2c1b2fd84db70684f5c7e3dfe39692b39dfb8b82466ec9df9b6b44abea785c5ac6dac482b11a1bc30c2a200db9851075a5f92af4e29c002be346efb7b268f3ab886cb323f63521129e8d567ebd94c44", "ECDH P-384 pub_b OpenSSL KAT")
+
+    ss_ab = ecdh_p384_shared_secret(priv_a, pub_b) catch _e { bytes_new(0) }
+    ss_ba = ecdh_p384_shared_secret(priv_b, pub_a) catch _e { bytes_new(0) }
+    _t_assert(len(ss_ab) == 48, "ECDH P-384 ss len")
+    _t_assert(ct_eq_bytes(ss_ab, ss_ba), "ECDH P-384 symmetry")
+    _t_assert(bytes_to_hex(ss_ab) == "b93a71dcb5e87251b1b64b2c308d9a7409e03dfd691e4f76592ddfebed2148afc71ffe555b87376857e77e61a25698d0", "ECDH P-384 ss OpenSSL KAT")
+
+    # Edge scalar d = 1 -> exact generator G
+    d1 = bytes_zeroed(48)
+    bytes_set(d1, 47, 1)
+    pub_g = ecdh_p384_public_key(d1) catch _e { bytes_new(0) }
+    _t_assert(bytes_to_hex(pub_g) == "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f", "ECDH P-384 d=1 yields G")
+
+    # Reject zero scalar, scalar == n, off-curve peer point, bad prefix, and (0,0)
+    rej_zero = false
+    _e1 = ecdh_p384_public_key(bytes_zeroed(48)) catch _e {
+        rej_zero = true
+        bytes_new(0)
+    }
+    _t_assert(rej_zero, "ECDH P-384 reject d=0")
+
+    n_bytes = hex_to_bytes("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973")
+    rej_n = false
+    _e2 = ecdh_p384_public_key(n_bytes) catch _e {
+        rej_n = true
+        bytes_new(0)
+    }
+    _t_assert(rej_n, "ECDH P-384 reject d==n")
+
+    rej_off = false
+    _e3 = ecdh_p384_shared_secret(priv_a, _t_clone_flip(pub_b, 96, 1)) catch _e {
+        rej_off = true
+        bytes_new(0)
+    }
+    _t_assert(rej_off, "ECDH P-384 reject off-curve peer point")
+
+    rej_pfx = false
+    _e4 = ecdh_p384_shared_secret(priv_a, _t_clone_flip(pub_b, 0, 6)) catch _e {
+        rej_pfx = true
+        bytes_new(0)
+    }
+    _t_assert(rej_pfx, "ECDH P-384 reject non-0x04 prefix")
+
+    zero_pt = bytes_zeroed(97)
+    bytes_set(zero_pt, 0, 4)
+    rej_zpt = false
+    _e5 = ecdh_p384_shared_secret(priv_a, zero_pt) catch _e {
+        rej_zpt = true
+        bytes_new(0)
+    }
+    _t_assert(rej_zpt, "ECDH P-384 reject (0,0) point")
+
+    print("PASS: ECDH P-384 (OpenSSL SECP384R1 KAT + G edge + 5 invalid-curve/scalar gates)")
+}
+
+fn test_ml_kem_1024_and_hybrid() {
+    d32 = _t_seq_bytes(0, 32)
+    z32 = _t_seq_bytes(32, 32)
+    m32 = _t_seq_bytes(64, 32)
+
+    ek = bytes_new(1584)
+    dk = bytes_new(3184)
+    rc = ml_kem_1024_keygen(d32, z32, ek, dk)
+    _t_assert(rc == 0, "ML-KEM-1024 keygen rc")
+    _t_assert(len(ek) == 1568, "ML-KEM-1024 ek len")
+    _t_assert(len(dk) == 3168, "ML-KEM-1024 dk len")
+    _t_assert(bytes_to_hex(sha256_bytes(ek)) == "c7b8fa0aa471d5ae18922d6ccad5b31e1d84f92ae723abfd13747018740a8530", "ML-KEM-1024 SHA256(ek) KAT")
+    _t_assert(bytes_to_hex(sha256_bytes(dk)) == "3a2a676c5a242ee683cb6097c8f3e64fbef4d90267f9250ec2beab8f99621fad", "ML-KEM-1024 SHA256(dk) KAT")
+
+    ct = bytes_new(1584)
+    ss_enc = ml_kem_1024_encaps(ek, m32, ct) catch _e { bytes_new(0) }
+    _t_assert(len(ct) == 1568, "ML-KEM-1024 ct len")
+    _t_assert(len(ss_enc) == 32, "ML-KEM-1024 ss len")
+    _t_assert(bytes_to_hex(sha256_bytes(ct)) == "7c89743960f7c3d17bb69572e49de14fe0990c9113a0706963a8f4c7b39afcdf", "ML-KEM-1024 SHA256(ct) KAT")
+    _t_assert(bytes_to_hex(ss_enc) == "0ad8d1ea1b8dd788979b4379581218df9321bdce5567eca42ae6be7d395f1a54", "ML-KEM-1024 ss KAT")
+
+    ss_dec = ml_kem_1024_decaps(dk, ct) catch _e { bytes_new(0) }
+    _t_assert(ct_eq_bytes(ss_enc, ss_dec), "ML-KEM-1024 decaps round-trip")
+
+    # FIPS 203 Section 7.2 modulus check: inject 12-bit coeff 3329 (0xD01) into ek[0..1]
+    bad_ek = _t_clone_flip(ek, 0, 0)
+    bytes_set(bad_ek, 0, 0x01)
+    bytes_set(bad_ek, 1, (bytes_get(bad_ek, 1) & 0xF0) | 0x0D)
+    rej_mod = false
+    bad_ct_out = bytes_new(1584)
+    _m1 = ml_kem_1024_encaps(bad_ek, m32, bad_ct_out) catch _e {
+        rej_mod = true
+        bytes_new(0)
+    }
+    _t_assert(rej_mod, "ML-KEM-1024 reject ek coeff >= 3329")
+
+    # Constant-time FO implicit rejection on 1-bit flipped ct -> exact J(z || ct')
+    ct_flip = _t_clone_flip(ct, 0, 1)
+    ss_rej = ml_kem_1024_decaps(dk, ct_flip) catch _e { bytes_new(0) }
+    _t_assert(not ct_eq_bytes(ss_rej, ss_enc), "ML-KEM-1024 implicit reject differs from ss")
+    _t_assert(bytes_to_hex(ss_rej) == "8f2c880890996c587aa500cf8b6da03372de706a9f96075744bb0956ea6fbaac", "ML-KEM-1024 FO J(z||ct') KAT")
+
+    # Reject corrupted H(ek) hash in dk
+    rej_hash = false
+    _m2 = ml_kem_1024_decaps(_t_clone_flip(dk, 3104, 1), ct) catch _e {
+        rej_hash = true
+        bytes_new(0)
+    }
+    _t_assert(rej_hash, "ML-KEM-1024 reject corrupt H(ek) in dk")
+
+    # Reject aliased output buffers
+    alias_buf = bytes_new(3200)
+    _t_assert(ml_kem_1024_keygen(d32, z32, alias_buf, alias_buf) == -1, "ML-KEM-1024 reject aliased out buffers")
+
+    # SecP384r1MLKEM1024 (IANA 0x11ED, RFC 10024 / SP 800-56Cr2: secp384r1 FIRST, ML-KEM-1024 SECOND)
+    priv_a = _t_seq_bytes(1, 48)
+    priv_b = _t_seq_bytes(0x51, 48)
+    hpk = bytes_new(1680)
+    hsk = bytes_new(3232)
+    hrc = hybrid_kem_p384_1024_keygen(d32, z32, priv_a, hpk, hsk)
+    _t_assert(hrc == 0, "SecP384r1MLKEM1024 keygen rc")
+    _t_assert(len(hpk) == 1665, "SecP384r1MLKEM1024 pk len")
+    _t_assert(len(hsk) == 3216, "SecP384r1MLKEM1024 sk len")
+    _t_assert(bytes_get(hpk, 0) == 4, "SecP384r1MLKEM1024 pk[0] == 0x04 (P-384 first)")
+
+    # SecP384r1MLKEM1024 raw (IANA 0x11ED TLS/QUIC 80B) & standalone IND-CCA2 (48B SHA-384 context-bound)
+    hct_raw = bytes_new(1680)
+    hss_raw_enc = hybrid_kem_p384_1024_encaps_raw(hpk, m32, priv_b, hct_raw) catch _e { bytes_new(0) }
+    _t_assert(len(hct_raw) == 1665, "SecP384r1MLKEM1024 ct len")
+    _t_assert(bytes_get(hct_raw, 0) == 4, "SecP384r1MLKEM1024 ct[0] == 0x04 (P-384 first)")
+    _t_assert(len(hss_raw_enc) == 80, "SecP384r1MLKEM1024 raw ss len")
+    _t_assert(bytes_to_hex(bytes_slice(hss_raw_enc, 0, 48)) == "b93a71dcb5e87251b1b64b2c308d9a7409e03dfd691e4f76592ddfebed2148afc71ffe555b87376857e77e61a25698d0", "SecP384r1MLKEM1024 ss[0..48] == ECDH P-384 ss")
+    _t_assert(bytes_to_hex(bytes_slice(hss_raw_enc, 48, 80)) == "0ad8d1ea1b8dd788979b4379581218df9321bdce5567eca42ae6be7d395f1a54", "SecP384r1MLKEM1024 ss[48..80] == ML-KEM-1024 ss")
+
+    hss_raw_dec = hybrid_kem_p384_1024_decaps_raw(hsk, hct_raw) catch _e { bytes_new(0) }
+    _t_assert(ct_eq_bytes(hss_raw_enc, hss_raw_dec), "SecP384r1MLKEM1024 raw decaps round-trip")
+
+    # Standalone IND-CCA2 hybrid_kem_p384_1024_{encaps,decaps} (48B SHA-384 context-bound)
+    hct = bytes_new(1680)
+    hss_enc = hybrid_kem_p384_1024_encaps(hpk, m32, priv_b, hct) catch _e { bytes_new(0) }
+    _t_assert((len(hss_enc) == 48) and ct_eq_bytes(hct, hct_raw), "SecP384r1MLKEM1024 IND-CCA2 ss 48B & same ct")
+    hss_dec = hybrid_kem_p384_1024_decaps(hsk, hct) catch _e { bytes_new(0) }
+    _t_assert(ct_eq_bytes(hss_enc, hss_dec), "SecP384r1MLKEM1024 IND-CCA2 decaps round-trip")
+
+    # R2-F3-07: On-curve P-384 point negation y -> p - y in ct[49..97] MUST change standalone IND-CCA2 ss!
+    p384_p = hex_to_bytes("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff")
+    hct_neg = bytes_new(1680)
+    for i in 0..1665 { bytes_push(hct_neg, bytes_get(hct, i)) }
+    borrow = 0
+    bi = 47
+    for bi >= 0 {
+        diff = (bytes_get(p384_p, bi) - bytes_get(hct, 49 + bi)) - borrow
+        if diff < 0 {
+            diff += 256
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        bytes_set(hct_neg, 49 + bi, diff & 255)
+        bi -= 1
+    }
+    hss_neg_dec = hybrid_kem_p384_1024_decaps(hsk, hct_neg) catch _e { bytes_new(0) }
+    _t_assert((len(hss_neg_dec) == 48) and (not ct_eq_bytes(hss_neg_dec, hss_enc)), "SecP384r1MLKEM1024 IND-CCA2 y -> p-y changes ss")
+
+    # Tamper ML-KEM part of hybrid ct (byte 107 = 97 + 10) -> FO implicit rejection changes ss
+    hss_ml_tamper = hybrid_kem_p384_1024_decaps_raw(hsk, _t_clone_flip(hct, 107, 1)) catch _e { bytes_new(0) }
+    _t_assert(not ct_eq_bytes(hss_ml_tamper, hss_raw_enc), "SecP384r1MLKEM1024 ML-KEM ct tamper changes raw ss")
+    _t_assert(ct_eq_bytes(bytes_slice(hss_ml_tamper, 0, 48), bytes_slice(hss_raw_enc, 0, 48)), "SecP384r1MLKEM1024 P-384 half unchanged on ML-KEM tamper")
+
+    # Tamper P-384 part of hybrid ct (byte 96 = last byte of p384_eph_pk_97) -> fail-closed off-curve rejection
+    rej_hec = false
+    _h1 = hybrid_kem_p384_1024_decaps(hsk, _t_clone_flip(hct, 96, 1)) catch _e {
+        rej_hec = true
+        bytes_new(0)
+    }
+    _t_assert(rej_hec, "SecP384r1MLKEM1024 reject off-curve P-384 ct tamper")
+
+    print("PASS: ML-KEM-1024 (FIPS 203 KAT + modulus/FO gates) & SecP384r1MLKEM1024 (RFC 10024 0x11ED)")
+}
+
+fn test_ml_dsa_87() {
+    xi = _t_seq_bytes(0, 32)
+    rnd0 = bytes_zeroed(32)
+    pk = bytes_new(2608)
+    sk = bytes_new(4912)
+    rc = ml_dsa_87_keygen(xi, pk, sk)
+    _t_assert(rc == 0, "ML-DSA-87 keygen rc")
+    _t_assert(len(pk) == 2592, "ML-DSA-87 pk len")
+    _t_assert(len(sk) == 4896, "ML-DSA-87 sk len")
+    _t_assert(bytes_to_hex(sha256_bytes(pk)) == "91dc389cfaa01470b7f66eee45a4ae9026d154817c754dfe22298b3fa241ffcd", "ML-DSA-87 SHA256(pk) KAT")
+    _t_assert(bytes_to_hex(sha256_bytes(sk)) == "764d3e223ed90c07bc91a0ab6ecd170e5c66ffe39f7039298596039a36005435", "ML-DSA-87 SHA256(sk) KAT")
+
+    # Deterministic empty msg & empty ctx KAT
+    empty = bytes_new(1)
+    sig_empty = ml_dsa_87_sign(sk, empty, empty, rnd0) catch _e { bytes_new(0) }
+    _t_assert(len(sig_empty) == 4627, "ML-DSA-87 sig_empty len")
+    _t_assert(bytes_to_hex(sha256_bytes(sig_empty)) == "8f5ae0a451cd6875159d4d39667b53e9e1a162ce69d3078aad356dc704ccdbf8", "ML-DSA-87 SHA256(sig_empty) KAT")
+    _t_assert(ml_dsa_87_verify(pk, empty, empty, sig_empty), "ML-DSA-87 verify empty")
+
+    # Deterministic msg + ctx KAT
+    msg = str_to_bytes("CNSA 2.0 FIPS 204 ML-DSA-87")
+    ctx = str_to_bytes("spar-pqc")
+    sig = ml_dsa_87_sign(sk, msg, ctx, rnd0) catch _e { bytes_new(0) }
+    _t_assert(len(sig) == 4627, "ML-DSA-87 sig_ctx len")
+    _t_assert(bytes_to_hex(sha256_bytes(sig)) == "c328d568d11dd3ccb6470f3dffde9784b82e49cb19608f37423b53dc3d441441", "ML-DSA-87 SHA256(sig_ctx) KAT")
+    _t_assert(ml_dsa_87_verify(pk, msg, ctx, sig), "ML-DSA-87 verify ctx")
+
+    # Hedged signature
+    rnd_h = _t_seq_bytes(0xA0, 32)
+    sig_h = ml_dsa_87_sign(sk, msg, ctx, rnd_h) catch _e { bytes_new(0) }
+    _t_assert(len(sig_h) == 4627, "ML-DSA-87 hedged sig len")
+    _t_assert(not ct_eq_bytes(sig, sig_h), "ML-DSA-87 hedged differs from deterministic")
+    _t_assert(ml_dsa_87_verify(pk, msg, ctx, sig_h), "ML-DSA-87 verify hedged")
+
+    # Adversarial 1-bit tamper & malformed input checks
+    _t_assert(not ml_dsa_87_verify(pk, _t_clone_flip(msg, 0, 1), ctx, sig), "ML-DSA-87 reject msg tamper")
+    _t_assert(not ml_dsa_87_verify(pk, msg, _t_clone_flip(ctx, 0, 1), sig), "ML-DSA-87 reject ctx tamper")
+    _t_assert(not ml_dsa_87_verify(pk, msg, ctx, _t_clone_flip(sig, 0, 1)), "ML-DSA-87 reject c_tilde tamper")
+    _t_assert(not ml_dsa_87_verify(pk, msg, ctx, _t_clone_flip(sig, 100, 1)), "ML-DSA-87 reject z tamper")
+    _t_assert(not ml_dsa_87_verify(pk, msg, ctx, _t_clone_flip(sig, 4626, 1)), "ML-DSA-87 reject hint tamper")
+    _t_assert(not ml_dsa_87_verify(_t_clone_flip(pk, 0, 1), msg, ctx, sig), "ML-DSA-87 reject pk rho tamper")
+    _t_assert(not ml_dsa_87_verify(_t_clone_flip(pk, 100, 1), msg, ctx, sig), "ML-DSA-87 reject pk t1 tamper")
+
+    # len(ctx) == 256 (> 255) rejected
+    ctx256 = bytes_zeroed(256)
+    rej_ctx = false
+    _d1 = ml_dsa_87_sign(sk, msg, ctx256, rnd0) catch _e {
+        rej_ctx = true
+        bytes_new(0)
+    }
+    _t_assert(rej_ctx, "ML-DSA-87 sign reject len(ctx) > 255")
+    _t_assert(not ml_dsa_87_verify(pk, msg, ctx256, sig), "ML-DSA-87 verify reject len(ctx) > 255")
+
+    # Reject all-zero t1 degenerate pk
+    zpk = bytes_zeroed(2592)
+    bytes_set(zpk, 0, 1)
+    _t_assert(not ml_dsa_87_verify(zpk, msg, ctx, sig), "ML-DSA-87 reject all-zero t1 pk")
+
+    # Reject invalid 3-bit eta=2 coeff (> 4) in sk
+    bad_sk = _t_clone_flip(sk, 128, 0)
+    bytes_set(bad_sk, 128, 0xFF)
+    rej_sk = false
+    _d2 = ml_dsa_87_sign(bad_sk, msg, ctx, rnd0) catch _e {
+        rej_sk = true
+        bytes_new(0)
+    }
+    _t_assert(rej_sk, "ML-DSA-87 sign reject invalid eta=2 coeff")
+
+    # Reject aliased output buffers
+    alias_buf = bytes_new(5000)
+    _t_assert(ml_dsa_87_keygen(xi, alias_buf, alias_buf) == -1, "ML-DSA-87 reject aliased out buffers")
+
+    print("PASS: ML-DSA-87 (FIPS 204 KAT + hedged + 11 tamper/bounds gates)")
+}
+
+fn test_slh_dsa_sha2_256f() {
+    # Official NIST ACVP SLH-DSA-SHA2-256f tcId 101 KeyGen KAT
+    sk_seed = hex_to_bytes("C4711BDE138615EA3FB84B813EEF63B512F375956FAC116688F9533128232564")
+    sk_prf = hex_to_bytes("4BA9E6CD1B3EE36C195B76BD61BFAEE3A40D9FCE630ADB99A08306984C59B3F9")
+    pk_seed = hex_to_bytes("B3D367C8B4DF405782060F5B302FE1074A715540A5A44EE0AF79A71CE176E7A0")
+
+    pk = bytes_new(80)
+    sk = bytes_new(144)
+    rc = slh_dsa_sha2_256f_keygen(sk_seed, sk_prf, pk_seed, pk, sk) catch _e { -1 }
+    _t_assert(rc == 0, "SLH-DSA-SHA2-256f keygen rc")
+    _t_assert(len(pk) == 64, "SLH-DSA-SHA2-256f pk len")
+    _t_assert(len(sk) == 128, "SLH-DSA-SHA2-256f sk len")
+    _t_assert(bytes_to_hex(bytes_slice(pk, 32, 64)) == "768d3ae1da73026e447a987de208ff5561eb27100f23d72c9826d1bc8f33e971", "SLH-DSA-SHA2-256f NIST ACVP tcId 101 pkRoot KAT")
+
+    # NIST-anchored deterministic Sign & Verify KAT
+    msg = str_to_bytes("CNSA 2.0 FIPS 205 SLH-DSA-SHA2-256f")
+    ctx = str_to_bytes("spar-pqc")
+    sig = slh_dsa_sha2_256f_sign(sk, msg, ctx, pk_seed) catch _e { bytes_new(0) }
+    _t_assert(len(sig) == 49856, "SLH-DSA-SHA2-256f sig len")
+    _t_assert(bytes_to_hex(bytes_slice(sig, 0, 32)) == "16ce8dcb54533b3a4c26fb35a4f7ec0f964b9f9c46a408c7b7c836b8a3edd195", "SLH-DSA-SHA2-256f R KAT")
+    _t_assert(bytes_to_hex(sha256_bytes(sig)) == "46ad6529a9f754fca9bf88fba122f5d06d5e9552b9bb32c8f635e02edb438ec6", "SLH-DSA-SHA2-256f SHA256(sig) KAT")
+    _t_assert(slh_dsa_sha2_256f_verify(pk, msg, ctx, sig), "SLH-DSA-SHA2-256f verify")
+
+    # Adversarial 1-bit tamper & bounds checks
+    _t_assert(not slh_dsa_sha2_256f_verify(pk, _t_clone_flip(msg, 0, 1), ctx, sig), "SLH-DSA reject msg tamper")
+    _t_assert(not slh_dsa_sha2_256f_verify(pk, msg, _t_clone_flip(ctx, 0, 1), sig), "SLH-DSA reject ctx tamper")
+    _t_assert(not slh_dsa_sha2_256f_verify(pk, msg, ctx, _t_clone_flip(sig, 0, 1)), "SLH-DSA reject R tamper")
+    _t_assert(not slh_dsa_sha2_256f_verify(pk, msg, ctx, _t_clone_flip(sig, 100, 1)), "SLH-DSA reject FORS tamper")
+    _t_assert(not slh_dsa_sha2_256f_verify(pk, msg, ctx, _t_clone_flip(sig, 20000, 1)), "SLH-DSA reject HT tamper")
+    _t_assert(not slh_dsa_sha2_256f_verify(_t_clone_flip(pk, 0, 1), msg, ctx, sig), "SLH-DSA reject PK.seed tamper")
+    _t_assert(not slh_dsa_sha2_256f_verify(_t_clone_flip(pk, 40, 1), msg, ctx, sig), "SLH-DSA reject PK.root tamper")
+
+    # Reject len(ctx) > 255
+    ctx256 = bytes_zeroed(256)
+    rej_ctx = false
+    _s1 = slh_dsa_sha2_256f_sign(sk, msg, ctx256, pk_seed) catch _e {
+        rej_ctx = true
+        bytes_new(0)
+    }
+    _t_assert(rej_ctx, "SLH-DSA sign reject len(ctx) > 255")
+    _t_assert(not slh_dsa_sha2_256f_verify(pk, msg, ctx256, sig), "SLH-DSA verify reject len(ctx) > 255")
+
+    # Reject corrupt PK.root inside sk128
+    rej_root = false
+    _s2 = slh_dsa_sha2_256f_sign(_t_clone_flip(sk, 127, 1), msg, ctx, pk_seed) catch _e {
+        rej_root = true
+        bytes_new(0)
+    }
+    _t_assert(rej_root, "SLH-DSA sign reject corrupt PK.root in sk")
+
+    # Reject aliased output buffers
+    alias_buf = bytes_new(160)
+    rej_alias = false
+    _s3 = slh_dsa_sha2_256f_keygen(sk_seed, sk_prf, pk_seed, alias_buf, alias_buf) catch _e {
+        rej_alias = true
+        -1
+    }
+    _t_assert(rej_alias, "SLH-DSA keygen reject aliased buffers")
+
+    print("PASS: SLH-DSA-SHA2-256f (NIST ACVP tcId 101 + FIPS 205 sig KAT + 11 tamper/bounds gates)")
+}
+
+fn test_hmac_sha512_rfc4231() {
+    # RFC 4231 Test Case 1: Key = 20 x 0x0b, Data = "Hi There"
+    k1 = bytes_new(32)
+    for _i in 0..20 { bytes_push(k1, 0x0b) }
+    m1 = hmac_sha512(k1, str_to_bytes("Hi There"))
+    _t_assert(bytes_to_hex(m1) == "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854", "HMAC-SHA512 RFC 4231 TC1")
+
+    # RFC 4231 Test Case 2: Key = "Jefe", Data = "what do ya want for nothing?"
+    m2 = hmac_sha512(str_to_bytes("Jefe"), str_to_bytes("what do ya want for nothing?"))
+    _t_assert(bytes_to_hex(m2) == "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737", "HMAC-SHA512 RFC 4231 TC2")
+
+    # RFC 4231 Test Case 6: Key = 131 x 0xaa (> 128B block size -> hash-key-first + zeroize k0)
+    k6 = bytes_new(144)
+    for _i in 0..131 { bytes_push(k6, 0xaa) }
+    m6 = hmac_sha512(k6, str_to_bytes("Test Using Larger Than Block-Size Key - Hash Key First"))
+    _t_assert(bytes_to_hex(m6) == "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598", "HMAC-SHA512 RFC 4231 TC6")
+
+    print("PASS: HMAC-SHA512 (RFC 4231 TC1, TC2, TC6 >128B key)")
+}
+
+run {
+    test_hmac_sha512_rfc4231()
+    test_aes256_gcm()
+    test_ecdh_p384()
+    test_ml_kem_1024_and_hybrid()
+    test_ml_dsa_87()
+    test_slh_dsa_sha2_256f()
+    print("ALL PHASE PQC-1 CNSA 2.0 LEVEL 5 TESTS PASSED!")
+}

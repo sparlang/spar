@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SparLang Zero-Import WebAssembly Playground</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #131b31;
+      --border: #243252;
+      --text: #e6edf7;
+      --muted: #93a4c3;
+      --accent: #38bdf8;
+      --accent2: #f59e0b;
+      --ok: #34d399;
+      --err: #f87171;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.5;
+      padding: 24px;
+    }
+    header {
+      max-width: 1180px;
+      margin: 0 auto 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 16px;
+    }
+    h1 { margin: 0; font-size: 1.5rem; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 0.92rem; margin: 4px 0 0; }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; font-family: var(--mono); font-size: 0.78rem; }
+    .badge {
+      padding: 4px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: #0f1629;
+      color: var(--muted);
+    }
+    .badge.ok { border-color: rgba(52, 211, 153, 0.45); color: var(--ok); }
+    .banner {
+      max-width: 1180px;
+      margin: 0 auto 20px;
+      padding: 12px 16px;
+      border-radius: 10px;
+      border: 1px solid rgba(248, 113, 113, 0.45);
+      background: rgba(248, 113, 113, 0.1);
+      color: #fecaca;
+      display: none;
+      font-size: 0.9rem;
+    }
+    .grid {
+      max-width: 1180px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      gap: 20px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card h2 {
+      margin: 0;
+      font-size: 1.08rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .meta { font-family: var(--mono); font-size: 0.78rem; color: var(--accent); }
+    .desc { margin: 0; font-size: 0.88rem; color: var(--muted); }
+    canvas {
+      width: 100%;
+      height: auto;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #05070d;
+      image-rendering: pixelated;
+      cursor: crosshair;
+    }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 0.84rem; }
+    button, select, input[type="text"] {
+      background: #0f172a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 6px 10px;
+      font-size: 0.84rem;
+      font-family: inherit;
+    }
+    button { cursor: pointer; }
+    button:hover { border-color: var(--accent); color: var(--accent); }
+    input[type="range"] { accent-color: var(--accent); }
+    .readout {
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      background: #0b1224;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      color: #cbd5e1;
+      white-space: pre-wrap;
+    }
+    .petri-row {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+    }
+    .place {
+      background: #0b1224;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+      text-align: center;
+    }
+    .place .lbl { font-size: 0.72rem; color: var(--muted); }
+    .place .val { font-family: var(--mono); font-size: 1.2rem; color: var(--accent2); font-weight: 700; }
+    footer {
+      max-width: 1180px;
+      margin: 24px auto 0;
+      text-align: center;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+    code { font-family: var(--mono); color: #bae6fd; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>SparLang WebAssembly Playground</h1>
+      <p class="sub">Pure <code>0 allow</code> SparLang compiled directly to <code>0</code>-import <code>.wasm</code> — powered by a 33-line vanilla JS host (<code>host.js</code>).</p>
+    </div>
+    <div class="badges" id="statusBadges">
+      <span class="badge">Loading .wasm modules...</span>
+    </div>
+    <a class="badge ok" href="./compiler.html" style="text-decoration:none">Live In-Browser Compiler &rarr;</a>
+  </header>
+
+  <div class="banner" id="errBanner"></div>
+
+  <main class="grid">
+    <!-- Demo 1: Mandelbrot & Julia -->
+    <section class="card">
+      <h2>
+        <span>1. Mandelbrot &amp; Julia</span>
+        <span class="meta" id="mandelMeta">mandelbrot_wasm.wasm</span>
+      </h2>
+      <p class="desc">Click anywhere on the canvas to zoom in. Shift-click or hit Reset to zoom out. Palette lives in static <code>.rodata</code>.</p>
+      <canvas id="mandelCanvas" width="320" height="216"></canvas>
+      <div class="controls">
+        <select id="fractalMode">
+          <option value="mandelbrot">Mandelbrot</option>
+          <option value="julia">Julia (-0.7 + 0.27015i)</option>
+        </select>
+        <label>Iter: <input id="mandelIter" type="range" min="32" max="192" step="16" value="64"></label>
+        <span id="mandelIterVal" class="meta">64</span>
+        <button id="mandelReset">Reset View</button>
+      </div>
+      <div class="readout" id="mandelOut">Waiting for module...</div>
+    </section>
+
+    <!-- Demo 2: Cellular Automaton + Petri Net -->
+    <section class="card">
+      <h2>
+        <span>2. Automaton &amp; Petri Net</span>
+        <span class="meta" id="petriMeta">petri_wasm.wasm</span>
+      </h2>
+      <p class="desc">Bit-packed 64-cell elementary cellular automaton + deterministic 4-place cyclic Petri net with token conservation.</p>
+      <canvas id="caCanvas" width="256" height="256"></canvas>
+      <div class="controls">
+        <select id="caRule">
+          <option value="110">Rule 110 (Turing-complete)</option>
+          <option value="30">Rule 30 (Chaotic)</option>
+          <option value="90">Rule 90 (Sierpinski)</option>
+          <option value="184">Rule 184 (Traffic flow)</option>
+        </select>
+        <button id="caRandom">Random Seed</button>
+        <button id="caCenter">Center Bit</button>
+      </div>
+      <div class="petri-row" id="petriRow">
+        <div class="place"><div class="lbl">P0 Ready</div><div class="val" id="p0">5</div></div>
+        <div class="place"><div class="lbl">P1 InFlight</div><div class="val" id="p1">2</div></div>
+        <div class="place"><div class="lbl">P2 Verified</div><div class="val" id="p2">1</div></div>
+        <div class="place"><div class="lbl">P3 Acked</div><div class="val" id="p3">0</div></div>
+      </div>
+      <div class="controls">
+        <button id="petriStep1">Step +1</button>
+        <button id="petriStep10">Step +10</button>
+        <button id="petriReset">Reset Net</button>
+      </div>
+      <div class="readout" id="petriOut">Waiting for module...</div>
+    </section>
+
+    <!-- Demo 3: Vector Compute & .rodata Search -->
+    <section class="card">
+      <h2>
+        <span>3. Vector Compute &amp; Search</span>
+        <span class="meta" id="vecMeta">vector_simd_wasm.wasm</span>
+      </h2>
+      <p class="desc">4x-unrolled <code>.rodata</code> integer dot product, IEEE-754 <code>f64</code> cosine similarity, and <code>bytes_find_byte</code> over static data.</p>
+      <div class="controls">
+        <label>Search char:
+          <input id="searchChar" type="text" value=":" maxlength="1" style="width:44px;text-align:center;font-family:var(--mono)">
+        </label>
+        <button id="runSearch">Search .rodata</button>
+      </div>
+      <div class="readout" id="searchOut">Waiting for module...</div>
+      <div class="controls">
+        <label>Vector N:
+          <select id="vecN">
+            <option value="4096">4,096</option>
+            <option value="65536" selected>65,536</option>
+            <option value="262144">262,144</option>
+          </select>
+        </label>
+        <button id="runBench">Run Wasm Benchmark</button>
+      </div>
+      <div class="readout" id="vecOut">Waiting for module...</div>
+    </section>
+  </main>
+
+  <footer>
+    Zero frameworks · Zero npm · Zero C/LLVM · Build demos locally with <code>make playground-demos</code>
+  </footer>
+
+  <script type="module">
+    import { loadSparWasm } from "./host.js";
+
+    const errBanner = document.getElementById("errBanner");
+    const badgesEl = document.getElementById("statusBadges");
+
+    function showError(msg) {
+      errBanner.style.display = "block";
+      errBanner.textContent = msg;
+    }
+
+    async function loadAll() {
+      const specs = [
+        ["mandel", "./dist/mandelbrot_wasm.wasm"],
+        ["petri", "./dist/petri_wasm.wasm"],
+        ["vec", "./dist/vector_simd_wasm.wasm"],
+      ];
+      const loaded = {};
+      badgesEl.innerHTML = "";
+      for (const [key, url] of specs) {
+        const mod = await loadSparWasm(url);
+        const sizeLabel = mod.size ? `${mod.size} B · ` : "";
+        loaded[key] = { ...mod, sizeLabel };
+        const span = document.createElement("span");
+        span.className = "badge ok";
+        span.textContent = `${key}: ${sizeLabel}${mod.imports.length} imports`;
+        badgesEl.appendChild(span);
+      }
+      return loaded;
+    }
+
+    try {
+      const mods = await loadAll();
+
+      // --- 1. Mandelbrot / Julia ---
+      const mExp = mods.mandel.exports;
+      document.getElementById("mandelMeta").textContent = `${mods.mandel.sizeLabel}${mods.mandel.imports.length} imports`;
+      const mCanvas = document.getElementById("mandelCanvas");
+      const mCtx = mCanvas.getContext("2d");
+      const mImg = mCtx.createImageData(mCanvas.width, mCanvas.height);
+      const mMode = document.getElementById("fractalMode");
+      const mIter = document.getElementById("mandelIter");
+      const mIterVal = document.getElementById("mandelIterVal");
+      const mOut = document.getElementById("mandelOut");
+      let view = { cx: -0.6, cy: 0.0, scale: 3.1 };
+
+      function renderFractal() {
+        const w = mCanvas.width, h = mCanvas.height;
+        const maxIter = BigInt(mIter.value);
+        mIterVal.textContent = mIter.value;
+        const julia = mMode.value === "julia";
+        const spanX = view.scale;
+        const spanY = (view.scale * h) / w;
+        const x0 = view.cx - spanX / 2;
+        const y0 = view.cy - spanY / 2;
+        const data = mImg.data;
+        const t0 = performance.now();
+        for (let py = 0; py < h; py++) {
+          const y = y0 + (py / h) * spanY;
+          for (let px = 0; px < w; px++) {
+            const x = x0 + (px / w) * spanX;
+            const it = julia
+              ? mExp.julia_iter(x, y, -0.7, 0.27015, maxIter)
+              : mExp.mandelbrot_iter(x, y, maxIter);
+            const rgb = Number(mExp.palette_rgb(it, maxIter));
+            const off = (py * w + px) * 4;
+            data[off] = (rgb >> 16) & 255;
+            data[off + 1] = (rgb >> 8) & 255;
+            data[off + 2] = rgb & 255;
+            data[off + 3] = 255;
+          }
+        }
+        const dt = (performance.now() - t0).toFixed(2);
+        mCtx.putImageData(mImg, 0, 0);
+        const chk = mExp.mandelbrot_checksum(32n, 24n, maxIter);
+        mOut.textContent = `Rendered ${w}x${h} in ${dt} ms\nCenter: (${view.cx.toFixed(5)}, ${view.cy.toFixed(5)}) · Span: ${view.scale.toFixed(4)}\n32x24 deterministic checksum: ${chk}`;
+      }
+
+      mCanvas.addEventListener("click", (e) => {
+        const r = mCanvas.getBoundingClientRect();
+        const nx = (e.clientX - r.left) / r.width;
+        const ny = (e.clientY - r.top) / r.height;
+        const spanX = view.scale;
+        const spanY = (view.scale * mCanvas.height) / mCanvas.width;
+        view.cx = view.cx - spanX / 2 + nx * spanX;
+        view.cy = view.cy - spanY / 2 + ny * spanY;
+        view.scale *= e.shiftKey ? 2.0 : 0.45;
+        renderFractal();
+      });
+      mMode.addEventListener("change", () => {
+        view = mMode.value === "julia" ? { cx: 0.0, cy: 0.0, scale: 3.2 } : { cx: -0.6, cy: 0.0, scale: 3.1 };
+        renderFractal();
+      });
+      mIter.addEventListener("input", renderFractal);
+      document.getElementById("mandelReset").addEventListener("click", () => {
+        view = mMode.value === "julia" ? { cx: 0.0, cy: 0.0, scale: 3.2 } : { cx: -0.6, cy: 0.0, scale: 3.1 };
+        renderFractal();
+      });
+      renderFractal();
+
+      // --- 2. Cellular Automaton + Petri Net ---
+      const pExp = mods.petri.exports;
+      document.getElementById("petriMeta").textContent = `${mods.petri.sizeLabel}${mods.petri.imports.length} imports`;
+      const caCanvas = document.getElementById("caCanvas");
+      const caCtx = caCanvas.getContext("2d");
+      const caRule = document.getElementById("caRule");
+      const petriOut = document.getElementById("petriOut");
+      let caSeed = 1n << 32n;
+      let marking = pExp.petri_pack(5n, 2n, 1n, 0n);
+      let petriSteps = 0;
+
+      function renderCA() {
+        const rule = BigInt(caRule.value);
+        let row = caSeed;
+        caCtx.fillStyle = "#05070d";
+        caCtx.fillRect(0, 0, 256, 256);
+        for (let y = 0; y < 64; y++) {
+          for (let x = 0; x < 64; x++) {
+            if (pExp.ca_cell(row, BigInt(x)) === 1n) {
+              caCtx.fillStyle = y % 2 === 0 ? "#38bdf8" : "#7dd3fc";
+              caCtx.fillRect(x * 4, y * 4, 4, 4);
+            }
+          }
+          row = pExp.ca_step(row, rule);
+        }
+        updatePetriReadout(rule, pExp.ca_popcount(row), pExp.ca_evolve_checksum(caSeed, rule, 64n));
+      }
+
+      function updatePetriReadout(rule, pop, chk) {
+        const p0 = pExp.petri_place(marking, 0n);
+        const p1 = pExp.petri_place(marking, 1n);
+        const p2 = pExp.petri_place(marking, 2n);
+        const p3 = pExp.petri_place(marking, 3n);
+        const total = pExp.petri_tokens(marking);
+        document.getElementById("p0").textContent = p0.toString();
+        document.getElementById("p1").textContent = p1.toString();
+        document.getElementById("p2").textContent = p2.toString();
+        document.getElementById("p3").textContent = p3.toString();
+        petriOut.textContent = `Rule ${rule}: gen-64 popcount=${pop} · checksum=${chk}\nPetri Net (${petriSteps} steps): tokens conserved = ${total} (packed 0x${marking.toString(16)})`;
+      }
+
+      caRule.addEventListener("change", renderCA);
+      document.getElementById("caCenter").addEventListener("click", () => { caSeed = 1n << 32n; renderCA(); });
+      document.getElementById("caRandom").addEventListener("click", () => {
+        const hi = BigInt(Math.floor(Math.random() * 0x7fffffff));
+        const lo = BigInt(Math.floor(Math.random() * 0xffffffff));
+        caSeed = (hi << 32n) | lo;
+        renderCA();
+      });
+      document.getElementById("petriStep1").addEventListener("click", () => {
+        marking = pExp.petri_step_n(marking, 1n);
+        petriSteps += 1;
+        renderCA();
+      });
+      document.getElementById("petriStep10").addEventListener("click", () => {
+        marking = pExp.petri_step_n(marking, 10n);
+        petriSteps += 10;
+        renderCA();
+      });
+      document.getElementById("petriReset").addEventListener("click", () => {
+        marking = pExp.petri_pack(5n, 2n, 1n, 0n);
+        petriSteps = 0;
+        renderCA();
+      });
+      renderCA();
+
+      // --- 3. Vector Compute & Static .rodata Search ---
+      const vExp = mods.vec.exports;
+      document.getElementById("vecMeta").textContent = `${mods.vec.sizeLabel}${mods.vec.imports.length} imports`;
+      const searchChar = document.getElementById("searchChar");
+      const searchOut = document.getElementById("searchOut");
+      const vecN = document.getElementById("vecN");
+      const vecOut = document.getElementById("vecOut");
+
+      function runSearch() {
+        const ch = searchChar.value || ":";
+        const code = BigInt(ch.charCodeAt(0));
+        const first = vExp.corpus_find_byte(code, 0n);
+        const count = vExp.corpus_count_byte(code);
+        const len = vExp.corpus_len();
+        const magic = [0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n]
+          .map((i) => String.fromCharCode(Number(vExp.magic_byte(i))))
+          .join("");
+        searchOut.textContent = `.rodata MAGIC_BYTES: "${magic}" · CORPUS len=${len}\nbytes_find_byte('${ch}'): first index=${first}, total occurrences=${count}`;
+      }
+
+      function runBench() {
+        const n = BigInt(vecN.value);
+        const t0 = performance.now();
+        const dotI = vExp.dot_i64_rodata(1n, n / 32n);
+        const t1 = performance.now();
+        const cosF = vExp.dot_f64_kernel(n, 0.75);
+        const t2 = performance.now();
+        vecOut.textContent =
+          `dot_i64_rodata (${n} elems): ${dotI} in ${(t1 - t0).toFixed(3)} ms\n` +
+          `dot_f64_kernel (${n} elems): cos=${cosF.toFixed(8)} in ${(t2 - t1).toFixed(3)} ms`;
+      }
+
+      document.getElementById("runSearch").addEventListener("click", runSearch);
+      searchChar.addEventListener("input", runSearch);
+      document.getElementById("runBench").addEventListener("click", runBench);
+      vecN.addEventListener("change", runBench);
+      runSearch();
+      runBench();
+    } catch (err) {
+      showError(`${err.message}  (Tip: run make playground-demos && python3 -m http.server 8080 -d playground)`);
+    }
+  </script>
+</body>
+</html>

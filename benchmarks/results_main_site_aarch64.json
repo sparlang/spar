@@ -1,0 +1,724 @@
+{
+  "metadata": {
+    "run_date": "2026-12-26",
+    "os": "Linux 7.0.0-1025-nvidia",
+    "arch": "aarch64",
+    "cpu_cores": 20,
+    "ram_gb": 121.6,
+    "methodology": "Median of 5 runs after 1 warmup run; bit-for-bit checksum verification across all languages",
+    "warmup_runs": 1,
+    "measured_runs": 5,
+    "toolchains": {
+      "Spar": "spar (self-hosted zero-C, 5,068,280 B, 1,248 LOC)",
+      "C (gcc -O2)": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+      "C (gcc -O3)": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0 (-O3 -march=native -fopenmp)",
+      "Rust": "rustc 1.100.1 (20ddd0171 2026-11-25) (-C opt-level=3)",
+      "Go": "go version go1.27.5 linux/arm64",
+      "Node.js": "Node.js v22.23.5",
+      "Python": "Python 3.12.3",
+      "Python+NumPy": "Python 3.12.3 + NumPy 2.5.5"
+    }
+  },
+  "raw": {
+    "compute_pipeline": {
+      "verified_checksums": [
+        148933434674,
+        16379563605,
+        41490316,
+        1171426558
+      ],
+      "results": {
+        "Spar": {
+          "median_wall_ms": 18.98,
+          "median_internal_ms": 18.3,
+          "stages_ms": {
+            "s1_sieve_2m": 10.87,
+            "s2_modpow_500k": 3.88,
+            "s3_matmul_256x3": 2.05,
+            "s4_telemetry_100k": 1.26
+          },
+          "samples_wall_ms": [
+            13.86,
+            18.98,
+            19.07,
+            20.18,
+            14.43
+          ],
+          "peak_rss_kb": 10240,
+          "binary_bytes": 16168,
+          "dynamic_deps": "0 (static)",
+          "note": "par_map + multi-core NEON @"
+        },
+        "C (gcc -O2)": {
+          "median_wall_ms": 46.8,
+          "median_internal_ms": 45.07,
+          "stages_ms": {
+            "s1_sieve_2m": 5.69,
+            "s2_modpow_500k": 32.08,
+            "s3_matmul_256x3": 6.79,
+            "s4_telemetry_100k": 0.43
+          },
+          "samples_wall_ms": [
+            46.8,
+            47.29,
+            35.62,
+            54.55,
+            36.6
+          ],
+          "peak_rss_kb": 8644,
+          "binary_bytes": 70728,
+          "dynamic_deps": "1 (libc.so.6)",
+          "note": "single-threaded -O2"
+        },
+        "C (gcc -O3)": {
+          "median_wall_ms": 10.89,
+          "median_internal_ms": 10.14,
+          "stages_ms": {
+            "s1_sieve_2m": 3.6,
+            "s2_modpow_500k": 3.31,
+            "s3_matmul_256x3": 1.41,
+            "s4_telemetry_100k": 0.43
+          },
+          "samples_wall_ms": [
+            12.73,
+            9.28,
+            12.44,
+            10.89,
+            9.5
+          ],
+          "peak_rss_kb": 8740,
+          "binary_bytes": 71648,
+          "dynamic_deps": "2 (libgomp.so.1, libc.so.6)",
+          "note": "-O3 native + OpenMP (20 cores)"
+        },
+        "Rust": {
+          "median_wall_ms": 13.03,
+          "median_internal_ms": 12.03,
+          "stages_ms": {
+            "s1_sieve_2m": 5.52,
+            "s2_modpow_500k": 3.54,
+            "s3_matmul_256x3": 2.52,
+            "s4_telemetry_100k": 0.5
+          },
+          "samples_wall_ms": [
+            12.85,
+            13.32,
+            13.35,
+            9.58,
+            13.03
+          ],
+          "peak_rss_kb": 8852,
+          "binary_bytes": 4669480,
+          "dynamic_deps": "2 (libgcc_s.so.1, libc.so.6)",
+          "note": "-C opt-level=3 + std::thread::scope (20 cores)"
+        },
+        "Go": {
+          "median_wall_ms": 15.9,
+          "median_internal_ms": 14.45,
+          "stages_ms": {
+            "s1_sieve_2m": 6.33,
+            "s2_modpow_500k": 3.77,
+            "s3_matmul_256x3": 3.35,
+            "s4_telemetry_100k": 0.79
+          },
+          "samples_wall_ms": [
+            12.34,
+            15.9,
+            12.79,
+            16.08,
+            16.27
+          ],
+          "peak_rss_kb": 12536,
+          "binary_bytes": 2356141,
+          "dynamic_deps": "0 (static)",
+          "note": "go + goroutines (20 cores)"
+        },
+        "Node.js": {
+          "median_wall_ms": 218.28,
+          "median_internal_ms": 200.69,
+          "stages_ms": {
+            "s1_sieve_2m": 16.27,
+            "s2_modpow_500k": 122.19,
+            "s3_matmul_256x3": 48.32,
+            "s4_telemetry_100k": 11.33
+          },
+          "samples_wall_ms": [
+            232.07,
+            212.43,
+            228.09,
+            218.28,
+            212.69
+          ],
+          "peak_rss_kb": 60280,
+          "binary_bytes": null,
+          "dynamic_deps": "runtime",
+          "note": "V8 single-threaded"
+        },
+        "Python+NumPy": {
+          "median_wall_ms": 445.56,
+          "median_internal_ms": 381.84,
+          "stages_ms": {
+            "s1_sieve_2m": 69.83,
+            "s2_modpow_500k": 255.61,
+            "s3_matmul_256x3": 1.93,
+            "s4_telemetry_100k": 57.39
+          },
+          "samples_wall_ms": [
+            458.54,
+            415.86,
+            445.56,
+            439.68,
+            455.67
+          ],
+          "peak_rss_kb": 67088,
+          "binary_bytes": null,
+          "dynamic_deps": "runtime",
+          "note": "CPython + OpenBLAS (S3)"
+        },
+        "Python": {
+          "median_wall_ms": 2031.67,
+          "median_internal_ms": 2004.49,
+          "stages_ms": {
+            "s1_sieve_2m": 53.67,
+            "s2_modpow_500k": 257.08,
+            "s3_matmul_256x3": 1636.94,
+            "s4_telemetry_100k": 58.53
+          },
+          "samples_wall_ms": [
+            2031.67,
+            2027.52,
+            2037.22,
+            2026.3,
+            2037.27
+          ],
+          "peak_rss_kb": 54016,
+          "binary_bytes": null,
+          "dynamic_deps": "runtime",
+          "note": "CPython pure"
+        }
+      }
+    },
+    "json_parse": {
+      "verified": {
+        "input_bytes": 448542,
+        "checksum": 75618492,
+        "objects": 5000
+      },
+      "results": {
+        "Spar": {
+          "median_parse_ms": 1.51,
+          "median_wall_ms": 6.09,
+          "throughput_mb_s": 296.1,
+          "samples_parse_ms": [
+            1.51,
+            1.5,
+            1.53,
+            3.14,
+            1.51
+          ],
+          "peak_rss_kb": 10400,
+          "binary_bytes": 55480,
+          "note": "std/json.spar (pure zero-allow stateless extractor; re-validates per field)"
+        },
+        "C (gcc -O2)": {
+          "median_parse_ms": 0.91,
+          "median_wall_ms": 3.06,
+          "throughput_mb_s": 491.3,
+          "samples_parse_ms": [
+            0.91,
+            0.91,
+            0.92,
+            0.91,
+            0.91
+          ],
+          "peak_rss_kb": 2220,
+          "binary_bytes": 70944,
+          "note": "zero-dep recursive-descent RFC 8259 parser (-O2)"
+        },
+        "C (gcc -O3)": {
+          "median_parse_ms": 0.61,
+          "median_wall_ms": 1.93,
+          "throughput_mb_s": 737.7,
+          "samples_parse_ms": [
+            0.61,
+            0.93,
+            0.61,
+            0.61,
+            0.61
+          ],
+          "peak_rss_kb": 2216,
+          "binary_bytes": 70944,
+          "note": "zero-dep recursive-descent RFC 8259 parser (-O3 -march=native)"
+        },
+        "Rust": {
+          "median_parse_ms": 0.65,
+          "median_wall_ms": 1.85,
+          "throughput_mb_s": 695.4,
+          "samples_parse_ms": [
+            0.67,
+            0.65,
+            0.64,
+            1.53,
+            0.65
+          ],
+          "peak_rss_kb": 2648,
+          "binary_bytes": 4582456,
+          "note": "zero-dep recursive-descent RFC 8259 parser (-C opt-level=3)"
+        },
+        "Go": {
+          "median_parse_ms": 4.84,
+          "median_wall_ms": 8.84,
+          "throughput_mb_s": 92.7,
+          "samples_parse_ms": [
+            4.84,
+            2.0,
+            4.84,
+            4.91,
+            1.96
+          ],
+          "peak_rss_kb": 4688,
+          "binary_bytes": 3797688,
+          "note": "stdlib encoding/json (json.Unmarshal)"
+        },
+        "Node.js": {
+          "median_parse_ms": 3.71,
+          "median_wall_ms": 31.75,
+          "throughput_mb_s": 120.9,
+          "samples_parse_ms": [
+            3.75,
+            3.83,
+            2.17,
+            3.71,
+            2.23
+          ],
+          "peak_rss_kb": 47544,
+          "binary_bytes": null,
+          "note": "V8 native JSON.parse"
+        },
+        "Python": {
+          "median_parse_ms": 6.21,
+          "median_wall_ms": 20.18,
+          "throughput_mb_s": 72.3,
+          "samples_parse_ms": [
+            6.15,
+            6.22,
+            6.21,
+            6.18,
+            10.21
+          ],
+          "peak_rss_kb": 11196,
+          "binary_bytes": null,
+          "note": "CPython stdlib json.loads (C _json)"
+        }
+      }
+    },
+    "http_loopback": {
+      "verified": {
+        "requests": 200,
+        "total_bytes": 8800,
+        "checksum": 1781759125
+      },
+      "results": {
+        "Spar": {
+          "median_client_ms": 5.57,
+          "median_wall_ms": 6.02,
+          "req_per_sec": 35939.0,
+          "samples_client_ms": [
+            13.05,
+            12.73,
+            4.49,
+            5.57,
+            4.57
+          ],
+          "peak_rss_kb": 192,
+          "binary_bytes": 46896,
+          "note": "std/http.spar zero-libc + arena 524288"
+        },
+        "C (gcc -O2)": {
+          "median_client_ms": 5.86,
+          "median_wall_ms": 6.49,
+          "req_per_sec": 34112.0,
+          "samples_client_ms": [
+            5.83,
+            10.67,
+            4.56,
+            5.86,
+            6.1
+          ],
+          "peak_rss_kb": 1260,
+          "binary_bytes": 71000,
+          "note": "POSIX sockets (-O2)"
+        },
+        "C (gcc -O3)": {
+          "median_client_ms": 8.98,
+          "median_wall_ms": 9.78,
+          "req_per_sec": 22279.0,
+          "samples_client_ms": [
+            8.55,
+            4.26,
+            8.98,
+            10.0,
+            9.41
+          ],
+          "peak_rss_kb": 1260,
+          "binary_bytes": 71000,
+          "note": "POSIX sockets (-O3 -march=native)"
+        },
+        "Rust": {
+          "median_client_ms": 4.62,
+          "median_wall_ms": 5.27,
+          "req_per_sec": 43328.0,
+          "samples_client_ms": [
+            4.54,
+            9.98,
+            4.62,
+            9.87,
+            4.56
+          ],
+          "peak_rss_kb": 1692,
+          "binary_bytes": 4653232,
+          "note": "std::net::TcpStream (-C opt-level=3)"
+        },
+        "Go": {
+          "median_client_ms": 37.12,
+          "median_wall_ms": 39.65,
+          "req_per_sec": 5387.0,
+          "samples_client_ms": [
+            33.0,
+            13.86,
+            37.12,
+            47.58,
+            44.78
+          ],
+          "peak_rss_kb": 10556,
+          "binary_bytes": 8200255,
+          "note": "net/http (DisableKeepAlives: true)"
+        },
+        "Node.js": {
+          "median_client_ms": 31.53,
+          "median_wall_ms": 51.13,
+          "req_per_sec": 6343.0,
+          "samples_client_ms": [
+            29.72,
+            31.7,
+            35.13,
+            31.53,
+            31.28
+          ],
+          "peak_rss_kb": 54764,
+          "binary_bytes": null,
+          "note": "http.request (agent: false)"
+        },
+        "Python": {
+          "median_client_ms": 10.89,
+          "median_wall_ms": 44.97,
+          "req_per_sec": 18360.0,
+          "samples_client_ms": [
+            9.81,
+            12.0,
+            10.89,
+            9.81,
+            11.17
+          ],
+          "peak_rss_kb": 17284,
+          "binary_bytes": null,
+          "note": "http.client.HTTPConnection"
+        }
+      }
+    },
+    "arena_loop": {
+      "verified": {
+        "iterations": 50000,
+        "checksum": 1629579082
+      },
+      "results": {
+        "Spar": {
+          "median_wall_ms": 13.43,
+          "median_internal_ms": 13.16,
+          "samples_wall_ms": [
+            13.31,
+            13.43,
+            15.18,
+            22.66,
+            13.35
+          ],
+          "peak_rss_kb": 192,
+          "binary_bytes": 10088,
+          "note": "arena 65536 zero-GC bump-reclaim (1 mmap, 0 brk)"
+        },
+        "C (gcc -O2)": {
+          "median_wall_ms": 16.08,
+          "median_internal_ms": 15.3,
+          "samples_wall_ms": [
+            16.08,
+            17.28,
+            16.1,
+            10.02,
+            16.02
+          ],
+          "peak_rss_kb": 1368,
+          "binary_bytes": 70656,
+          "note": "malloc/calloc/free (-O2)"
+        },
+        "C (gcc -O3)": {
+          "median_wall_ms": 11.55,
+          "median_internal_ms": 10.96,
+          "samples_wall_ms": [
+            11.6,
+            11.27,
+            11.55,
+            11.56,
+            11.32
+          ],
+          "peak_rss_kb": 1256,
+          "binary_bytes": 70680,
+          "note": "malloc/calloc/free (-O3 -march=native)"
+        },
+        "Rust": {
+          "median_wall_ms": 16.17,
+          "median_internal_ms": 15.17,
+          "samples_wall_ms": [
+            8.9,
+            16.17,
+            8.84,
+            16.19,
+            16.25
+          ],
+          "peak_rss_kb": 1668,
+          "binary_bytes": 4581016,
+          "note": "Vec + String drop per iteration (-C opt-level=3)"
+        },
+        "Go": {
+          "median_wall_ms": 23.15,
+          "median_internal_ms": 21.51,
+          "samples_wall_ms": [
+            14.7,
+            23.53,
+            23.15,
+            22.96,
+            23.3
+          ],
+          "peak_rss_kb": 2288,
+          "binary_bytes": 2350358,
+          "note": "slice + GC heap"
+        },
+        "Node.js": {
+          "median_wall_ms": 210.14,
+          "median_internal_ms": 180.51,
+          "samples_wall_ms": [
+            176.16,
+            200.78,
+            228.81,
+            210.14,
+            231.15
+          ],
+          "peak_rss_kb": 94488,
+          "binary_bytes": null,
+          "note": "V8 TypedArray + GC heap"
+        },
+        "Python": {
+          "median_wall_ms": 1235.49,
+          "median_internal_ms": 1219.98,
+          "samples_wall_ms": [
+            1266.69,
+            1294.72,
+            1213.89,
+            1235.49,
+            1221.74
+          ],
+          "peak_rss_kb": 9740,
+          "binary_bytes": null,
+          "note": "CPython bytearray/list + GC heap"
+        }
+      }
+    },
+    "cold_compile": {
+      "workload": "4-Stage Compute Pipeline",
+      "results": {
+        "Spar": {
+          "median_ms": 1.44,
+          "samples_ms": [
+            1.5,
+            2.16,
+            1.41,
+            1.36,
+            1.44
+          ]
+        },
+        "C (gcc -O2)": {
+          "median_ms": 61.79,
+          "samples_ms": [
+            61.79,
+            60.8,
+            46.87,
+            65.17,
+            62.72
+          ]
+        },
+        "C (gcc -O3)": {
+          "median_ms": 78.65,
+          "samples_ms": [
+            77.36,
+            81.66,
+            64.6,
+            83.56,
+            78.65
+          ]
+        },
+        "Go": {
+          "median_ms": 114.12,
+          "samples_ms": [
+            98.72,
+            106.24,
+            118.91,
+            117.52,
+            114.12
+          ]
+        },
+        "Rust": {
+          "median_ms": 211.36,
+          "samples_ms": [
+            189.22,
+            211.36,
+            243.71,
+            211.91,
+            189.68
+          ]
+        }
+      }
+    },
+    "hello_startup": {
+      "verified_output": "hello",
+      "results": {
+        "Spar": {
+          "binary_bytes": 680,
+          "is_runtime_size": false,
+          "median_startup_ms": 0.19,
+          "samples_startup_ms": [
+            0.24,
+            0.2,
+            0.18,
+            0.18,
+            0.19
+          ],
+          "peak_rss_kb": 192,
+          "dynamic_deps_count": 0,
+          "dynamic_deps": "0 (static)",
+          "note": "static zero-libc W^X ELF64"
+        },
+        "Spar (--sandbox)": {
+          "binary_bytes": 928,
+          "is_runtime_size": false,
+          "median_startup_ms": 0.6,
+          "samples_startup_ms": [
+            0.67,
+            0.6,
+            0.65,
+            0.4,
+            0.55
+          ],
+          "peak_rss_kb": 192,
+          "dynamic_deps_count": 0,
+          "dynamic_deps": "0 (static)",
+          "note": "static zero-libc + Landlock + Seccomp-BPF"
+        },
+        "C (gcc -O2)": {
+          "binary_bytes": 70312,
+          "is_runtime_size": false,
+          "median_startup_ms": 0.6,
+          "samples_startup_ms": [
+            0.62,
+            0.31,
+            0.29,
+            0.6,
+            0.62
+          ],
+          "peak_rss_kb": 1064,
+          "dynamic_deps_count": 1,
+          "dynamic_deps": "1 (libc.so.6)",
+          "note": "dynamic glibc ELF64"
+        },
+        "C (gcc -O2 -static)": {
+          "binary_bytes": 639760,
+          "is_runtime_size": false,
+          "median_startup_ms": 0.45,
+          "samples_startup_ms": [
+            0.45,
+            0.43,
+            0.21,
+            0.45,
+            0.61
+          ],
+          "peak_rss_kb": 388,
+          "dynamic_deps_count": 0,
+          "dynamic_deps": "0 (static)",
+          "note": "static glibc ELF64"
+        },
+        "Rust": {
+          "binary_bytes": 4576960,
+          "is_runtime_size": false,
+          "median_startup_ms": 0.49,
+          "samples_startup_ms": [
+            0.53,
+            0.49,
+            0.47,
+            0.85,
+            0.38
+          ],
+          "peak_rss_kb": 1692,
+          "dynamic_deps_count": 2,
+          "dynamic_deps": "2 (libgcc_s.so.1, libc.so.6)",
+          "note": "rustc -C opt-level=3 (default dynamic glibc)"
+        },
+        "Go": {
+          "binary_bytes": 1573024,
+          "is_runtime_size": false,
+          "median_startup_ms": 1.49,
+          "samples_startup_ms": [
+            1.7,
+            1.43,
+            1.57,
+            1.49,
+            0.97
+          ],
+          "peak_rss_kb": 1840,
+          "dynamic_deps_count": 0,
+          "dynamic_deps": "0 (static)",
+          "note": "go build -ldflags=\"-s -w\""
+        },
+        "Node.js": {
+          "binary_bytes": 122295568,
+          "is_runtime_size": true,
+          "median_startup_ms": 22.22,
+          "samples_startup_ms": [
+            22.74,
+            22.22,
+            13.83,
+            24.01,
+            13.2
+          ],
+          "peak_rss_kb": 43704,
+          "dynamic_deps_count": 6,
+          "dynamic_deps": "6 (libdl.so.2, libstdc++.so.6, libm.so.6)",
+          "note": "V8 runtime binary size"
+        },
+        "Python": {
+          "binary_bytes": 7845064,
+          "is_runtime_size": true,
+          "median_startup_ms": 15.8,
+          "samples_startup_ms": [
+            16.74,
+            15.8,
+            15.58,
+            14.79,
+            16.06
+          ],
+          "peak_rss_kb": 9740,
+          "dynamic_deps_count": 4,
+          "dynamic_deps": "4 (libm.so.6, libz.so.1, libexpat.so.1)",
+          "note": "CPython runtime binary size"
+        }
+      }
+    }
+  }
+}

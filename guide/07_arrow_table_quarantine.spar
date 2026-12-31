@@ -1,0 +1,51 @@
+# @guide id: arrow_table_quarantine
+# @title: Arrow Columnar Table, CsvQuarantine & Pure JSON Summary
+# @tags: table, arrow, quarantine, csv, json, etl, data
+# @allows: stdout, alloc
+# @antipattern: Never drop or panic on corrupt CSV rows silently; route bad rows to CsvQuarantine and check Arrow validity bitmaps before aggregating
+
+allow stdout
+allow alloc
+
+use std/table allow alloc
+use std/json
+
+run {
+    csv_raw = "sensor,reading\nalpha,120\nbeta,null\ngamma,245\ndelta,NaN\nepsilon,185\nbad_row_no_comma\nzeta,99999\neta,160\n"
+
+    q = CsvQuarantine(
+        clean_keys: table_empty_strs(),
+        clean_vals: table_empty_ints(),
+        valid_bm: table_empty_ints(),
+        bad_rows: table_empty_strs(),
+        bad_reasons: table_empty_strs()
+    )
+    q.ingest_kv_csv(csv_raw, true, 0, 1000)
+
+    valid_cnt = bitmap_valid_count(q.valid_bm, q.clean_rows)
+    null_cnt = bitmap_null_count(q.valid_bm, q.clean_rows)
+    sum_gt_150 = table_filter_gt_sum(q.clean_vals, q.valid_bm, q.clean_rows, 150)
+    stats = table_col_stats(q.clean_vals, q.valid_bm, q.clean_rows)
+
+    summary = "\{" +
+        json_kv_int("total_rows", q.total_rows) + "," +
+        json_kv_int("clean_rows", q.clean_rows) + "," +
+        json_kv_int("valid_cells", valid_cnt) + "," +
+        json_kv_int("null_cells", null_cnt) + "," +
+        json_kv_int("quarantined", q.quarantined_rows) + "," +
+        json_kv_int("sum_gt_150", sum_gt_150) + "," +
+        json_kv_int("min_val", stats[4]) + "," +
+        json_kv_int("max_val", stats[5]) + "\}"
+
+    valid_json = json_validate_obj(summary) catch e {
+        print("invalid json: {e}")
+        exit(1)
+        false
+    }
+    parsed_q = json_get_int(summary, "quarantined") catch _e { -1 }
+    if (not valid_json) or ((parsed_q != 2) or (sum_gt_150 != 590)) {
+        print("table quarantine verification failed")
+        exit(1)
+    }
+    print(summary)
+}

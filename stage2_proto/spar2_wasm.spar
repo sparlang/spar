@@ -1,0 +1,363 @@
+# stage2_proto/spar2_wasm.spar — Pillar 7 Self-Hosted Browser/Node WebAssembly Compiler (`spar2_web.wasm`)
+# Zero-C, Zero-Emscripten, Zero-Imports (`allow alloc` only) WebAssembly 1.0 MVP compiler module!
+# Compiles SparLang source inside any browser or Node.js runtime into:
+#   - target_arch=2: Standalone WebAssembly (.wasm) — Wasm compiling Wasm!
+#   - target_arch=3: SPIR-V 1.3 GPU Compute Shader (.spv) — Wasm compiling GPU shaders!
+#   - target_arch=5: WebGPU WGSL 1.0 Compute Shader (.wgsl) — Wasm compiling WebGPU shaders!
+#   - target_arch=0: Linux AArch64 ELF64 executable
+#   - target_arch=1: Linux x86_64 ELF64 executable
+#   - target_arch=4: Linux RISC-V 64 ELF64 executable (EM_RISCV = 243)
+#   - target_arch=6: Apple Silicon macOS Mach-O 64 executable (signed 16 KB W^X, libSystem-only)
+#   - target_arch=7: Windows x86_64 PE32+ executable (strict W^X + 0x8160, kernel32.dll-only)
+#   - target_arch=8: Windows ARM64 PE32+ (0xAA64) executable (strict W^X + 0x8160, kernel32.dll-only, 0 svc, x18 untouched)
+#   - spar2_emit_proof: Zero-axiom Lean 4 CIC formal proof (.export)
+#   - spar2_compile_pce: Proof-Carrying Executable (ELF64 + embedded .spar.proof)
+#
+# All @export entrypoints use strictly C-ABI-safe `bytes` and `int` parameters and return `int`:
+#   >= 0 : exact byte length written into `out_buf[0..ret)`
+#   < 0  : negated error code (-rc); exact positive rc + metadata written into `status_out` (if len >= 48):
+#     [0..7]   rc         (0 on success; disjoint wrapper codes 9300..9309:
+#                          9300=empty src, 9301=bad target_arch, 9302=pce requires ELF64,
+#                          9303=out_buf too small, 9304=empty emitter output, 9305=src > 1 MiB,
+#                          9309=sign-normalized fallback; parser/emitter/CIC/PCE codes: 301..9203)
+#     [8..15]  err_pos    (byte offset in `src` on parse error)
+#     [16..23] fn_cnt     (compiled function count)
+#     [24..31] ins_cnt    (SSA instruction count after optimization)
+#     [32..39] blk_cnt    (SSA basic block count)
+#     [40..47] needed_len (exact output byte length produced, even if out_buf was too small)
+#   Precondition: `status_out` must be disjoint from BOTH `src` and `out_buf`.
+#   Host memory reclamation: wrap calls with `mark = spar_heap_mark(); ...; spar_heap_reset(mark)`
+#   to achieve O(1) constant-memory compilation in long-lived browser/Node sessions!
+#
+# Build:
+#   ./bin/spar build --target=wasm32 stage2_proto/spar2_wasm.spar -o spar2_web.wasm
+
+allow alloc
+
+use stage2_proto/ir
+use stage2_proto/frontend
+use stage2_proto/opt
+use stage2_proto/emit_a64
+use stage2_proto/emit_macho
+use stage2_proto/emit_x64
+use stage2_proto/emit_pe64
+use stage2_proto/emit_pe64_a64
+use stage2_proto/emit_riscv64
+use stage2_proto/emit_wasm32
+use stage2_proto/emit_spirv
+use stage2_proto/emit_wgsl
+use stage2_proto/pce
+use stage2_proto/cic_emit
+
+pure fn s2w_norm_err(rc: int) int {
+    if rc > 0 { return rc }
+    if rc < 0 and rc > -9223372036854775807 { return 0 - rc }
+    return 9309
+}
+
+pure fn s2w_neg_err(rc: int) int {
+    return 0 - s2w_norm_err(rc)
+}
+
+pure fn s2w_put_le64(buf: bytes, off: int, v: int) {
+    if off < 0 or off > (len(buf) - 8) { return }
+    bytes_set(buf, off, v & 255)
+    bytes_set(buf, off + 1, (v >> 8) & 255)
+    bytes_set(buf, off + 2, (v >> 16) & 255)
+    bytes_set(buf, off + 3, (v >> 24) & 255)
+    bytes_set(buf, off + 4, (v >> 32) & 255)
+    bytes_set(buf, off + 5, (v >> 40) & 255)
+    bytes_set(buf, off + 6, (v >> 48) & 255)
+    bytes_set(buf, off + 7, (v >> 56) & 255)
+}
+
+pure fn s2w_write_status(status_out: bytes, rc: int, err_pos: int, fn_cnt: int, ins_cnt: int, blk_cnt: int, needed_len: int) {
+    if len(status_out) < 48 { return }
+    s2w_put_le64(status_out, 0, rc)
+    s2w_put_le64(status_out, 8, err_pos)
+    s2w_put_le64(status_out, 16, fn_cnt)
+    s2w_put_le64(status_out, 24, ins_cnt)
+    s2w_put_le64(status_out, 32, blk_cnt)
+    s2w_put_le64(status_out, 40, needed_len)
+}
+
+# Validate all inputs BEFORE allocating the SSA arena (0 B leaked on rejected calls).
+pure fn s2w_validate_inputs(src: bytes, target_arch: int, require_elf64: int, status_out: bytes) int {
+    s2w_write_status(status_out, 0, 0, 0, 0, 0, 0)
+    if len(src) <= 0 {
+        s2w_write_status(status_out, 9300, 0, 0, 0, 0, 0)
+        return 9300
+    }
+    if len(src) > 1048576 {
+        s2w_write_status(status_out, 9305, 0, 0, 0, 0, 0)
+        return 9305
+    }
+    if target_arch < 0 or target_arch > 8 {
+        s2w_write_status(status_out, 9301, 0, 0, 0, 0, 0)
+        return 9301
+    }
+    if require_elf64 != 0 and (target_arch == 3 or target_arch == 5) {
+        s2w_write_status(status_out, 9302, 0, 0, 0, 0, 0)
+        return 9302
+    }
+    return 0
+}
+
+pure fn s2w_copy_out(dst: bytes, src: bytes, status_out: bytes, fn_cnt: int, ins_cnt: int, blk_cnt: int) int {
+    n = len(src)
+    if n <= 0 {
+        s2w_write_status(status_out, 9304, 0, fn_cnt, ins_cnt, blk_cnt, 0)
+        return -9304
+    }
+    if n > len(dst) {
+        s2w_write_status(status_out, 9303, 0, fn_cnt, ins_cnt, blk_cnt, n)
+        return -9303
+    }
+    for i in 0..n {
+        bytes_set(dst, i, bytes_get(src, i))
+    }
+    s2w_write_status(status_out, 0, 0, fn_cnt, ins_cnt, blk_cnt, n)
+    return n
+}
+
+fn s2w_alloc_ssa() SSA {
+    return SSA(
+        meta: ints_new(64),
+        ins_op: ints_new(MAX_INS()),
+        ins_ty: ints_new(MAX_INS()),
+        ins_a: ints_new(MAX_INS()),
+        ins_b: ints_new(MAX_INS()),
+        ins_c: ints_new(MAX_INS()),
+        ins_imm: ints_new(MAX_INS()),
+        ins_blk: ints_new(MAX_INS()),
+        ins_next: ints_new(MAX_INS()),
+        ins_prev: ints_new(MAX_INS()),
+        ins_flags: ints_new(MAX_INS()),
+        blk_head: ints_new(MAX_BLKS()),
+        blk_tail: ints_new(MAX_BLKS()),
+        blk_term_op: ints_new(MAX_BLKS()),
+        blk_term_cond: ints_new(MAX_BLKS()),
+        blk_term_t: ints_new(MAX_BLKS()),
+        blk_term_f: ints_new(MAX_BLKS()),
+        blk_fn: ints_new(MAX_BLKS()),
+        blk_idom: ints_new(MAX_BLKS()),
+        blk_loop_depth: ints_new(MAX_BLKS()),
+        blk_rpo: ints_new(MAX_BLKS()),
+        blk_pred_base: ints_new(MAX_BLKS()),
+        blk_pred_cnt: ints_new(MAX_BLKS()),
+        fn_name_pos: ints_new(MAX_FNS()),
+        fn_name_len: ints_new(MAX_FNS()),
+        fn_ret_ty: ints_new(MAX_FNS()),
+        fn_nparams: ints_new(MAX_FNS()),
+        fn_param_base: ints_new(MAX_FNS()),
+        fn_entry_blk: ints_new(MAX_FNS()),
+        fn_is_pure: ints_new(MAX_FNS()),
+        fn_ins_cnt: ints_new(MAX_FNS()),
+        fn_code_off: ints_new(MAX_FNS()),
+        param_ty: ints_new(MAX_PARAMS()),
+        param_pos: ints_new(MAX_PARAMS()),
+        param_len: ints_new(MAX_PARAMS()),
+        rec_name_pos: ints_new(MAX_RECS()),
+        rec_name_len: ints_new(MAX_RECS()),
+        rec_nfields: ints_new(MAX_RECS()),
+        rec_field_base: ints_new(MAX_RECS()),
+        fld_name_pos: ints_new(MAX_FIELDS()),
+        fld_name_len: ints_new(MAX_FIELDS()),
+        fld_ty: ints_new(MAX_FIELDS()),
+        arg_pool: ints_new(MAX_ARGS()),
+        str_off: ints_new(MAX_STRS()),
+        str_len: ints_new(MAX_STRS()),
+        str_buf: bytes_new(4096),
+        cint_off: ints_new(MAX_CINTS()),
+        cint_len: ints_new(MAX_CINTS()),
+        cint_buf: ints_new(MAX_CINT_ELEMS()),
+        val_reg: ints_new(MAX_INS()),
+        val_spill: ints_new(MAX_INS()),
+        work1: ints_new(MAX_INS()),
+        work2: ints_new(MAX_INS()),
+        work3: ints_new(MAX_INS()),
+        work4: ints_new(MAX_INS()),
+        bwork1: ints_new(MAX_BLKS()),
+        bwork2: ints_new(MAX_BLKS())
+    )
+}
+
+fn s2w_run_pipeline(ir: SSA, src: bytes, target_arch: int, opt_enabled: int, main_only: int, out_bin: bytes, status_out: bytes) int {
+    p = ParseCtx(
+        pst: ints_new(64),
+        toks: ints_new(MAX_TOKS() * 4),
+        var_tbl: ints_new(MAX_VARS() * 4),
+        snap_stk: ints_new(MAX_SNAP()),
+        brk_stk: ints_new(32 * BRK_STRIDE())
+    )
+    rc = s2_parse_to_ssa(ir, src, p)
+    if rc != 0 {
+        nrc = s2w_norm_err(rc)
+        s2w_write_status(status_out, nrc, ir.meta[10], ir.meta[2], ir.meta[0], ir.meta[1], 0)
+        return nrc
+    }
+    if main_only != 0 and target_arch != 2 and target_arch != 3 and target_arch != 5 {
+        ints_set(ir.meta, 22, 1)
+    }
+    if opt_enabled != 0 {
+        ints_set(ir.meta, 16, 1)
+        s2_optimize_all(ir)
+    } else {
+        s2_lower_mandatory(ir)
+    }
+    if ir.meta[9] != 0 {
+        nrc2 = s2w_norm_err(ir.meta[9])
+        s2w_write_status(status_out, nrc2, ir.meta[10], ir.meta[2], ir.meta[0], ir.meta[1], 0)
+        return nrc2
+    }
+
+    erc = 0
+    if target_arch == 5 {
+        val_seen = ints_new(MAX_INS())
+        erc = s2_emit_wgsl_from_ssa(ir, out_bin, 64, val_seen)
+    } elif target_arch == 3 {
+        val_spv = ints_new(MAX_INS())
+        c_vals = ints_new(256)
+        c_ids = ints_new(256)
+        erc = s2_emit_spirv_from_ssa(ir, out_bin, 64, val_spv, c_vals, c_ids)
+        if erc == 0 {
+            spv_bnd = 0
+            if len(out_bin) >= 20 { spv_bnd = spv_read_u32(out_bin, 12) }
+            if spv_bnd < 2 or spv_bnd > 65536 { erc = 9413 }
+            else {
+                id_seen = ints_new(spv_bnd)
+                erc = s2_validate_spirv(out_bin, id_seen)
+            }
+        }
+    } elif target_arch == 2 {
+        w_st = ints_new(24)
+        fn_widx = ints_new(MAX_FNS())
+        str_woff = ints_new(MAX_STRS() + MAX_CINTS())
+        erc = s2_emit_wasm32(ir, src, out_bin, w_st, fn_widx, str_woff)
+    } else {
+        ec = EmitCtx(
+            ec_st: ints_new(32),
+            blk_off: ints_new(MAX_BLKS()),
+            br_patch: ints_new(MAX_BR_PATCH() * 4),
+            call_patch: ints_new(MAX_CALL_PATCH() * 2),
+            str_patch: ints_new(MAX_STR_PATCH() * 3),
+            pcopy_buf: ints_new(MAX_VARS() * 2)
+        )
+        code = bytes_new(16384)
+        if target_arch == 8 {
+            pe_a64_ws = ints_new(16)
+            erc = s2_emit_pe64_a64(ir, ec, code, out_bin, pe_a64_ws)
+        } elif target_arch == 7 {
+            pe_ws = ints_new(16)
+            erc = s2_emit_pe64_x64(ir, ec, code, out_bin, pe_ws)
+        } elif target_arch == 6 {
+            m64_ws = ints_new(192)
+            erc = s2_emit_macho64_a64(ir, ec, code, out_bin, m64_ws)
+        } elif target_arch == 1 {
+            erc = s2_emit_elf64_x64(ir, ec, code, out_bin)
+        } elif target_arch == 4 {
+            erc = s2_emit_elf64_rv64(ir, ec, code, out_bin)
+        } else {
+            erc = s2_emit_elf64_a64(ir, ec, code, out_bin)
+        }
+    }
+    if erc != 0 {
+        nerc = s2w_norm_err(erc)
+        s2w_write_status(status_out, nerc, ir.meta[10], ir.meta[2], ir.meta[0], ir.meta[1], 0)
+        return nerc
+    }
+    return 0
+}
+
+@export
+pure fn spar2_abi_version() int {
+    return 1
+}
+
+# Compile SparLang source to target binary (0=aarch64, 1=x86_64, 2=wasm32, 3=spirv, 4=riscv64, 5=wgsl, 6=macos-arm64, 7=windows-x86_64, 8=windows-arm64).
+# Returns written byte length (>= 0) on success, or negative error code (-rc) on failure.
+@export
+fn spar2_compile(src: bytes, target_arch: int, opt_enabled: int, out_buf: bytes, status_out: bytes) int {
+    vrc = s2w_validate_inputs(src, target_arch, 0, status_out)
+    if vrc != 0 { return s2w_neg_err(vrc) }
+    ir = s2w_alloc_ssa()
+    init_cap = 16384
+    if target_arch == 6 { init_cap = 40960 }
+    tmp_bin = bytes_new(init_cap)
+    rc = s2w_run_pipeline(ir, src, target_arch, opt_enabled, 1, tmp_bin, status_out)
+    if rc != 0 { return s2w_neg_err(rc) }
+    return s2w_copy_out(out_buf, tmp_bin, status_out, ir.meta[2], ir.meta[0], ir.meta[1])
+}
+
+# Compile SparLang source and emit zero-axiom Lean 4 CIC formal proof (.export format).
+# Returns written proof byte length (>= 0) on success, or negative error code (-rc) on failure.
+@export
+fn spar2_emit_proof(src: bytes, target_arch: int, opt_enabled: int, out_buf: bytes, status_out: bytes) int {
+    vrc = s2w_validate_inputs(src, target_arch, 0, status_out)
+    if vrc != 0 { return s2w_neg_err(vrc) }
+    if target_arch == 3 or target_arch == 5 {
+        s2w_write_status(status_out, 9302, 0, 0, 0, 0, 0)
+        return -9302
+    }
+    ir = s2w_alloc_ssa()
+    init_cap = 16384
+    if target_arch == 6 { init_cap = 40960 }
+    tmp_bin = bytes_new(init_cap)
+    rc = s2w_run_pipeline(ir, src, target_arch, opt_enabled, 0, tmp_bin, status_out)
+    if rc != 0 { return s2w_neg_err(rc) }
+    proof_buf = bytes_new(16384)
+    cc = ints_new(256)
+    fn_st = ints_new(MAX_FNS() * 12)
+    prc = s2_emit_cic_proof(ir, src, tmp_bin, target_arch, proof_buf, cc, fn_st)
+    if prc != 0 {
+        nprc = s2w_norm_err(prc)
+        s2w_write_status(status_out, nprc, ir.meta[10], ir.meta[2], ir.meta[0], ir.meta[1], 0)
+        return s2w_neg_err(nprc)
+    }
+    return s2w_copy_out(out_buf, proof_buf, status_out, ir.meta[2], ir.meta[0], ir.meta[1])
+}
+
+# Compile SparLang source to a Proof-Carrying Executable (ALL 7 executable targets!):
+#   - target_arch == 0/1/4 (ELF64): embedded `.spar.proof` section
+#   - target_arch == 2 (wasm32): embedded `"spar.proof"` custom section
+#   - target_arch == 6 (macos-arm64): embedded `LC_NOTE` `"spar.proof"` + re-signed `LC_CODE_SIGNATURE`
+#   - target_arch == 7/8 (PE32+ x86_64/ARM64): embedded `.sproof` read-only section
+# Fails closed (-9301 bad arch / -9302 spirv/wgsl GPU shaders).
+@export
+fn spar2_compile_pce(src: bytes, target_arch: int, opt_enabled: int, out_buf: bytes, status_out: bytes) int {
+    vrc = s2w_validate_inputs(src, target_arch, 1, status_out)
+    if vrc != 0 { return s2w_neg_err(vrc) }
+    ir = s2w_alloc_ssa()
+    init_cap = 16384
+    if target_arch == 6 { init_cap = 40960 }
+    tmp_bin = bytes_new(init_cap)
+    rc = s2w_run_pipeline(ir, src, target_arch, opt_enabled, 0, tmp_bin, status_out)
+    if rc != 0 { return s2w_neg_err(rc) }
+    proof_buf = bytes_new(16384)
+    cc = ints_new(256)
+    fn_st = ints_new(MAX_FNS() * 12)
+    prc = s2_emit_cic_proof(ir, src, tmp_bin, target_arch, proof_buf, cc, fn_st)
+    if prc != 0 {
+        nprc = s2w_norm_err(prc)
+        s2w_write_status(status_out, nprc, ir.meta[10], ir.meta[2], ir.meta[0], ir.meta[1], 0)
+        return s2w_neg_err(nprc)
+    }
+    pce_elf = bytes_new(len(tmp_bin) + len(proof_buf) + 4096)
+    emb_rc = 0
+    if target_arch == 2 {
+        emb_rc = pce_embed_wasm_proof(tmp_bin, proof_buf, pce_elf)
+    } elif target_arch == 6 {
+        m64_pce_ws = ints_new(168)
+        emb_rc = pce_embed_macho64_proof(tmp_bin, proof_buf, pce_elf, m64_pce_ws)
+    } elif target_arch == 7 or target_arch == 8 {
+        emb_rc = pce_embed_pe64_proof(tmp_bin, proof_buf, pce_elf)
+    } else {
+        emb_rc = pce_embed_elf64_proof(tmp_bin, proof_buf, pce_elf)
+    }
+    if emb_rc != 0 {
+        nemb = s2w_norm_err(emb_rc)
+        s2w_write_status(status_out, nemb, ir.meta[10], ir.meta[2], ir.meta[0], ir.meta[1], 0)
+        return s2w_neg_err(nemb)
+    }
+    return s2w_copy_out(out_buf, pce_elf, status_out, ir.meta[2], ir.meta[0], ir.meta[1])
+}

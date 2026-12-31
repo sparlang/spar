@@ -1,0 +1,13 @@
+# Pure utility module — zero capabilities required or granted!
+
+pure fn clamp(v: int, lo: int, hi: int) int {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+pure fn parse_positive(s: str) int ! str {
+    n = str_to_int(str_trim(s)) or -1
+    if n <= 0 { fail "expected positive integer" }
+    return n
+}

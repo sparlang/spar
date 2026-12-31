@@ -1,0 +1,532 @@
+# tools/spar_principles_core.spar — 100% Pure (0 allow, 0 heap alloc) Constitutional Verifier Core
+# Pure zero-C binary format parsers (ELF64, Mach-O 64 ARM64, Windows PE32+ x86_64/ARM64),
+# pure-stdlib `spar inspect --json` validator, and O(N) docs-hygiene scanner.
+# Lives strictly outside `bin/spar` (0 B compiler bloat).
+
+pure fn pr_u16_le(b: bytes, off: int) int {
+    if off < 0 or (off + 2) > len(b) { return -1 }
+    return bytes_get(b, off) | (bytes_get(b, off + 1) << 8)
+}
+
+pure fn pr_u32_le(b: bytes, off: int) int {
+    if off < 0 or (off + 4) > len(b) { return -1 }
+    b0 = bytes_get(b, off)
+    b1 = bytes_get(b, off + 1)
+    b2 = bytes_get(b, off + 2)
+    b3 = bytes_get(b, off + 3)
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pure fn pr_u64_le(b: bytes, off: int) int {
+    if off < 0 or (off + 8) > len(b) { return -1 }
+    lo = pr_u32_le(b, off)
+    hi = pr_u32_le(b, off + 4)
+    if lo < 0 or hi < 0 { return -1 }
+    if hi >= 0x80000000 { return -1 }
+    return lo | (hi << 32)
+}
+
+pure fn pr_u32_be(b: bytes, off: int) int {
+    if off < 0 or (off + 4) > len(b) { return -1 }
+    b0 = bytes_get(b, off)
+    b1 = bytes_get(b, off + 1)
+    b2 = bytes_get(b, off + 2)
+    b3 = bytes_get(b, off + 3)
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+pure fn pr_ascii_lower(c: int) int {
+    if c >= 65 and c <= 90 { return c + 32 }
+    return c
+}
+
+pure fn pr_match_at(b: bytes, off: int, s: str) int {
+    n = len(s)
+    if off < 0 or n < 0 or (off + n) > len(b) { return 0 }
+    for i in 0..n {
+        if bytes_get(b, off + i) != str_byte(s, i) { return 0 }
+    }
+    return 1
+}
+
+pure fn pr_match_cstr(b: bytes, off: int, max_end: int, s: str) int {
+    n = len(s)
+    if off < 0 or max_end > len(b) or (off + n) > max_end { return 0 }
+    for i in 0..n {
+        if bytes_get(b, off + i) != str_byte(s, i) { return 0 }
+    }
+    if (off + n) < max_end and bytes_get(b, off + n) != 0 { return 0 }
+    return 1
+}
+
+pure fn pr_match_cstr_ci(b: bytes, off: int, max_end: int, s_lower: str) int {
+    n = len(s_lower)
+    if off < 0 or max_end > len(b) or (off + n) > max_end { return 0 }
+    for i in 0..n {
+        if pr_ascii_lower(bytes_get(b, off + i)) != str_byte(s_lower, i) { return 0 }
+    }
+    if (off + n) < max_end and bytes_get(b, off + n) != 0 { return 0 }
+    return 1
+}
+
+pure fn pr_contains_str(b: bytes, s: str) int {
+    n = len(s)
+    blen = len(b)
+    if n == 0 { return 1 }
+    if n > blen { return 0 }
+    c0 = str_byte(s, 0)
+    lim = blen - n
+    for i in 0..(lim + 1) {
+        if bytes_get(b, i) == c0 {
+            ok = 1
+            for j in 1..n {
+                if bytes_get(b, i + j) != str_byte(s, j) { ok = 0; break }
+            }
+            if ok == 1 { return 1 }
+        }
+    }
+    return 0
+}
+
+# ---- 1. Pure ELF64 Verifier ----
+# Checks: \x7fELF, ELF64 LE, ET_EXEC (e_type == 2), e_machine (when expected_mach != 0),
+#         valid phdr table (overflow-safe), >= 1 PT_LOAD, 0 PT_INTERP, 0 PT_DYNAMIC,
+#         0 W^X (PF_W|PF_X), and 0 executable PT_GNU_STACK (0x6474E551 with PF_X).
+pure fn pr_verify_elf64(b: bytes, expected_mach: int) int {
+    n = len(b)
+    if n < 64 { return 101 }
+    if bytes_get(b, 0) != 0x7F or bytes_get(b, 1) != 69 or bytes_get(b, 2) != 76 or bytes_get(b, 3) != 70 {
+        return 101
+    }
+    if bytes_get(b, 4) != 2 or bytes_get(b, 5) != 1 { return 102 }
+    e_type = pr_u16_le(b, 16)
+    if e_type != 2 { return 102 }
+    e_mach = pr_u16_le(b, 18)
+    if expected_mach != 0 and e_mach != expected_mach { return 103 }
+    e_phoff = pr_u64_le(b, 32)
+    e_phentsize = pr_u16_le(b, 54)
+    e_phnum = pr_u16_le(b, 56)
+    if e_phoff < 0 or e_phnum <= 0 or e_phnum > 1024 or e_phentsize < 56 or e_phentsize > 1024 { return 104 }
+    ph_bytes = e_phnum * e_phentsize
+    if e_phoff > n or ph_bytes > (n - e_phoff) { return 104 }
+    load_cnt = 0
+    for i in 0..e_phnum {
+        off = e_phoff + (i * e_phentsize)
+        p_type = pr_u32_le(b, off)
+        p_flags = pr_u32_le(b, off + 4)
+        if p_type == 1 { load_cnt += 1 }
+        if p_type == 3 { return 105 }
+        if p_type == 2 { return 106 }
+        if p_type == 0x6474E551 and (p_flags & 1) != 0 { return 107 }
+        if (p_flags & 3) == 3 { return 107 }
+    }
+    if load_cnt < 1 { return 104 }
+    return 0
+}
+
+# ---- 2. Pure Apple Silicon Mach-O 64 Verifier ----
+# Checks: MH_MAGIC_64 (0xFEEDFACF), CPU_TYPE_ARM64 (0x0100000C), MH_EXECUTE (filetype == 2),
+#         8-byte-aligned valid load commands, LC_LOAD_DYLIB ONLY /usr/lib/libSystem.B.dylib (count == 1,
+#         NUL-terminated inside cmdsize), 0 alternative dylib/rpath load commands,
+#         strict W^X on all LC_SEGMENT_64 (initprot & maxprot), >= 1 non-empty __text section,
+#         0 raw `svc #imm16` ((insn & 0xFFE0001F) == 0xD4000001) across ALL executable sections,
+#         exactly 1 LC_CODE_SIGNATURE SuperBlob (0xFADE0CC0, sb_len >= 12) + CSSLOT_CODEDIRECTORY (0xFADE0C02, len>=44),
+#         plus optional Seatbelt SBPL / anti-bloat checks.
+pure fn pr_verify_macho_arm64(b: bytes, check_sandbox: int, check_nosb_bloat: int) int {
+    n = len(b)
+    if n < 32 { return 201 }
+    magic = pr_u32_le(b, 0)
+    if magic != 0xFEEDFACF { return 201 }
+    cputype = pr_u32_le(b, 4)
+    if cputype != 0x0100000C { return 202 }
+    filetype = pr_u32_le(b, 12)
+    if filetype != 2 { return 202 }
+    ncmds = pr_u32_le(b, 16)
+    sizeofcmds = pr_u32_le(b, 20)
+    if ncmds <= 0 or ncmds > 256 or sizeofcmds < 0 or sizeofcmds > (n - 32) { return 203 }
+    end_cmds = 32 + sizeofcmds
+    off = 32
+    dylib_cnt = 0
+    cs_cnt = 0
+    cs_off = -1
+    cs_sz = 0
+    has_text_sect = 0
+    for i in 0..ncmds {
+        if (off + 8) > end_cmds { return 204 }
+        cmd = pr_u32_le(b, off)
+        cmdsize = pr_u32_le(b, off + 4)
+        if cmdsize < 8 or (cmdsize & 7) != 0 or cmdsize > (end_cmds - off) { return 204 }
+        if cmd == 0x80000018 or cmd == 0x8000001F or cmd == 0x20 or cmd == 0x80000023 or cmd == 0x8000001C {
+            return 205
+        }
+        if cmd == 0x0C {
+            if cmdsize < 24 { return 205 }
+            name_off = pr_u32_le(b, off + 8)
+            if name_off < 24 or name_off >= cmdsize { return 205 }
+            if pr_match_cstr(b, off + name_off, off + cmdsize, "/usr/lib/libSystem.B.dylib") == 0 {
+                return 205
+            }
+            # Require explicit NUL terminator inside cmdsize (length of "/usr/lib/libSystem.B.dylib" is 26)
+            if (name_off + 26) >= cmdsize or bytes_get(b, off + name_off + 26) != 0 {
+                return 205
+            }
+            dylib_cnt += 1
+        } elif cmd == 0x19 {
+            if cmdsize < 72 { return 206 }
+            seg_foff = pr_u64_le(b, off + 40)
+            seg_fsz = pr_u64_le(b, off + 48)
+            maxp = pr_u32_le(b, off + 56)
+            initp = pr_u32_le(b, off + 60)
+            nsects = pr_u32_le(b, off + 64)
+            if (initp & 6) == 6 or (maxp & 6) == 6 { return 206 }
+            if seg_foff < 0 or seg_fsz < 0 or seg_foff > n or seg_fsz > (n - seg_foff) { return 206 }
+            if nsects < 0 or nsects > 64 or (72 + (nsects * 80)) > cmdsize { return 206 }
+            is_exec_seg = 0
+            if (initp & 4) != 0 or (maxp & 4) != 0 { is_exec_seg = 1 }
+            if is_exec_seg == 1 and nsects == 0 { return 207 }
+            for si in 0..nsects {
+                soff = off + 72 + (si * 80)
+                ssize = pr_u64_le(b, soff + 40)
+                sfoff = pr_u32_le(b, soff + 48)
+                sflags = pr_u32_le(b, soff + 64)
+                is_text_name = pr_match_cstr(b, soff, soff + 16, "__text")
+                is_code_sect = 0
+                if is_text_name == 1 or pr_match_cstr(b, soff, soff + 16, "__stubs") == 1 or pr_match_cstr(b, soff, soff + 16, "__stub_helper") == 1 {
+                    is_code_sect = 1
+                }
+                if (sflags & 0x80000400) != 0 { is_code_sect = 1 }
+                if is_exec_seg == 1 and is_code_sect == 1 {
+                    if ssize < 0 or sfoff < 0 or (sfoff & 3) != 0 or (ssize & 3) != 0 { return 207 }
+                    if sfoff > n or ssize > (n - sfoff) { return 207 }
+                    if is_text_name == 1 and ssize > 0 { has_text_sect += 1 }
+                    nins = ssize / 4
+                    for k in 0..nins {
+                        if (pr_u32_le(b, sfoff + (k * 4)) & 0xFFE0001F) == 0xD4000001 { return 207 }
+                    }
+                }
+            }
+        } elif cmd == 0x1D {
+            if cmdsize < 16 { return 208 }
+            cs_cnt += 1
+            cs_off = pr_u32_le(b, off + 8)
+            cs_sz = pr_u32_le(b, off + 12)
+        }
+        off += cmdsize
+    }
+    if dylib_cnt != 1 { return 205 }
+    if has_text_sect < 1 { return 207 }
+    if cs_cnt != 1 or cs_off < 0 or cs_sz < 12 or cs_off > n or cs_sz > (n - cs_off) { return 208 }
+    sb_magic = pr_u32_be(b, cs_off)
+    sb_len = pr_u32_be(b, cs_off + 4)
+    sb_count = pr_u32_be(b, cs_off + 8)
+    if sb_magic != 0xFADE0CC0 or sb_len < 12 or sb_len > cs_sz or sb_count < 1 or sb_count > 64 {
+        return 209
+    }
+    has_cd = 0
+    for bi in 0..sb_count {
+        idx_off = 12 + (bi * 8)
+        if (idx_off + 8) > sb_len { return 209 }
+        stype = pr_u32_be(b, cs_off + idx_off)
+        boff = pr_u32_be(b, cs_off + idx_off + 4)
+        if boff < 0 or boff > sb_len or (sb_len - boff) < 8 { return 209 }
+        bmagic = pr_u32_be(b, cs_off + boff)
+        blen = pr_u32_be(b, cs_off + boff + 4)
+        if stype == 0 and bmagic == 0xFADE0C02 and blen >= 44 and blen <= (sb_len - boff) {
+            has_cd = 1
+        }
+    }
+    if has_cd == 0 { return 210 }
+    if check_nosb_bloat == 1 {
+        if pr_contains_str(b, "_sandbox_init") == 1 { return 211 }
+    }
+    if check_sandbox == 1 {
+        if pr_contains_str(b, "_sandbox_init") == 0 { return 212 }
+        if pr_contains_str(b, "_sandbox_free_error") == 0 { return 212 }
+        if pr_contains_str(b, "(version 1)(deny default)") == 0 { return 212 }
+    }
+    return 0
+}
+
+# ---- 3. Pure Windows PE32+ (x86_64 & ARM64) Verifier ----
+# Caller supplies `sect_buf` of length >= 256 (64 sections * 4 ints: [vaddr, vsize, raw_size, raw_ptr]).
+# `mode`:
+#   0 = compiler purity (OS-mandatory Win32 DLL allowlist only, 0 CRT DLLs, has kernel32.dll)
+#   1 = minimal hello.exe (strictly kernel32.dll-only, 0 sandbox bloat strings)
+#   2 = sandboxed hello.exe --sandbox (kernel32.dll + advapi32.dll only + sandbox APIs)
+pure fn pr_pe_rva_to_off(sect_buf: [int], nsects: int, rva: int) int {
+    if rva < 0 { return -1 }
+    for i in 0..nsects {
+        sb = i * 4
+        va = sect_buf[sb]
+        vs = sect_buf[sb + 1]
+        rs = sect_buf[sb + 2]
+        rp = sect_buf[sb + 3]
+        span = vs
+        if rs > span { span = rs }
+        if rva >= va and rva < (va + span) {
+            delta = rva - va
+            if delta < rs { return rp + delta }
+        }
+    }
+    return -1
+}
+
+pure fn pr_is_allowed_win32_dll(b: bytes, noff: int, lim: int) int {
+    if pr_match_cstr_ci(b, noff, lim, "kernel32.dll") == 1 { return 1 }
+    if pr_match_cstr_ci(b, noff, lim, "advapi32.dll") == 1 { return 2 }
+    if pr_match_cstr_ci(b, noff, lim, "bcrypt.dll") == 1 { return 3 }
+    if pr_match_cstr_ci(b, noff, lim, "ws2_32.dll") == 1 { return 3 }
+    if pr_match_cstr_ci(b, noff, lim, "crypt32.dll") == 1 { return 3 }
+    if pr_match_cstr_ci(b, noff, lim, "iphlpapi.dll") == 1 { return 3 }
+    if pr_match_cstr_ci(b, noff, lim, "userenv.dll") == 1 { return 3 }
+    return 0
+}
+
+pure fn pr_verify_pe64(b: bytes, expected_mach: int, mode: int, check_no_svc: int, sect_buf: [int]) int {
+    n = len(b)
+    if n < 64 or len(sect_buf) < 256 { return 301 }
+    if bytes_get(b, 0) != 0x4D or bytes_get(b, 1) != 0x5A { return 301 }
+    e_lfanew = pr_u32_le(b, 0x3C)
+    if e_lfanew < 0x40 or e_lfanew > (n - 24) { return 302 }
+    if bytes_get(b, e_lfanew) != 80 or bytes_get(b, e_lfanew + 1) != 69 or bytes_get(b, e_lfanew + 2) != 0 or bytes_get(b, e_lfanew + 3) != 0 {
+        return 302
+    }
+    coff_off = e_lfanew + 4
+    mach = pr_u16_le(b, coff_off)
+    if mach != expected_mach { return 303 }
+    nsects = pr_u16_le(b, coff_off + 2)
+    opt_sz = pr_u16_le(b, coff_off + 16)
+    coff_chars = pr_u16_le(b, coff_off + 18)
+    if (coff_chars & 0x0002) == 0 or (coff_chars & 0x2000) != 0 { return 303 }
+    opt_off = coff_off + 20
+    if opt_sz < 240 or opt_off > n or opt_sz > (n - opt_off) { return 304 }
+    if pr_u16_le(b, opt_off) != 0x020B { return 305 }
+    subsys = pr_u16_le(b, opt_off + 68)
+    dll_chars = pr_u16_le(b, opt_off + 70)
+    if subsys != 3 { return 306 }
+    if dll_chars != 0x8160 { return 307 }
+    num_rva = pr_u32_le(b, opt_off + 108)
+    if num_rva != 16 { return 308 }
+    idt_rva = pr_u32_le(b, opt_off + 120)
+    idt_sz = pr_u32_le(b, opt_off + 124)
+    # Reject delay-load import directory (DataDirectory[13]) to block CRT smuggling
+    delay_rva = pr_u32_le(b, opt_off + 216)
+    delay_sz = pr_u32_le(b, opt_off + 220)
+    if delay_rva != 0 or delay_sz != 0 { return 314 }
+
+    sect_off = opt_off + opt_sz
+    if nsects <= 0 or nsects > 64 or (nsects * 40) > (n - sect_off) { return 309 }
+    has_code = 0
+    for i in 0..nsects {
+        so = sect_off + (i * 40)
+        vsz = pr_u32_le(b, so + 8)
+        va = pr_u32_le(b, so + 12)
+        rsz = pr_u32_le(b, so + 16)
+        rptr = pr_u32_le(b, so + 20)
+        schars = pr_u32_le(b, so + 36)
+        if (schars & 0xA0000000) == 0xA0000000 { return 310 }
+        if rsz > 0 and (rptr < 0 or rptr > n or rsz > (n - rptr)) { return 309 }
+        sb = i * 4
+        ints_set(sect_buf, sb, va)
+        ints_set(sect_buf, sb + 1, vsz)
+        ints_set(sect_buf, sb + 2, rsz)
+        ints_set(sect_buf, sb + 3, rptr)
+        if (schars & 0x20000020) != 0 {
+            if rsz > 0 { has_code += 1 }
+            if check_no_svc == 1 {
+                if (rsz & 3) != 0 { return 311 }
+                nins = rsz / 4
+                for k in 0..nins {
+                    if (pr_u32_le(b, rptr + (k * 4)) & 0xFFE0001F) == 0xD4000001 { return 311 }
+                }
+            }
+        }
+    }
+    if has_code < 1 { return 311 }
+
+    if idt_rva <= 0 or idt_sz < 20 { return 312 }
+    idt_off = pr_pe_rva_to_off(sect_buf, nsects, idt_rva)
+    if idt_off < 0 or idt_off > n or idt_sz > (n - idt_off) { return 312 }
+    has_k32 = 0
+    has_adv = 0
+    dll_cnt = 0
+    idt_term = 0
+    idx = 0
+    for idx < 64 {
+        if ((idx + 1) * 20) > idt_sz { break }
+        eo = idt_off + (idx * 20)
+        if (eo + 20) > n { return 313 }
+        oft = pr_u32_le(b, eo)
+        nrva = pr_u32_le(b, eo + 12)
+        ft = pr_u32_le(b, eo + 16)
+        if oft == 0 and nrva == 0 and ft == 0 {
+            idt_term = 1
+            break
+        }
+        noff = pr_pe_rva_to_off(sect_buf, nsects, nrva)
+        if noff < 0 { return 313 }
+        nend = noff
+        nlim = noff + 256
+        if nlim > n { nlim = n }
+        for nend < nlim and bytes_get(b, nend) != 0 { nend += 1 }
+        if nend >= nlim { return 313 }
+        dkind = pr_is_allowed_win32_dll(b, noff, nend + 1)
+        if dkind == 1 {
+            has_k32 += 1
+        } elif dkind == 2 {
+            if mode == 1 { return 314 }
+            has_adv += 1
+        } elif dkind == 3 {
+            if mode != 0 { return 314 }
+        } else {
+            return 314
+        }
+        dll_cnt += 1
+        idx += 1
+    }
+    if idt_term == 0 { return 313 }
+    if mode == 0 {
+        if has_k32 < 1 { return 314 }
+    } elif mode == 1 {
+        if dll_cnt != 1 or has_k32 != 1 { return 314 }
+        if pr_contains_str(b, "advapi32.dll") == 1 or pr_contains_str(b, "CreateJobObjectA") == 1 {
+            return 315
+        }
+    } else {
+        if has_k32 < 1 or has_adv < 1 { return 314 }
+        if pr_contains_str(b, "CreateJobObjectA") == 0 { return 316 }
+        if pr_contains_str(b, "SetInformationJobObject") == 0 { return 316 }
+        if pr_contains_str(b, "AssignProcessToJobObject") == 0 { return 316 }
+        if pr_contains_str(b, "SetProcessMitigationPolicy") == 0 { return 316 }
+        if pr_contains_str(b, "OpenProcessToken") == 0 { return 316 }
+        if pr_contains_str(b, "GetTokenInformation") == 0 { return 316 }
+        if pr_contains_str(b, "AdjustTokenPrivileges") == 0 { return 316 }
+        if pr_contains_str(b, "SetTokenInformation") == 0 { return 316 }
+        if pr_contains_str(b, "advapi32.dll") == 0 { return 316 }
+    }
+    return 0
+}
+
+# ---- 4. Pure `spar inspect --json` Authority Validator ----
+# Depth-aware JSON structural scanner: requires root `{...}`, inspects ONLY top-level
+# keys (depth == 1 outside strings), rejects duplicate or non-pure/non-zero top-level
+# `allowed` / `alloc_budget`, and requires valid JSON delimiter after `0` (blocks `0.5`/`0e1`).
+pure fn pr_skip_ws(b: bytes, i_in: int) int {
+    i = i_in
+    n = len(b)
+    for i < n {
+        c = bytes_get(b, i)
+        if c == 32 or c == 9 or c == 10 or c == 13 { i += 1 }
+        else { break }
+    }
+    return i
+}
+
+pure fn pr_skip_json_str(b: bytes, i_in: int) int {
+    n = len(b)
+    if i_in >= n or bytes_get(b, i_in) != 34 { return -1 }
+    i = i_in + 1
+    for i < n {
+        c = bytes_get(b, i)
+        if c == 92 {
+            if (i + 1) >= n { return -1 }
+            i += 2
+        } elif c == 34 {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    return -1
+}
+
+pure fn pr_check_inspect_pure(b: bytes) int {
+    n = len(b)
+    i = pr_skip_ws(b, 0)
+    if i >= n or bytes_get(b, i) != 123 { return 401 }
+    depth = 1
+    i += 1
+    allowed_cnt = 0
+    budget_cnt = 0
+    expect_key = 1
+    for i < n and depth > 0 {
+        c = bytes_get(b, i)
+        if c == 32 or c == 9 or c == 10 or c == 13 {
+            i += 1
+            continue
+        }
+        if c == 34 {
+            key_start = i
+            key_end = pr_skip_json_str(b, i)
+            if key_end < 0 { return 401 }
+            if depth == 1 and expect_key == 1 {
+                j = pr_skip_ws(b, key_end)
+                if j >= n or bytes_get(b, j) != 58 { return 401 }
+                val_pos = pr_skip_ws(b, j + 1)
+                if (key_end - key_start) == 9 and pr_match_at(b, key_start, "\"allowed\"") == 1 {
+                    if allowed_cnt != 0 { return 401 }
+                    if pr_match_at(b, val_pos, "\"pure\"") == 0 { return 401 }
+                    allowed_cnt += 1
+                } elif (key_end - key_start) == 14 and pr_match_at(b, key_start, "\"alloc_budget\"") == 1 {
+                    if budget_cnt != 0 { return 402 }
+                    if val_pos >= n or bytes_get(b, val_pos) != 48 { return 402 }
+                    after = val_pos + 1
+                    if after < n {
+                        ac = bytes_get(b, after)
+                        if ac != 44 and ac != 125 and ac != 32 and ac != 9 and ac != 10 and ac != 13 {
+                            return 402
+                        }
+                    }
+                    budget_cnt += 1
+                }
+                expect_key = 0
+                i = val_pos
+                continue
+            }
+            i = key_end
+            continue
+        }
+        if c == 123 or c == 91 {
+            depth += 1
+            i += 1
+        } elif c == 125 or c == 93 {
+            depth -= 1
+            i += 1
+        } elif c == 44 {
+            if depth == 1 { expect_key = 1 }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if depth != 0 { return 401 }
+    tail = pr_skip_ws(b, i)
+    if tail != n { return 401 }
+    if allowed_cnt != 1 { return 401 }
+    if budget_cnt != 1 { return 402 }
+    return 0
+}
+
+# ---- 5. Pure O(N) Docs Hygiene Scanner ----
+# Returns 0 if clean, or 1-based line number of first forbidden hit:
+#   file:///home/, neo0, neo1, neo2, neolang, NeoVM
+pure fn pr_check_md_hygiene(b: bytes) int {
+    n = len(b)
+    line = 1
+    for i in 0..n {
+        c = bytes_get(b, i)
+        if c == 10 {
+            line += 1
+            continue
+        }
+        if c == 102 and pr_match_at(b, i, "file:///home/") == 1 { return line }
+        if c == 110 and (i + 3) < n and bytes_get(b, i + 1) == 101 and bytes_get(b, i + 2) == 111 {
+            c3 = bytes_get(b, i + 3)
+            if c3 == 48 or c3 == 49 or c3 == 50 { return line }
+            if pr_match_at(b, i, "neolang") == 1 { return line }
+        }
+        if c == 78 and pr_match_at(b, i, "NeoVM") == 1 { return line }
+    }
+    return 0
+}
+

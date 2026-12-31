@@ -1,0 +1,208 @@
+# std/harness.spar — Opt-in Cross-OS Pure-SparLang Test Harness Library
+# Zero C, Zero Python, Zero Bash. Opt-in ONLY (never imported by pure core stdlib).
+#
+# Import with:
+#   use std/harness allow stdout, fs.read, fs.write, alloc, proc, rand, clock
+#
+# Suite state is a compact 3-int buffer `[passed, failed, t0_ns]` (`h_new_suite()`).
+# Provides:
+#   - h_new_suite() / h_check / h_assert_eq / h_assert_str_eq / h_assert_contains / h_finish
+#   - h_mktemp_dir(root, prefix) / h_rmtree(path)  (depth-bounded, symlink-safe recursive rm)
+#   - h_exec_io(bin, argv, env_kv, cwd, stdin_s, out_stdout, out_stderr) -> exit code
+#   - h_write_excl(path, content) / h_str_eq(a, b) / h_str_contains(hay, needle) / h_bytes_copy_str(b)
+
+allow stdout
+allow fs.read
+allow fs.write
+allow alloc
+allow clock
+allow proc
+allow rand
+
+pure fn h_str_eq(a: str, b: str) bool {
+    if len(a) != len(b) { return false }
+    for i in 0..len(a) {
+        if str_byte(a, i) != str_byte(b, i) { return false }
+    }
+    return true
+}
+
+pure fn h_str_contains(hay: str, needle: str) bool {
+    hn = len(hay)
+    nn = len(needle)
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    c0 = str_byte(needle, 0)
+    lim = hn - nn + 1
+    for i in 0..lim {
+        if str_byte(hay, i) == c0 {
+            ok = true
+            for j in 1..nn {
+                if str_byte(hay, i + j) != str_byte(needle, j) {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return true }
+        }
+    }
+    return false
+}
+
+fn h_str_to_bytes(s: str) bytes {
+    b = bytes_new(len(s))
+    bytes_push_str(b, s)
+    return b
+}
+
+fn h_bytes_copy_str(b: bytes) str {
+    n = len(b)
+    if n <= 0 { return "" }
+    cp = bytes_new(n)
+    for i in 0..n { bytes_push(cp, bytes_get(b, i)) }
+    return bytes_take_str(cp)
+}
+
+fn h_rand_hex16() str {
+    rb = bytes_new(16)
+    got = rand_bytes(rb, 16)
+    if got != 16 or len(rb) != 16 { return "" }
+    out = bytes_new(32)
+    for i in 0..16 {
+        v = bytes_get(rb, i)
+        hi = (v >> 4) & 15
+        lo = v & 15
+        if hi < 10 { bytes_push(out, 48 + hi) } else { bytes_push(out, 87 + hi) }
+        if lo < 10 { bytes_push(out, 48 + lo) } else { bytes_push(out, 87 + lo) }
+    }
+    return bytes_take_str(out)
+}
+
+fn h_new_suite() [int] {
+    s = ints_new(3)
+    ints_set(s, 0, 0)
+    ints_set(s, 1, 0)
+    ints_set(s, 2, clock_ns())
+    return s
+}
+
+fn h_check(s: [int], label: str, cond: bool, detail: str) {
+    if cond {
+        ints_set(s, 0, s[0] + 1)
+    } else {
+        ints_set(s, 1, s[1] + 1)
+        print("  [FAIL] " + label + " (" + detail + ")")
+    }
+}
+
+fn h_assert_eq(s: [int], label: str, got: int, want: int) {
+    if got == want {
+        ints_set(s, 0, s[0] + 1)
+    } else {
+        ints_set(s, 1, s[1] + 1)
+        print("  [FAIL] " + label + " (got=" + int_to_str(got) + ", want=" + int_to_str(want) + ")")
+    }
+}
+
+fn h_assert_str_eq(s: [int], label: str, got: str, want: str) {
+    if h_str_eq(got, want) {
+        ints_set(s, 0, s[0] + 1)
+    } else {
+        ints_set(s, 1, s[1] + 1)
+        print("  [FAIL] " + label + " (got='" + got + "', want='" + want + "')")
+    }
+}
+
+fn h_assert_contains(s: [int], label: str, hay: str, needle: str) {
+    if h_str_contains(hay, needle) {
+        ints_set(s, 0, s[0] + 1)
+    } else {
+        ints_set(s, 1, s[1] + 1)
+        print("  [FAIL] " + label + " (missing '" + needle + "')")
+    }
+}
+
+fn h_finish(s: [int], name: str) int {
+    dt_ms = (clock_ns() - s[2]) / 1000000
+    if dt_ms < 0 { dt_ms = 0 }
+    print("[" + name + "] " + int_to_str(s[0]) + " passed, " + int_to_str(s[1]) + " failed (" + int_to_str(dt_ms) + "ms)")
+    if s[1] > 0 { return 1 }
+    return 0
+}
+
+# Create a CSPRNG-unique temporary directory under `root` (fails closed returning "" on collision/error).
+fn h_mktemp_dir(root: str, prefix: str) str {
+    if len(root) == 0 { return "" }
+    tag = h_rand_hex16()
+    if len(tag) != 32 { return "" }
+    n = len(root)
+    for n > 1 and (str_byte(root, n - 1) == 47 or str_byte(root, n - 1) == 92) {
+        n -= 1
+    }
+    base = str_slice(root, 0, n)
+    p = base + "/" + prefix + "_" + tag
+    if n == 1 and (str_byte(base, 0) == 47 or str_byte(base, 0) == 92) {
+        p = base + prefix + "_" + tag
+    }
+    rc = fs_mkdir(p)
+    if rc != 0 { return "" }
+    return p
+}
+
+# Symlink-safe, depth-bounded recursive directory removal (never traverses symlinks).
+fn _h_rmtree_rec(path: str, depth: int) int {
+    if depth <= 0 { return -40 }
+    if fs_is_symlink(path) {
+        return fs_unlink(path)
+    }
+    if not fs_is_dir(path) {
+        return fs_unlink(path)
+    }
+    entries = fs_list_dir(path)
+    for i in 0..len(entries) {
+        name = entries[i]
+        if len(name) == 0 or h_str_eq(name, ".") or h_str_eq(name, "..") { continue }
+        child = path + "/" + name
+        if fs_is_symlink(child) {
+            rc = fs_unlink(child)
+            if rc < 0 { return rc }
+        } elif fs_is_dir(child) {
+            rc = _h_rmtree_rec(child, depth - 1)
+            if rc < 0 { return rc }
+        } else {
+            rc = fs_unlink(child)
+            if rc < 0 { return rc }
+        }
+    }
+    return fs_rmdir(path)
+}
+
+fn h_rmtree(path: str) int {
+    n = len(path)
+    for n > 1 and (str_byte(path, n - 1) == 47 or str_byte(path, n - 1) == 92) {
+        n -= 1
+    }
+    if n <= 1 { return -22 }
+    return _h_rmtree_rec(str_slice(path, 0, n), 32)
+}
+
+fn h_write_excl(path: str, content: str) int {
+    b = h_str_to_bytes(content)
+    wr = fs_create_excl_nofollow(path, b)
+    if wr != len(b) { return -1 }
+    return 0
+}
+
+fn h_exec_io(bin: str, argv: [str], env_kv: [str], cwd: str, stdin_s: str, out_stdout: bytes, out_stderr: bytes) int {
+    in_b = h_str_to_bytes(stdin_s)
+    t_out = taint(bytes_new(65536))
+    t_err = taint(bytes_new(16384))
+    rc = proc_exec_io(bin, argv, env_kv, cwd, in_b, t_out, t_err)
+    s_out = sanitize(t_out)
+    s_err = sanitize(t_err)
+    bytes_clear(out_stdout)
+    if len(s_out) > 0 { _ = bytes_copy_slice(out_stdout, s_out, 0, len(s_out)) }
+    bytes_clear(out_stderr)
+    if len(s_err) > 0 { _ = bytes_copy_slice(out_stderr, s_err, 0, len(s_err)) }
+    return rc
+}

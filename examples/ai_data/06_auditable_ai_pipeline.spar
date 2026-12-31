@@ -1,0 +1,170 @@
+# Step 6: End-to-end sandboxed AI pipeline — `@schema`, `tool fn`, `Secret`, PQC Provenance & Visual Notebook
+# Run with:      `./bin/spar run --sandbox examples/ai_data/06_auditable_ai_pipeline.spar`
+# Export schema: `./bin/spar doc --schema --json examples/ai_data/06_auditable_ai_pipeline.spar`
+# View notebook: `./bin/spar view --tui /tmp/spar_ai_demo_audit.spartrace`
+allow stdout
+allow clock
+allow alloc
+allow fs.read("/tmp")
+allow fs.write("/tmp")
+
+use std/crypto allow alloc
+use std/table allow alloc
+use std/trace allow clock, alloc, fs.read, fs.write
+use std/view allow clock, alloc, fs.read, fs.write
+use std/provenance allow alloc, fs.read, fs.write
+
+@schema
+choice RiskLevel {
+    Low
+    Elevated
+    Critical
+}
+
+@schema
+record PolicyVerdict {
+    risk: RiskLevel
+    score: 0..100
+    approved: bool
+}
+
+tool fn evaluate_telemetry(avg_ms: int, quarantined: int) str {
+    if (avg_ms > 250) or (quarantined >= 3) {
+        return "\{\"risk\":\"Critical\",\"score\":28,\"approved\":false\}"
+    }
+    if (avg_ms > 150) or (quarantined > 0) {
+        return "\{\"risk\":\"Elevated\",\"score\":74,\"approved\":true\}"
+    }
+    return "\{\"risk\":\"Low\",\"score\":95,\"approved\":true\}"
+}
+
+run {
+    print("=== Step 6: Auditable Sandboxed AI Pipeline (PQC Provenance + Visual Notebook) ===")
+
+    # 1. Anti-leak `Secret`: pinned in memory and scrubbed on exit.
+    # Trying to print or interpolate `api_key` is rejected at compile time (E0407).
+    api_key = secret_from_bytes(str_to_bytes("sk-spar-audit-demo-key-2026"))
+    defer { secret_zero(api_key) }
+    key_len = len(api_key)
+    key_tag = secret_byte(api_key, 0) ^ secret_byte(api_key, key_len - 1)
+    print("Secret API credential loaded: {key_len} bytes (compile-time E0407 anti-leak protected, tag={key_tag})")
+
+    # 2. Initialize zero-pixel `.spartrace` visual notebook recorder
+    tr = TraceRecorder(
+        buf: bytes_new(1),
+        meta: ints_new(1),
+        idx_ts: ints_new(1),
+        idx_off: ints_new(1)
+    )
+    tr.init(131072)
+
+    sid1 = view_section_begin(tr, "1. Telemetry Ingest & Quarantine")
+    t1 = tr.span_start_ns()
+    view_md(tr, "# Auditable AI Pipeline Notebook\nCombines Arrow quarantine tables, Tensor risk scoring, `@schema` tool output, and FIPS 204 `ML-DSA-65` provenance.")
+    view_dag(tr, "Auditable Pipeline DAG", "CSV->Quarantine\nQuarantine->RiskTensor\nRiskTensor->PolicyTool\nPolicyTool->ML_DSA_65_Provenance")
+
+    csv_in = "node,latency_ms\nn0,120\nn1,145\nn2,null\nn3,210\nbad_row\nn4,165\n"
+    q = CsvQuarantine(
+        clean_keys: table_empty_strs(),
+        clean_vals: table_empty_ints(),
+        valid_bm: table_empty_ints(),
+        bad_rows: table_empty_strs(),
+        bad_reasons: table_empty_strs()
+    )
+    q.ingest_kv_csv(csv_in, true, 0, 1000)
+
+    st = IntColStats()
+    st.compute(q.clean_vals, q.valid_bm, q.clean_rows)
+    avg_ms = 0
+    if st.valid_count > 0 { avg_ms = st.sum_val / st.valid_count }
+
+    stats4 = ints_new(4)
+    ints_set(stats4, 0, q.total_rows)
+    ints_set(stats4, 1, q.clean_rows)
+    ints_set(stats4, 2, q.null_cells)
+    ints_set(stats4, 3, q.quarantined_rows)
+    view_table_preview(tr, "Ingested Node Telemetry", stats4, "node\tlatency_ms\nn0\t120\nn1\t145\nn3\t210\nn4\t165\n")
+    view_metric(tr, "telemetry.avg_ms", avg_ms as float)
+    view_section_end(tr, sid1, t1, "1. Telemetry Ingest & Quarantine")
+
+    # 3. Risk tensor + `@schema` / `tool fn` policy evaluation
+    sid2 = view_section_begin(tr, "2. Risk Tensor & Tool Policy Verdict")
+    t2 = tr.span_start_ns()
+    risk_t = tensor_zeros(2, 4)
+    tensor_set(risk_t, 0, 0, 0.20)
+    tensor_set(risk_t, 0, 1, 0.35)
+    tensor_set(risk_t, 0, 2, 0.60)
+    tensor_set(risk_t, 0, 3, 0.45)
+    tensor_set(risk_t, 1, 0, 0.18)
+    tensor_set(risk_t, 1, 1, 0.31)
+    tensor_set(risk_t, 1, 2, 0.58)
+    tensor_set(risk_t, 1, 3, 0.42)
+    view_tensor(tr, "Node Risk Matrix", risk_t)
+
+    verdict_json = evaluate_telemetry(avg_ms, q.quarantined_rows)
+    view_infer_token(tr, verdict_json, 10.4, 1, 16)
+    view_metric(tr, "policy.quarantined_rows", q.quarantined_rows as float)
+    tr.log(TRACE_LVL_INFO(), "policy verdict emitted: " + verdict_json)
+    view_section_end(tr, sid2, t2, "2. Risk Tensor & Tool Policy Verdict")
+
+    # 4. Save visual notebook `.spartrace`
+    trace_path = "/tmp/spar_ai_demo_audit.spartrace"
+    trace_bytes = tr.finalize()
+    trace_written = trace_save_file(trace_path, trace_bytes) catch err {
+        print("ERROR writing trace: {err}")
+        exit(1)
+        0
+    }
+    print("Tool verdict ({len(schema_json(PolicyVerdict))}B @schema): {verdict_json}")
+    print("Visual notebook saved: {trace_written} bytes ({tr.frame_count()} frames) -> {trace_path}")
+
+    # 5. Sign & verify NIST FIPS 204 ML-DSA-65 post-quantum provenance manifest
+    input_b3 = blake3_hex(csv_in)
+    trace_b3 = prov_hash_file(trace_path) catch err { "" }
+    output_b3 = blake3_hex(verdict_json)
+
+    xi = bytes_new(32)
+    rnd = bytes_new(32)
+    for i in 0..32 {
+        bytes_push(xi, (i * 7) + 5)
+        bytes_push(rnd, 0)
+    }
+    pk = bytes_new(1952)
+    sk = bytes_new(4032)
+    if ml_dsa_65_keygen(xi, pk, sk) != 0 {
+        print("ERROR: ML-DSA-65 keygen failed")
+        exit(1)
+    }
+
+    manifest = ProvenanceManifest(
+        subject: "ai-audit-pipeline-v1",
+        binary_blake3: blake3_hex("06_auditable_ai_pipeline"),
+        model_blake3: trace_b3,
+        input_blake3: input_b3,
+        output_blake3: output_b3,
+        clean_rows: q.clean_rows,
+        quarantined_rows: q.quarantined_rows
+    )
+    signed = prov_sign_ml_dsa_65(manifest, sk, pk, rnd) catch err {
+        print("ERROR signing provenance: {err}")
+        exit(1)
+        manifest
+    }
+
+    prov_path = "/tmp/spar_ai_demo_audit.sparprov.json"
+    prov_bytes = prov_write_file(prov_path, signed) catch err {
+        print("ERROR writing provenance: {err}")
+        exit(1)
+        0
+    }
+    verified = prov_verify_file(prov_path, bytes_to_hex(pk), true) catch err {
+        print("ERROR verifying provenance: {err}")
+        exit(1)
+        manifest
+    }
+    print("PQC Provenance ({verified.sig_alg}): wrote {prov_bytes}B -> {prov_path}")
+    print("  Verified require_pqc=true: subject={verified.subject} clean={verified.clean_rows} quarantined={verified.quarantined_rows}")
+    print("  BLAKE3 output digest: {verified.output_blake3}")
+
+    tensor_free(risk_t)
+}

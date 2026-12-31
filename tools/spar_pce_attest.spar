@@ -1,0 +1,559 @@
+# tools/spar_pce_attest.spar — Post-Quantum FIPS 204 ML-DSA-65 Proof-Carrying Executable Signer & Verifier
+# Zero C, Zero LLVM, Zero Z3 — 0 B compiler bloat (lives strictly outside `bin/spar`).
+#
+# Closes the active supply-chain producer trust boundary for Universal 7/7 Proof-Carrying Executables (Waves 15B & 25A):
+#   - Supports ALL 4 executable formats: ELF64 (aarch64/x86_64/riscv64 `.spar.sig`), WebAssembly 1.0 (`"spar.sig"`),
+#     Windows PE32+ (x86_64/ARM64 `.ssig` R--), and Apple Silicon Mach-O 64 (`LC_NOTE` `"spar.sig"` + 4 KB SHA-256 `LC_CODE_SIGNATURE`).
+#   - `keygen (--seed=<seed32_in> | --gen-seed=<seed32_out>) -o <pubkey1952_out>`
+#       Derives a NIST FIPS 204 ML-DSA-65 (Level 3) keypair, scrubs secret key material, writes 1,952 B pubkey.
+#   - `sign --seed=<seed32_in> <pce_bin_in> -o <signed_pce_out>`
+#       Validates a PCE binary (ELF64/Wasm32/PE32+/Mach-O 64), computes canonical 104-byte domain-separated message binding
+#       BOTH `sha256(exec_image)` and `sha256(proof_bytes)`, signs with hedged FIPS 204 ML-DSA-65 (`ctx="SPAR-PCE-V1"`),
+#       scrubs seed/sk/rnd, and embeds the exact 3,309-byte ML-DSA-65 signature.
+#   - `verify --pubkey=<pubkey1952_in> (--kernel=<abs_path> | --hash-only) [--] <signed_pce_bin>`
+#       Validates strict format + W^X + zero-slack anti-smuggling, verifies FIPS 204 ML-DSA-65 signature (`ml_dsa_65_verify`),
+#       verifies exact-grammar NDJSON + pinned CIC prelude + theorem ASTs (`pce_verify_ndjson_bindings_ex`), and invokes bounded `spar-kernel --strict-axioms`!
+
+allow stdout
+allow fs.read
+allow fs.write
+allow alloc
+allow proc
+allow clock
+allow rand
+
+use std/crypto allow alloc
+use stage2_proto/pce
+
+pure fn str_eq(a: str, b: str) int {
+    if len(a) != len(b) { return 0 }
+    for i in 0..len(a) {
+        if str_byte(a, i) != str_byte(b, i) { return 0 }
+    }
+    return 1
+}
+
+pure fn str_contains(hay: str, needle: str) int {
+    hn = len(hay)
+    nn = len(needle)
+    if nn == 0 { return 1 }
+    if nn > hn { return 0 }
+    last = hn - nn
+    for i in 0..last + 1 {
+        if str_byte(hay, i) == str_byte(needle, 0) {
+            ok = 1
+            for j in 1..nn {
+                if str_byte(hay, i + j) != str_byte(needle, j) { ok = 0; break }
+            }
+            if ok == 1 { return 1 }
+        }
+    }
+    return 0
+}
+
+pure fn hex_nib(n: int) int {
+    v = n & 15
+    if v < 10 { return 48 + v }
+    return 87 + v
+}
+
+fn sha256_hex_str(dig: [int]) str {
+    out = bytes_new(64)
+    for w in 0..8 {
+        v = dig[w] & 0xFFFFFFFF
+        for k in 0..8 {
+            sh = (7 - k) * 4
+            bytes_push(out, hex_nib((v >> sh) & 15))
+        }
+    }
+    return bytes_take_str(out)
+}
+
+fn json_escape_str(s: str) str {
+    out = bytes_new(len(s) + 16)
+    for i in 0..len(s) {
+        ch = str_byte(s, i)
+        if ch == 34 or ch == 92 {
+            bytes_push(out, 92)
+            bytes_push(out, ch)
+        } elif ch >= 32 and ch <= 126 {
+            bytes_push(out, ch)
+        } else {
+            bytes_push(out, 95)
+        }
+    }
+    return bytes_take_str(out)
+}
+
+fn fail_verdict(code: str, detail: str) {
+    print("\{\"ok\":false,\"code\":\"" + json_escape_str(code) + "\",\"detail\":\"" + json_escape_str(detail) + "\"\}")
+    exit(1)
+}
+
+pure fn scrub_bytes(b: bytes) {
+    n = len(b)
+    for i in 0..n {
+        bytes_set(b, i, 0)
+    }
+}
+
+fn make_ctx_bytes() bytes {
+    # Exact 11-byte FIPS 204 context string: "SPAR-PCE-V1"
+    c = bytes_new(11)
+    bytes_push(c, 83); bytes_push(c, 80); bytes_push(c, 65); bytes_push(c, 82); bytes_push(c, 45)
+    bytes_push(c, 80); bytes_push(c, 67); bytes_push(c, 69); bytes_push(c, 45); bytes_push(c, 86); bytes_push(c, 49)
+    return c
+}
+
+fn cmd_keygen(ac: int) {
+    seed_in = ""
+    gen_seed_out = ""
+    pk_out = ""
+    i = 2
+    for i < ac {
+        a = arg_at(i)
+        if len(a) >= 7 and str_eq(str_slice(a, 0, 7), "--seed=") == 1 {
+            if len(seed_in) > 0 { fail_verdict("PCE_CLI", "duplicate --seed=") }
+            v = str_slice(a, 7, len(a))
+            if len(v) == 0 { fail_verdict("PCE_CLI", "empty --seed= path") }
+            seed_in = v
+        } elif len(a) >= 11 and str_eq(str_slice(a, 0, 11), "--gen-seed=") == 1 {
+            if len(gen_seed_out) > 0 { fail_verdict("PCE_CLI", "duplicate --gen-seed=") }
+            v = str_slice(a, 11, len(a))
+            if len(v) == 0 { fail_verdict("PCE_CLI", "empty --gen-seed= path") }
+            gen_seed_out = v
+        } elif str_eq(a, "-o") == 1 {
+            if (i + 1) >= ac { fail_verdict("PCE_CLI", "missing value for -o") }
+            if len(pk_out) > 0 { fail_verdict("PCE_CLI", "duplicate -o") }
+            v = arg_at(i + 1)
+            if len(v) == 0 { fail_verdict("PCE_CLI", "empty -o path") }
+            pk_out = v
+            i += 2
+            continue
+        } else {
+            fail_verdict("PCE_CLI", "unknown or unexpected keygen argument")
+        }
+        i += 1
+    }
+    if len(pk_out) == 0 { fail_verdict("PCE_CLI", "missing -o <pubkey_out>") }
+    if (len(seed_in) == 0 and len(gen_seed_out) == 0) or (len(seed_in) > 0 and len(gen_seed_out) > 0) {
+        fail_verdict("PCE_CLI", "provide exactly one of --seed=<in> or --gen-seed=<out>")
+    }
+    if len(seed_in) > 0 and str_eq(seed_in, pk_out) == 1 { fail_verdict("PCE_CLI", "seed and pubkey path collision") }
+    if len(gen_seed_out) > 0 and str_eq(gen_seed_out, pk_out) == 1 { fail_verdict("PCE_CLI", "gen-seed and pubkey path collision") }
+
+    seed = bytes_new(32)
+    if len(gen_seed_out) > 0 {
+        rn = rand_bytes(seed, 32)
+        if rn != 32 or len(seed) != 32 {
+            scrub_bytes(seed)
+            fail_verdict("PCE_RNG", "rand_bytes(32) failed")
+        }
+    } else {
+        seed = fs_read_nofollow(seed_in, 33)
+        if len(seed) != 32 {
+            if len(seed) > 0 { scrub_bytes(seed) }
+            fail_verdict("PCE_SEED", "seed file must be exact 32 bytes (non-symlink)")
+        }
+    }
+
+    # Red-Team M1+M2: run keygen BEFORE writing seed, validate exact pk/sk/write lengths, unlink seed if pk write fails!
+    pk = bytes_new(1952)
+    sk = bytes_new(4032)
+    krc = ml_dsa_65_keygen(seed, pk, sk)
+    scrub_bytes(sk)
+    if krc != 0 or len(pk) != 1952 or len(sk) != 4032 {
+        scrub_bytes(seed)
+        fail_verdict("PCE_KEYGEN", "ml_dsa_65_keygen failed")
+    }
+    if len(gen_seed_out) > 0 {
+        wrc = fs_create_excl_nofollow(gen_seed_out, seed)
+        scrub_bytes(seed)
+        if wrc != 32 {
+            if wrc >= 0 { _ = fs_unlink(gen_seed_out) }
+            fail_verdict("PCE_WRITE", "failed to exclusively create 0600 seed file")
+        }
+    } else {
+        scrub_bytes(seed)
+    }
+    prc = fs_write_nofollow_mode(pk_out, pk, 420)
+    if prc != 1952 {
+        if len(gen_seed_out) > 0 { _ = fs_unlink(gen_seed_out) }
+        fail_verdict("PCE_WRITE", "failed to write exact 1952-byte pubkey")
+    }
+    print("\{\"ok\":true,\"code\":\"PCE_KEYGEN_OK\",\"alg\":\"ML-DSA-65\",\"pubkey_bytes\":1952\}")
+}
+
+fn cmd_sign(ac: int) {
+    seed_in = ""
+    in_path = ""
+    out_path = ""
+    end_opts = 0
+    i = 2
+    for i < ac {
+        a = arg_at(i)
+        if end_opts == 0 and str_eq(a, "--") == 1 {
+            end_opts = 1
+        } elif end_opts == 0 and len(a) >= 7 and str_eq(str_slice(a, 0, 7), "--seed=") == 1 {
+            if len(seed_in) > 0 { fail_verdict("PCE_CLI", "duplicate --seed=") }
+            v = str_slice(a, 7, len(a))
+            if len(v) == 0 { fail_verdict("PCE_CLI", "empty --seed= path") }
+            seed_in = v
+        } elif end_opts == 0 and str_eq(a, "-o") == 1 {
+            if (i + 1) >= ac { fail_verdict("PCE_CLI", "missing value for -o") }
+            if len(out_path) > 0 { fail_verdict("PCE_CLI", "duplicate -o") }
+            v = arg_at(i + 1)
+            if len(v) == 0 { fail_verdict("PCE_CLI", "empty -o path") }
+            out_path = v
+            i += 2
+            continue
+        } elif end_opts == 0 and len(a) >= 1 and str_byte(a, 0) == 45 {
+            fail_verdict("PCE_CLI", "unknown sign option")
+        } elif len(a) == 0 {
+            fail_verdict("PCE_CLI", "empty positional argument")
+        } elif len(in_path) == 0 {
+            in_path = a
+        } else {
+            fail_verdict("PCE_CLI", "unexpected extra sign argument")
+        }
+        i += 1
+    }
+    if len(seed_in) == 0 or len(in_path) == 0 or len(out_path) == 0 {
+        fail_verdict("PCE_CLI", "sign requires --seed=<seed32> <pce_in> -o <signed_out>")
+    }
+    if str_eq(out_path, in_path) == 1 or str_eq(out_path, seed_in) == 1 {
+        fail_verdict("PCE_CLI", "output path collides with input or seed")
+    }
+
+    bin = fs_read_nofollow(in_path, 4194305)
+    if len(bin) == -4 or len(bin) > 4194304 { fail_verdict("PCE_SIZE", "input binary exceeds 4 MiB cap") }
+    if len(bin) <= 0 { fail_verdict("PCE_READ", "cannot read input PCE binary") }
+
+    info = ints_new(8)
+    ws = ints_new(168)
+    fmt_kind = 0
+    if len(bin) >= 4 and bytes_get(bin, 0) == 0 and bytes_get(bin, 1) == 97 and bytes_get(bin, 2) == 115 and bytes_get(bin, 3) == 109 {
+        fmt_kind = 1
+        prc = pce_parse_wasm_proof(bin, info)
+        if prc != 0 { fail_verdict("PCE_WASM_" + int_to_str(prc), "input is not a valid Wasm32 PCE binary") }
+    } elif len(bin) >= 2 and bytes_get(bin, 0) == 0x4D and bytes_get(bin, 1) == 0x5A {
+        fmt_kind = 2
+        prc = pce_parse_pe64_proof(bin, info)
+        if prc != 0 { fail_verdict("PCE_PE64_" + int_to_str(prc), "input is not a valid 3-section PE32+ PCE binary") }
+    } elif len(bin) >= 4 and bytes_get(bin, 0) == 0xCF and bytes_get(bin, 1) == 0xFA and bytes_get(bin, 2) == 0xED and bytes_get(bin, 3) == 0xFE {
+        fmt_kind = 3
+        prc = pce_parse_macho64_proof(bin, info, ws)
+        if prc != 0 { fail_verdict("PCE_MACHO_" + int_to_str(prc), "input is not a valid 14-cmd Mach-O 64 PCE binary") }
+    } else {
+        prc = pce_parse_elf64_proof(bin, info)
+        if prc != 0 { fail_verdict("PCE_ELF_" + int_to_str(prc), "input is not a valid 3-section ELF64 PCE binary") }
+    }
+    exec_len = info[0]
+    e_mach = info[1]
+    poff = info[2]
+    plen = info[3]
+
+    elf_dig = ints_new(8)
+    hrc = 0
+    if fmt_kind == 1 { hrc = pce_sha256_bytes(bin, exec_len, ws, 0, elf_dig, 0) }
+    elif fmt_kind == 2 { hrc = pce_sha256_pe64_image(bin, exec_len, ws, 0, elf_dig, 0) }
+    elif fmt_kind == 3 { hrc = pce_sha256_macho64_image(bin, exec_len, ws, 0, elf_dig, 0) }
+    else { hrc = pce_sha256_elf_image(bin, exec_len, ws, 0, elf_dig, 0) }
+    if hrc != 0 { fail_verdict("PCE_HASH", "executable image sha256 failed") }
+
+    # Verify NDJSON bindings BEFORE signing so we never sign an inconsistent PCE!
+    max_ie = (plen / 12) + 256
+    if max_ie < 4096 { max_ie = 4096 }
+    ie_kind = ints_new(max_ie)
+    ie_a = ints_new(max_ie)
+    ie_b = ints_new(max_ie)
+    st_buf = ints_new(64)
+    want_sec_cnt = 0
+    if fmt_kind == 1 { want_sec_cnt = info[4] }
+    brc = pce_verify_ndjson_bindings_ex(bin, poff, plen, exec_len, e_mach, elf_dig, ie_kind, ie_a, ie_b, max_ie, st_buf, want_sec_cnt)
+    if brc != 0 { fail_verdict("PCE_BIND_" + int_to_str(brc), "refusing to sign invalid PCE bindings") }
+
+    proof_bytes = bytes_new(plen)
+    for k in 0..plen { bytes_push(proof_bytes, bytes_get(bin, poff + k)) }
+    proof_dig = ints_new(8)
+    if pce_sha256_bytes(proof_bytes, plen, ws, 0, proof_dig, 0) != 0 { fail_verdict("PCE_HASH", "proof sha256 failed") }
+
+    msg = bytes_new(104)
+    if pce_build_sig_message(elf_dig, proof_dig, exec_len, e_mach, plen, msg) != 0 {
+        fail_verdict("PCE_MSG", "failed to build signing payload")
+    }
+
+    seed = fs_read_nofollow(seed_in, 33)
+    if len(seed) != 32 {
+        if len(seed) > 0 { scrub_bytes(seed) }
+        fail_verdict("PCE_SEED", "seed file must be exact 32 bytes (non-symlink)")
+    }
+    pk = bytes_new(1952)
+    sk = bytes_new(4032)
+    krc = ml_dsa_65_keygen(seed, pk, sk)
+    scrub_bytes(seed)
+    if krc != 0 or len(pk) != 1952 or len(sk) != 4032 {
+        scrub_bytes(sk)
+        fail_verdict("PCE_KEYGEN", "ml_dsa_65_keygen failed")
+    }
+
+    rnd = bytes_new(32)
+    rn = rand_bytes(rnd, 32)
+    if rn != 32 or len(rnd) != 32 {
+        scrub_bytes(sk)
+        scrub_bytes(rnd)
+        fail_verdict("PCE_RNG", "rand_bytes(32) failed")
+    }
+    ctx = make_ctx_bytes()
+    sig = ml_dsa_65_sign(sk, msg, ctx, rnd) or bytes_new(0)
+    scrub_bytes(sk)
+    scrub_bytes(rnd)
+
+    if len(sig) != 3309 {
+        fail_verdict("PCE_SIGN", "ml_dsa_65_sign failed")
+    }
+
+    # Self-verify signature before writing output
+    if not ml_dsa_65_verify(pk, msg, ctx, sig) {
+        fail_verdict("PCE_SIGN_SELF", "ML-DSA-65 self-verify failed")
+    }
+
+    signed_elf = bytes_new(len(bin) + 4096)
+    erc = 0
+    if fmt_kind == 1 {
+        erc = pce_embed_wasm_sig(bin, sig, info, signed_elf)
+    } elif fmt_kind == 2 {
+        erc = pce_embed_pe64_sig(bin, sig, info, signed_elf)
+    } elif fmt_kind == 3 {
+        erc = pce_embed_macho64_sig(bin, sig, info, signed_elf, ws)
+    } else {
+        erc = pce_embed_elf64_sig(bin, sig, info, signed_elf)
+    }
+    if erc != 0 {
+        fail_verdict("PCE_EMBED_" + int_to_str(erc), "failed to embed ML-DSA-65 signature section")
+    }
+    if len(signed_elf) > 4194304 {
+        fail_verdict("PCE_SIZE", "signed binary exceeds 4 MiB verification cap")
+    }
+    out_mode = 493
+    if fmt_kind == 1 { out_mode = 420 }
+    wrc = fs_write_nofollow_mode(out_path, signed_elf, out_mode)
+    if wrc != len(signed_elf) {
+        if wrc >= 0 { _ = fs_unlink(out_path) }
+        fail_verdict("PCE_WRITE", "failed to write exact signed PCE binary")
+    }
+
+    arch_s = "aarch64"
+    if e_mach == 62 { arch_s = "x86_64" }
+    elif e_mach == 243 { arch_s = "riscv64" }
+    elif e_mach == 1 { arch_s = "wasm32" }
+    elif e_mach == 0x8664 { arch_s = "windows-x86_64" }
+    elif e_mach == 0xAA64 { arch_s = "windows-arm64" }
+    elif e_mach == 0x0100000C { arch_s = "macos-arm64" }
+    print("\{\"ok\":true,\"code\":\"PCE_SIGN_OK\",\"alg\":\"ML-DSA-65\",\"arch\":\"" + arch_s + "\",\"exec_bytes\":" + int_to_str(exec_len) + ",\"proof_bytes\":" + int_to_str(plen) + ",\"sig_bytes\":3309,\"sha256\":\"" + sha256_hex_str(elf_dig) + "\"\}")
+}
+
+fn cmd_verify(ac: int, t0: int) {
+    pk_path = ""
+    kernel_path = ""
+    hash_only = 0
+    bin_path = ""
+    end_opts = 0
+    i = 2
+    for i < ac {
+        a = arg_at(i)
+        if end_opts == 0 and str_eq(a, "--") == 1 {
+            end_opts = 1
+        } elif end_opts == 0 and str_eq(a, "--hash-only") == 1 {
+            if hash_only == 1 { fail_verdict("PCE_CLI", "duplicate --hash-only") }
+            hash_only = 1
+        } elif end_opts == 0 and len(a) >= 9 and str_eq(str_slice(a, 0, 9), "--pubkey=") == 1 {
+            if len(pk_path) > 0 { fail_verdict("PCE_CLI", "duplicate --pubkey=") }
+            v = str_slice(a, 9, len(a))
+            if len(v) == 0 { fail_verdict("PCE_CLI", "empty --pubkey= path") }
+            pk_path = v
+        } elif end_opts == 0 and len(a) >= 9 and str_eq(str_slice(a, 0, 9), "--kernel=") == 1 {
+            if len(kernel_path) > 0 { fail_verdict("PCE_CLI", "duplicate --kernel=") }
+            v = str_slice(a, 9, len(a))
+            if len(v) == 0 { fail_verdict("PCE_CLI", "empty --kernel= path") }
+            kernel_path = v
+        } elif end_opts == 0 and len(a) >= 1 and str_byte(a, 0) == 45 {
+            fail_verdict("PCE_CLI", "unknown verify option")
+        } elif len(a) == 0 {
+            fail_verdict("PCE_CLI", "empty positional argument")
+        } elif len(bin_path) == 0 {
+            bin_path = a
+        } else {
+            fail_verdict("PCE_CLI", "unexpected extra verify argument")
+        }
+        i += 1
+    }
+    if len(pk_path) == 0 or len(bin_path) == 0 {
+        fail_verdict("PCE_CLI", "verify requires --pubkey=<pk1952> (--kernel=<abs> | --hash-only) <signed_pce>")
+    }
+    if hash_only == 1 and len(kernel_path) > 0 {
+        fail_verdict("PCE_CLI", "conflicting --hash-only and --kernel= options")
+    }
+    if hash_only == 0 {
+        if len(kernel_path) == 0 or str_byte(kernel_path, 0) != 47 {
+            fail_verdict("PCE_CLI", "explicit absolute --kernel=/path/to/spar-kernel required (or --hash-only)")
+        }
+        if fs_is_symlink(kernel_path) != 0 {
+            fail_verdict("PCE_KERNEL_SYM", "kernel path must not be a symlink")
+        }
+    }
+
+    pk = fs_read_nofollow(pk_path, 1953)
+    if len(pk) != 1952 {
+        fail_verdict("PCE_PUBKEY", "pubkey must be exact 1952 bytes (non-symlink)")
+    }
+
+    bin = fs_read_nofollow(bin_path, 4194305)
+    if len(bin) == -4 or len(bin) > 4194304 { fail_verdict("PCE_SIZE", "binary exceeds 4 MiB cap") }
+    if len(bin) <= 0 { fail_verdict("PCE_READ", "cannot read signed binary (missing, empty, or symlink)") }
+
+    info = ints_new(8)
+    ws = ints_new(168)
+    fmt_kind = 0
+    if len(bin) >= 4 and bytes_get(bin, 0) == 0 and bytes_get(bin, 1) == 97 and bytes_get(bin, 2) == 115 and bytes_get(bin, 3) == 109 {
+        fmt_kind = 1
+        prc = pce_parse_wasm_signed_proof(bin, info)
+        if prc != 0 { fail_verdict("PCE_WASM_" + int_to_str(prc), "invalid signed Wasm32 PCE structure") }
+    } elif len(bin) >= 2 and bytes_get(bin, 0) == 0x4D and bytes_get(bin, 1) == 0x5A {
+        fmt_kind = 2
+        prc = pce_parse_pe64_signed_proof(bin, info)
+        if prc != 0 { fail_verdict("PCE_PE64_" + int_to_str(prc), "invalid 4-section signed PE32+ PCE structure") }
+    } elif len(bin) >= 4 and bytes_get(bin, 0) == 0xCF and bytes_get(bin, 1) == 0xFA and bytes_get(bin, 2) == 0xED and bytes_get(bin, 3) == 0xFE {
+        fmt_kind = 3
+        prc = pce_parse_macho64_signed_proof(bin, info, ws)
+        if prc != 0 { fail_verdict("PCE_MACHO_" + int_to_str(prc), "invalid 15-cmd signed Mach-O 64 PCE structure") }
+    } else {
+        prc = pce_parse_elf64_signed_proof(bin, info)
+        if prc != 0 { fail_verdict("PCE_ELF_" + int_to_str(prc), "invalid 4-section signed ELF64 PCE structure") }
+    }
+    exec_len = info[0]
+    e_mach = info[1]
+    poff = info[2]
+    plen = info[3]
+    soff = info[6]
+    slen = info[7]
+
+    elf_dig = ints_new(8)
+    hrc = 0
+    if fmt_kind == 1 { hrc = pce_sha256_bytes(bin, exec_len, ws, 0, elf_dig, 0) }
+    elif fmt_kind == 2 { hrc = pce_sha256_pe64_image(bin, exec_len, ws, 0, elf_dig, 0) }
+    elif fmt_kind == 3 { hrc = pce_sha256_macho64_image(bin, exec_len, ws, 0, elf_dig, 0) }
+    else { hrc = pce_sha256_elf_image(bin, exec_len, ws, 0, elf_dig, 0) }
+    if hrc != 0 { fail_verdict("PCE_HASH", "executable image sha256 failed") }
+
+    proof_bytes = bytes_new(plen)
+    for k in 0..plen { bytes_push(proof_bytes, bytes_get(bin, poff + k)) }
+    proof_dig = ints_new(8)
+    if pce_sha256_bytes(proof_bytes, plen, ws, 0, proof_dig, 0) != 0 { fail_verdict("PCE_HASH", "proof sha256 failed") }
+
+    sig_bytes = bytes_new(slen)
+    for k in 0..slen { bytes_push(sig_bytes, bytes_get(bin, soff + k)) }
+
+    msg = bytes_new(104)
+    if pce_build_sig_message(elf_dig, proof_dig, exec_len, e_mach, plen, msg) != 0 {
+        fail_verdict("PCE_MSG", "failed to build verify payload")
+    }
+
+    # 1. Verify Post-Quantum FIPS 204 ML-DSA-65 signature FIRST (defeats active supply-chain forgery!)
+    ctx = make_ctx_bytes()
+    if not ml_dsa_65_verify(pk, msg, ctx, sig_bytes) {
+        fail_verdict("PCE_SIG_INVALID", "FIPS 204 ML-DSA-65 signature verification failed")
+    }
+
+    # 2. Verify strict exact-grammar NDJSON + structural CIC theorem AST bindings
+    max_ie = (plen / 12) + 256
+    if max_ie < 4096 { max_ie = 4096 }
+    ie_kind = ints_new(max_ie)
+    ie_a = ints_new(max_ie)
+    ie_b = ints_new(max_ie)
+    st_buf = ints_new(64)
+    want_sec_cnt = 0
+    if fmt_kind == 1 { want_sec_cnt = info[4] }
+    brc = pce_verify_ndjson_bindings_ex(bin, poff, plen, exec_len, e_mach, elf_dig, ie_kind, ie_a, ie_b, max_ie, st_buf, want_sec_cnt)
+    if brc != 0 {
+        fail_verdict("PCE_BIND_" + int_to_str(brc), "SHA-256, def type, prelude, or CIC theorem AST mismatch")
+    }
+
+    # 3. Independently verify `.spar.proof` via bounded `spar-kernel --strict-axioms`
+    k_status = "HASH_ONLY"
+    out_code = "PCE_PQC_HASH_ONLY"
+    out_ax = -1
+    if hash_only == 0 {
+        tmp_path = ""
+        created = 0
+        # Mix OS CSPRNG 64-bit entropy + digest + clock_ns into /tmp temp proof filename (Red-Team L2)
+        rb8 = bytes_new(8)
+        ent = ((elf_dig[0] & 0xFFFFFFFF) ^ (proof_dig[0] & 0xFFFFFFFF)) & 0x7FFFFFFF
+        if rand_bytes(rb8, 8) == 8 and len(rb8) == 8 {
+            ent = pce_u64_le(rb8, 0) & 0x7FFFFFFFFFFFFFFF
+        }
+        for att in 0..64 {
+            ns = clock_ns() & 0x7FFFFFFFFFFFFFFF
+            cand = "/tmp/spar_pce_pqc_" + int_to_str(ent) + "_" + int_to_str(ns) + "_" + int_to_str(att) + ".export"
+            crc = fs_create_excl_nofollow(cand, proof_bytes)
+            if crc == plen {
+                tmp_path = cand
+                created = 1
+                break
+            } elif crc >= 0 {
+                _ = fs_unlink(cand)
+            }
+        }
+        if created == 0 { fail_verdict("PCE_TMP", "failed to create exclusive temp proof file") }
+
+        rc_arr = ints_new(2)
+        ints_set(rc_arr, 0, -1)
+        k_out = proc_exec_env(
+            kernel_path,
+            [kernel_path, "check", tmp_path, "--strict-axioms", "--max-steps", "5000000", "--max-mem-mb", "256", "--json"],
+            [],
+            [536870912, 30],
+            rc_arr
+        )
+        _ = fs_unlink(tmp_path)
+
+        want_phex = "\"input_sha256\":\"" + sha256_hex_str(proof_dig) + "\""
+        if rc_arr[0] != 0 or str_contains(k_out, "\"tool\":\"spar-kernel\"") == 0 or str_contains(k_out, "\"ok\":true,\"error_code\":\"K0000\"") == 0 or str_contains(k_out, "\"axioms_used\":[]") == 0 or str_contains(k_out, want_phex) == 0 {
+            fail_verdict("PCE_KERNEL", "spar-kernel rejected embedded proof or axioms/hash mismatch")
+        }
+        k_status = "K0000"
+        out_code = "PCE_PQC_0000"
+        out_ax = 0
+    }
+
+    t1 = clock_ns()
+    dt_us = (t1 - t0) / 1000
+    if dt_us < 0 { dt_us = 0 }
+    arch_s = "aarch64"
+    if e_mach == 62 { arch_s = "x86_64" }
+    elif e_mach == 243 { arch_s = "riscv64" }
+    elif e_mach == 1 { arch_s = "wasm32" }
+    elif e_mach == 0x8664 { arch_s = "windows-x86_64" }
+    elif e_mach == 0xAA64 { arch_s = "windows-arm64" }
+    elif e_mach == 0x0100000C { arch_s = "macos-arm64" }
+    print("\{\"ok\":true,\"code\":\"" + out_code + "\",\"alg\":\"ML-DSA-65\",\"arch\":\"" + arch_s + "\",\"exec_bytes\":" + int_to_str(exec_len) + ",\"proof_bytes\":" + int_to_str(plen) + ",\"sig_bytes\":3309,\"sha256\":\"" + sha256_hex_str(elf_dig) + "\",\"kernel\":\"" + k_status + "\",\"axioms\":" + int_to_str(out_ax) + ",\"elapsed_us\":" + int_to_str(dt_us) + "\}")
+}
+
+run {
+    t0 = clock_ns()
+    ac = arg_count()
+    if ac < 2 {
+        print("usage: spar-pce-attest <keygen|sign|verify> ...")
+        exit(2)
+    }
+    sub = arg_at(1)
+    if str_eq(sub, "keygen") == 1 {
+        cmd_keygen(ac)
+    } elif str_eq(sub, "sign") == 1 {
+        cmd_sign(ac)
+    } elif str_eq(sub, "verify") == 1 {
+        cmd_verify(ac, t0)
+    } else {
+        fail_verdict("PCE_CLI", "unknown subcommand (expected keygen, sign, or verify)")
+    }
+}

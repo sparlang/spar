@@ -1,0 +1,266 @@
+# tools/spar_pce_verify.spar — Standalone `< 50 KB` Proof-Carrying Executable (PCE) Verifier
+# Zero C, Zero LLVM, Zero Z3 — 0 B compiler bloat (lives strictly outside `bin/spar`).
+#
+# Shares the 100% pure (`0 allow`, `alloc_budget: 0`) `stage2_proto/pce` library:
+#   - Strict ELF64 + W^X + exact 3-section `.spar.proof` anti-smuggling parse (`pce_parse_elf64_proof`)
+#   - Exact FIPS 180-4 SHA-256 over canonical executable image (`pce_sha256_elf_image`)
+#   - Exact-grammar NDJSON + structural CIC theorem AST verification (`pce_verify_ndjson_bindings`)
+#   - Bounded `spar-kernel check --strict-axioms --max-steps 5000000 --max-mem-mb 256 --json` with
+#     explicit absolute non-symlink `--kernel`, empty env, `O_EXCL|O_NOFOLLOW` `0600` temp file, and `input_sha256` match!
+
+allow stdout
+allow fs.read
+allow fs.write
+allow alloc
+allow proc
+allow clock
+
+use stage2_proto/pce
+
+pure fn str_eq(a: str, b: str) int {
+    if len(a) != len(b) { return 0 }
+    for i in 0..len(a) {
+        if str_byte(a, i) != str_byte(b, i) { return 0 }
+    }
+    return 1
+}
+
+pure fn str_contains(hay: str, needle: str) int {
+    hn = len(hay)
+    nn = len(needle)
+    if nn == 0 { return 1 }
+    if nn > hn { return 0 }
+    last = hn - nn
+    for i in 0..last + 1 {
+        if str_byte(hay, i) == str_byte(needle, 0) {
+            ok = 1
+            for j in 1..nn {
+                if str_byte(hay, i + j) != str_byte(needle, j) { ok = 0; break }
+            }
+            if ok == 1 { return 1 }
+        }
+    }
+    return 0
+}
+
+pure fn hex_nib(n: int) int {
+    v = n & 15
+    if v < 10 { return 48 + v }
+    return 87 + v
+}
+
+fn sha256_hex_str(dig: [int]) str {
+    out = bytes_new(64)
+    for w in 0..8 {
+        v = dig[w] & 0xFFFFFFFF
+        for k in 0..8 {
+            sh = (7 - k) * 4
+            bytes_push(out, hex_nib((v >> sh) & 15))
+        }
+    }
+    return bytes_take_str(out)
+}
+
+fn json_escape_str(s: str) str {
+    out = bytes_new(len(s) + 16)
+    for i in 0..len(s) {
+        ch = str_byte(s, i)
+        if ch == 34 or ch == 92 {
+            bytes_push(out, 92)
+            bytes_push(out, ch)
+        } elif ch >= 32 and ch <= 126 {
+            bytes_push(out, ch)
+        } else {
+            bytes_push(out, 95)
+        }
+    }
+    return bytes_take_str(out)
+}
+
+fn fail_verdict(code: str, detail: str) {
+    print("\{\"ok\":false,\"code\":\"" + json_escape_str(code) + "\",\"detail\":\"" + json_escape_str(detail) + "\"\}")
+    exit(1)
+}
+
+run {
+    t0 = clock_ns()
+    ac = arg_count()
+    if ac < 2 {
+        print("usage: spar-pce-verify (--kernel=<abs_path> | --hash-only) [--] <binary>")
+        exit(2)
+    }
+
+    kernel_path = ""
+    hash_only = 0
+    bin_path = ""
+    end_opts = 0
+    i = 1
+    for i < ac {
+        a = arg_at(i)
+        if end_opts == 0 and str_eq(a, "--") == 1 {
+            end_opts = 1
+        } elif end_opts == 0 and str_eq(a, "--hash-only") == 1 {
+            if hash_only == 1 { fail_verdict("PCE_CLI", "duplicate --hash-only option") }
+            hash_only = 1
+        } elif end_opts == 0 and len(a) >= 9 and str_eq(str_slice(a, 0, 9), "--kernel=") == 1 {
+            if len(kernel_path) > 0 { fail_verdict("PCE_CLI", "duplicate --kernel= option") }
+            kernel_path = str_slice(a, 9, len(a))
+            if len(kernel_path) == 0 { fail_verdict("PCE_CLI", "empty --kernel path") }
+        } elif end_opts == 0 and len(a) >= 1 and str_byte(a, 0) == 45 {
+            fail_verdict("PCE_CLI", "unknown option")
+        } elif len(a) == 0 {
+            fail_verdict("PCE_CLI", "empty positional argument")
+        } elif len(bin_path) == 0 {
+            bin_path = a
+        } else {
+            fail_verdict("PCE_CLI", "unexpected extra argument")
+        }
+        i += 1
+    }
+    if len(bin_path) == 0 {
+        fail_verdict("PCE_CLI", "missing binary path")
+    }
+    if hash_only == 1 and len(kernel_path) > 0 {
+        fail_verdict("PCE_CLI", "conflicting --hash-only and --kernel= options")
+    }
+    if hash_only == 0 {
+        if len(kernel_path) == 0 or str_byte(kernel_path, 0) != 47 {
+            fail_verdict("PCE_CLI", "explicit absolute --kernel=/path/to/spar-kernel required (or --hash-only)")
+        }
+        if fs_is_symlink(kernel_path) != 0 {
+            fail_verdict("PCE_KERNEL_SYM", "kernel path must not be a symlink")
+        }
+    }
+
+    bin = fs_read_nofollow(bin_path, 4194305)
+    if len(bin) == -4 or len(bin) > 4194304 {
+        fail_verdict("PCE_SIZE", "binary exceeds 4 MiB verification cap")
+    }
+    if len(bin) <= 0 {
+        fail_verdict("PCE_READ", "cannot read binary (missing, empty, or symlink)")
+    }
+
+    info = ints_new(8)
+    ws = ints_new(168)
+    dig = ints_new(8)
+    fmt_kind = 0
+    if len(bin) >= 4 and bytes_get(bin, 0) == 0 and bytes_get(bin, 1) == 97 and bytes_get(bin, 2) == 115 and bytes_get(bin, 3) == 109 {
+        fmt_kind = 1
+        prc = pce_parse_wasm_proof(bin, info)
+        if prc != 0 {
+            fail_verdict("PCE_WASM_" + int_to_str(prc), "invalid Wasm32 MVP / spar.proof custom section")
+        }
+    } elif len(bin) >= 2 and bytes_get(bin, 0) == 0x4D and bytes_get(bin, 1) == 0x5A {
+        fmt_kind = 2
+        prc = pce_parse_pe64_proof(bin, info)
+        if prc != 0 {
+            fail_verdict("PCE_PE64_" + int_to_str(prc), "invalid PE32+ / W^X / .sproof structure")
+        }
+    } elif len(bin) >= 4 and bytes_get(bin, 0) == 0xCF and bytes_get(bin, 1) == 0xFA and bytes_get(bin, 2) == 0xED and bytes_get(bin, 3) == 0xFE {
+        fmt_kind = 3
+        prc = pce_parse_macho64_proof(bin, info, ws)
+        if prc != 0 {
+            fail_verdict("PCE_MACHO_" + int_to_str(prc), "invalid Mach-O 64 / W^X / LC_NOTE / LC_CODE_SIGNATURE structure")
+        }
+    } else {
+        prc = pce_parse_elf64_proof(bin, info)
+        if prc != 0 {
+            fail_verdict("PCE_ELF_" + int_to_str(prc), "invalid ELF64/W^X/.spar.proof structure")
+        }
+    }
+    exec_len = info[0]
+    e_mach = info[1]
+    poff = info[2]
+    plen = info[3]
+
+    hrc = 0
+    if fmt_kind == 1 {
+        hrc = pce_sha256_bytes(bin, exec_len, ws, 0, dig, 0)
+    } elif fmt_kind == 2 {
+        hrc = pce_sha256_pe64_image(bin, exec_len, ws, 0, dig, 0)
+    } elif fmt_kind == 3 {
+        hrc = pce_sha256_macho64_image(bin, exec_len, ws, 0, dig, 0)
+    } else {
+        hrc = pce_sha256_elf_image(bin, exec_len, ws, 0, dig, 0)
+    }
+    if hrc != 0 {
+        fail_verdict("PCE_HASH", "sha256 failed")
+    }
+
+    max_ie = (plen / 12) + 256
+    if max_ie < 4096 { max_ie = 4096 }
+    ie_kind = ints_new(max_ie)
+    ie_a = ints_new(max_ie)
+    ie_b = ints_new(max_ie)
+    st_buf = ints_new(64)
+    want_sec_cnt = 0
+    if fmt_kind == 1 { want_sec_cnt = info[4] }
+    brc = pce_verify_ndjson_bindings_ex(bin, poff, plen, exec_len, e_mach, dig, ie_kind, ie_a, ie_b, max_ie, st_buf, want_sec_cnt)
+    if brc != 0 {
+        fail_verdict("PCE_BIND_" + int_to_str(brc), "SHA-256, def type, prelude, or CIC theorem AST mismatch")
+    }
+
+    k_status = "HASH_ONLY"
+    out_code = "PCE_HASH_ONLY"
+    out_ax = -1
+    if hash_only == 0 {
+        proof_bytes = bytes_new(plen)
+        for k in 0..plen {
+            bytes_push(proof_bytes, bytes_get(bin, poff + k))
+        }
+        tmp_path = ""
+        created = 0
+        ent = ((dig[0] & 0xFFFFFFFF) ^ (dig[1] & 0xFFFFFFFF)) & 0x7FFFFFFF
+        for att in 0..64 {
+            ns = clock_ns() & 0x7FFFFFFFFFFFFFFF
+            cand = "/tmp/spar_pce_" + int_to_str(ent) + "_" + int_to_str(ns) + "_" + int_to_str(att) + ".export"
+            crc = fs_create_excl_nofollow(cand, proof_bytes)
+            if crc == plen {
+                tmp_path = cand
+                created = 1
+                break
+            } elif crc >= 0 {
+                _ = fs_unlink(cand)
+            }
+        }
+        if created == 0 {
+            fail_verdict("PCE_TMP", "failed to create exclusive full temp proof file")
+        }
+
+        rc_arr = ints_new(2)
+        ints_set(rc_arr, 0, -1)
+        k_out = proc_exec_env(
+            kernel_path,
+            [kernel_path, "check", tmp_path, "--strict-axioms", "--max-steps", "5000000", "--max-mem-mb", "256", "--json"],
+            [],
+            [536870912, 30],
+            rc_arr
+        )
+        _ = fs_unlink(tmp_path)
+
+        pdig = ints_new(8)
+        _ = pce_sha256_bytes(proof_bytes, plen, ws, 0, pdig, 0)
+        phex = sha256_hex_str(pdig)
+        want_phex = "\"input_sha256\":\"" + phex + "\""
+
+        if rc_arr[0] != 0 or str_contains(k_out, "\"tool\":\"spar-kernel\"") == 0 or str_contains(k_out, "\"ok\":true,\"error_code\":\"K0000\"") == 0 or str_contains(k_out, "\"axioms_used\":[]") == 0 or str_contains(k_out, want_phex) == 0 {
+            fail_verdict("PCE_KERNEL", "spar-kernel rejected embedded proof or axioms/hash mismatch")
+        }
+        k_status = "K0000"
+        out_code = "PCE0000"
+        out_ax = 0
+    }
+
+    t1 = clock_ns()
+    dt_us = (t1 - t0) / 1000
+    if dt_us < 0 { dt_us = 0 }
+    arch_s = "aarch64"
+    if e_mach == 62 { arch_s = "x86_64" }
+    elif e_mach == 243 { arch_s = "riscv64" }
+    elif e_mach == 1 { arch_s = "wasm32" }
+    elif e_mach == 0x8664 { arch_s = "windows-x86_64" }
+    elif e_mach == 0xAA64 { arch_s = "windows-arm64" }
+    elif e_mach == 0x0100000C { arch_s = "macos-arm64" }
+    hex_s = sha256_hex_str(dig)
+    print("\{\"ok\":true,\"code\":\"" + out_code + "\",\"arch\":\"" + arch_s + "\",\"exec_bytes\":" + int_to_str(exec_len) + ",\"proof_bytes\":" + int_to_str(plen) + ",\"sha256\":\"" + hex_s + "\",\"kernel\":\"" + k_status + "\",\"axioms\":" + int_to_str(out_ax) + ",\"elapsed_us\":" + int_to_str(dt_us) + "\}")
+}

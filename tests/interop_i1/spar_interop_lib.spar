@@ -1,0 +1,89 @@
+# tests/interop_i1/spar_interop_lib.spar
+# Canonical cross-platform I1 (`spar build --shared --header`) library shared across
+# Linux ARM64 (.so), Linux x86_64 (.so), macOS Apple Silicon (.dylib), and Windows (.dll).
+# Exports scalar, spar_slice_t, std/net_wire, std/json policy, arena+BLAKE3, SHA-256,
+# Ed25519, and Post-Quantum ML-DSA-65 verification with ZERO libc/CRT dependencies.
+
+allow alloc
+
+use std/crypto allow alloc
+use std/json
+use std/net_wire
+
+@export
+pure fn add_i64(a: int, b: int) int {
+    return a + b
+}
+
+@export
+pure fn fma_f64(a: float, b: float, c: float) float {
+    return (a * b) + c
+}
+
+@export
+pure fn invert_bool(b: bool) bool {
+    return not b
+}
+
+@export
+pure fn sum_bytes(data: bytes) int {
+    tot = 0
+    n = len(data)
+    for i in 0..n {
+        tot += bytes_get(data, i)
+    }
+    return tot
+}
+
+@export
+pure fn ipv4_in_subnet(ip: str, net_ip: str, prefix_len: int) bool {
+    if prefix_len < 0 or prefix_len > 32 { return false }
+    a = ipv4_parse(ip)
+    b = ipv4_parse(net_ip)
+    if a < 0 or b < 0 { return false }
+    return ipv4_in_cidr(a, b, prefix_len)
+}
+
+@export
+fn sha256_verify_hex(msg: bytes, expected_hex: str) bool {
+    digest = sha256_bytes(msg)
+    got_hex = bytes_to_hex(digest)
+    return got_hex == expected_hex
+}
+
+@export
+fn ed25519_verify_slice(pk: bytes, msg: bytes, sig: bytes) bool {
+    if len(pk) != 32 or len(sig) != 64 { return false }
+    return ed25519_verify(pk, msg, sig)
+}
+
+@export
+fn ml_dsa_65_verify_slice(pk: bytes, msg: bytes, sig: bytes) bool {
+    if len(pk) != 1952 or len(sig) != 3309 { return false }
+    empty_ctx = bytes_new(1)
+    return ml_dsa_65_verify(pk, msg, empty_ctx, sig)
+}
+
+@export
+pure fn bastion_policy_allow(req_json: str) bool {
+    # Zero-alloc pure std/json policy evaluation (spar-bastion style)
+    valid = json_validate_obj(req_json) or false
+    if not valid { return false }
+    role = json_get_str(req_json, "role") or ""
+    action = json_get_str(req_json, "action") or ""
+    mfa = json_get_bool(req_json, "mfa") or false
+    if role != "admin" { return false }
+    if action != "deploy" { return false }
+    return mfa
+}
+
+@export
+fn arena_blake3_tag(data: bytes) int {
+    # Deterministic scoped arena allocation + BLAKE3-256 first 4 bytes as big-endian int
+    tag = 0
+    arena(65536) {
+        h = blake3_bytes(data)
+        tag = (((bytes_get(h, 0) << 24) | (bytes_get(h, 1) << 16)) | (bytes_get(h, 2) << 8)) | bytes_get(h, 3)
+    }
+    return tag
+}

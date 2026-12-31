@@ -1,0 +1,2028 @@
+# stage2_proto/pce.spar — Pure Proof-Carrying Executable (PCE) SHA-256 & ELF64 `.spar.proof`
+# 100% PURE (0 allow, 0 heap alloc): shared by `stage2_proto/cic_emit.spar`, `stage2_proto/spar2.spar`,
+# and standalone `< 50 KB` verifier `tools/spar_pce_verify.spar`.
+#
+# Provides:
+#   1. Exact FIPS 180-4 SHA-256 (`pce_sha256_bytes` & `pce_sha256_elf_image`) operating purely on a
+#      caller-provided 160-int workspace (`ws[0..159]`) and 8-int digest output (`out8[0..7]`).
+#      `pce_sha256_elf_image` hashes `0..exec_len-1` with ELF64 section-header pointer fields
+#      (`e_shoff` [40..47], `e_shentsize..e_shstrndx` [58..63]) canonically masked to 0 so the
+#      digest is bit-for-bit identical BEFORE and AFTER appending `.spar.proof` while binding
+#      every single bit of `e_ident`, `e_type`, `e_machine`, `e_entry`, `e_phoff`, `PT_LOAD`
+#      (`p_flags` W^X, `p_vaddr`, `p_filesz`, `p_memsz`), `.text`, and `.rodata`!
+#   2. `pce_embed_elf64_proof`: appends non-alloc, non-exec `.shstrtab` + `.spar.proof` sections
+#      and exact 3-entry ELF64 section header table (`NULL`, `.shstrtab`, `.spar.proof`) with
+#      zero `PT_LOAD` / runtime RAM overhead.
+#   3. `pce_parse_elf64_proof`: fail-closed validator & extractor verifying strict W^X, exact
+#      3-section table, exact EOF, zero slack/padding byte smuggling, and returning proof slice.
+
+pure fn pce_u16_le(b: bytes, off: int) int {
+    if off < 0 or len(b) < 2 or off > (len(b) - 2) { return 0 }
+    return bytes_get(b, off) | (bytes_get(b, off + 1) << 8)
+}
+
+pure fn pce_u32_le(b: bytes, off: int) int {
+    if off < 0 or len(b) < 4 or off > (len(b) - 4) { return 0 }
+    return (bytes_get(b, off) | (bytes_get(b, off + 1) << 8)) | ((bytes_get(b, off + 2) << 16) | (bytes_get(b, off + 3) << 24))
+}
+
+pure fn pce_u64_le(b: bytes, off: int) int {
+    if off < 0 or len(b) < 8 or off > (len(b) - 8) { return 0 }
+    return pce_u32_le(b, off) | (pce_u32_le(b, off + 4) << 32)
+}
+
+pure fn pce_push_u16_le(out: bytes, v: int) {
+    bytes_push(out, v & 255)
+    bytes_push(out, (v >> 8) & 255)
+}
+
+pure fn pce_push_u32_le(out: bytes, v: int) {
+    bytes_push(out, v & 255)
+    bytes_push(out, (v >> 8) & 255)
+    bytes_push(out, (v >> 16) & 255)
+    bytes_push(out, (v >> 24) & 255)
+}
+
+pure fn pce_push_u64_le(out: bytes, v: int) {
+    pce_push_u32_le(out, v & 0xFFFFFFFF)
+    pce_push_u32_le(out, (v >> 32) & 0xFFFFFFFF)
+}
+
+pure fn pce_patch_u16_le(out: bytes, off: int, v: int) {
+    bytes_set(out, off, v & 255)
+    bytes_set(out, off + 1, (v >> 8) & 255)
+}
+
+pure fn pce_patch_u32_le(out: bytes, off: int, v: int) {
+    bytes_set(out, off, v & 255)
+    bytes_set(out, off + 1, (v >> 8) & 255)
+    bytes_set(out, off + 2, (v >> 16) & 255)
+    bytes_set(out, off + 3, (v >> 24) & 255)
+}
+
+pure fn pce_patch_u64_le(out: bytes, off: int, v: int) {
+    for k in 0..8 {
+        bytes_set(out, off + k, (v >> (k * 8)) & 255)
+    }
+}
+
+# ---- Pure FIPS 180-4 SHA-256 (0 allow, 0 alloc) ----
+# Workspace layout `ws[0..159]` (caller allocates `>= 160` ints):
+#   ws[0..63]   = SHA-256 K[0..63] round constants
+#   ws[64..127] = W[0..63] message schedule
+#   ws[128..143]= 16 big-endian u32 block words (64-byte block staging)
+#   ws[144..151]= H[0..7] running state
+pure fn pce_rotr32(x: int, n: int) int {
+    u = x & 0xFFFFFFFF
+    return ((u >> n) | (u << (32 - n))) & 0xFFFFFFFF
+}
+
+const PCE_SHA_K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]
+
+pure fn pce_sha256_init_k(ws: [int], base: int) {
+    for i in 0..64 {
+        ints_set(ws, base + i, PCE_SHA_K[i])
+    }
+    ints_set(ws, base + 144, 0x6a09e667); ints_set(ws, base + 145, 0xbb67ae85); ints_set(ws, base + 146, 0x3c6ef372); ints_set(ws, base + 147, 0xa54ff53a)
+    ints_set(ws, base + 148, 0x510e527f); ints_set(ws, base + 149, 0x9b05688c); ints_set(ws, base + 150, 0x1f83d9ab); ints_set(ws, base + 151, 0x5be0cd19)
+}
+
+pure fn pce_sha256_compress(ws: [int], base: int) {
+    # Expects 16 big-endian u32 words at ws[base+128..base+143], updates H at ws[base+144..base+151]
+    for i in 0..16 {
+        ints_set(ws, base + 64 + i, ws[base + 128 + i] & 0xFFFFFFFF)
+    }
+    for i in 16..64 {
+        w15 = ws[base + 64 + i - 15]
+        w2 = ws[base + 64 + i - 2]
+        s0 = (pce_rotr32(w15, 7) ^ pce_rotr32(w15, 18)) ^ ((w15 & 0xFFFFFFFF) >> 3)
+        s1 = (pce_rotr32(w2, 17) ^ pce_rotr32(w2, 19)) ^ ((w2 & 0xFFFFFFFF) >> 10)
+        nv = ((ws[base + 64 + i - 16] + s0) + (ws[base + 64 + i - 7] + s1)) & 0xFFFFFFFF
+        ints_set(ws, base + 64 + i, nv)
+    }
+    a = ws[base + 144]
+    b = ws[base + 145]
+    c = ws[base + 146]
+    d = ws[base + 147]
+    e = ws[base + 148]
+    f = ws[base + 149]
+    g = ws[base + 150]
+    h = ws[base + 151]
+    for i in 0..64 {
+        s1 = (pce_rotr32(e, 6) ^ pce_rotr32(e, 11)) ^ pce_rotr32(e, 25)
+        ch = (e & f) ^ ((e ^ 0xFFFFFFFF) & g)
+        t1 = (((h + s1) + ch) + (ws[base + i] + ws[base + 64 + i])) & 0xFFFFFFFF
+        s0 = (pce_rotr32(a, 2) ^ pce_rotr32(a, 13)) ^ pce_rotr32(a, 22)
+        maj = ((a & b) ^ (a & c)) ^ (b & c)
+        t2 = (s0 + maj) & 0xFFFFFFFF
+        h = g
+        g = f
+        f = e
+        e = (d + t1) & 0xFFFFFFFF
+        d = c
+        c = b
+        b = a
+        a = (t1 + t2) & 0xFFFFFFFF
+    }
+    ints_set(ws, base + 144, (ws[base + 144] + a) & 0xFFFFFFFF)
+    ints_set(ws, base + 145, (ws[base + 145] + b) & 0xFFFFFFFF)
+    ints_set(ws, base + 146, (ws[base + 146] + c) & 0xFFFFFFFF)
+    ints_set(ws, base + 147, (ws[base + 147] + d) & 0xFFFFFFFF)
+    ints_set(ws, base + 148, (ws[base + 148] + e) & 0xFFFFFFFF)
+    ints_set(ws, base + 149, (ws[base + 149] + f) & 0xFFFFFFFF)
+    ints_set(ws, base + 150, (ws[base + 150] + g) & 0xFFFFFFFF)
+    ints_set(ws, base + 151, (ws[base + 151] + h) & 0xFFFFFFFF)
+}
+
+pure fn pce_get_byte(data: bytes, idx: int, mask_mode: int) int {
+    if mask_mode == 1 {
+        if (idx >= 40 and idx < 48) or (idx >= 58 and idx < 64) { return 0 }
+    } elif mask_mode == 2 {
+        # PE32+ canonical mask: NumberOfSections [0x46..0x48), SizeOfInitializedData [0x60..0x64),
+        # SizeOfImage [0x90..0x94), and Section Headers #2 (.sproof) & #3 (.ssig) [0x198..0x1E8).
+        if ((idx >= 0x46 and idx < 0x48) or (idx >= 0x60 and idx < 0x64)) or ((idx >= 0x90 and idx < 0x94) or (idx >= 0x198 and idx < 0x1E8)) { return 0 }
+    } elif mask_mode == 3 {
+        # Mach-O 64 canonical mask: ncmds/sizeofcmds [0x10..0x18), __LINKEDIT vmsize [0x258..0x260) &
+        # filesize [0x268..0x270), LC_CODE_SIGNATURE [0x398..0x3A0), LC_NOTE spar.proof & spar.sig [0x3A0..0x3F0).
+        if ((idx >= 0x10 and idx < 0x18) or (idx >= 0x258 and idx < 0x260)) or ((idx >= 0x268 and idx < 0x270) or (idx >= 0x398 and idx < 0x3F0)) { return 0 }
+    }
+    return bytes_get(data, idx)
+}
+
+# Core SHA-256 driver: operates on `data[start .. start+nbytes)` at `ws[base..base+159]` and writes 8 big-endian u32 words to `out8[out_off..out_off+7]`.
+pure fn pce_sha256_core_range(data: bytes, start: int, nbytes: int, mask_elf: int, ws: [int], base: int, out8: [int], out_off: int) int {
+    if start < 0 or nbytes < 0 or start > len(data) or nbytes > (len(data) - start) or nbytes > 0x1FFFFFFFFFFFFFFF { return 1 }
+    if base < 0 or len(ws) < 160 or base > (len(ws) - 160) { return 1 }
+    if out_off < 0 or len(out8) < 8 or out_off > (len(out8) - 8) { return 1 }
+    pce_sha256_init_k(ws, base)
+
+    # Process full 64-byte blocks
+    pos = 0
+    for (pos + 64) <= nbytes {
+        for w in 0..16 {
+            bo = start + pos + (w * 4)
+            b0 = pce_get_byte(data, bo, mask_elf)
+            b1 = pce_get_byte(data, bo + 1, mask_elf)
+            b2 = pce_get_byte(data, bo + 2, mask_elf)
+            b3 = pce_get_byte(data, bo + 3, mask_elf)
+            ints_set(ws, base + 128 + w, ((b0 << 24) | (b1 << 16)) | ((b2 << 8) | b3))
+        }
+        pce_sha256_compress(ws, base)
+        pos += 64
+    }
+
+    # Final 1 or 2 padded blocks
+    rem = nbytes - pos
+    for w in 0..16 { ints_set(ws, base + 128 + w, 0) }
+    for k in 0..rem {
+        bv = pce_get_byte(data, start + pos + k, mask_elf)
+        wi = k >> 2
+        sh = 24 - ((k & 3) * 8)
+        ints_set(ws, base + 128 + wi, ws[base + 128 + wi] | (bv << sh))
+    }
+    # Append 0x80 at byte index `rem`
+    wi_end = rem >> 2
+    sh_end = 24 - ((rem & 3) * 8)
+    ints_set(ws, base + 128 + wi_end, ws[base + 128 + wi_end] | (0x80 << sh_end))
+
+    if rem >= 56 {
+        pce_sha256_compress(ws, base)
+        for w in 0..16 { ints_set(ws, base + 128 + w, 0) }
+    }
+    ints_set(ws, base + 128 + 14, (nbytes >> 29) & 0xFFFFFFFF)
+    ints_set(ws, base + 128 + 15, (nbytes << 3) & 0xFFFFFFFF)
+    pce_sha256_compress(ws, base)
+
+    for j in 0..8 {
+        ints_set(out8, out_off + j, ws[base + 144 + j] & 0xFFFFFFFF)
+    }
+    return 0
+}
+
+pure fn pce_sha256_core(data: bytes, nbytes: int, mask_elf: int, ws: [int], base: int, out8: [int], out_off: int) int {
+    return pce_sha256_core_range(data, 0, nbytes, mask_elf, ws, base, out8, out_off)
+}
+
+pure fn pce_sha256_slice(data: bytes, start: int, nbytes: int, ws: [int], base: int, out8: [int], out_off: int) int {
+    return pce_sha256_core_range(data, start, nbytes, 0, ws, base, out8, out_off)
+}
+
+pure fn pce_sha256_bytes(data: bytes, nbytes: int, ws: [int], base: int, out8: [int], out_off: int) int {
+    return pce_sha256_core(data, nbytes, 0, ws, base, out8, out_off)
+}
+
+pure fn pce_sha256_elf_image(elf: bytes, exec_len: int, ws: [int], base: int, out8: [int], out_off: int) int {
+    return pce_sha256_core(elf, exec_len, 1, ws, base, out8, out_off)
+}
+
+pure fn pce_sha256_pe64_image(pe: bytes, base_len: int, ws: [int], base: int, out8: [int], out_off: int) int {
+    return pce_sha256_core(pe, base_len, 2, ws, base, out8, out_off)
+}
+
+pure fn pce_sha256_macho64_image(bin: bytes, base_codesig_off: int, ws: [int], base: int, out8: [int], out_off: int) int {
+    return pce_sha256_core(bin, base_codesig_off, 3, ws, base, out8, out_off)
+}
+
+# ---- Wave 24B: Pure Apple Silicon Mach-O 64 Signed `LC_NOTE` (`"spar.proof"`) PCE Embedder & Parser ----
+pure fn pce_u32_be(b: bytes, off: int) int {
+    if off < 0 or len(b) < 4 or off > (len(b) - 4) { return 0 }
+    return ((bytes_get(b, off) << 24) | (bytes_get(b, off + 1) << 16)) | ((bytes_get(b, off + 2) << 8) | bytes_get(b, off + 3))
+}
+
+pure fn pce_u64_be(b: bytes, off: int) int {
+    if off < 0 or len(b) < 8 or off > (len(b) - 8) { return 0 }
+    return (pce_u32_be(b, off) << 32) | pce_u32_be(b, off + 4)
+}
+
+pure fn pce_push_u32_be(out: bytes, v: int) {
+    bytes_push(out, (v >> 24) & 255)
+    bytes_push(out, (v >> 16) & 255)
+    bytes_push(out, (v >> 8) & 255)
+    bytes_push(out, v & 255)
+}
+
+pure fn pce_push_u64_be(out: bytes, v: int) {
+    pce_push_u32_be(out, (v >> 32) & 0xFFFFFFFF)
+    pce_push_u32_be(out, v & 0xFFFFFFFF)
+}
+
+# Helper (M1): verify exact 16-byte NUL-padded Mach-O section/segment name at `off`.
+pure fn pce_check_str16(bin: bytes, off: int, s: str) int {
+    n = len(s)
+    if n <= 0 or n > 16 or off < 0 or off > (len(bin) - 16) { return 0 }
+    if pce_bytes_match_str(bin, off, off + n, s) == 0 { return 0 }
+    return pce_check_zeros(bin, off + n, off + 16)
+}
+
+# Helper (H1): validate exact `LC_DYLD_CHAINED_FIXUPS` payload & `__got` chained bind entries.
+# Allowlists ONLY `{"_exit", "_write", "_mmap"}` from `libSystem.B.dylib` (`lib_ordinal == 1`, `weak == 0`)
+# in canonical non-duplicate order with zero uninspected slack space!
+pure fn pce_validate_macho64_fixups(bin: bytes, cf_off: int, cf_sz: int, tseg: int, got_cnt: int) int {
+    if cf_sz < 76 or cf_sz > 112 or (cf_sz & 7) != 0 or cf_off < 0 or cf_off > (len(bin) - cf_sz) { return 9206 }
+    if got_cnt < 1 or got_cnt > 3 { return 9206 }
+    # dyld_chained_fixups_header (32 B)
+    imp_off = 76
+    sym_off = 76 + (got_cnt * 4)
+    if pce_u32_le(bin, cf_off + 0) != 0 or pce_u32_le(bin, cf_off + 4) != 32 or pce_u32_le(bin, cf_off + 8) != imp_off or pce_u32_le(bin, cf_off + 12) != sym_off { return 9206 }
+    if pce_u32_le(bin, cf_off + 16) != got_cnt or pce_u32_le(bin, cf_off + 20) != 1 or pce_u32_le(bin, cf_off + 24) != 0 or pce_u32_le(bin, cf_off + 28) != 0 { return 9206 }
+    # dyld_chained_starts_in_image (20 B: 4 segments, only seg 2 = __DATA_CONST has starts at +20)
+    if pce_u32_le(bin, cf_off + 32) != 4 or pce_u32_le(bin, cf_off + 36) != 0 or pce_u32_le(bin, cf_off + 40) != 0 or pce_u32_le(bin, cf_off + 44) != 20 or pce_u32_le(bin, cf_off + 48) != 0 { return 9206 }
+    # dyld_chained_starts_in_segment (24 B: 16 KB page, format 6 = DYLD_CHAINED_PTR_64_OFFSET, segment_offset == tseg)
+    if pce_u32_le(bin, cf_off + 52) != 24 or pce_u16_le(bin, cf_off + 56) != 16384 or pce_u16_le(bin, cf_off + 58) != 6 { return 9206 }
+    if pce_u64_le(bin, cf_off + 60) != tseg or pce_u32_le(bin, cf_off + 68) != 0 or pce_u16_le(bin, cf_off + 72) != 1 or pce_u16_le(bin, cf_off + 74) != 0 { return 9206 }
+
+    # Leading NUL in symbol pool, then strictly allowlisted non-duplicate symbols in canonical order {"_exit", "_write", "_mmap"}
+    sym_base = cf_off + sym_off
+    if sym_off >= cf_sz or bytes_get(bin, sym_base) != 0 { return 9206 }
+    cur_noff = 1
+    last_sym_id = -1
+    for g in 0..got_cnt {
+        imp_w = pce_u32_le(bin, (cf_off + imp_off) + (g * 4))
+        lib_ord = imp_w & 255
+        weak_f = (imp_w >> 8) & 1
+        noff = (imp_w >> 9) & 0x7FFFFF
+        if lib_ord != 1 or weak_f != 0 or noff != cur_noff { return 9206 }
+        abs_s = sym_base + noff
+        sid_matched = -1
+        if (noff + 6) <= (cf_sz - sym_off) and pce_bytes_match_str(bin, abs_s, abs_s + 5, "_exit") == 1 and bytes_get(bin, abs_s + 5) == 0 {
+            sid_matched = 0
+            cur_noff += 6
+        } elif (noff + 7) <= (cf_sz - sym_off) and pce_bytes_match_str(bin, abs_s, abs_s + 6, "_write") == 1 and bytes_get(bin, abs_s + 6) == 0 {
+            sid_matched = 1
+            cur_noff += 7
+        } elif (noff + 6) <= (cf_sz - sym_off) and pce_bytes_match_str(bin, abs_s, abs_s + 5, "_mmap") == 1 and bytes_get(bin, abs_s + 5) == 0 {
+            sid_matched = 2
+            cur_noff += 6
+        }
+        if sid_matched <= last_sym_id { return 9206 }
+        last_sym_id = sid_matched
+
+        # Validate exact __got[g] chained bind descriptor at tseg + g*8!
+        nxt = 0
+        if (g + 1) < got_cnt { nxt = 2 }
+        want_hi = 0x80000000 | ((nxt & 0xFFF) << 19)
+        if pce_u32_le(bin, tseg + (g * 8)) != g or pce_u32_le(bin, (tseg + (g * 8)) + 4) != want_hi { return 9205 }
+    }
+    raw_cf = sym_off + cur_noff
+    want_cf = ((raw_cf + 7) / 8) * 8
+    if cf_sz != want_cf or pce_check_zeros(bin, cf_off + raw_cf, cf_off + cf_sz) == 0 { return 9206 }
+    return 0
+}
+
+# Shared strict Apple Silicon Mach-O 64 validator + full 4096B page SHA-256 `LC_CODE_SIGNATURE` verifier (H1+H2+M1+L1-L3).
+# Validates all 13 base load commands (strict 16 KB W^X, libSystem-only, exact allowlisted fixups & __got, zero slack)
+# AND verifies every 4 KB SHA-256 page slot in CS_CodeDirectory (`ws[ws_base..+167]`, 0 heap alloc!).
+# `want_ncmds`: 13 for plain Mach-O 64, 14 for unsigned PCE Mach-O 64, 15 for ML-DSA-65 signed PCE Mach-O 64.
+pure fn pce_validate_macho64_base(bin: bytes, want_ncmds: int, ws: [int], ws_base: int) int {
+    blen = len(bin)
+    if ((want_ncmds != 13 and want_ncmds != 14) and want_ncmds != 15) or blen < 32768 or blen > 0x70000000 { return 9201 }
+    if len(ws) < 168 or ws_base < 0 or ws_base > (len(ws) - 168) { return 9201 }
+    if pce_u32_le(bin, 0) != 0xFEEDFACF or pce_u32_le(bin, 4) != 0x0100000C or pce_u32_le(bin, 8) != 0 or pce_u32_le(bin, 12) != 2 { return 9201 }
+    want_szcmds = 896
+    if want_ncmds == 14 { want_szcmds = 936 }
+    elif want_ncmds == 15 { want_szcmds = 976 }
+    if pce_u32_le(bin, 16) != want_ncmds or pce_u32_le(bin, 20) != want_szcmds or pce_u32_le(bin, 24) != 0x00200085 or pce_u32_le(bin, 28) != 0 { return 9202 }
+
+    # LC #1: __PAGEZERO (0x20..0x68)
+    if pce_u32_le(bin, 0x20) != 0x19 or pce_u32_le(bin, 0x24) != 72 { return 9202 }
+    if pce_check_str16(bin, 0x28, "__PAGEZERO") == 0 { return 9202 }
+    if pce_u64_le(bin, 0x38) != 0 or pce_u64_le(bin, 0x40) != 0x100000000 or pce_check_zeros(bin, 0x48, 0x68) == 0 { return 9202 }
+
+    # LC #2: __TEXT (0x68..0x1A0, strict 16 KB W^X R|X=5)
+    if pce_u32_le(bin, 0x68) != 0x19 or pce_u32_le(bin, 0x6C) != 312 or pce_check_str16(bin, 0x70, "__TEXT") == 0 { return 9203 }
+    tseg = pce_u64_le(bin, 0x88)
+    if pce_u64_le(bin, 0x80) != 0x100000000 or tseg < 16384 or tseg > 0x40000000 or (tseg & 16383) != 0 { return 9203 }
+    if pce_u64_le(bin, 0x90) != 0 or pce_u64_le(bin, 0x98) != tseg or pce_u32_le(bin, 0xA0) != 5 or pce_u32_le(bin, 0xA4) != 5 or pce_u32_le(bin, 0xA8) != 3 or pce_u32_le(bin, 0xAC) != 0 { return 9203 }
+
+    # H2 + M1: Subtraction-bound t_sz & c_sz BEFORE adding (0 i64 overflow!), & pin ALL section header fields!
+    t_sz = pce_u64_le(bin, 0xD8)
+    s_sz = pce_u64_le(bin, 0x128)
+    c_sz = pce_u64_le(bin, 0x178)
+    if s_sz != 12 and s_sz != 24 and s_sz != 36 { return 9204 }
+    got_cnt = s_sz / 12
+    if t_sz <= 0 or (t_sz & 3) != 0 or t_sz > (((tseg - 0x500) - s_sz) - 1) { return 9204 }
+    # Section __text (0xB0..0x100)
+    if pce_check_str16(bin, 0xB0, "__text") == 0 or pce_check_str16(bin, 0xC0, "__TEXT") == 0 { return 9204 }
+    if pce_u64_le(bin, 0xD0) != 0x100000500 or pce_u32_le(bin, 0xE0) != 0x500 or pce_u32_le(bin, 0xE4) != 2 or pce_u32_le(bin, 0xE8) != 0 or pce_u32_le(bin, 0xEC) != 0 or pce_u32_le(bin, 0xF0) != 0x80000400 or pce_check_zeros(bin, 0xF4, 0x100) == 0 { return 9204 }
+    # Section __stubs (0x100..0x150)
+    stubs_off = 0x500 + t_sz
+    if pce_check_str16(bin, 0x100, "__stubs") == 0 or pce_check_str16(bin, 0x110, "__TEXT") == 0 { return 9204 }
+    if pce_u64_le(bin, 0x120) != (0x100000000 + stubs_off) or pce_u32_le(bin, 0x130) != stubs_off or pce_u32_le(bin, 0x134) != 2 or pce_u32_le(bin, 0x138) != 0 or pce_u32_le(bin, 0x13C) != 0 or pce_u32_le(bin, 0x140) != 0x80000408 or pce_u32_le(bin, 0x144) != 0 or pce_u32_le(bin, 0x148) != 12 or pce_u32_le(bin, 0x14C) != 0 { return 9204 }
+    # Section __cstring (0x150..0x1A0)
+    cstr_off = stubs_off + s_sz
+    if c_sz < 1 or c_sz > (tseg - cstr_off) { return 9204 }
+    if pce_check_str16(bin, 0x150, "__cstring") == 0 or pce_check_str16(bin, 0x160, "__TEXT") == 0 { return 9204 }
+    if pce_u64_le(bin, 0x170) != (0x100000000 + cstr_off) or pce_u32_le(bin, 0x180) != cstr_off or pce_u32_le(bin, 0x184) != 0 or pce_u32_le(bin, 0x188) != 0 or pce_u32_le(bin, 0x18C) != 0 or pce_u32_le(bin, 0x190) != 2 or pce_check_zeros(bin, 0x194, 0x1A0) == 0 { return 9204 }
+    if pce_check_zeros(bin, cstr_off + c_sz, tseg) == 0 { return 9204 }
+
+    # LC #3: __DATA_CONST (0x1A0..0x238, SG_READ_ONLY, __got)
+    dc_va = 0x100000000 + tseg
+    le_off = tseg + 16384
+    if le_off >= blen { return 9205 }
+    if pce_u32_le(bin, 0x1A0) != 0x19 or pce_u32_le(bin, 0x1A4) != 152 or pce_check_str16(bin, 0x1A8, "__DATA_CONST") == 0 { return 9205 }
+    if pce_u64_le(bin, 0x1B8) != dc_va or pce_u64_le(bin, 0x1C0) != 16384 or pce_u64_le(bin, 0x1C8) != tseg or pce_u64_le(bin, 0x1D0) != 16384 { return 9205 }
+    if pce_u32_le(bin, 0x1D8) != 3 or pce_u32_le(bin, 0x1DC) != 3 or pce_u32_le(bin, 0x1E0) != 1 or pce_u32_le(bin, 0x1E4) != 0x10 { return 9205 }
+    if pce_check_str16(bin, 0x1E8, "__got") == 0 or pce_check_str16(bin, 0x1F8, "__DATA_CONST") == 0 { return 9205 }
+    if pce_u64_le(bin, 0x208) != dc_va or pce_u64_le(bin, 0x210) != (got_cnt * 8) or pce_u32_le(bin, 0x218) != tseg or pce_u32_le(bin, 0x21C) != 3 or pce_u32_le(bin, 0x220) != 0 or pce_u32_le(bin, 0x224) != 0 or pce_u32_le(bin, 0x228) != 6 or pce_check_zeros(bin, 0x22C, 0x238) == 0 { return 9205 }
+    if pce_check_zeros(bin, tseg + (got_cnt * 8), le_off) == 0 { return 9205 }
+
+    # LC #4: __LINKEDIT (0x238..0x280, R=1)
+    if pce_u32_le(bin, 0x238) != 0x19 or pce_u32_le(bin, 0x23C) != 72 or pce_check_str16(bin, 0x240, "__LINKEDIT") == 0 { return 9206 }
+    le_vmsz = pce_u64_le(bin, 0x258)
+    le_filesz = pce_u64_le(bin, 0x268)
+    if pce_u64_le(bin, 0x250) != (dc_va + 16384) or pce_u64_le(bin, 0x260) != le_off { return 9206 }
+    if pce_u32_le(bin, 0x270) != 1 or pce_u32_le(bin, 0x274) != 1 or pce_u32_le(bin, 0x278) != 0 or pce_u32_le(bin, 0x27C) != 0 { return 9206 }
+
+    # LC #5..#13: chained_fixups (H1 full payload + __got allowlist), exports_trie, symtab, dysymtab, dylinker, build_ver (M1), main, libSystem-only (M1), code_signature
+    cf_off = pce_u32_le(bin, 0x288)
+    cf_sz = pce_u32_le(bin, 0x28C)
+    exp_off = pce_u32_le(bin, 0x298)
+    exp_sz = pce_u32_le(bin, 0x29C)
+    sym_off = pce_u32_le(bin, 0x2A8)
+    str_off = pce_u32_le(bin, 0x2B0)
+    str_sz = pce_u32_le(bin, 0x2B4)
+    if pce_u32_le(bin, 0x280) != 0x80000034 or pce_u32_le(bin, 0x284) != 16 or cf_off != le_off { return 9206 }
+    frc = pce_validate_macho64_fixups(bin, cf_off, cf_sz, tseg, got_cnt)
+    if frc != 0 { return frc }
+    if pce_u32_le(bin, 0x290) != 0x80000033 or pce_u32_le(bin, 0x294) != 16 or exp_off != (cf_off + cf_sz) or exp_sz != 8 { return 9206 }
+    if pce_u32_le(bin, 0x2A0) != 2 or pce_u32_le(bin, 0x2A4) != 24 or sym_off != (exp_off + 8) or pce_u32_le(bin, 0x2AC) != 0 or str_off != sym_off or str_sz != 4 { return 9206 }
+    if pce_u32_le(bin, 0x2B8) != 11 or pce_u32_le(bin, 0x2BC) != 80 or pce_check_zeros(bin, 0x2C0, 0x308) == 0 { return 9206 }
+    if pce_u32_le(bin, 0x308) != 14 or pce_u32_le(bin, 0x30C) != 32 or pce_u32_le(bin, 0x310) != 12 or pce_bytes_match_str(bin, 0x314, 0x321, "/usr/lib/dyld") == 0 or pce_check_zeros(bin, 0x321, 0x328) == 0 { return 9206 }
+    if pce_u32_le(bin, 0x328) != 0x32 or pce_u32_le(bin, 0x32C) != 24 or pce_u32_le(bin, 0x330) != 1 or pce_u32_le(bin, 0x334) != 0x000E0000 or pce_u32_le(bin, 0x338) != 0x000E0000 or pce_u32_le(bin, 0x33C) != 0 { return 9206 }
+    entryoff = pce_u64_le(bin, 0x348)
+    if pce_u32_le(bin, 0x340) != 0x80000028 or pce_u32_le(bin, 0x344) != 24 or entryoff < 0x500 or entryoff >= (0x500 + t_sz) or (entryoff & 3) != 0 or pce_u64_le(bin, 0x350) != 0 { return 9206 }
+    if pce_u32_le(bin, 0x358) != 12 or pce_u32_le(bin, 0x35C) != 56 or pce_u32_le(bin, 0x360) != 24 or pce_u32_le(bin, 0x364) != 2 or pce_u32_le(bin, 0x368) != 0x05470000 or pce_u32_le(bin, 0x36C) != 0x00010000 or pce_bytes_match_str(bin, 0x370, 0x38A, "/usr/lib/libSystem.B.dylib") == 0 or pce_check_zeros(bin, 0x38A, 0x390) == 0 { return 9206 }
+    if pce_u32_le(bin, 0x390) != 0x1D or pce_u32_le(bin, 0x394) != 16 { return 9206 }
+
+    # Zero-check header pad & empty exports/strtab/pre-codesig alignment slack
+    hdr_pad_lo = 0x3A0
+    if want_ncmds == 14 { hdr_pad_lo = 0x3C8 }
+    elif want_ncmds == 15 { hdr_pad_lo = 0x3F0 }
+    if pce_check_zeros(bin, hdr_pad_lo, 0x500) == 0 { return 9207 }
+    base_cs_off = (((str_off + 4) + 15) / 16) * 16
+    if base_cs_off > blen or pce_check_zeros(bin, exp_off, base_cs_off) == 0 { return 9207 }
+
+    cs_off = pce_u32_le(bin, 0x398)
+    cs_sz = pce_u32_le(bin, 0x39C)
+    if want_ncmds == 13 and cs_off != base_cs_off { return 9207 }
+    if cs_off < base_cs_off or (cs_off & 15) != 0 or cs_off > 0x70000000 or cs_sz < 116 or cs_sz > (blen - cs_off) or (cs_off + cs_sz) != blen { return 9208 }
+    if le_filesz != (blen - le_off) or le_vmsz != (((le_filesz + 16383) / 16384) * 16384) { return 9208 }
+
+    # Verify Apple CS_SuperBlob + CS_CodeDirectory + EVERY 4096B page SHA-256 hash in [0 .. cs_off)!
+    n_slots = (cs_off + 4095) / 4096
+    cd_len = 96 + (n_slots * 32)
+    if cs_sz != (20 + cd_len) { return 9209 }
+    if pce_u32_be(bin, cs_off) != 0xFADE0CC0 or pce_u32_be(bin, cs_off + 4) != cs_sz or pce_u32_be(bin, cs_off + 8) != 1 or pce_u32_be(bin, cs_off + 12) != 0 or pce_u32_be(bin, cs_off + 16) != 20 { return 9209 }
+    cd = cs_off + 20
+    if pce_u32_be(bin, cd) != 0xFADE0C02 or pce_u32_be(bin, cd + 4) != cd_len or pce_u32_be(bin, cd + 8) != 0x00020400 or pce_u32_be(bin, cd + 12) != 0x00020002 { return 9209 }
+    if pce_u32_be(bin, cd + 16) != 96 or pce_u32_be(bin, cd + 20) != 88 or pce_u32_be(bin, cd + 24) != 0 or pce_u32_be(bin, cd + 28) != n_slots or pce_u32_be(bin, cd + 32) != cs_off { return 9209 }
+    if bytes_get(bin, cd + 36) != 32 or bytes_get(bin, cd + 37) != 2 or bytes_get(bin, cd + 38) != 0 or bytes_get(bin, cd + 39) != 12 { return 9209 }
+    if pce_check_zeros(bin, cd + 40, cd + 64) == 0 { return 9209 }
+    if pce_u64_be(bin, cd + 64) != 0 or pce_u64_be(bin, cd + 72) != tseg or pce_u64_be(bin, cd + 80) != 1 { return 9209 }
+    if pce_bytes_match_str(bin, cd + 88, cd + 95, "sparbin") == 0 or bytes_get(bin, cd + 95) != 0 { return 9209 }
+    hashes_off = cd + 96
+    for pg in 0..n_slots {
+        po = pg * 4096
+        plen_pg = 4096
+        if (po + plen_pg) > cs_off { plen_pg = cs_off - po }
+        if pce_sha256_slice(bin, po, plen_pg, ws, ws_base, ws, ws_base + 160) != 0 { return 9210 }
+        ho = hashes_off + (pg * 32)
+        for w in 0..8 {
+            if pce_u32_be(bin, ho + (w * 4)) != (ws[ws_base + 160 + w] & 0xFFFFFFFF) { return 9210 }
+        }
+    }
+    return 0
+}
+
+# Embed zero-axiom CIC proof inside Apple Silicon Mach-O 64 via official `LC_NOTE` (`"spar.proof"`)
+# in `__LINKEDIT` and re-sign with fresh FIPS 180-4 SHA-256 4096B page `LC_CODE_SIGNATURE` (0 heap alloc!).
+pure fn pce_embed_macho64_proof(macho: bytes, proof: bytes, out: bytes, ws: [int]) int {
+    plen = len(proof)
+    if len(out) != 0 or plen <= 0 or plen > 0x1FFFFFFF or len(ws) < 168 { return 9201 }
+    vrc = pce_validate_macho64_base(macho, 13, ws, 0)
+    if vrc != 0 { return vrc }
+
+    tseg = pce_u64_le(macho, 0x88)
+    le_off = pce_u64_le(macho, 0x260)
+    base_cs_off = pce_u32_le(macho, 0x398)
+    new_cs_off = ((base_cs_off + plen) + 15) / 16 * 16
+    if new_cs_off > 0x6F000000 { return 9204 }
+    n_slots = (new_cs_off + 4095) / 4096
+    cd_len = 96 + (n_slots * 32)
+    new_cs_sz = 20 + cd_len
+    if (new_cs_off + new_cs_sz) > 0x70000000 { return 9204 }
+    new_le_filesz = (new_cs_off + new_cs_sz) - le_off
+    new_le_vmsz = ((new_le_filesz + 16383) / 16384) * 16384
+
+    for i in 0..base_cs_off { bytes_push(out, bytes_get(macho, i)) }
+    for i in 0..plen { bytes_push(out, bytes_get(proof, i)) }
+    for len(out) < new_cs_off { bytes_push(out, 0) }
+
+    # Patch the 5 masked Mach-O PCE header ranges (ncmds/sizeofcmds, __LINKEDIT sizes, LC_CODE_SIGNATURE, LC #14 LC_NOTE)
+    pce_patch_u32_le(out, 16, 14)
+    pce_patch_u32_le(out, 20, 936)
+    pce_patch_u64_le(out, 0x258, new_le_vmsz)
+    pce_patch_u64_le(out, 0x268, new_le_filesz)
+    pce_patch_u32_le(out, 0x398, new_cs_off)
+    pce_patch_u32_le(out, 0x39C, new_cs_sz)
+    pce_patch_u32_le(out, 0x3A0, 0x31)              # LC_NOTE
+    pce_patch_u32_le(out, 0x3A4, 40)                # cmdsize = 40
+    # data_owner = "spar.proof\0\0\0\0\0\0" (16 B at 0x3A8)
+    bytes_set(out, 0x3A8, 115); bytes_set(out, 0x3A9, 112); bytes_set(out, 0x3AA, 97); bytes_set(out, 0x3AB, 114)
+    bytes_set(out, 0x3AC, 46);  bytes_set(out, 0x3AD, 112); bytes_set(out, 0x3AE, 114); bytes_set(out, 0x3AF, 111)
+    bytes_set(out, 0x3B0, 111); bytes_set(out, 0x3B1, 102)
+    pce_patch_u64_le(out, 0x3B8, base_cs_off)       # offset
+    pce_patch_u64_le(out, 0x3C0, plen)              # size
+
+    # Emit fresh Apple Silicon Ad-Hoc LC_CODE_SIGNATURE covering [0 .. new_cs_off) (including LC_NOTE + embedded proof!)
+    pce_push_u32_be(out, 0xFADE0CC0)
+    pce_push_u32_be(out, new_cs_sz)
+    pce_push_u32_be(out, 1)
+    pce_push_u32_be(out, 0)
+    pce_push_u32_be(out, 20)
+
+    pce_push_u32_be(out, 0xFADE0C02)
+    pce_push_u32_be(out, cd_len)
+    pce_push_u32_be(out, 0x00020400)
+    pce_push_u32_be(out, 0x00020002)
+    pce_push_u32_be(out, 96)
+    pce_push_u32_be(out, 88)
+    pce_push_u32_be(out, 0)
+    pce_push_u32_be(out, n_slots)
+    pce_push_u32_be(out, new_cs_off)
+    bytes_push(out, 32)
+    bytes_push(out, 2)
+    bytes_push(out, 0)
+    bytes_push(out, 12)
+    pce_push_u32_be(out, 0)
+    pce_push_u32_be(out, 0)
+    pce_push_u32_be(out, 0)
+    pce_push_u32_be(out, 0)
+    pce_push_u64_be(out, 0)
+    pce_push_u64_be(out, 0)
+    pce_push_u64_be(out, tseg)
+    pce_push_u64_be(out, 1)
+    pce_push_str(out, "sparbin")
+    bytes_push(out, 0)
+
+    for pg in 0..n_slots {
+        po = pg * 4096
+        plen_pg = 4096
+        if (po + plen_pg) > new_cs_off { plen_pg = new_cs_off - po }
+        if pce_sha256_slice(out, po, plen_pg, ws, 0, ws, 160) != 0 { return 9210 }
+        for w in 0..8 { pce_push_u32_be(out, ws[160 + w]) }
+    }
+    return 0
+}
+
+# Fail-closed Apple Silicon Mach-O 64 `LC_NOTE` (`"spar.proof"`) PCE parser & full signature validator.
+# On success (returns 0), writes:
+#   info[0] = base_codesig_off (canonical executable+linkedit prefix length before proof/sig)
+#   info[1] = 0x0100000C (CPU_TYPE_ARM64)
+#   info[2] = proof_off (== base_codesig_off)
+#   info[3] = proof_len
+#   info[4] = entryoff
+#   info[5] = 0x00200085 (MH_PIE | MH_TWOLEVEL | MH_DYLDLINK | MH_NOUNDEFS)
+pure fn pce_parse_macho64_proof(bin: bytes, info: [int], ws: [int]) int {
+    if len(info) < 6 or len(ws) < 168 { return 9201 }
+    vrc = pce_validate_macho64_base(bin, 14, ws, 0)
+    if vrc != 0 { return vrc }
+
+    str_off = pce_u32_le(bin, 0x2B0)
+    base_cs_off = (((str_off + 4) + 15) / 16) * 16
+    new_cs_off = pce_u32_le(bin, 0x398)
+    entryoff = pce_u64_le(bin, 0x348)
+
+    # Validate LC #14: LC_NOTE (0x31, 40 B, "spar.proof", exact offset/len, zero alignment slack)
+    if pce_u32_le(bin, 0x3A0) != 0x31 or pce_u32_le(bin, 0x3A4) != 40 { return 9211 }
+    if pce_bytes_match_str(bin, 0x3A8, 0x3B2, "spar.proof") == 0 or pce_check_zeros(bin, 0x3B2, 0x3B8) == 0 { return 9211 }
+    poff = pce_u64_le(bin, 0x3B8)
+    plen = pce_u64_le(bin, 0x3C0)
+    if poff != base_cs_off or plen <= 0 or plen > (new_cs_off - poff) { return 9211 }
+    if (((poff + plen) + 15) / 16) * 16 != new_cs_off { return 9211 }
+    if pce_check_zeros(bin, poff + plen, new_cs_off) == 0 { return 9212 }
+
+    ints_set(info, 0, base_cs_off)
+    ints_set(info, 1, 0x0100000C)
+    ints_set(info, 2, poff)
+    ints_set(info, 3, plen)
+    ints_set(info, 4, entryoff)
+    ints_set(info, 5, 0x00200085)
+    return 0
+}
+
+# ---- Wave 24A: Pure WebAssembly 1.0 MVP Custom-Section `"spar.proof"` PCE Embedder & Parser ----
+pure fn pce_push_uleb32(out: bytes, v: int) {
+    x = v & 0xFFFFFFFF
+    for true {
+        b = x & 127
+        x = x >> 7
+        if x != 0 {
+            bytes_push(out, b | 128)
+        } else {
+            bytes_push(out, b)
+            break
+        }
+    }
+}
+
+# Shared strict Wasm 1.0 MVP base-module validator (H3 + M1):
+# - Allowlists ONLY SparLang standard section IDs {1, 2, 3, 5, 6, 7, 10, 11}
+#   (explicitly rejects sid=0 pre-existing custom sections, sid=4 Table, sid=8 Start, sid=9 Element, >11).
+# - Requires slen >= 1 for every section and non-zero leading vector count for required sections 1,3,7,10.
+# - If sid=2 (Import) is present, permits ONLY the exact 35-byte WASI Preview 1 `wasi_snapshot_preview1.fd_write` import.
+# Returns section count (>= 4) on success, or negative error code (-9201/-9202/-9203) on failure.
+pure fn pce_check_wasi_fd_write_import(wasm: bytes, pos: int, slen: int) int {
+    if slen != 35 { return 0 }
+    if bytes_get(wasm, pos) != 1 or bytes_get(wasm, pos + 1) != 22 { return 0 }
+    if pce_bytes_match_str(wasm, pos + 2, pos + 24, "wasi_snapshot_preview1") == 0 { return 0 }
+    if bytes_get(wasm, pos + 24) != 8 { return 0 }
+    if pce_bytes_match_str(wasm, pos + 25, pos + 33, "fd_write") == 0 { return 0 }
+    if bytes_get(wasm, pos + 33) != 0 or bytes_get(wasm, pos + 34) != 0 { return 0 }
+    return 1
+}
+
+pure fn pce_validate_wasm_base(wasm: bytes, wlen: int) int {
+    if wlen < 8 or wlen > len(wasm) { return -9201 }
+    if bytes_get(wasm, 0) != 0 or bytes_get(wasm, 1) != 97 or bytes_get(wasm, 2) != 115 or bytes_get(wasm, 3) != 109 { return -9201 }
+    if bytes_get(wasm, 4) != 1 or bytes_get(wasm, 5) != 0 or bytes_get(wasm, 6) != 0 or bytes_get(wasm, 7) != 0 { return -9201 }
+    pos = 8
+    prev_sid = 0
+    req_mask = 0
+    sec_cnt = 0
+    for pos < wlen {
+        sid = bytes_get(wasm, pos)
+        pos += 1
+        if sid < 1 or sid > 11 or sid == 4 or sid == 8 or sid == 9 or sid <= prev_sid { return -9202 }
+        prev_sid = sid
+        slen = 0
+        sh = 0
+        got_end = 0
+        for bi in 0..5 {
+            if pos >= wlen { return -9202 }
+            lb = bytes_get(wasm, pos)
+            pos += 1
+            if bi == 4 and (lb & 0xF0) != 0 { return -9202 }
+            slen = slen | ((lb & 127) << sh)
+            sh += 7
+            if (lb & 128) == 0 { got_end = 1; break }
+        }
+        if got_end == 0 or slen <= 0 or slen > (wlen - pos) { return -9202 }
+        if sid == 2 {
+            if pce_check_wasi_fd_write_import(wasm, pos, slen) == 0 { return -9202 }
+        }
+        if sid == 1 {
+            if bytes_get(wasm, pos) == 0 { return -9202 }
+            req_mask = req_mask | 1
+        } elif sid == 3 {
+            if bytes_get(wasm, pos) == 0 { return -9202 }
+            req_mask = req_mask | 2
+        } elif sid == 7 {
+            if bytes_get(wasm, pos) == 0 { return -9202 }
+            req_mask = req_mask | 4
+        } elif sid == 10 {
+            if bytes_get(wasm, pos) == 0 { return -9202 }
+            req_mask = req_mask | 8
+        }
+        sec_cnt += 1
+        pos += slen
+    }
+    if pos != wlen or req_mask != 15 or sec_cnt < 4 { return -9203 }
+    return sec_cnt
+}
+
+# Validate base Wasm 1.0 MVP module (0 pre-existing custom sections, no Start/Table/Element, only optional WASI fd_write)
+# and append Custom Section `id=0`, name="spar.proof", payload=proof!
+pure fn pce_embed_wasm_proof(wasm: bytes, proof: bytes, out: bytes) int {
+    wlen = len(wasm)
+    plen = len(proof)
+    if len(out) != 0 or wlen < 8 or plen <= 0 or plen > 0x1FFFFFFF { return 9201 }
+    vrc = pce_validate_wasm_base(wasm, wlen)
+    if vrc < 0 { return 0 - vrc }
+
+    for i in 0..wlen { bytes_push(out, bytes_get(wasm, i)) }
+    # Custom section id = 0; payload = [10, "spar.proof", proof...] (canonical minimal ULEB128 length!)
+    bytes_push(out, 0)
+    pce_push_uleb32(out, 11 + plen)
+    bytes_push(out, 10)
+    pce_push_str(out, "spar.proof")
+    for i in 0..plen { bytes_push(out, bytes_get(proof, i)) }
+    return 0
+}
+
+# Fail-closed Wasm 1.0 MVP PCE parser & anti-smuggling validator (H2 + H3 + M1).
+# On success (returns 0), writes:
+#   info[0] = base_wasm_len (exact byte offset where `"spar.proof"` custom section begins)
+#   info[1] = 1 (Wasm MVP v1 machine tag)
+#   info[2] = proof_off
+#   info[3] = proof_len
+#   info[4] = std_sec_cnt (number of standard non-custom sections before `"spar.proof"`)
+#   info[5] = 0
+pure fn pce_parse_wasm_proof(bin: bytes, info: [int]) int {
+    blen = len(bin)
+    if len(info) < 6 or blen < 24 { return 9201 }
+    if bytes_get(bin, 0) != 0 or bytes_get(bin, 1) != 97 or bytes_get(bin, 2) != 115 or bytes_get(bin, 3) != 109 { return 9201 }
+    if bytes_get(bin, 4) != 1 or bytes_get(bin, 5) != 0 or bytes_get(bin, 6) != 0 or bytes_get(bin, 7) != 0 { return 9201 }
+    pos = 8
+    prev_sid = 0
+    req_mask = 0
+    sec_cnt = 0
+    found_custom = 0
+    base_len = 0
+    poff = 0
+    plen = 0
+    for pos < blen {
+        if found_custom == 1 { return 9206 }  # Reject trailing sections after `"spar.proof"`
+        sec_start = pos
+        sid = bytes_get(bin, pos)
+        pos += 1
+        if sid < 0 or sid > 11 or sid == 4 or sid == 8 or sid == 9 { return 9202 }
+        slen = 0
+        sh = 0
+        got_end = 0
+        for bi in 0..5 {
+            if pos >= blen { return 9202 }
+            lb = bytes_get(bin, pos)
+            pos += 1
+            if bi == 4 and (lb & 0xF0) != 0 { return 9202 }
+            # H2: For unhashed `"spar.proof"` custom section (sid == 0), enforce strictly canonical minimal ULEB128!
+            if sid == 0 and bi > 0 and (lb & 128) == 0 and lb == 0 { return 9202 }
+            slen = slen | ((lb & 127) << sh)
+            sh += 7
+            if (lb & 128) == 0 { got_end = 1; break }
+        }
+        if got_end == 0 or slen <= 0 or slen > (blen - pos) { return 9202 }
+        if sid == 0 {
+            if req_mask != 15 or slen <= 11 { return 9208 }
+            if bytes_get(bin, pos) != 10 or pce_bytes_match_str(bin, pos + 1, pos + 11, "spar.proof") == 0 { return 9208 }
+            base_len = sec_start
+            poff = pos + 11
+            plen = slen - 11
+            found_custom = 1
+            pos += slen
+        } else {
+            if sid <= prev_sid { return 9202 }
+            prev_sid = sid
+            if sid == 2 {
+                if pce_check_wasi_fd_write_import(bin, pos, slen) == 0 { return 9202 }
+            }
+            if sid == 1 {
+                if bytes_get(bin, pos) == 0 { return 9202 }
+                req_mask = req_mask | 1
+            } elif sid == 3 {
+                if bytes_get(bin, pos) == 0 { return 9202 }
+                req_mask = req_mask | 2
+            } elif sid == 7 {
+                if bytes_get(bin, pos) == 0 { return 9202 }
+                req_mask = req_mask | 4
+            } elif sid == 10 {
+                if bytes_get(bin, pos) == 0 { return 9202 }
+                req_mask = req_mask | 8
+            }
+            sec_cnt += 1
+            pos += slen
+        }
+    }
+    if pos != blen or found_custom == 0 or plen <= 0 or req_mask != 15 or sec_cnt < 4 { return 9209 }
+    ints_set(info, 0, base_len)
+    ints_set(info, 1, 1)
+    ints_set(info, 2, poff)
+    ints_set(info, 3, plen)
+    ints_set(info, 4, sec_cnt)
+    ints_set(info, 5, 0)
+    return 0
+}
+
+# ---- Wave 24A: Pure Windows PE32+ (x86_64 0x8664 & ARM64 0xAA64) `.sproof` PCE Embedder & Parser ----
+pure fn pce_pe_align(v: int, al: int) int {
+    return ((v + (al - 1)) / al) * al
+}
+
+# Shared strict PE32+ base validator (H1 + M3): validates DOS, COFF, OptionalHeader, ALL 16 DataDirectories
+# (rejecting TLS/CLR/Security/Reloc/LoadConfig and bounding IDT/IAT strictly inside `.rdata`), `.text` & `.rdata`
+# headers/relocs/flags, and zero-padding of `.text` & `.rdata` FileAlignment slack space!
+# `want_nsec`: 2 for plain base PE32+, 3 for unsigned PCE PE32+, 4 for ML-DSA-65 signed PCE PE32+.
+pure fn pce_validate_pe64_base(pe: bytes, want_nsec: int) int {
+    blen = len(pe)
+    if (want_nsec != 2 and want_nsec != 3) and want_nsec != 4 { return 9201 }
+    min_sz = 1024
+    if want_nsec == 3 { min_sz = 1536 }
+    elif want_nsec == 4 { min_sz = 5632 }
+    if blen < min_sz or blen > 0x70000000 or (blen & 511) != 0 { return 9201 }
+    if bytes_get(pe, 0) != 0x4D or bytes_get(pe, 1) != 0x5A or pce_u32_le(pe, 0x3C) != 0x40 { return 9201 }
+    if pce_check_zeros(pe, 2, 0x3C) == 0 { return 9201 }
+    if bytes_get(pe, 0x40) != 0x50 or bytes_get(pe, 0x41) != 0x45 or bytes_get(pe, 0x42) != 0 or bytes_get(pe, 0x43) != 0 { return 9201 }
+
+    mach = pce_u16_le(pe, 0x44)
+    nsec = pce_u16_le(pe, 0x46)
+    ts = pce_u32_le(pe, 0x48)
+    sym_ptr = pce_u32_le(pe, 0x4C)
+    sym_cnt = pce_u32_le(pe, 0x50)
+    opt_sz = pce_u16_le(pe, 0x54)
+    chars = pce_u16_le(pe, 0x56)
+    magic = pce_u16_le(pe, 0x58)
+    sz_code = pce_u32_le(pe, 0x5C)
+    init_data = pce_u32_le(pe, 0x60)
+    uninit_data = pce_u32_le(pe, 0x64)
+    entry_rva = pce_u32_le(pe, 0x68)
+    base_code = pce_u32_le(pe, 0x6C)
+    s_al = pce_u32_le(pe, 0x78)
+    f_al = pce_u32_le(pe, 0x7C)
+    sz_img = pce_u32_le(pe, 0x90)
+    sz_hdr = pce_u32_le(pe, 0x94)
+    subsys = pce_u16_le(pe, 0x9C)
+    dll_ch = pce_u16_le(pe, 0x9E)
+    ldr_flags = pce_u32_le(pe, 0xC0)
+    nrva = pce_u32_le(pe, 0xC4)
+
+    if (mach != 0x8664 and mach != 0xAA64) or nsec != want_nsec or ts != 0 or sym_ptr != 0 or sym_cnt != 0 { return 9202 }
+    if opt_sz != 0xF0 or chars != 0x0022 or magic != 0x020B or uninit_data != 0 or base_code != 0x1000 { return 9202 }
+    if s_al != 0x1000 or f_al != 0x200 or sz_hdr != 512 or subsys != 3 or dll_ch != 0x8160 { return 9202 }
+    if ldr_flags != 0 or nrva != 16 { return 9202 }
+
+    # H1: ALL unused DataDirectories MUST be 0 (blocks Export, Resource, Exception, Security, Reloc, Debug, Arch, GlobalPtr, TLS, LoadConfig, BoundImport, DelayImport, CLR, Reserved!)
+    if pce_check_zeros(pe, 0xC8, 0xD0) == 0 { return 9203 }
+    if pce_check_zeros(pe, 0xD8, 0x128) == 0 { return 9203 }
+    if pce_check_zeros(pe, 0x130, 0x148) == 0 { return 9203 }
+
+    # Section #0 (.text R-X) & Section #1 (.rdata R--)
+    if pce_bytes_match_str(pe, 0x148, 0x14D, ".text") == 0 or pce_check_zeros(pe, 0x14D, 0x150) == 0 { return 9204 }
+    if pce_bytes_match_str(pe, 0x170, 0x176, ".rdata") == 0 or pce_check_zeros(pe, 0x176, 0x178) == 0 { return 9204 }
+    if pce_u32_le(pe, 0x148 + 36) != 0x60000020 or pce_u32_le(pe, 0x170 + 36) != 0x40000040 { return 9204 }
+    if pce_check_zeros(pe, 0x148 + 24, 0x148 + 36) == 0 or pce_check_zeros(pe, 0x170 + 24, 0x170 + 36) == 0 { return 9204 }
+
+    t_vsz = pce_u32_le(pe, 0x148 + 8)
+    t_rva = pce_u32_le(pe, 0x148 + 12)
+    t_raw = pce_u32_le(pe, 0x148 + 16)
+    t_off = pce_u32_le(pe, 0x148 + 20)
+    r_vsz = pce_u32_le(pe, 0x170 + 8)
+    r_rva = pce_u32_le(pe, 0x170 + 12)
+    r_raw = pce_u32_le(pe, 0x170 + 16)
+    r_off = pce_u32_le(pe, 0x170 + 20)
+
+    if t_rva != 0x1000 or t_off != 0x200 or t_vsz <= 0 or t_raw != pce_pe_align(t_vsz, 0x200) or sz_code != t_raw { return 9205 }
+    if entry_rva < t_rva or entry_rva >= (t_rva + t_vsz) { return 9205 }
+    if mach == 0xAA64 and (entry_rva & 3) != 0 { return 9205 }
+    if r_rva != (t_rva + pce_pe_align(t_vsz, 0x1000)) or r_off != (t_off + t_raw) or r_vsz <= 0 or r_raw != pce_pe_align(r_vsz, 0x200) { return 9206 }
+    if r_off > blen or r_raw > (blen - r_off) { return 9206 }
+
+    # H1: Bound DataDirectory[1] (IDT) & DataDirectory[12] (IAT) strictly inside `.rdata`!
+    idt_rva = pce_u32_le(pe, 0xD0)
+    idt_sz = pce_u32_le(pe, 0xD4)
+    iat_rva = pce_u32_le(pe, 0x128)
+    iat_sz = pce_u32_le(pe, 0x12C)
+    if idt_rva < r_rva or idt_sz != 40 or (idt_rva - r_rva) > (r_vsz - idt_sz) { return 9203 }
+    if iat_rva != r_rva or iat_sz < 16 or (iat_sz & 7) != 0 or iat_sz > r_vsz { return 9203 }
+
+    # H1: Zero-check `.text` R-X slack space and `.rdata` FileAlignment slack space!
+    if pce_check_zeros(pe, t_off + t_vsz, r_off) == 0 { return 9205 }
+    if pce_check_zeros(pe, r_off + r_vsz, r_off + r_raw) == 0 { return 9206 }
+
+    if want_nsec == 2 {
+        if (r_off + r_raw) != blen or init_data != r_raw or sz_img != (r_rva + pce_pe_align(r_vsz, 0x1000)) { return 9206 }
+        if pce_check_zeros(pe, 0x198, 0x200) == 0 { return 9203 }
+    } elif want_nsec == 3 {
+        if pce_check_zeros(pe, 0x1C0, 0x200) == 0 { return 9203 }
+    } else {
+        if pce_check_zeros(pe, 0x1E8, 0x200) == 0 { return 9203 }
+    }
+    return 0
+}
+
+pure fn pce_embed_pe64_proof(pe: bytes, proof: bytes, out: bytes) int {
+    blen = len(pe)
+    plen = len(proof)
+    if len(out) != 0 or blen < 1024 or plen <= 0 or plen > 0x1FFFFFFF { return 9201 }
+    vrc = pce_validate_pe64_base(pe, 2)
+    if vrc != 0 { return vrc }
+
+    r_vsz = pce_u32_le(pe, 0x170 + 8)
+    r_rva = pce_u32_le(pe, 0x170 + 12)
+    r_raw = pce_u32_le(pe, 0x170 + 16)
+    r_va_sz = pce_pe_align(r_vsz, 0x1000)
+    sproof_rva = r_rva + r_va_sz
+    sproof_raw = pce_pe_align(plen, 0x200)
+    sproof_va_sz = pce_pe_align(plen, 0x1000)
+    if sproof_rva > (0x70000000 - sproof_va_sz) or r_raw > (0x70000000 - sproof_raw) or (blen + sproof_raw) > 0x70000000 { return 9204 }
+    new_sz_img = sproof_rva + sproof_va_sz
+    new_init_data = r_raw + sproof_raw
+
+    for i in 0..blen { bytes_push(out, bytes_get(pe, i)) }
+    for i in 0..plen { bytes_push(out, bytes_get(proof, i)) }
+    end_sz = blen + sproof_raw
+    for len(out) < end_sz { bytes_push(out, 0) }
+
+    # Patch COFF NumberOfSections (2->3), SizeOfInitializedData, SizeOfImage, and Section Header #2 (`.sproof` at 0x198)
+    pce_patch_u16_le(out, 0x46, 3)
+    pce_patch_u32_le(out, 0x60, new_init_data)
+    pce_patch_u32_le(out, 0x90, new_sz_img)
+    # Write ".sproof\0" (8 B) at 0x198
+    bytes_set(out, 0x198, 46); bytes_set(out, 0x199, 115); bytes_set(out, 0x19A, 112); bytes_set(out, 0x19B, 114)
+    bytes_set(out, 0x19C, 111); bytes_set(out, 0x19D, 111); bytes_set(out, 0x19E, 102); bytes_set(out, 0x19F, 0)
+    pce_patch_u32_le(out, 0x198 + 8, plen)          # VirtualSize
+    pce_patch_u32_le(out, 0x198 + 12, sproof_rva)   # VirtualAddress
+    pce_patch_u32_le(out, 0x198 + 16, sproof_raw)   # SizeOfRawData
+    pce_patch_u32_le(out, 0x198 + 20, blen)         # PointerToRawData
+    pce_patch_u32_le(out, 0x198 + 36, 0x40000040)   # CNT_INITIALIZED_DATA | MEM_READ (strictly R--)
+    return 0
+}
+
+# Fail-closed PE32+ `.sproof` PCE parser & anti-smuggling validator (H1 + M3).
+# On success (returns 0), writes:
+#   info[0] = base_len (byte offset where `.sproof` raw bytes begin == original base PE size)
+#   info[1] = machine (0x8664 or 0xAA64)
+#   info[2] = proof_off (== base_len)
+#   info[3] = proof_len
+#   info[4] = entry_rva
+#   info[5] = dll_characteristics (always 0x8160)
+pure fn pce_parse_pe64_proof(bin: bytes, info: [int]) int {
+    blen = len(bin)
+    if len(info) < 6 { return 9201 }
+    vrc = pce_validate_pe64_base(bin, 3)
+    if vrc != 0 { return vrc }
+
+    mach = pce_u16_le(bin, 0x44)
+    init_data = pce_u32_le(bin, 0x60)
+    entry_rva = pce_u32_le(bin, 0x68)
+    sz_img = pce_u32_le(bin, 0x90)
+    dll_ch = pce_u16_le(bin, 0x9E)
+
+    # Section #2: .sproof (R--)
+    if pce_bytes_match_str(bin, 0x198, 0x19F, ".sproof") == 0 or bytes_get(bin, 0x19F) != 0 { return 9204 }
+    if pce_u32_le(bin, 0x198 + 36) != 0x40000040 { return 9204 }
+    if pce_check_zeros(bin, 0x198 + 24, 0x198 + 36) == 0 { return 9204 }
+
+    r_vsz = pce_u32_le(bin, 0x170 + 8)
+    r_rva = pce_u32_le(bin, 0x170 + 12)
+    r_raw = pce_u32_le(bin, 0x170 + 16)
+    r_off = pce_u32_le(bin, 0x170 + 20)
+    p_vsz = pce_u32_le(bin, 0x198 + 8)
+    p_rva = pce_u32_le(bin, 0x198 + 12)
+    p_raw = pce_u32_le(bin, 0x198 + 16)
+    p_off = pce_u32_le(bin, 0x198 + 20)
+
+    base_len = r_off + r_raw
+    if p_vsz <= 0 or p_off != base_len or p_raw != pce_pe_align(p_vsz, 0x200) or (p_off + p_raw) != blen { return 9208 }
+    if p_rva != (r_rva + pce_pe_align(r_vsz, 0x1000)) { return 9208 }
+    if sz_img != (p_rva + pce_pe_align(p_vsz, 0x1000)) or init_data != (r_raw + p_raw) { return 9208 }
+    if pce_check_zeros(bin, p_off + p_vsz, blen) == 0 { return 9210 }  # Zero trailing pad smuggling!
+
+    ints_set(info, 0, base_len)
+    ints_set(info, 1, mach)
+    ints_set(info, 2, p_off)
+    ints_set(info, 3, p_vsz)
+    ints_set(info, 4, entry_rva)
+    ints_set(info, 5, dll_ch)
+    return 0
+}
+
+# ---- Pure ELF64 `.spar.proof` Section Embedder & Fail-Closed Parser (0 allow, 0 alloc) ----
+pure fn pce_push_str(out: bytes, s: str) {
+    for i in 0..len(s) {
+        bytes_push(out, str_byte(s, i))
+    }
+}
+
+pure fn pce_push_shstrtab(out: bytes) {
+    # Exact 23 bytes: "\0.shstrtab\0.spar.proof\0"
+    bytes_push(out, 0)
+    pce_push_str(out, ".shstrtab")
+    bytes_push(out, 0)
+    pce_push_str(out, ".spar.proof")
+    bytes_push(out, 0)
+}
+
+pure fn pce_check_shstrtab(b: bytes, off: int) int {
+    if off < 0 or len(b) < 23 or off > (len(b) - 23) { return 0 }
+    if bytes_get(b, off) != 0 or bytes_get(b, off + 10) != 0 or bytes_get(b, off + 22) != 0 { return 0 }
+    if pce_bytes_match_str(b, off + 1, off + 10, ".shstrtab") == 0 { return 0 }
+    return pce_bytes_match_str(b, off + 11, off + 22, ".spar.proof")
+}
+
+pure fn pce_push_shdr(out: bytes, sh_name: int, sh_type: int, sh_flags: int, sh_addr: int, sh_offset: int, sh_size: int, sh_align: int) {
+    pce_push_u32_le(out, sh_name)
+    pce_push_u32_le(out, sh_type)
+    pce_push_u64_le(out, sh_flags)
+    pce_push_u64_le(out, sh_addr)
+    pce_push_u64_le(out, sh_offset)
+    pce_push_u64_le(out, sh_size)
+    pce_push_u32_le(out, 0)
+    pce_push_u32_le(out, 0)
+    pce_push_u64_le(out, sh_align)
+    pce_push_u64_le(out, 0)
+}
+
+pure fn pce_pad8(out: bytes) {
+    for (len(out) & 7) != 0 {
+        bytes_push(out, 0)
+    }
+}
+
+pure fn pce_embed_elf64_proof(elf: bytes, proof: bytes, out: bytes) int {
+    exec_len = len(elf)
+    plen = len(proof)
+    if len(out) != 0 or exec_len < 120 or plen <= 0 { return 9201 }
+    if bytes_get(elf, 0) != 127 or bytes_get(elf, 1) != 69 or bytes_get(elf, 2) != 76 or bytes_get(elf, 3) != 70 { return 9201 }
+    if pce_u64_le(elf, 40) != 0 or pce_u32_le(elf, 48) != 0 or pce_u16_le(elf, 58) != 0 or pce_u16_le(elf, 60) != 0 or pce_u16_le(elf, 62) != 0 { return 9202 }
+    if pce_u32_le(elf, 68) != 5 or pce_u64_le(elf, 88) != pce_u64_le(elf, 80) or pce_u64_le(elf, 96) != exec_len { return 9203 }
+
+    for i in 0..exec_len {
+        bytes_push(out, bytes_get(elf, i))
+    }
+    pce_pad8(out)
+    shstr_off = len(out)
+    pce_push_shstrtab(out)
+    pce_pad8(out)
+    proof_off = len(out)
+    for i in 0..plen {
+        bytes_push(out, bytes_get(proof, i))
+    }
+    pce_pad8(out)
+    sh_off = len(out)
+
+    # Section 0: SHT_NULL
+    pce_push_shdr(out, 0, 0, 0, 0, 0, 0, 0)
+    # Section 1: .shstrtab (SHT_STRTAB = 3, non-alloc)
+    pce_push_shdr(out, 1, 3, 0, 0, shstr_off, 23, 1)
+    # Section 2: .spar.proof (SHT_PROGBITS = 1, non-alloc, non-write, non-exec)
+    pce_push_shdr(out, 11, 1, 0, 0, proof_off, plen, 8)
+
+    # Patch ELF64 header section-table fields (offsets 40..47 and 58..63)
+    pce_patch_u64_le(out, 40, sh_off)
+    pce_patch_u16_le(out, 58, 64)
+    pce_patch_u16_le(out, 60, 3)
+    pce_patch_u16_le(out, 62, 1)
+    return 0
+}
+
+# Fail-closed ELF64 PCE parser & anti-smuggling validator.
+# On success (returns 0), writes:
+#   info[0] = exec_len (p_filesz)
+#   info[1] = e_machine (183=AArch64, 62=x86_64)
+#   info[2] = proof_off
+#   info[3] = proof_len
+#   info[4] = e_entry
+#   info[5] = p_flags (always 5 = R-X)
+pure fn pce_check_zeros(b: bytes, lo: int, hi: int) int {
+    if lo < 0 or hi < lo or hi > len(b) { return 0 }
+    for i in lo..hi {
+        if bytes_get(b, i) != 0 { return 0 }
+    }
+    return 1
+}
+
+pure fn pce_parse_elf64_proof(bin: bytes, info: [int]) int {
+    blen = len(bin)
+    if len(info) < 6 or blen < 336 { return 9201 }
+    if bytes_get(bin, 0) != 127 or bytes_get(bin, 1) != 69 or bytes_get(bin, 2) != 76 or bytes_get(bin, 3) != 70 { return 9201 }
+    if bytes_get(bin, 4) != 2 or bytes_get(bin, 5) != 1 or bytes_get(bin, 6) != 1 { return 9201 }
+    # Require ELF ident padding bytes 7..15 to be 0 (anti-smuggling)
+    if pce_check_zeros(bin, 7, 16) == 0 { return 9201 }
+
+    e_type = pce_u16_le(bin, 16)
+    e_mach = pce_u16_le(bin, 18)
+    e_ver = pce_u32_le(bin, 20)
+    e_entry = pce_u64_le(bin, 24)
+    e_phoff = pce_u64_le(bin, 32)
+    e_shoff = pce_u64_le(bin, 40)
+    e_ehsize = pce_u16_le(bin, 52)
+    e_phentsize = pce_u16_le(bin, 54)
+    e_phnum = pce_u16_le(bin, 56)
+    e_shentsize = pce_u16_le(bin, 58)
+    e_shnum = pce_u16_le(bin, 60)
+    e_shstrndx = pce_u16_le(bin, 62)
+
+    if e_type != 2 or ((e_mach != 183 and e_mach != 62) and e_mach != 243) or e_ver != 1 or pce_u32_le(bin, 48) != 0 { return 9202 }
+    if e_phoff != 64 or e_ehsize != 64 or e_phentsize != 56 or e_phnum != 1 { return 9202 }
+    if e_shentsize != 64 or e_shnum != 3 or e_shstrndx != 1 { return 9203 }
+
+    # Single PT_LOAD strict W^X check (overflow-safe bounds against blen - 192!)
+    p_type = pce_u32_le(bin, 64)
+    p_flags = pce_u32_le(bin, 68)
+    p_offset = pce_u64_le(bin, 72)
+    p_vaddr = pce_u64_le(bin, 80)
+    p_paddr = pce_u64_le(bin, 88)
+    p_filesz = pce_u64_le(bin, 96)
+    p_memsz = pce_u64_le(bin, 104)
+    p_align = pce_u64_le(bin, 112)
+    if p_type != 1 or p_flags != 5 or p_offset != 0 or p_paddr != p_vaddr or p_filesz < 120 or p_filesz > (blen - 192) or p_filesz != p_memsz { return 9204 }
+    if p_vaddr < 4096 or (p_vaddr & 4095) != 0 or p_vaddr > (0x7FFFFFFFFFFF - p_filesz) { return 9204 }
+    if p_align < 4096 or (p_align & (p_align - 1)) != 0 or (p_vaddr & (p_align - 1)) != 0 { return 9204 }
+    if e_entry < (p_vaddr + 120) or e_entry >= (p_vaddr + p_memsz) { return 9205 }
+    if (e_mach == 183 or e_mach == 243) and (e_entry & 3) != 0 { return 9205 }
+
+    # Exact EOF section table (3 * 64 = 192 bytes, zero trailing junk, overflow-safe!)
+    if e_shoff < p_filesz or e_shoff != (blen - 192) or (e_shoff & 7) != 0 { return 9206 }
+    # Section 0 MUST be 64 zero bytes
+    if pce_check_zeros(bin, e_shoff, e_shoff + 64) == 0 { return 9207 }
+
+    # Section 1: .shstrtab
+    s1 = e_shoff + 64
+    s1_name = pce_u32_le(bin, s1)
+    s1_type = pce_u32_le(bin, s1 + 4)
+    s1_flags = pce_u64_le(bin, s1 + 8)
+    s1_addr = pce_u64_le(bin, s1 + 16)
+    s1_off = pce_u64_le(bin, s1 + 24)
+    s1_sz = pce_u64_le(bin, s1 + 32)
+    if s1_name != 1 or s1_type != 3 or s1_flags != 0 or s1_addr != 0 or s1_sz != 23 { return 9208 }
+    if pce_u32_le(bin, s1 + 40) != 0 or pce_u32_le(bin, s1 + 44) != 0 or pce_u64_le(bin, s1 + 48) != 1 or pce_u64_le(bin, s1 + 56) != 0 { return 9208 }
+    if s1_off < p_filesz or (s1_off - p_filesz) > 7 or (s1_off & 7) != 0 or s1_off > (e_shoff - 23) { return 9208 }
+    if pce_check_zeros(bin, p_filesz, s1_off) == 0 { return 9208 }
+    if pce_check_shstrtab(bin, s1_off) == 0 { return 9208 }
+
+    # Section 2: .spar.proof (overflow-safe subtraction!)
+    s2 = e_shoff + 128
+    s2_name = pce_u32_le(bin, s2)
+    s2_type = pce_u32_le(bin, s2 + 4)
+    s2_flags = pce_u64_le(bin, s2 + 8)
+    s2_addr = pce_u64_le(bin, s2 + 16)
+    s2_off = pce_u64_le(bin, s2 + 24)
+    s2_sz = pce_u64_le(bin, s2 + 32)
+    if s2_name != 11 or s2_type != 1 or s2_flags != 0 or s2_addr != 0 or s2_sz <= 0 { return 9209 }
+    if pce_u32_le(bin, s2 + 40) != 0 or pce_u32_le(bin, s2 + 44) != 0 or pce_u64_le(bin, s2 + 48) != 8 or pce_u64_le(bin, s2 + 56) != 0 { return 9209 }
+    if s2_off < (s1_off + 23) or (s2_off - (s1_off + 23)) > 7 or (s2_off & 7) != 0 or s2_off >= e_shoff { return 9209 }
+    if s2_sz > (e_shoff - s2_off) or ((e_shoff - s2_off) - s2_sz) > 7 { return 9209 }
+    if pce_check_zeros(bin, s1_off + 23, s2_off) == 0 { return 9210 }
+    if pce_check_zeros(bin, s2_off + s2_sz, e_shoff) == 0 { return 9210 }
+
+    ints_set(info, 0, p_filesz)
+    ints_set(info, 1, e_mach)
+    ints_set(info, 2, s2_off)
+    ints_set(info, 3, s2_sz)
+    ints_set(info, 4, e_entry)
+    ints_set(info, 5, p_flags)
+    return 0
+}
+
+# ---- Wave 15B: Pure 4-Section Post-Quantum `.spar.sig` (ML-DSA-65, 3,309 B) ELF64 Support (0 allow, 0 alloc) ----
+pure fn pce_push_shstrtab_signed(out: bytes) {
+    # Exact 33 bytes: "\0.shstrtab\0.spar.proof\0.spar.sig\0"
+    pce_push_shstrtab(out)
+    pce_push_str(out, ".spar.sig")
+    bytes_push(out, 0)
+}
+
+pure fn pce_check_shstrtab_signed(b: bytes, off: int) int {
+    if off < 0 or len(b) < 33 or off > (len(b) - 33) { return 0 }
+    if pce_check_shstrtab(b, off) == 0 or bytes_get(b, off + 32) != 0 { return 0 }
+    return pce_bytes_match_str(b, off + 23, off + 32, ".spar.sig")
+}
+
+# Build canonical 104-byte domain-separated ML-DSA-65 message binding BOTH executable image & zero-axiom CIC proof
+# across ALL 7 executable targets (ELF64 aarch64/x86_64/riscv64, Wasm32, Win64 x86_64/ARM64, macOS ARM64):
+#   "SPAR-PCE-MLDSA65-V1\0" (20 B) || sha256(exec_image) (32 B) || sha256(proof) (32 B)
+#   || u32_le(e_mach) (4 B) || u64_le(exec_len) (8 B) || u64_le(proof_len) (8 B)
+pure fn pce_build_sig_message(elf_dig: [int], proof_dig: [int], exec_len: int, e_mach: int, proof_len: int, out_msg: bytes) int {
+    if len(out_msg) != 0 or len(elf_dig) < 8 or len(proof_dig) < 8 or proof_len <= 0 { return 9220 }
+    min_exec = -1
+    if (e_mach == 183 or e_mach == 62) or e_mach == 243 { min_exec = 120 }
+    elif e_mach == 1 { min_exec = 20 }
+    elif e_mach == 0x8664 or e_mach == 0xAA64 { min_exec = 1536 }
+    elif e_mach == 0x0100000C { min_exec = 32768 }
+    if min_exec < 0 or exec_len < min_exec { return 9220 }
+    # "SPAR-PCE-MLDSA65-V1\0" (20 bytes)
+    bytes_push(out_msg, 83); bytes_push(out_msg, 80); bytes_push(out_msg, 65); bytes_push(out_msg, 82); bytes_push(out_msg, 45)
+    bytes_push(out_msg, 80); bytes_push(out_msg, 67); bytes_push(out_msg, 69); bytes_push(out_msg, 45)
+    bytes_push(out_msg, 77); bytes_push(out_msg, 76); bytes_push(out_msg, 68); bytes_push(out_msg, 83); bytes_push(out_msg, 65)
+    bytes_push(out_msg, 54); bytes_push(out_msg, 53); bytes_push(out_msg, 45); bytes_push(out_msg, 86); bytes_push(out_msg, 49); bytes_push(out_msg, 0)
+    for w in 0..8 { pce_push_u32_be(out_msg, elf_dig[w] & 0xFFFFFFFF) }
+    for w in 0..8 { pce_push_u32_be(out_msg, proof_dig[w] & 0xFFFFFFFF) }
+    pce_push_u32_le(out_msg, e_mach)
+    pce_push_u64_le(out_msg, exec_len)
+    pce_push_u64_le(out_msg, proof_len)
+    return 0
+}
+
+# Embed a 3,309-byte FIPS 204 ML-DSA-65 signature as Section 3 `.spar.sig` into a valid 3-section PCE ELF64.
+pure fn pce_embed_elf64_sig(pce_bin: bytes, sig3309: bytes, info: [int], out: bytes) int {
+    if len(out) != 0 or len(sig3309) != 3309 or len(info) < 6 { return 9221 }
+    prc = pce_parse_elf64_proof(pce_bin, info)
+    if prc != 0 { return prc }
+    exec_len = info[0]
+    orig_poff = info[2]
+    plen = info[3]
+
+    for i in 0..exec_len {
+        bytes_push(out, bytes_get(pce_bin, i))
+    }
+    pce_pad8(out)
+    shstr_off = len(out)
+    pce_push_shstrtab_signed(out)
+    pce_pad8(out)
+    proof_off = len(out)
+    for i in 0..plen {
+        bytes_push(out, bytes_get(pce_bin, orig_poff + i))
+    }
+    pce_pad8(out)
+    sig_off = len(out)
+    for i in 0..3309 {
+        bytes_push(out, bytes_get(sig3309, i))
+    }
+    pce_pad8(out)
+    sh_off = len(out)
+
+    # 4 Section Headers (256 B): NULL, .shstrtab (33 B), .spar.proof, .spar.sig (3309 B, non-alloc!)
+    pce_push_shdr(out, 0, 0, 0, 0, 0, 0, 0)
+    pce_push_shdr(out, 1, 3, 0, 0, shstr_off, 33, 1)
+    pce_push_shdr(out, 11, 1, 0, 0, proof_off, plen, 8)
+    pce_push_shdr(out, 23, 1, 0, 0, sig_off, 3309, 8)
+
+    pce_patch_u64_le(out, 40, sh_off)
+    pce_patch_u16_le(out, 58, 64)
+    pce_patch_u16_le(out, 60, 4)
+    pce_patch_u16_le(out, 62, 1)
+    return 0
+}
+
+# ---- Wave 25A: Universal Post-Quantum ML-DSA-65 (3,309 B) Signed PCEs for Wasm32, PE32+ & Mach-O 64 ----
+
+# Embed 3,309-byte ML-DSA-65 signature as Custom Section `"spar.sig"` into a valid Wasm32 PCE.
+pure fn pce_embed_wasm_sig(pce_bin: bytes, sig3309: bytes, info: [int], out: bytes) int {
+    if len(out) != 0 or len(sig3309) != 3309 or len(info) < 6 { return 9221 }
+    prc = pce_parse_wasm_proof(pce_bin, info)
+    if prc != 0 { return prc }
+    blen = len(pce_bin)
+    if blen > 0x1FFFFFFF { return 9204 }
+    for i in 0..blen { bytes_push(out, bytes_get(pce_bin, i)) }
+    # Custom section id = 0; payload = [8, "spar.sig", sig3309...] -> total 9 + 3309 = 3318 B (canonical ULEB128)
+    bytes_push(out, 0)
+    pce_push_uleb32(out, 3318)
+    bytes_push(out, 8)
+    pce_push_str(out, "spar.sig")
+    for i in 0..3309 { bytes_push(out, bytes_get(sig3309, i)) }
+    return 0
+}
+
+# Fail-closed Signed Wasm32 PCE parser (`"spar.proof"` followed by `"spar.sig"`, canonical ULEB128, exact EOF).
+# Writes info[0..7]: base_len, 1, proof_off, proof_len, sec_cnt, 0, sig_off, 3309.
+pure fn pce_parse_wasm_signed_proof(bin: bytes, info: [int]) int {
+    blen = len(bin)
+    if len(info) < 8 or blen < 3355 { return 9201 }
+    if bytes_get(bin, 0) != 0 or bytes_get(bin, 1) != 97 or bytes_get(bin, 2) != 115 or bytes_get(bin, 3) != 109 { return 9201 }
+    if bytes_get(bin, 4) != 1 or bytes_get(bin, 5) != 0 or bytes_get(bin, 6) != 0 or bytes_get(bin, 7) != 0 { return 9201 }
+    pos = 8
+    prev_sid = 0
+    req_mask = 0
+    sec_cnt = 0
+    stage = 0
+    base_len = 0
+    poff = 0
+    plen = 0
+    soff = 0
+    for pos < blen {
+        if stage == 2 { return 9206 }  # Reject trailing sections after `"spar.sig"`
+        sec_start = pos
+        sid = bytes_get(bin, pos)
+        pos += 1
+        if sid < 0 or sid > 11 or sid == 4 or sid == 8 or sid == 9 { return 9202 }
+        slen = 0
+        sh = 0
+        got_end = 0
+        for bi in 0..5 {
+            if pos >= blen { return 9202 }
+            lb = bytes_get(bin, pos)
+            pos += 1
+            if bi == 4 and (lb & 0xF0) != 0 { return 9202 }
+            if sid == 0 and bi > 0 and (lb & 128) == 0 and lb == 0 { return 9202 }
+            slen = slen | ((lb & 127) << sh)
+            sh += 7
+            if (lb & 128) == 0 { got_end = 1; break }
+        }
+        if got_end == 0 or slen <= 0 or slen > (blen - pos) { return 9202 }
+        if sid == 0 {
+            if stage == 0 {
+                if req_mask != 15 or slen <= 11 { return 9208 }
+                if bytes_get(bin, pos) != 10 or pce_bytes_match_str(bin, pos + 1, pos + 11, "spar.proof") == 0 { return 9208 }
+                base_len = sec_start
+                poff = pos + 11
+                plen = slen - 11
+                stage = 1
+            } else {
+                if slen != 3318 { return 9211 }
+                if bytes_get(bin, pos) != 8 or pce_bytes_match_str(bin, pos + 1, pos + 9, "spar.sig") == 0 { return 9211 }
+                soff = pos + 9
+                stage = 2
+            }
+            pos += slen
+        } else {
+            if stage != 0 or sid <= prev_sid { return 9202 }
+            prev_sid = sid
+            if sid == 2 {
+                if pce_check_wasi_fd_write_import(bin, pos, slen) == 0 { return 9202 }
+            }
+            if sid == 1 {
+                if bytes_get(bin, pos) == 0 { return 9202 }
+                req_mask = req_mask | 1
+            } elif sid == 3 {
+                if bytes_get(bin, pos) == 0 { return 9202 }
+                req_mask = req_mask | 2
+            } elif sid == 7 {
+                if bytes_get(bin, pos) == 0 { return 9202 }
+                req_mask = req_mask | 4
+            } elif sid == 10 {
+                if bytes_get(bin, pos) == 0 { return 9202 }
+                req_mask = req_mask | 8
+            }
+            sec_cnt += 1
+            pos += slen
+        }
+    }
+    if pos != blen or stage != 2 or plen <= 0 or req_mask != 15 or sec_cnt < 4 { return 9209 }
+    ints_set(info, 0, base_len)
+    ints_set(info, 1, 1)
+    ints_set(info, 2, poff)
+    ints_set(info, 3, plen)
+    ints_set(info, 4, sec_cnt)
+    ints_set(info, 5, 0)
+    ints_set(info, 6, soff)
+    ints_set(info, 7, 3309)
+    return 0
+}
+
+# Embed 3,309-byte ML-DSA-65 signature as Section #3 `.ssig` (R--, 0x40000040) into a valid 3-section PE32+ PCE.
+pure fn pce_embed_pe64_sig(pce_bin: bytes, sig3309: bytes, info: [int], out: bytes) int {
+    if len(out) != 0 or len(sig3309) != 3309 or len(info) < 6 { return 9221 }
+    prc = pce_parse_pe64_proof(pce_bin, info)
+    if prc != 0 { return prc }
+    blen = len(pce_bin)
+    r_raw = pce_u32_le(pce_bin, 0x170 + 16)
+    p_vsz = pce_u32_le(pce_bin, 0x198 + 8)
+    p_rva = pce_u32_le(pce_bin, 0x198 + 12)
+    p_raw = pce_u32_le(pce_bin, 0x198 + 16)
+    ssig_rva = p_rva + pce_pe_align(p_vsz, 0x1000)
+    ssig_raw = 3584  # align512(3309)
+    ssig_va_sz = 4096
+    if ssig_rva > (0x70000000 - ssig_va_sz) or (blen + ssig_raw) > 0x70000000 { return 9204 }
+    new_sz_img = ssig_rva + ssig_va_sz
+    new_init_data = (r_raw + p_raw) + ssig_raw
+
+    for i in 0..blen { bytes_push(out, bytes_get(pce_bin, i)) }
+    for i in 0..3309 { bytes_push(out, bytes_get(sig3309, i)) }
+    end_sz = blen + ssig_raw
+    for len(out) < end_sz { bytes_push(out, 0) }
+
+    pce_patch_u16_le(out, 0x46, 4)
+    pce_patch_u32_le(out, 0x60, new_init_data)
+    pce_patch_u32_le(out, 0x90, new_sz_img)
+    # Section Header #3 at 0x1C0: ".ssig\0\0\0"
+    bytes_set(out, 0x1C0, 46); bytes_set(out, 0x1C1, 115); bytes_set(out, 0x1C2, 115); bytes_set(out, 0x1C3, 105); bytes_set(out, 0x1C4, 103)
+    pce_patch_u32_le(out, 0x1C0 + 8, 3309)          # VirtualSize
+    pce_patch_u32_le(out, 0x1C0 + 12, ssig_rva)     # VirtualAddress
+    pce_patch_u32_le(out, 0x1C0 + 16, ssig_raw)     # SizeOfRawData (3584)
+    pce_patch_u32_le(out, 0x1C0 + 20, blen)         # PointerToRawData
+    pce_patch_u32_le(out, 0x1C0 + 36, 0x40000040)   # CNT_INITIALIZED_DATA | MEM_READ (strictly R--)
+    return 0
+}
+
+# Fail-closed 4-section Signed PE32+ PCE parser (`.text`, `.rdata`, `.sproof`, `.ssig`).
+# Writes info[0..7]: base_len, mach, proof_off, proof_len, entry_rva, dll_ch, sig_off, 3309.
+pure fn pce_parse_pe64_signed_proof(bin: bytes, info: [int]) int {
+    blen = len(bin)
+    if len(info) < 8 { return 9201 }
+    vrc = pce_validate_pe64_base(bin, 4)
+    if vrc != 0 { return vrc }
+
+    mach = pce_u16_le(bin, 0x44)
+    init_data = pce_u32_le(bin, 0x60)
+    entry_rva = pce_u32_le(bin, 0x68)
+    sz_img = pce_u32_le(bin, 0x90)
+    dll_ch = pce_u16_le(bin, 0x9E)
+
+    if pce_bytes_match_str(bin, 0x198, 0x19F, ".sproof") == 0 or bytes_get(bin, 0x19F) != 0 { return 9204 }
+    if pce_u32_le(bin, 0x198 + 36) != 0x40000040 or pce_check_zeros(bin, 0x198 + 24, 0x198 + 36) == 0 { return 9204 }
+    if pce_bytes_match_str(bin, 0x1C0, 0x1C5, ".ssig") == 0 or pce_check_zeros(bin, 0x1C5, 0x1C8) == 0 { return 9204 }
+    if pce_u32_le(bin, 0x1C0 + 36) != 0x40000040 or pce_check_zeros(bin, 0x1C0 + 24, 0x1C0 + 36) == 0 { return 9204 }
+
+    r_vsz = pce_u32_le(bin, 0x170 + 8)
+    r_rva = pce_u32_le(bin, 0x170 + 12)
+    r_raw = pce_u32_le(bin, 0x170 + 16)
+    r_off = pce_u32_le(bin, 0x170 + 20)
+    p_vsz = pce_u32_le(bin, 0x198 + 8)
+    p_rva = pce_u32_le(bin, 0x198 + 12)
+    p_raw = pce_u32_le(bin, 0x198 + 16)
+    p_off = pce_u32_le(bin, 0x198 + 20)
+    s_vsz = pce_u32_le(bin, 0x1C0 + 8)
+    s_rva = pce_u32_le(bin, 0x1C0 + 12)
+    s_raw = pce_u32_le(bin, 0x1C0 + 16)
+    s_off = pce_u32_le(bin, 0x1C0 + 20)
+
+    base_len = r_off + r_raw
+    if p_vsz <= 0 or p_off != base_len or p_raw != pce_pe_align(p_vsz, 0x200) or p_raw > (blen - p_off) { return 9208 }
+    if p_rva != (r_rva + pce_pe_align(r_vsz, 0x1000)) { return 9208 }
+    if pce_check_zeros(bin, p_off + p_vsz, p_off + p_raw) == 0 { return 9210 }
+    if s_vsz != 3309 or s_raw != 3584 or s_off != (p_off + p_raw) or (s_off + s_raw) != blen { return 9211 }
+    if s_rva != (p_rva + pce_pe_align(p_vsz, 0x1000)) { return 9211 }
+    if sz_img != (s_rva + 4096) or init_data != ((r_raw + p_raw) + s_raw) { return 9211 }
+    if pce_check_zeros(bin, s_off + 3309, blen) == 0 { return 9212 }
+
+    ints_set(info, 0, base_len)
+    ints_set(info, 1, mach)
+    ints_set(info, 2, p_off)
+    ints_set(info, 3, p_vsz)
+    ints_set(info, 4, entry_rva)
+    ints_set(info, 5, dll_ch)
+    ints_set(info, 6, s_off)
+    ints_set(info, 7, 3309)
+    return 0
+}
+
+# Embed 3,309-byte ML-DSA-65 signature as LC #15 `LC_NOTE` (`"spar.sig"`) into a valid 14-cmd Mach-O 64 PCE
+# and re-sign with fresh FIPS 180-4 SHA-256 4 KB page `LC_CODE_SIGNATURE` covering BOTH proof and ML-DSA-65 sig!
+pure fn pce_embed_macho64_sig(pce_bin: bytes, sig3309: bytes, info: [int], out: bytes, ws: [int]) int {
+    if len(out) != 0 or len(sig3309) != 3309 or len(info) < 6 or len(ws) < 168 { return 9221 }
+    prc = pce_parse_macho64_proof(pce_bin, info, ws)
+    if prc != 0 { return prc }
+
+    tseg = pce_u64_le(pce_bin, 0x88)
+    le_off = pce_u64_le(pce_bin, 0x260)
+    old_cs_off = pce_u32_le(pce_bin, 0x398)
+    sig_off = old_cs_off
+    final_cs_off = ((sig_off + 3309) + 15) / 16 * 16
+    if final_cs_off > 0x6F000000 { return 9204 }
+    n_slots = (final_cs_off + 4095) / 4096
+    cd_len = 96 + (n_slots * 32)
+    final_cs_sz = 20 + cd_len
+    if (final_cs_off + final_cs_sz) > 0x70000000 { return 9204 }
+    new_le_filesz = (final_cs_off + final_cs_sz) - le_off
+    new_le_vmsz = ((new_le_filesz + 16383) / 16384) * 16384
+
+    for i in 0..old_cs_off { bytes_push(out, bytes_get(pce_bin, i)) }
+    for i in 0..3309 { bytes_push(out, bytes_get(sig3309, i)) }
+    for len(out) < final_cs_off { bytes_push(out, 0) }
+
+    pce_patch_u32_le(out, 16, 15)
+    pce_patch_u32_le(out, 20, 976)
+    pce_patch_u64_le(out, 0x258, new_le_vmsz)
+    pce_patch_u64_le(out, 0x268, new_le_filesz)
+    pce_patch_u32_le(out, 0x398, final_cs_off)
+    pce_patch_u32_le(out, 0x39C, final_cs_sz)
+    # LC #15 at 0x3C8: LC_NOTE (0x31, 40 B, "spar.sig\0...", sig_off, 3309)
+    pce_patch_u32_le(out, 0x3C8, 0x31)
+    pce_patch_u32_le(out, 0x3CC, 40)
+    bytes_set(out, 0x3D0, 115); bytes_set(out, 0x3D1, 112); bytes_set(out, 0x3D2, 97); bytes_set(out, 0x3D3, 114)
+    bytes_set(out, 0x3D4, 46);  bytes_set(out, 0x3D5, 115); bytes_set(out, 0x3D6, 105); bytes_set(out, 0x3D7, 103)
+    pce_patch_u64_le(out, 0x3E0, sig_off)
+    pce_patch_u64_le(out, 0x3E8, 3309)
+
+    # Fresh Apple Silicon Ad-Hoc LC_CODE_SIGNATURE covering [0 .. final_cs_off) (incl. BOTH LC_NOTEs!)
+    pce_push_u32_be(out, 0xFADE0CC0)
+    pce_push_u32_be(out, final_cs_sz)
+    pce_push_u32_be(out, 1)
+    pce_push_u32_be(out, 0)
+    pce_push_u32_be(out, 20)
+
+    pce_push_u32_be(out, 0xFADE0C02)
+    pce_push_u32_be(out, cd_len)
+    pce_push_u32_be(out, 0x00020400)
+    pce_push_u32_be(out, 0x00020002)
+    pce_push_u32_be(out, 96)
+    pce_push_u32_be(out, 88)
+    pce_push_u32_be(out, 0)
+    pce_push_u32_be(out, n_slots)
+    pce_push_u32_be(out, final_cs_off)
+    bytes_push(out, 32)
+    bytes_push(out, 2)
+    bytes_push(out, 0)
+    bytes_push(out, 12)
+    pce_push_u32_be(out, 0); pce_push_u32_be(out, 0); pce_push_u32_be(out, 0); pce_push_u32_be(out, 0)
+    pce_push_u64_be(out, 0)
+    pce_push_u64_be(out, 0)
+    pce_push_u64_be(out, tseg)
+    pce_push_u64_be(out, 1)
+    pce_push_str(out, "sparbin")
+    bytes_push(out, 0)
+
+    for pg in 0..n_slots {
+        po = pg * 4096
+        plen_pg = 4096
+        if (po + plen_pg) > final_cs_off { plen_pg = final_cs_off - po }
+        if pce_sha256_slice(out, po, plen_pg, ws, 0, ws, 160) != 0 { return 9210 }
+        for w in 0..8 { pce_push_u32_be(out, ws[160 + w]) }
+    }
+    return 0
+}
+
+# Fail-closed 15-cmd Signed Apple Silicon Mach-O 64 PCE parser (`LC_NOTE` `"spar.proof"` + `"spar.sig"` + full 4 KB page sigs).
+# Writes info[0..7]: base_cs_off, 0x0100000C, proof_off, proof_len, entryoff, 0x00200085, sig_off, 3309.
+pure fn pce_parse_macho64_signed_proof(bin: bytes, info: [int], ws: [int]) int {
+    if len(info) < 8 or len(ws) < 168 { return 9201 }
+    vrc = pce_validate_macho64_base(bin, 15, ws, 0)
+    if vrc != 0 { return vrc }
+
+    str_off = pce_u32_le(bin, 0x2B0)
+    base_cs_off = (((str_off + 4) + 15) / 16) * 16
+    final_cs_off = pce_u32_le(bin, 0x398)
+    entryoff = pce_u64_le(bin, 0x348)
+
+    # LC #14: LC_NOTE "spar.proof" at 0x3A0
+    if pce_u32_le(bin, 0x3A0) != 0x31 or pce_u32_le(bin, 0x3A4) != 40 or pce_check_str16(bin, 0x3A8, "spar.proof") == 0 { return 9211 }
+    poff = pce_u64_le(bin, 0x3B8)
+    plen = pce_u64_le(bin, 0x3C0)
+    if poff != base_cs_off or plen <= 0 or plen > (final_cs_off - poff) { return 9211 }
+    want_soff = (((poff + plen) + 15) / 16) * 16
+    if want_soff > final_cs_off or pce_check_zeros(bin, poff + plen, want_soff) == 0 { return 9212 }
+
+    # LC #15: LC_NOTE "spar.sig" at 0x3C8 (exact 3,309 B)
+    if pce_u32_le(bin, 0x3C8) != 0x31 or pce_u32_le(bin, 0x3CC) != 40 or pce_check_str16(bin, 0x3D0, "spar.sig") == 0 { return 9211 }
+    soff = pce_u64_le(bin, 0x3E0)
+    slen = pce_u64_le(bin, 0x3E8)
+    if soff != want_soff or slen != 3309 or slen > (final_cs_off - soff) { return 9211 }
+    if (((soff + 3309) + 15) / 16) * 16 != final_cs_off { return 9211 }
+    if pce_check_zeros(bin, soff + 3309, final_cs_off) == 0 { return 9212 }
+
+    ints_set(info, 0, base_cs_off)
+    ints_set(info, 1, 0x0100000C)
+    ints_set(info, 2, poff)
+    ints_set(info, 3, plen)
+    ints_set(info, 4, entryoff)
+    ints_set(info, 5, 0x00200085)
+    ints_set(info, 6, soff)
+    ints_set(info, 7, 3309)
+    return 0
+}
+
+# Fail-closed 4-section Signed ELF64 PCE parser & anti-smuggling validator.
+# Writes info[0..7]: exec_len, e_mach, proof_off, proof_len, e_entry, p_flags, sig_off, sig_len (3309).
+pure fn pce_parse_elf64_signed_proof(bin: bytes, info: [int]) int {
+    blen = len(bin)
+    if len(info) < 8 or blen < 3720 { return 9201 }
+    if bytes_get(bin, 0) != 127 or bytes_get(bin, 1) != 69 or bytes_get(bin, 2) != 76 or bytes_get(bin, 3) != 70 { return 9201 }
+    if bytes_get(bin, 4) != 2 or bytes_get(bin, 5) != 1 or bytes_get(bin, 6) != 1 { return 9201 }
+    if pce_check_zeros(bin, 7, 16) == 0 { return 9201 }
+
+    e_type = pce_u16_le(bin, 16)
+    e_mach = pce_u16_le(bin, 18)
+    e_ver = pce_u32_le(bin, 20)
+    e_entry = pce_u64_le(bin, 24)
+    e_phoff = pce_u64_le(bin, 32)
+    e_shoff = pce_u64_le(bin, 40)
+    e_ehsize = pce_u16_le(bin, 52)
+    e_phentsize = pce_u16_le(bin, 54)
+    e_phnum = pce_u16_le(bin, 56)
+    e_shentsize = pce_u16_le(bin, 58)
+    e_shnum = pce_u16_le(bin, 60)
+    e_shstrndx = pce_u16_le(bin, 62)
+
+    if e_type != 2 or ((e_mach != 183 and e_mach != 62) and e_mach != 243) or e_ver != 1 or pce_u32_le(bin, 48) != 0 { return 9202 }
+    if e_phoff != 64 or e_ehsize != 64 or e_phentsize != 56 or e_phnum != 1 { return 9202 }
+    if e_shentsize != 64 or e_shnum != 4 or e_shstrndx != 1 { return 9203 }
+
+    p_type = pce_u32_le(bin, 64)
+    p_flags = pce_u32_le(bin, 68)
+    p_offset = pce_u64_le(bin, 72)
+    p_vaddr = pce_u64_le(bin, 80)
+    p_paddr = pce_u64_le(bin, 88)
+    p_filesz = pce_u64_le(bin, 96)
+    p_memsz = pce_u64_le(bin, 104)
+    p_align = pce_u64_le(bin, 112)
+    if p_type != 1 or p_flags != 5 or p_offset != 0 or p_paddr != p_vaddr or p_filesz < 120 or p_filesz > (blen - 256) or p_filesz != p_memsz { return 9204 }
+    if p_vaddr < 4096 or (p_vaddr & 4095) != 0 or p_vaddr > (0x7FFFFFFFFFFF - p_filesz) { return 9204 }
+    if p_align < 4096 or (p_align & (p_align - 1)) != 0 or (p_vaddr & (p_align - 1)) != 0 { return 9204 }
+    if e_entry < (p_vaddr + 120) or e_entry >= (p_vaddr + p_memsz) { return 9205 }
+    if (e_mach == 183 or e_mach == 243) and (e_entry & 3) != 0 { return 9205 }
+
+    # Exact EOF 4-entry section header table (4 * 64 = 256 bytes, overflow-safe!)
+    if e_shoff < p_filesz or e_shoff != (blen - 256) or (e_shoff & 7) != 0 { return 9206 }
+    if pce_check_zeros(bin, e_shoff, e_shoff + 64) == 0 { return 9207 }
+
+    # Section 1: .shstrtab (33 bytes)
+    s1 = e_shoff + 64
+    s1_name = pce_u32_le(bin, s1)
+    s1_type = pce_u32_le(bin, s1 + 4)
+    s1_flags = pce_u64_le(bin, s1 + 8)
+    s1_addr = pce_u64_le(bin, s1 + 16)
+    s1_off = pce_u64_le(bin, s1 + 24)
+    s1_sz = pce_u64_le(bin, s1 + 32)
+    if s1_name != 1 or s1_type != 3 or s1_flags != 0 or s1_addr != 0 or s1_sz != 33 { return 9208 }
+    if pce_u32_le(bin, s1 + 40) != 0 or pce_u32_le(bin, s1 + 44) != 0 or pce_u64_le(bin, s1 + 48) != 1 or pce_u64_le(bin, s1 + 56) != 0 { return 9208 }
+    if s1_off < p_filesz or (s1_off - p_filesz) > 7 or (s1_off & 7) != 0 or s1_off > (e_shoff - 33) { return 9208 }
+    if pce_check_zeros(bin, p_filesz, s1_off) == 0 { return 9208 }
+    if pce_check_shstrtab_signed(bin, s1_off) == 0 { return 9208 }
+
+    # Section 2: .spar.proof
+    s2 = e_shoff + 128
+    s2_name = pce_u32_le(bin, s2)
+    s2_type = pce_u32_le(bin, s2 + 4)
+    s2_flags = pce_u64_le(bin, s2 + 8)
+    s2_addr = pce_u64_le(bin, s2 + 16)
+    s2_off = pce_u64_le(bin, s2 + 24)
+    s2_sz = pce_u64_le(bin, s2 + 32)
+    if s2_name != 11 or s2_type != 1 or s2_flags != 0 or s2_addr != 0 or s2_sz <= 0 { return 9209 }
+    if pce_u32_le(bin, s2 + 40) != 0 or pce_u32_le(bin, s2 + 44) != 0 or pce_u64_le(bin, s2 + 48) != 8 or pce_u64_le(bin, s2 + 56) != 0 { return 9209 }
+    if s2_off < (s1_off + 33) or (s2_off - (s1_off + 33)) > 7 or (s2_off & 7) != 0 or s2_off >= e_shoff { return 9209 }
+    if s2_sz > (e_shoff - s2_off) { return 9209 }
+    if pce_check_zeros(bin, s1_off + 33, s2_off) == 0 { return 9210 }
+    s2_end = s2_off + s2_sz
+
+    # Section 3: .spar.sig (exact 3,309-byte ML-DSA-65 signature, non-alloc!)
+    s3 = e_shoff + 192
+    s3_name = pce_u32_le(bin, s3)
+    s3_type = pce_u32_le(bin, s3 + 4)
+    s3_flags = pce_u64_le(bin, s3 + 8)
+    s3_addr = pce_u64_le(bin, s3 + 16)
+    s3_off = pce_u64_le(bin, s3 + 24)
+    s3_sz = pce_u64_le(bin, s3 + 32)
+    if s3_name != 23 or s3_type != 1 or s3_flags != 0 or s3_addr != 0 or s3_sz != 3309 { return 9211 }
+    if pce_u32_le(bin, s3 + 40) != 0 or pce_u32_le(bin, s3 + 44) != 0 or pce_u64_le(bin, s3 + 48) != 8 or pce_u64_le(bin, s3 + 56) != 0 { return 9211 }
+    if s3_off < s2_end or (s3_off - s2_end) > 7 or (s3_off & 7) != 0 or s3_off >= e_shoff { return 9211 }
+    if s3_sz > (e_shoff - s3_off) or ((e_shoff - s3_off) - s3_sz) > 7 { return 9211 }
+    if pce_check_zeros(bin, s2_end, s3_off) == 0 { return 9212 }
+    if pce_check_zeros(bin, s3_off + s3_sz, e_shoff) == 0 { return 9212 }
+
+    ints_set(info, 0, p_filesz)
+    ints_set(info, 1, e_mach)
+    ints_set(info, 2, s2_off)
+    ints_set(info, 3, s2_sz)
+    ints_set(info, 4, e_entry)
+    ints_set(info, 5, p_flags)
+    ints_set(info, 6, s3_off)
+    ints_set(info, 7, s3_sz)
+    return 0
+}
+
+# ---- Pure Shared Exact-Grammar NDJSON & Structural CIC Theorem AST Verifier (0 allow, 0 alloc) ----
+pure fn pce_bytes_match_str(b: bytes, off: int, lim: int, s: str) int {
+    n = len(s)
+    if off < 0 or lim < off or (lim - off) < n { return 0 }
+    for i in 0..n {
+        if bytes_get(b, off + i) != str_byte(s, i) { return 0 }
+    }
+    return 1
+}
+
+pure fn pce_parse_uint_at(b: bytes, pos: int, hi: int, out_end: [int]) int {
+    if pos < 0 or pos >= hi { return -1 }
+    ch0 = bytes_get(b, pos)
+    if ch0 < 48 or ch0 > 57 { return -1 }
+    if ch0 == 48 and (pos + 1) < hi {
+        ch1 = bytes_get(b, pos + 1)
+        if ch1 >= 48 and ch1 <= 57 { return -1 }
+    }
+    val = 0
+    i = pos
+    for i < hi {
+        ch = bytes_get(b, i)
+        if ch < 48 or ch > 57 { break }
+        if val > 900000000000000000 { return -1 }
+        val = (val * 10) + (ch - 48)
+        i += 1
+    }
+    ints_set(out_end, 0, i)
+    return val
+}
+
+pure fn pce_ast_is_const0(ie_kind: [int], ie_a: [int], ie_b: [int], max_ie: int, e: int, want_n: int) int {
+    if e < 0 or e >= max_ie or want_n <= 0 { return 0 }
+    if ie_kind[e] == 2 and ie_a[e] == want_n and ie_b[e] == -1 { return 1 }
+    return 0
+}
+
+pure fn pce_ast_is_const1(ie_kind: [int], ie_a: [int], ie_b: [int], max_ie: int, e: int, want_n: int, want_u0: int) int {
+    if e < 0 or e >= max_ie or want_n <= 0 { return 0 }
+    if ie_kind[e] == 2 and ie_a[e] == want_n and ie_b[e] == want_u0 { return 1 }
+    return 0
+}
+
+pure fn pce_ast_unwrap_eq_bool_true(ie_kind: [int], ie_a: [int], ie_b: [int], max_ie: int, e: int, n_eq: int, n_bool: int, n_btrue: int) int {
+    if e < 0 or e >= max_ie or ie_kind[e] != 3 { return -1 }
+    if pce_ast_is_const0(ie_kind, ie_a, ie_b, max_ie, ie_b[e], n_btrue) == 0 { return -1 }
+    e2 = ie_a[e]
+    if e2 < 0 or e2 >= max_ie or ie_kind[e2] != 3 { return -1 }
+    lhs = ie_b[e2]
+    e1 = ie_a[e2]
+    if e1 < 0 or e1 >= max_ie or ie_kind[e1] != 3 { return -1 }
+    if pce_ast_is_const0(ie_kind, ie_a, ie_b, max_ie, ie_b[e1], n_bool) == 0 { return -1 }
+    if pce_ast_is_const1(ie_kind, ie_a, ie_b, max_ie, ie_a[e1], n_eq, 1) == 0 { return -1 }
+    return lhs
+}
+
+pure fn pce_ast_unwrap_band(ie_kind: [int], ie_a: [int], ie_b: [int], max_ie: int, e: int, n_band: int, out_lr: [int], lr_off: int) int {
+    if e < 0 or e >= max_ie or ie_kind[e] != 3 { return 0 }
+    r = ie_b[e]
+    e1 = ie_a[e]
+    if e1 < 0 or e1 >= max_ie or ie_kind[e1] != 3 { return 0 }
+    l = ie_b[e1]
+    if pce_ast_is_const0(ie_kind, ie_a, ie_b, max_ie, ie_a[e1], n_band) == 0 { return 0 }
+    ints_set(out_lr, lr_off, l)
+    ints_set(out_lr, lr_off + 1, r)
+    return 1
+}
+
+pure fn pce_ast_is_nbeq_const_nat(ie_kind: [int], ie_a: [int], ie_b: [int], max_ie: int, e: int, n_nbeq: int, want_name: int, want_val: int) int {
+    if e < 0 or e >= max_ie or ie_kind[e] != 3 { return 0 }
+    rhs = ie_b[e]
+    if rhs < 0 or rhs >= max_ie or ie_kind[rhs] != 1 or ie_a[rhs] != want_val { return 0 }
+    e1 = ie_a[e]
+    if e1 < 0 or e1 >= max_ie or ie_kind[e1] != 3 { return 0 }
+    if pce_ast_is_const0(ie_kind, ie_a, ie_b, max_ie, ie_b[e1], want_name) == 0 { return 0 }
+    if pce_ast_is_const0(ie_kind, ie_a, ie_b, max_ie, ie_a[e1], n_nbeq) == 0 { return 0 }
+    return 1
+}
+
+pure fn pce_ast_check_band_pair(ie_kind: [int], ie_a: [int], ie_b: [int], max_ie: int, e: int, n_band: int, n_nbeq: int, na: int, va: int, nb: int, vb: int, lr: [int], lr_off: int) int {
+    if pce_ast_unwrap_band(ie_kind, ie_a, ie_b, max_ie, e, n_band, lr, lr_off) == 0 { return 0 }
+    if pce_ast_is_nbeq_const_nat(ie_kind, ie_a, ie_b, max_ie, lr[lr_off], n_nbeq, na, va) == 0 { return 0 }
+    return pce_ast_is_nbeq_const_nat(ie_kind, ie_a, ie_b, max_ie, lr[lr_off + 1], n_nbeq, nb, vb)
+}
+
+pure fn pce_bytes_contains_str(b: bytes, lo: int, hi: int, s: str) int {
+    n = len(s)
+    if n <= 0 or lo < 0 or hi < lo or (hi - lo) < n { return 0 }
+    lim = hi - n
+    for i in lo..(lim + 1) {
+        if pce_bytes_match_str(b, i, hi, s) == 1 { return 1 }
+    }
+    return 0
+}
+
+# Pure zero-alloc exact-grammar NDJSON & CIC theorem AST verifier (M2 + L1 hardened).
+# Caller provides zero-initialized `ie_kind`, `ie_a`, `ie_b` of length `>= max_ie` (`>= 160`) and `st_buf` of length `>= 64`.
+# `expected_sec_cnt`: for Wasm32 (`e_mach == 1`), MUST pass `info[4]` (`>= 4`); for ELF64/PE32+, pass `0`.
+# Pins canonical 20,348-byte zero-axiom CIC prelude by exact SHA-256 (defeating vacuous `Nat.beq`/`Bool.and` redefinitions
+# and `"meta"` tampering!), rejects `"axiom"` anywhere, rejects non-JSON tails, and forbids post-prelude `meta`/`il`/`inductive`.
+pure fn pce_verify_ndjson_bindings_ex(bin: bytes, poff: int, plen: int, exec_len: int, e_mach: int, dig: [int], ie_kind: [int], ie_a: [int], ie_b: [int], max_ie: int, st_buf: [int], expected_sec_cnt: int) int {
+    if poff < 0 or plen <= 0 or plen > (len(bin) - poff) or len(st_buf) < 64 or max_ie < 160 { return 9301 }
+    if len(ie_kind) < max_ie or len(ie_a) < max_ie or len(ie_b) < max_ie or len(dig) < 8 { return 9301 }
+    pend = poff + plen
+    if bytes_get(bin, pend - 1) != 10 { return 9301 }
+
+    for i in poff..pend {
+        bch = bytes_get(bin, i)
+        if bch == 0 or bch == 13 { return 9301 }
+    }
+
+    for k in 0..44 { ints_set(st_buf, k, -1) }
+    for k in 52..60 { ints_set(st_buf, k, -1) }
+    n_root = -1
+    n_eq = -1
+    n_bool = -1
+    n_btrue = -1
+    n_band = -1
+    n_nat = -1
+    n_nbeq = -1
+    n_nble = -1
+    has_il1 = 0
+    pos = poff
+
+    for pos < pend {
+        lstart = pos
+        for pos < pend and bytes_get(bin, pos) != 10 { pos += 1 }
+        lend = pos
+        if pos < pend { pos += 1 }
+        if lend <= lstart or bytes_get(bin, lstart) != 123 or bytes_get(bin, lend - 1) != 125 { return 9301 }
+
+        if pce_bytes_match_str(bin, lstart, lend, "\{\"axiom\":") == 1 or pce_bytes_contains_str(bin, lstart, lend, "\"axiom\"") == 1 { return 9313 }
+        if pce_bytes_match_str(bin, lstart, lend, "\{\"il\":1,\"succ\":0\}") == 1 and (lend - lstart) == 17 {
+            has_il1 = 1
+            continue
+        }
+
+        if pce_bytes_match_str(bin, lstart, lend, "\{\"in\":") == 1 {
+            nid = pce_parse_uint_at(bin, lstart + 6, lend, st_buf)
+            if nid <= 0 { return 9302 }
+            cur = st_buf[0]
+            if pce_bytes_match_str(bin, cur, lend, ",\"str\":\{\"pre\":") == 0 {
+                if pce_bytes_match_str(bin, cur, lend, ",\"num\":\{\"pre\":") == 1 { continue }
+                return 9302
+            }
+            cur += 14
+            pre = pce_parse_uint_at(bin, cur, lend, st_buf)
+            if pre < 0 { return 9302 }
+            cur = st_buf[0]
+            if pce_bytes_match_str(bin, cur, lend, ",\"str\":\"") == 0 { return 9302 }
+            s0 = cur + 8
+            s1 = s0
+            for s1 < lend and bytes_get(bin, s1) != 34 {
+                ch_s = bytes_get(bin, s1)
+                if ch_s == 92 or ch_s < 32 or ch_s > 126 { return 9302 }
+                s1 += 1
+            }
+            if (s1 + 3) != lend or pce_bytes_match_str(bin, s1, lend, "\"\}\}") == 0 { return 9302 }
+            slen = s1 - s0
+
+            if pre == 0 {
+                if slen == 9 and pce_bytes_match_str(bin, s0, s1, "Spar2Cert") == 1 {
+                    if n_root >= 0 { return 9303 }
+                    n_root = nid
+                } elif slen == 2 and pce_bytes_match_str(bin, s0, s1, "Eq") == 1 {
+                    if n_eq >= 0 { return 9303 }
+                    n_eq = nid
+                } elif slen == 4 and pce_bytes_match_str(bin, s0, s1, "Bool") == 1 {
+                    if n_bool >= 0 { return 9303 }
+                    n_bool = nid
+                } elif slen == 3 and pce_bytes_match_str(bin, s0, s1, "Nat") == 1 {
+                    if n_nat >= 0 { return 9303 }
+                    n_nat = nid
+                }
+            } elif n_bool >= 0 and pre == n_bool {
+                if slen == 4 and pce_bytes_match_str(bin, s0, s1, "true") == 1 {
+                    if n_btrue >= 0 { return 9303 }
+                    n_btrue = nid
+                } elif slen == 3 and pce_bytes_match_str(bin, s0, s1, "and") == 1 {
+                    if n_band >= 0 { return 9303 }
+                    n_band = nid
+                }
+            } elif n_nat >= 0 and pre == n_nat {
+                if slen == 3 and pce_bytes_match_str(bin, s0, s1, "beq") == 1 {
+                    if n_nbeq >= 0 { return 9303 }
+                    n_nbeq = nid
+                } elif slen == 3 and pce_bytes_match_str(bin, s0, s1, "ble") == 1 {
+                    if n_nble >= 0 { return 9303 }
+                    n_nble = nid
+                }
+            } elif n_root >= 0 and pre == n_root {
+                slot = -1
+                if slen == 9 and pce_bytes_match_str(bin, s0, s1, "elf_bytes") == 1 { slot = 0 }
+                elif slen == 11 and pce_bytes_match_str(bin, s0, s1, "elf_machine") == 1 { slot = 1 }
+                elif slen == 13 and pce_bytes_match_str(bin, s0, s1, "elf_sha256_w") == 1 {
+                    dch = bytes_get(bin, s0 + 12)
+                    if dch >= 48 and dch <= 55 { slot = 2 + (dch - 48) }
+                } elif slen == 9 and pce_bytes_match_str(bin, s0, s1, "elf_phnum") == 1 { slot = 10 }
+                elif slen == 10 and pce_bytes_match_str(bin, s0, s1, "elf_pflags") == 1 { slot = 11 }
+                elif slen == 20 and pce_bytes_match_str(bin, s0, s1, "total_dom_violations") == 1 { slot = 12 }
+                elif slen == 20 and pce_bytes_match_str(bin, s0, s1, "total_unlowered_recs") == 1 { slot = 13 }
+                elif slen == 20 and pce_bytes_match_str(bin, s0, s1, "program_ssa_verified") == 1 { slot = 14 }
+                elif slen == 13 and pce_bytes_match_str(bin, s0, s1, "elf_strict_wx") == 1 and e_mach != 1 and e_mach != 0x8664 and e_mach != 0xAA64 and e_mach != 0x0100000C { slot = 15 }
+                elif slen == 14 and pce_bytes_match_str(bin, s0, s1, "wasm_mvp_valid") == 1 and e_mach == 1 { slot = 15 }
+                elif slen == 19 and pce_bytes_match_str(bin, s0, s1, "pe64_strict_wx_aslr") == 1 and (e_mach == 0x8664 or e_mach == 0xAA64) { slot = 15 }
+                elif slen == 24 and pce_bytes_match_str(bin, s0, s1, "macho64_strict_wx_signed") == 1 and e_mach == 0x0100000C { slot = 15 }
+                elif slen == 16 and pce_bytes_match_str(bin, s0, s1, "elf_sha256_bound") == 1 { slot = 16 }
+                elif slen == 22 and pce_bytes_match_str(bin, s0, s1, "wasm_sections_verified") == 1 and e_mach == 1 {
+                    if st_buf[18] >= 0 { return 9303 }
+                    ints_set(st_buf, 18, nid)
+                } elif slen == 17 and pce_bytes_match_str(bin, s0, s1, "cap_declared_mask") == 1 {
+                    if st_buf[52] >= 0 { return 9303 }
+                    ints_set(st_buf, 52, nid)
+                } elif slen == 13 and pce_bytes_match_str(bin, s0, s1, "cap_used_mask") == 1 {
+                    if st_buf[53] >= 0 { return 9303 }
+                    ints_set(st_buf, 53, nid)
+                } elif slen == 16 and pce_bytes_match_str(bin, s0, s1, "cap_unauthorized") == 1 {
+                    if st_buf[54] >= 0 { return 9303 }
+                    ints_set(st_buf, 54, nid)
+                } elif slen == 25 and pce_bytes_match_str(bin, s0, s1, "capability_manifest_sound") == 1 {
+                    if st_buf[55] >= 0 { return 9303 }
+                    ints_set(st_buf, 55, nid)
+                }
+                if slot >= 0 {
+                    if st_buf[1 + slot] >= 0 { return 9303 }
+                    ints_set(st_buf, 1 + slot, nid)
+                }
+            }
+            continue
+        }
+
+        if pce_bytes_match_str(bin, lstart, lend, "\{\"ie\":") == 1 {
+            eid = pce_parse_uint_at(bin, lstart + 6, lend, st_buf)
+            if eid < 0 or eid >= max_ie or ie_kind[eid] != 0 { return 9302 }
+            cur = st_buf[0]
+            if pce_bytes_match_str(bin, cur, lend, ",\"natVal\":\"") == 1 {
+                nv = pce_parse_uint_at(bin, cur + 11, lend, st_buf)
+                if nv < 0 or (st_buf[0] + 2) != lend or pce_bytes_match_str(bin, st_buf[0], lend, "\"\}") == 0 { return 9302 }
+                ints_set(ie_kind, eid, 1)
+                ints_set(ie_a, eid, nv)
+            } elif pce_bytes_match_str(bin, cur, lend, ",\"const\":\{\"name\":") == 1 {
+                cn = pce_parse_uint_at(bin, cur + 17, lend, st_buf)
+                if cn <= 0 { return 9302 }
+                cur = st_buf[0]
+                if pce_bytes_match_str(bin, cur, lend, ",\"us\":[]\}\}") == 1 and (cur + 10) == lend {
+                    ints_set(ie_kind, eid, 2)
+                    ints_set(ie_a, eid, cn)
+                    ints_set(ie_b, eid, -1)
+                } elif pce_bytes_match_str(bin, cur, lend, ",\"us\":[") == 1 {
+                    u0 = pce_parse_uint_at(bin, cur + 7, lend, st_buf)
+                    if u0 < 0 { return 9302 }
+                    if (st_buf[0] + 3) == lend and pce_bytes_match_str(bin, st_buf[0], lend, "]\}\}") == 1 {
+                        ints_set(ie_kind, eid, 2)
+                        ints_set(ie_a, eid, cn)
+                        ints_set(ie_b, eid, u0)
+                    } else {
+                        ints_set(ie_kind, eid, 4)
+                    }
+                } else {
+                    return 9302
+                }
+            } elif pce_bytes_match_str(bin, cur, lend, ",\"app\":\{\"fn\":") == 1 {
+                af = pce_parse_uint_at(bin, cur + 13, lend, st_buf)
+                if af < 0 or af >= max_ie { return 9302 }
+                cur = st_buf[0]
+                if pce_bytes_match_str(bin, cur, lend, ",\"arg\":") == 0 { return 9302 }
+                aa = pce_parse_uint_at(bin, cur + 7, lend, st_buf)
+                if aa < 0 or aa >= max_ie or (st_buf[0] + 2) != lend or pce_bytes_match_str(bin, st_buf[0], lend, "\}\}") == 0 { return 9302 }
+                ints_set(ie_kind, eid, 3)
+                ints_set(ie_a, eid, af)
+                ints_set(ie_b, eid, aa)
+            } else {
+                ints_set(ie_kind, eid, 4)
+            }
+            continue
+        }
+
+        if pce_bytes_match_str(bin, lstart, lend, "\{\"def\":") == 1 {
+            if pce_bytes_match_str(bin, lstart, lend, "\{\"def\":\{\"name\":") == 0 { return 9304 }
+            dn = pce_parse_uint_at(bin, lstart + 15, lend, st_buf)
+            if dn <= 0 { return 9304 }
+            cur = st_buf[0]
+            if pce_bytes_match_str(bin, cur, lend, ",\"levelParams\":[],\"type\":") == 0 { return 9304 }
+            cur += 25
+            te = pce_parse_uint_at(bin, cur, lend, st_buf)
+            if te < 0 or te >= max_ie or ie_kind[te] == 0 { return 9304 }
+            cur = st_buf[0]
+            if pce_bytes_match_str(bin, cur, lend, ",\"value\":") == 0 { return 9304 }
+            cur += 9
+            ve = pce_parse_uint_at(bin, cur, lend, st_buf)
+            if ve < 0 or ve >= max_ie or ie_kind[ve] == 0 { return 9304 }
+            cur = st_buf[0]
+            if pce_bytes_match_str(bin, cur, lend, ",\"hints\":\"") == 0 { return 9304 }
+            cur += 10
+            h0 = cur
+            for cur < lend and bytes_get(bin, cur) != 34 {
+                ch_h = bytes_get(bin, cur)
+                if ch_h < 97 or ch_h > 122 { return 9304 }
+                cur += 1
+            }
+            if cur == h0 or (cur + 3) != lend or pce_bytes_match_str(bin, cur, lend, "\"\}\}") == 0 { return 9304 }
+            is_tracked = -1
+            for slot in 0..14 {
+                if st_buf[1 + slot] == dn { is_tracked = slot; break }
+            }
+            if is_tracked < 0 and e_mach == 1 and st_buf[18] == dn { is_tracked = 14 }
+            if is_tracked >= 0 {
+                if st_buf[21 + is_tracked] >= 0 { return 9304 }
+                if pce_ast_is_const0(ie_kind, ie_a, ie_b, max_ie, te, n_nat) == 0 { return 9304 }
+                if ie_kind[ve] != 1 { return 9305 }
+                ints_set(st_buf, 21 + is_tracked, ie_a[ve])
+            } elif dn == st_buf[52] or dn == st_buf[53] or dn == st_buf[54] {
+                cslot = 56
+                if dn == st_buf[53] { cslot = 57 }
+                elif dn == st_buf[54] { cslot = 58 }
+                if st_buf[cslot] >= 0 { return 9304 }
+                if pce_ast_is_const0(ie_kind, ie_a, ie_b, max_ie, te, n_nat) == 0 { return 9304 }
+                if ie_kind[ve] != 1 { return 9305 }
+                ints_set(st_buf, cslot, ie_a[ve])
+            }
+            continue
+        }
+
+        if pce_bytes_match_str(bin, lstart, lend, "\{\"thm\":") == 1 {
+            if pce_bytes_match_str(bin, lstart, lend, "\{\"thm\":\{\"name\":") == 0 { return 9306 }
+            tn = pce_parse_uint_at(bin, lstart + 15, lend, st_buf)
+            if tn <= 0 { return 9306 }
+            cur = st_buf[0]
+            if pce_bytes_match_str(bin, cur, lend, ",\"levelParams\":[],\"type\":") == 0 { return 9306 }
+            cur += 25
+            te = pce_parse_uint_at(bin, cur, lend, st_buf)
+            if te < 0 or te >= max_ie or ie_kind[te] == 0 { return 9306 }
+            cur = st_buf[0]
+            if pce_bytes_match_str(bin, cur, lend, ",\"value\":") == 0 { return 9306 }
+            cur += 9
+            ve = pce_parse_uint_at(bin, cur, lend, st_buf)
+            if ve < 0 or ve >= max_ie or ie_kind[ve] == 0 or (st_buf[0] + 2) != lend or pce_bytes_match_str(bin, st_buf[0], lend, "\}\}") == 0 { return 9306 }
+            tslot = -1
+            if tn == st_buf[15] { tslot = 0 }
+            elif tn == st_buf[16] { tslot = 1 }
+            elif tn == st_buf[17] { tslot = 2 }
+            if tslot >= 0 {
+                if st_buf[41 + tslot] >= 0 { return 9306 }
+                ints_set(st_buf, 41 + tslot, te)
+            } elif tn == st_buf[55] {
+                if st_buf[59] >= 0 { return 9306 }
+                ints_set(st_buf, 59, te)
+            }
+            continue
+        }
+
+        # Red-Team M2/M3: `meta`/`il`/`inductive` ONLY permitted inside SHA-256-pinned 20,348-byte prelude!
+        if lstart < (poff + 20348) and (pce_bytes_match_str(bin, lstart, lend, "\{\"meta\":") == 1 or pce_bytes_match_str(bin, lstart, lend, "\{\"il\":") == 1 or pce_bytes_match_str(bin, lstart, lend, "\{\"inductive\":") == 1) {
+            continue
+        }
+        return 9301
+    }
+
+    if has_il1 == 0 or n_root < 0 or n_eq < 0 or n_bool < 0 or n_btrue < 0 or n_band < 0 or n_nat < 0 or n_nbeq < 0 or n_nble < 0 { return 9307 }
+    for slot in 0..17 {
+        if st_buf[1 + slot] < 0 { return 9308 }
+    }
+    for cslot in 52..60 {
+        if st_buf[cslot] < 0 { return 9308 }
+    }
+    if st_buf[56] > 3 or st_buf[57] > 3 or st_buf[58] != 0 or (st_buf[57] & (st_buf[56] ^ 3)) != 0 { return 9314 }
+    if st_buf[21] != exec_len { return 9310 }
+    if st_buf[22] != e_mach { return 9311 }
+    for w in 0..8 {
+        if st_buf[23 + w] != (dig[w] & 0xFFFFFFFF) { return 9312 }
+    }
+    if e_mach == 1 {
+        if st_buf[18] < 0 or st_buf[35] < 4 { return 9314 }
+        if st_buf[31] != 0 or st_buf[32] != 0 or st_buf[33] != 0 or st_buf[34] != 0 { return 9314 }
+        # L1: Enforce exact Wasm standard section count inside bindings verifier (cannot be omitted by callers!)
+        if expected_sec_cnt < 4 or st_buf[35] != expected_sec_cnt { return 9318 }
+    } elif e_mach == 0x8664 or e_mach == 0xAA64 {
+        if st_buf[31] != 2 or st_buf[32] != 0x8160 or st_buf[33] != 0 or st_buf[34] != 0 { return 9314 }
+    } elif e_mach == 0x0100000C {
+        if st_buf[31] != 4 or st_buf[32] != 0x00200085 or st_buf[33] != 0 or st_buf[34] != 0 { return 9314 }
+    } else {
+        if st_buf[31] != 1 or st_buf[32] != 5 or st_buf[33] != 0 or st_buf[34] != 0 { return 9314 }
+    }
+
+    # Structurally verify ALL 3 required CIC theorem statements (`st_buf[46..51]` scratch pairs)
+    lhs0 = pce_ast_unwrap_eq_bool_true(ie_kind, ie_a, ie_b, max_ie, st_buf[41], n_eq, n_bool, n_btrue)
+    if pce_ast_check_band_pair(ie_kind, ie_a, ie_b, max_ie, lhs0, n_band, n_nbeq, st_buf[13], 0, st_buf[14], 0, st_buf, 46) == 0 { return 9315 }
+
+    lhs1 = pce_ast_unwrap_eq_bool_true(ie_kind, ie_a, ie_b, max_ie, st_buf[42], n_eq, n_bool, n_btrue)
+    if e_mach == 1 {
+        if pce_ast_check_band_pair(ie_kind, ie_a, ie_b, max_ie, lhs1, n_band, n_nbeq, st_buf[2], 1, st_buf[18], st_buf[35], st_buf, 46) == 0 { return 9316 }
+    } elif e_mach == 0x8664 or e_mach == 0xAA64 {
+        if pce_ast_check_band_pair(ie_kind, ie_a, ie_b, max_ie, lhs1, n_band, n_nbeq, st_buf[11], 2, st_buf[12], 0x8160, st_buf, 46) == 0 { return 9316 }
+    } elif e_mach == 0x0100000C {
+        if pce_ast_check_band_pair(ie_kind, ie_a, ie_b, max_ie, lhs1, n_band, n_nbeq, st_buf[11], 4, st_buf[12], 0x00200085, st_buf, 46) == 0 { return 9316 }
+    } else {
+        if pce_ast_check_band_pair(ie_kind, ie_a, ie_b, max_ie, lhs1, n_band, n_nbeq, st_buf[11], 1, st_buf[12], 5, st_buf, 46) == 0 { return 9316 }
+    }
+
+    lhs2 = pce_ast_unwrap_eq_bool_true(ie_kind, ie_a, ie_b, max_ie, st_buf[43], n_eq, n_bool, n_btrue)
+    if pce_ast_unwrap_band(ie_kind, ie_a, ie_b, max_ie, lhs2, n_band, st_buf, 46) == 0 { return 9317 }
+    for half in 0..2 {
+        if pce_ast_unwrap_band(ie_kind, ie_a, ie_b, max_ie, st_buf[46 + half], n_band, st_buf, 48) == 0 { return 9317 }
+        wb = half * 4
+        if pce_ast_check_band_pair(ie_kind, ie_a, ie_b, max_ie, st_buf[48], n_band, n_nbeq, st_buf[3 + wb], dig[wb] & 0xFFFFFFFF, st_buf[4 + wb], dig[wb + 1] & 0xFFFFFFFF, st_buf, 50) == 0 { return 9317 }
+        if pce_ast_check_band_pair(ie_kind, ie_a, ie_b, max_ie, st_buf[49], n_band, n_nbeq, st_buf[5 + wb], dig[wb + 2] & 0xFFFFFFFF, st_buf[6 + wb], dig[wb + 3] & 0xFFFFFFFF, st_buf, 50) == 0 { return 9317 }
+    }
+
+    # Wave 25B Red-Team L1: Structurally verify `Spar2Cert.capability_manifest_sound`
+    # Eq.{1} Bool (Bool.and (Nat.beq cap_unauthorized 0) (Bool.and (Nat.ble cap_used_mask cap_declared_mask) (Nat.beq cap_declared_mask cap_decl))) Bool.true
+    lhs3 = pce_ast_unwrap_eq_bool_true(ie_kind, ie_a, ie_b, max_ie, st_buf[59], n_eq, n_bool, n_btrue)
+    if pce_ast_unwrap_band(ie_kind, ie_a, ie_b, max_ie, lhs3, n_band, st_buf, 46) == 0 { return 9315 }
+    if pce_ast_is_nbeq_const_nat(ie_kind, ie_a, ie_b, max_ie, st_buf[46], n_nbeq, st_buf[54], 0) == 0 { return 9315 }
+    if pce_ast_unwrap_band(ie_kind, ie_a, ie_b, max_ie, st_buf[47], n_band, st_buf, 48) == 0 { return 9315 }
+    # st_buf[48] == Nat.ble cap_used_mask cap_declared_mask
+    ble_e = st_buf[48]
+    if ble_e < 0 or ble_e >= max_ie or ie_kind[ble_e] != 3 { return 9315 }
+    if pce_ast_is_const0(ie_kind, ie_a, ie_b, max_ie, ie_b[ble_e], st_buf[52]) == 0 { return 9315 }
+    ble_f = ie_a[ble_e]
+    if ble_f < 0 or ble_f >= max_ie or ie_kind[ble_f] != 3 { return 9315 }
+    if pce_ast_is_const0(ie_kind, ie_a, ie_b, max_ie, ie_b[ble_f], st_buf[53]) == 0 { return 9315 }
+    if pce_ast_is_const0(ie_kind, ie_a, ie_b, max_ie, ie_a[ble_f], n_nble) == 0 { return 9315 }
+    # st_buf[49] == Nat.beq cap_declared_mask <cap_decl>
+    if pce_ast_is_nbeq_const_nat(ie_kind, ie_a, ie_b, max_ie, st_buf[49], n_nbeq, st_buf[52], st_buf[56]) == 0 { return 9315 }
+
+    # Red-Team M2: Cryptographically pin canonical 20,348-byte zero-axiom CIC prelude (Eq/Bool/Nat/PairNat/meta)
+    # Reuses caller-owned `ie_kind[0..159]` + `ie_a[0..7]` (no longer needed after AST checks; 0 heap alloc!).
+    if plen < 20348 { return 9319 }
+    if pce_sha256_slice(bin, poff, 20348, ie_kind, 0, ie_a, 0) != 0 { return 9319 }
+    if ie_a[0] != 0xfe2a7575 or ie_a[1] != 0xd58be6d5 or ie_a[2] != 0xe4b082e6 or ie_a[3] != 0xdeb654e0 { return 9319 }
+    if ie_a[4] != 0x3d51106a or ie_a[5] != 0x7beb6568 or ie_a[6] != 0x26aefd6d or ie_a[7] != 0x2d676466 { return 9319 }
+    return 0
+}
+
+pure fn pce_verify_ndjson_bindings(bin: bytes, poff: int, plen: int, exec_len: int, e_mach: int, dig: [int], ie_kind: [int], ie_a: [int], ie_b: [int], max_ie: int, st_buf: [int]) int {
+    return pce_verify_ndjson_bindings_ex(bin, poff, plen, exec_len, e_mach, dig, ie_kind, ie_a, ie_b, max_ie, st_buf, 0)
+}

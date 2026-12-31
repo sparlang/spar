@@ -1,0 +1,65 @@
+# @guide id: records_choices_errors
+# @title: Auto-Packed Records, Exhaustive Choices, Causal Errors & LIFO Defer
+# @tags: core, record, choice, match, errors, try, defer
+# @allows: stdout
+# @antipattern: Never ignore fallible T ! E return values (triggers E0703) or leave choice matches non-exhaustive (triggers E0701)
+
+allow stdout
+
+record TaskSpec {
+    id: 1..100000 = 1
+    priority: 1..5 = 3
+    retries: 0..10 = 2
+    name: str
+    check retries <= 10
+}
+
+choice DispatchOutcome {
+    Accepted(int)
+    Deferred(int)
+    Rejected(int)
+}
+
+pure fn parse_port(raw: int) int ! str {
+    if (raw < 1024) or (raw > 65535) {
+        fail "port out of unprivileged range 1024..65535"
+    }
+    return raw
+}
+
+pure fn validate_endpoint(port: int) int ! str {
+    p = try parse_port(port) with "validating service endpoint"
+    return p
+}
+
+pure fn describe_outcome(out: DispatchOutcome) str {
+    match out {
+        Accepted(w) { return "accepted by worker #{w}" }
+        Deferred(ms) { return "deferred {ms}ms" }
+        Rejected(c) { return "rejected code={c}" }
+    }
+    return "unknown"
+}
+
+fn run_with_cleanup(port: int) int {
+    defer { print("cleanup: step 1 (runs last)") }
+    defer { print("cleanup: step 2 (runs first, LIFO)") }
+
+    ok_port = validate_endpoint(port) catch err {
+        print("caught error root={err_root(err)}")
+        8080
+    }
+    return ok_port
+}
+
+run {
+    spec = TaskSpec(id: 42, priority: 1, name: "reindex")
+    a = describe_outcome(Accepted(7))
+    b = describe_outcome(Deferred(250))
+    c = describe_outcome(Rejected(429))
+
+    good = validate_endpoint(8443) or 8080
+    fallback = run_with_cleanup(80)
+    print("task={spec.name} id={spec.id} good={good} fallback={fallback}")
+    print("outcomes: {a} | {b} | {c}")
+}

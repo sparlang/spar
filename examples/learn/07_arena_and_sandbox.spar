@@ -1,0 +1,31 @@
+# Step 7: Scoped arenas (zero-GC memory) and kernel sandboxing (`--sandbox`)
+# Try running with: `./bin/spar run --sandbox examples/learn/07_arena_and_sandbox.spar`
+allow stdout
+allow alloc
+
+run {
+    print("Before arena: used={arena_used()} bytes")
+
+    grand_total = 0
+    peak_bytes = 0
+
+    # Each iteration gets a 64 KB scratchpad that resets in O(1) at block exit.
+    for batch in 1..6 {
+        arena 65536 {
+            buf = ints_new(256)
+            for i in 0..256 {
+                ints_set(buf, i, (i + batch) % 10)
+            }
+            used_now = arena_used()
+            if used_now > peak_bytes { peak_bytes = used_now }
+            batch_sum = sum(buf)
+            grand_total += batch_sum
+            if batch == 1 or batch == 5 {
+                print("  batch {batch}: sum={batch_sum}, arena_used={used_now} bytes")
+            }
+        }
+    }
+
+    print("After 5 batches: arena_used={arena_used()} bytes (peak was {peak_bytes} bytes)")
+    print("Grand total across all batches: {grand_total}")
+}

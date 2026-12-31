@@ -1,0 +1,570 @@
+# std/dpor.spar — Exhaustive Stateless Dynamic Partial-Order Reduction (DPOR) Model Checker
+# 100% PURE (0 allow, alloc_budget: 0): operates solely on caller-provided flat `[int]` arenas.
+#
+# Implements Flanagan & Godefroid (POPL 2005) Dynamic Partial-Order Reduction with:
+#   - Exact per-event vector clocks (happens-before relation `e1 ->_S e2`)
+#   - Dynamic race detection & sound backtrack-set updates (Lemma 1 fallback)
+#   - Sleep-set pruning of commuting transitions
+#   - Exhaustive deadlock detection (mutex AB-BA cycles & bounded-channel stalls)
+#   - Exhaustive safety/linearizability assertion verification with minimal counterexample traces
+#
+# Program Encoding (`prog: [int]`, 5 ints per instruction at slot `inst_id * 5`):
+#   [op, obj, arg1, arg2, next_pc]
+#   Thread `t` (0..nt-1) owns instructions `pc_base[t] .. pc_base[t] + pc_len[t] - 1`.
+#   (`next_pc` is ignored — threads execute sequentially from `0` to `pc_len[t] - 1`; slot 4 reserved.)
+#
+# Opcodes:
+#   1 = DPOR_READ(reg, local_dst)            : local[tid][local_dst] = reg[obj]
+#   2 = DPOR_WRITE(reg, const_val)           : reg[obj] = arg1
+#   3 = DPOR_WRITE_LOCAL(reg, local_src)     : reg[obj] = local[tid][arg1]
+#   4 = DPOR_ADD_LOCAL(local_dst, delta)     : thread-local (pure, zero conflict!) local[tid][obj] += arg1
+#   5 = DPOR_ATOMIC_ADD(reg, delta)          : reg[obj] += arg1 (atomic RMW on shared reg)
+#   6 = DPOR_CAS(reg, expect, new_val)       : if reg[obj] == arg1 { reg[obj] = arg2; local[tid][0] = 1 } else { local[tid][0] = 0 }
+#   7 = DPOR_LOCK(lock_id)                   : blocks if lock[obj] != -1; acquires lock[obj] = tid
+#   8 = DPOR_UNLOCK(lock_id)                 : releases lock[obj] = -1 (traps DPOR_ERR_UNLOCK if not owner)
+#   9 = DPOR_CHAN_SEND(ch_id, val)           : cap-1 channel: blocks if full; sends arg1
+#  10 = DPOR_CHAN_RECV(ch_id, local_dst)     : cap-1 channel: blocks if empty; receives into local[tid][arg1]
+#  11 = DPOR_ASSERT_EQ(reg, want)            : verifies reg[obj] == arg1 (shared read; fails DPOR_ERR_ASSERT)
+#  12 = DPOR_ASSERT_LOCAL_EQ(local_idx, want): verifies local[tid][obj] == arg1 (thread-local; fails DPOR_ERR_ASSERT)
+#
+# Result Codes (`stats[0]`):
+#   0 = DPOR_OK           (exhaustively verified across 100% of Mazurkiewicz equivalence classes!)
+#   1 = DPOR_ERR_DEADLOCK (genuine deadlock found; counterexample trace in `cex[0..(stats[3]*2)-1]`)
+#   2 = DPOR_ERR_ASSERT   (safety/linearizability violation found; counterexample in `cex[0..(stats[3]*2)-1]`)
+#   3 = DPOR_ERR_UNLOCK   (illegal unlock of unowned mutex; counterexample in `cex[0..(stats[3]*2)-1]`)
+#   4 = DPOR_ERR_BUDGET   (trace/depth budget exhausted — fail-closed, NOT proved!)
+#   5 = DPOR_ERR_INVALID  (invalid model parameters or arena too small)
+#
+# `stats[8]`:
+#   [0] = status code (0..5)
+#   [1] = complete_traces_explored
+#   [2] = total_transitions_executed
+#   [3] = cex_len (clamped number of events stored in `cex`, 2 ints/event: tid, pc -> `0..(cex_len*2)-1`)
+#   [4] = sleep_pruned_count (redundant branches pruned by sleep sets)
+#   [5] = races_detected (backtrack points dynamically added)
+#   [6] = violating_tid (for ASSERT/UNLOCK)
+#   [7] = violating_pc  (for ASSERT/UNLOCK)
+
+pure fn DPOR_READ() int { return 1 }
+pure fn DPOR_WRITE() int { return 2 }
+pure fn DPOR_WRITE_LOCAL() int { return 3 }
+pure fn DPOR_ADD_LOCAL() int { return 4 }
+pure fn DPOR_ATOMIC_ADD() int { return 5 }
+pure fn DPOR_CAS() int { return 6 }
+pure fn DPOR_LOCK() int { return 7 }
+pure fn DPOR_UNLOCK() int { return 8 }
+pure fn DPOR_CHAN_SEND() int { return 9 }
+pure fn DPOR_CHAN_RECV() int { return 10 }
+pure fn DPOR_ASSERT_EQ() int { return 11 }
+pure fn DPOR_ASSERT_LOCAL_EQ() int { return 12 }
+
+pure fn DPOR_OK() int { return 0 }
+pure fn DPOR_ERR_DEADLOCK() int { return 1 }
+pure fn DPOR_ERR_ASSERT() int { return 2 }
+pure fn DPOR_ERR_UNLOCK() int { return 3 }
+pure fn DPOR_ERR_BUDGET() int { return 4 }
+pure fn DPOR_ERR_INVALID() int { return 5 }
+
+pure fn DPOR_MAX_THREADS() int { return 8 }
+pure fn DPOR_MAX_REGS() int { return 16 }
+pure fn DPOR_MAX_LOCKS() int { return 8 }
+pure fn DPOR_MAX_CHANS() int { return 8 }
+pure fn DPOR_MAX_LOCALS() int { return 4 }
+pure fn DPOR_MAX_DEPTH() int { return 64 }
+
+# Workspace arena size required by `dpor_verify`: 16384 ints (zero heap alloc inside engine!)
+pure fn DPOR_WORK_INTS() int { return 16384 }
+
+# ---- Dependency Relation (Sound Mazurkiewicz Independence) ----
+# Returns 1 if `(op1, obj1)` and `(op2, obj2)` from distinct threads may NOT commute (dependent), else 0.
+# Object namespaces are partitioned by op kind:
+#   - Shared registers: ops 1, 2, 3, 5, 6, 11 (two reads 1/11 commute; any write/RMW conflicts with any access to same reg!)
+#   - Mutex locks:      ops 7, 8 (same lock_id conflicts)
+#   - Channels:         ops 9, 10 (same ch_id conflicts)
+#   - Thread-locals:    ops 4, 12 (strictly thread-private -> NEVER conflict with another thread!)
+pure fn dpor_ops_dependent(op1: int, obj1: int, op2: int, obj2: int) int {
+    if op1 == 4 or op1 == 12 or op2 == 4 or op2 == 12 { return 0 }
+    if obj1 != obj2 { return 0 }
+    is_reg1 = (op1 == 1 or op1 == 2 or op1 == 3 or op1 == 5 or op1 == 6 or op1 == 11)
+    is_reg2 = (op2 == 1 or op2 == 2 or op2 == 3 or op2 == 5 or op2 == 6 or op2 == 11)
+    if is_reg1 and is_reg2 {
+        # Pure reads (DPOR_READ / DPOR_ASSERT_EQ) commute with each other!
+        r1 = (op1 == 1 or op1 == 11)
+        r2 = (op2 == 1 or op2 == 11)
+        if r1 and r2 { return 0 }
+        return 1
+    }
+    if (op1 == 7 or op1 == 8) and (op2 == 7 or op2 == 8) { return 1 }
+    if (op1 == 9 or op1 == 10) and (op2 == 9 or op2 == 10) { return 1 }
+    return 0
+}
+
+# Returns 1 if `(op1, obj1)` and `(op2, obj2)` from distinct threads are dependent AND may be co-enabled
+# (Flanagan-Godefroid POPL 2005 Algorithm 1 race condition: LOCK/UNLOCK and cap-1 SEND/RECV cannot be co-enabled!).
+pure fn dpor_ops_may_race(op1: int, obj1: int, op2: int, obj2: int) int {
+    if dpor_ops_dependent(op1, obj1, op2, obj2) == 0 { return 0 }
+    if (op1 == 7 and op2 == 8) or (op1 == 8 and op2 == 7) { return 0 }
+    if (op1 == 9 and op2 == 10) or (op1 == 10 and op2 == 9) { return 0 }
+    return 1
+}
+
+# ---- Internal State Layout inside `work[16384]` ----
+#   0..7     : pc[0..7]
+#   8..23    : reg[0..15]
+#   24..31   : lock_owner[0..7] (-1 = free, 0..7 = owner tid)
+#   32..39   : chan_full[0..7]  (0 = empty, 1 = full)
+#   40..47   : chan_val[0..7]
+#   48..79   : locals[tid * 4 + slot] (8 * 4 = 32)
+#   128..191 : trace_tid[0..63]
+#   192..255 : trace_op[0..63]
+#   256..319 : trace_obj[0..63]
+#   320..383 : trace_pc[0..63]
+#   384..447 : backtrack_mask[0..63]
+#   448..511 : done_mask[0..63]
+#   512..575 : sleep_mask[0..63]
+#   576..639 : enabled_mask[0..63]
+#   640..647 : prev_vc[0..7] (scratch: thread `t`'s vector clock prior to current step)
+#   1024..1535 : ev_vc[depth * 8 + tid] (64 * 8 = 512 vector clocks: 1-based event index in thread `tid`!)
+#   4096..9215 : state_snap[depth * 80 .. +79] (64 * 80 = 5120 ints: O(1) snapshot/restore without full replay!)
+
+pure fn _dp_snap_save(work: [int], depth: int) {
+    base = 4096 + (depth * 80)
+    for i in 0..80 {
+        ints_set(work, base + i, work[i])
+    }
+}
+
+pure fn _dp_snap_load(work: [int], depth: int) {
+    base = 4096 + (depth * 80)
+    for i in 0..80 {
+        ints_set(work, i, work[base + i])
+    }
+}
+
+pure fn _dp_is_enabled(prog: [int], pc_base: [int], pc_len: [int], work: [int], t: int) int {
+    pc = work[t]
+    if pc >= pc_len[t] { return 0 }
+    ib = (pc_base[t] + pc) * 5
+    op = prog[ib]
+    obj = prog[ib + 1]
+    if op == 7 {
+        # DPOR_LOCK: enabled iff lock is free (-1)
+        if work[24 + obj] != -1 { return 0 }
+        return 1
+    }
+    if op == 9 {
+        # DPOR_CHAN_SEND: enabled iff channel is empty (0)
+        if work[32 + obj] != 0 { return 0 }
+        return 1
+    }
+    if op == 10 {
+        # DPOR_CHAN_RECV: enabled iff channel is full (1)
+        if work[32 + obj] == 0 { return 0 }
+        return 1
+    }
+    return 1
+}
+
+pure fn _dp_compute_enabled(prog: [int], pc_base: [int], pc_len: [int], work: [int], nt: int) int {
+    mask = 0
+    for t in 0..nt {
+        if _dp_is_enabled(prog, pc_base, pc_len, work, t) == 1 {
+            mask = mask | (1 << t)
+        }
+    }
+    return mask
+}
+
+pure fn _dp_any_unfinished(pc_len: [int], work: [int], nt: int) int {
+    for t in 0..nt {
+        if work[t] < pc_len[t] { return 1 }
+    }
+    return 0
+}
+
+# Execute 1 enabled transition of thread `t` at `depth`; returns 0=ok, 2=ASSERT fail, 3=UNLOCK fail.
+pure fn _dp_exec_step(prog: [int], pc_base: [int], work: [int], t: int, depth: int) int {
+    pc = work[t]
+    ib = (pc_base[t] + pc) * 5
+    op = prog[ib]
+    obj = prog[ib + 1]
+    a1 = prog[ib + 2]
+    a2 = prog[ib + 3]
+
+    ints_set(work, 128 + depth, t)
+    ints_set(work, 192 + depth, op)
+    ints_set(work, 256 + depth, obj)
+    ints_set(work, 320 + depth, pc)
+
+    if op == 1 {
+        ints_set(work, 48 + (t * 4) + a1, work[8 + obj])
+    } elif op == 2 {
+        ints_set(work, 8 + obj, a1)
+    } elif op == 3 {
+        ints_set(work, 8 + obj, work[48 + (t * 4) + a1])
+    } elif op == 4 {
+        lidx = 48 + (t * 4) + obj
+        ints_set(work, lidx, work[lidx] +% a1)
+    } elif op == 5 {
+        ints_set(work, 8 + obj, work[8 + obj] +% a1)
+    } elif op == 6 {
+        if work[8 + obj] == a1 {
+            ints_set(work, 8 + obj, a2)
+            ints_set(work, 48 + (t * 4), 1)
+        } else {
+            ints_set(work, 48 + (t * 4), 0)
+        }
+    } elif op == 7 {
+        ints_set(work, 24 + obj, t)
+    } elif op == 8 {
+        if work[24 + obj] != t { return 3 }
+        ints_set(work, 24 + obj, -1)
+    } elif op == 9 {
+        ints_set(work, 32 + obj, 1)
+        ints_set(work, 40 + obj, a1)
+    } elif op == 10 {
+        ints_set(work, 32 + obj, 0)
+        ints_set(work, 48 + (t * 4) + a1, work[40 + obj])
+    } elif op == 11 {
+        if work[8 + obj] != a1 { return 2 }
+    } elif op == 12 {
+        if work[48 + (t * 4) + obj] != a1 { return 2 }
+    }
+
+    ints_set(work, t, pc + 1)
+    return 0
+}
+
+# Recompute exact vector clock `ev_vc[depth]` & perform exact Flanagan-Godefroid (POPL 2005 Alg. 1) race detection!
+pure fn _dp_update_vc_and_backtrack(work: [int], nt: int, depth: int, stats: [int]) {
+    t = work[128 + depth]
+    op = work[192 + depth]
+    obj = work[256 + depth]
+    vc_base = 1024 + (depth * 8)
+
+    # 1. Compute `prev_vc` = thread `t`'s vector clock BEFORE executing `depth` (stored in work[640..647])
+    for k in 0..nt { ints_set(work, 640 + k, 0) }
+    for rev in 0..depth {
+        i = (depth - 1) - rev
+        if work[128 + i] == t {
+            ivc = 1024 + (i * 8)
+            for k in 0..nt { ints_set(work, 640 + k, work[ivc + k]) }
+            break
+        }
+    }
+
+    # 2. Compute `ev_vc[depth]` = join of all prior same-thread or dependent events in 0..depth-1, plus own clock!
+    for k in 0..nt { ints_set(work, vc_base + k, work[640 + k]) }
+    for i in 0..depth {
+        ti = work[128 + i]
+        opi = work[192 + i]
+        obji = work[256 + i]
+        if ti != t and dpor_ops_dependent(opi, obji, op, obj) == 1 {
+            ivc = 1024 + (i * 8)
+            for k in 0..nt {
+                v_i = work[ivc + k]
+                if v_i > work[vc_base + k] { ints_set(work, vc_base + k, v_i) }
+            }
+        }
+    }
+    ints_set(work, vc_base + t, depth + 1)
+
+    # 3. Flanagan-Godefroid Alg. 1 race scan: find latest dependent & co-enableable event `i` per conflicting
+    #    thread `ti != t` that is NOT happens-before `t`'s prior event (`prev_vc[ti] < i + 1`)!
+    seen_thr_mask = 0
+    for rev in 0..depth {
+        i = (depth - 1) - rev
+        ti = work[128 + i]
+        if ti == t { continue }
+        tbit = 1 << ti
+        if (seen_thr_mask & tbit) != 0 { continue }
+        opi = work[192 + i]
+        obji = work[256 + i]
+        if dpor_ops_may_race(opi, obji, op, obj) == 0 { continue }
+        seen_thr_mask = seen_thr_mask | tbit
+
+        # Ordered before `t`'s previous event? If `prev_vc[ti] >= i + 1`, then `i ->_S prev(t) ->_S depth` (NO race!)
+        if work[640 + ti] >= (i + 1) { continue }
+
+        # Genuine race between `i` and `depth`! Compute FULL initial set E at state `i` (Red-Team C1 + M2):
+        #   E = { q in en_i : q == t OR (q != ti AND first event j in (i+1..depth-1) of q has ev_vc[depth][q] >= j + 1) }
+        en_i = work[576 + i]
+        bt_i = work[384 + i]
+        dn_i = work[448 + i]
+        sl_i = work[512 + i]
+        e_mask = 0
+        if (en_i & (1 << t)) != 0 {
+            e_mask = e_mask | (1 << t)
+        }
+        for q in 0..nt {
+            if (en_i & (1 << q)) == 0 or q == ti or q == t { continue }
+            for j in (i + 1)..depth {
+                if work[128 + j] == q {
+                    if work[vc_base + q] >= (j + 1) {
+                        e_mask = e_mask | (1 << q)
+                    }
+                    break
+                }
+            }
+        }
+        if e_mask == 0 {
+            # Sound Flanagan-Godefroid Lemma 1 fallback: add all remaining enabled awake non-done threads at `i`
+            # (or wake sleeping non-done threads if all remaining enabled threads are sleeping!)
+            add_m = en_i & (~(bt_i | dn_i | sl_i))
+            if add_m != 0 {
+                ints_set(work, 384 + i, bt_i | add_m)
+                ints_set(stats, 5, stats[5] + 1)
+            } else {
+                wake_m = (en_i & (~dn_i)) & sl_i
+                if wake_m != 0 {
+                    ints_set(work, 512 + i, sl_i & (~wake_m))
+                    ints_set(work, 384 + i, bt_i | wake_m)
+                    ints_set(stats, 5, stats[5] + 1)
+                }
+            }
+        } else {
+            # Red-Team C1 fix: NEVER silently drop a race by picking a sleeping thread when an awake thread in E exists!
+            # And if ALL non-done threads in E are sleeping, wake one so the reversed equivalence class is guaranteed explored.
+            avail_e = e_mask & (~sl_i)
+            if avail_e != 0 {
+                if (avail_e & (bt_i | dn_i)) == 0 {
+                    for q in 0..nt {
+                        if (avail_e & (1 << q)) != 0 {
+                            ints_set(work, 384 + i, bt_i | (1 << q))
+                            ints_set(stats, 5, stats[5] + 1)
+                            break
+                        }
+                    }
+                }
+            } else {
+                # All of E is sleeping at `i`: if none in E is already done, wake lowest-ID thread in E \ dn_i!
+                if (e_mask & dn_i) == 0 {
+                    wake_e = e_mask & (~dn_i)
+                    for q in 0..nt {
+                        if (wake_e & (1 << q)) != 0 {
+                            qbit = 1 << q
+                            ints_set(work, 512 + i, sl_i & (~qbit))
+                            ints_set(work, 384 + i, bt_i | qbit)
+                            ints_set(stats, 5, stats[5] + 1)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pure fn _dp_copy_cex(work: [int], cex: [int], len_ev: int) int {
+    max_ev = len(cex) / 2
+    n = len_ev
+    if n > max_ev { n = max_ev }
+    if n < 0 { n = 0 }
+    for i in 0..n {
+        ints_set(cex, i * 2, work[128 + i])
+        ints_set(cex, (i * 2) + 1, work[320 + i])
+    }
+    return n
+}
+
+# Validate program bounds fail-closed before exploring (Red-Team H1: overflow-free pc_base/pc_len checks!)
+pure fn _dp_validate(prog: [int], pc_base: [int], pc_len: [int], nt: int, nregs: int, nlocks: int, nchans: int, work: [int], stats: [int]) int {
+    if nt < 1 or nt > DPOR_MAX_THREADS() { return 0 }
+    if nregs < 0 or nregs > DPOR_MAX_REGS() { return 0 }
+    if nlocks < 0 or nlocks > DPOR_MAX_LOCKS() { return 0 }
+    if nchans < 0 or nchans > DPOR_MAX_CHANS() { return 0 }
+    if len(pc_base) < nt or len(pc_len) < nt { return 0 }
+    if len(work) < DPOR_WORK_INTS() or len(stats) < 8 { return 0 }
+    max_ins = len(prog) / 5
+    tot_steps = 0
+    for t in 0..nt {
+        b = pc_base[t]; l = pc_len[t]
+        if b < 0 or l < 0 or l > DPOR_MAX_DEPTH() or b > max_ins or (b + l) > max_ins { return 0 }
+        tot_steps += l
+        if tot_steps > DPOR_MAX_DEPTH() { return 0 }
+        for k in 0..l {
+            ib = (b + k) * 5
+            op = prog[ib]; obj = prog[ib + 1]; a1 = prog[ib + 2]
+            if op < 1 or op > 12 { return 0 }
+            if op == 1 or op == 2 or op == 3 or op == 5 or op == 6 or op == 11 {
+                if obj < 0 or obj >= nregs { return 0 }
+            }
+            if op == 1 or op == 3 or op == 10 {
+                if a1 < 0 or a1 >= DPOR_MAX_LOCALS() { return 0 }
+            }
+            if op == 4 or op == 12 {
+                if obj < 0 or obj >= DPOR_MAX_LOCALS() { return 0 }
+            }
+            if op == 7 or op == 8 {
+                if obj < 0 or obj >= nlocks { return 0 }
+            }
+            if op == 9 or op == 10 {
+                if obj < 0 or obj >= nchans { return 0 }
+            }
+        }
+    }
+    return 1
+}
+
+# Iterative Stateless DPOR Explorer (0 recursion -> immune to stack overflow!)
+# `init_regs[0..nregs-1]` sets initial shared register values.
+# `max_traces`: fail-closed exploration cap (e.g. 100000); returns `stats[0]` (`DPOR_OK` = 0 iff 100% proved!).
+pure fn dpor_verify(prog: [int], pc_base: [int], pc_len: [int], init_regs: [int], nt: int, nregs: int, nlocks: int, nchans: int, max_traces: int, work: [int], stats: [int], cex: [int]) int {
+    for i in 0..8 { ints_set(stats, i, 0) }
+    if max_traces <= 0 or len(init_regs) < nregs {
+        ints_set(stats, 0, DPOR_ERR_INVALID())
+        return DPOR_ERR_INVALID()
+    }
+    if _dp_validate(prog, pc_base, pc_len, nt, nregs, nlocks, nchans, work, stats) == 0 {
+        ints_set(stats, 0, DPOR_ERR_INVALID())
+        return DPOR_ERR_INVALID()
+    }
+
+    # Initialize state 0
+    for i in 0..80 { ints_set(work, i, 0) }
+    for r in 0..nregs { ints_set(work, 8 + r, init_regs[r]) }
+    for l in 0..DPOR_MAX_LOCKS() { ints_set(work, 24 + l, -1) }
+
+    # Initialize root frame (depth = 0)
+    depth = 0
+    _dp_snap_save(work, 0)
+    en0 = _dp_compute_enabled(prog, pc_base, pc_len, work, nt)
+    ints_set(work, 576, en0)
+    ints_set(work, 448, 0)
+    ints_set(work, 512, 0)
+    # Seed root backtrack set with lowest-ID enabled thread (if any)
+    bt0 = 0
+    for t in 0..nt {
+        if (en0 & (1 << t)) != 0 { bt0 = 1 << t; break }
+    }
+    ints_set(work, 384, bt0)
+    if en0 == 0 {
+        if _dp_any_unfinished(pc_len, work, nt) == 1 {
+            ints_set(stats, 0, DPOR_ERR_DEADLOCK())
+            return DPOR_ERR_DEADLOCK()
+        }
+        ints_set(stats, 1, 1)
+        return DPOR_OK()
+    }
+
+    # Iterative DPOR DFS loop
+    for depth >= 0 {
+        bt = work[384 + depth]
+        dn = work[448 + depth]
+        sl = work[512 + depth]
+        # Pick next thread `t` in `bt \ (dn U sl)`
+        cand = bt & (~(dn | sl))
+        pick = -1
+        for t in 0..nt {
+            if (cand & (1 << t)) != 0 { pick = t; break }
+        }
+        if pick < 0 {
+            # Count any sleep-pruned candidates that were in `bt \ dn`
+            pruned = (bt & (~dn)) & sl
+            if pruned != 0 { ints_set(stats, 4, stats[4] + 1) }
+            depth -= 1
+            if depth >= 0 {
+                # Returning to parent frame: move just-finished thread into parent's sleep set & restore snapshot
+                prev_t = work[128 + depth]
+                ints_set(work, 512 + depth, work[512 + depth] | (1 << prev_t))
+                _dp_snap_load(work, depth)
+            }
+            continue
+        }
+
+        # Mark `pick` as done at `depth`, restore snapshot at `depth`, execute `pick`!
+        ints_set(work, 448 + depth, dn | (1 << pick))
+        _dp_snap_load(work, depth)
+        rc = _dp_exec_step(prog, pc_base, work, pick, depth)
+        ints_set(stats, 2, stats[2] + 1)
+        if rc != 0 {
+            ints_set(stats, 0, rc)
+            ints_set(stats, 3, _dp_copy_cex(work, cex, depth + 1))
+            ints_set(stats, 6, pick)
+            ints_set(stats, 7, work[320 + depth])
+            return rc
+        }
+
+        # Update vector clocks & dynamically add backtrack points for all races with this step!
+        _dp_update_vc_and_backtrack(work, nt, depth, stats)
+
+        # Compute child sleep set: keep sleeping threads `q` whose next op is INDEPENDENT of `(op, obj)`!
+        cur_op = work[192 + depth]
+        cur_obj = work[256 + depth]
+        child_sl = 0
+        for q in 0..nt {
+            if (sl & (1 << q)) != 0 and q != pick and work[q] < pc_len[q] {
+                qib = (pc_base[q] + work[q]) * 5
+                if dpor_ops_dependent(cur_op, cur_obj, prog[qib], prog[qib + 1]) == 0 {
+                    child_sl = child_sl | (1 << q)
+                }
+            }
+        }
+
+        en_next = _dp_compute_enabled(prog, pc_base, pc_len, work, nt)
+        if en_next == 0 {
+            if _dp_any_unfinished(pc_len, work, nt) == 1 {
+                ints_set(stats, 0, DPOR_ERR_DEADLOCK())
+                ints_set(stats, 3, _dp_copy_cex(work, cex, depth + 1))
+                return DPOR_ERR_DEADLOCK()
+            }
+            # Reached a complete maximal trace!
+            ntraces = stats[1] + 1
+            ints_set(stats, 1, ntraces)
+            if ntraces >= max_traces {
+                # Check if any backtrack work remains anywhere on stack -> if so, fail-closed BUDGET!
+                more = 0
+                for d2 in 0..(depth + 1) {
+                    rem = work[384 + d2] & (~(work[448 + d2] | work[512 + d2]))
+                    if rem != 0 { more = 1; break }
+                }
+                if more == 1 {
+                    ints_set(stats, 0, DPOR_ERR_BUDGET())
+                    return DPOR_ERR_BUDGET()
+                }
+            }
+            # Stay at `depth` on next iteration (add `pick` to sleep[depth] and restore snapshot)
+            ints_set(work, 512 + depth, work[512 + depth] | (1 << pick))
+            _dp_snap_load(work, depth)
+            continue
+        }
+
+        # Advance to child frame `depth + 1`
+        nd = depth + 1
+        if nd >= DPOR_MAX_DEPTH() {
+            ints_set(stats, 0, DPOR_ERR_BUDGET())
+            return DPOR_ERR_BUDGET()
+        }
+        _dp_snap_save(work, nd)
+        ints_set(work, 576 + nd, en_next)
+        ints_set(work, 448 + nd, 0)
+        ints_set(work, 512 + nd, child_sl)
+        # Pick 1 enabled thread NOT in child_sl (if all enabled are sleeping, sleep-set blocked!)
+        c_avail = en_next & (~child_sl)
+        bt_child = 0
+        for t in 0..nt {
+            if (c_avail & (1 << t)) != 0 { bt_child = 1 << t; break }
+        }
+        if bt_child == 0 {
+            # Red-Team C2 + M1 fix (Yang et al. 2008 / Abdulla et al. POPL 2014):
+            # Because `pick`'s subtree was NOT explored, do NOT add `pick` to `sleep[depth]`,
+            # AND add all remaining enabled non-done awake threads at `depth` to `backtrack[depth]`
+            # so contending threads blocked by `pick` are guaranteed explored; also enforce transition cap!
+            ints_set(stats, 4, stats[4] + 1)
+            rem_en = work[576 + depth] & (~(work[448 + depth] | work[512 + depth]))
+            if rem_en != 0 {
+                ints_set(work, 384 + depth, work[384 + depth] | rem_en)
+            }
+            if max_traces <= 144115188075855871 and stats[2] >= (max_traces * 64) {
+                ints_set(stats, 0, DPOR_ERR_BUDGET())
+                return DPOR_ERR_BUDGET()
+            }
+            _dp_snap_load(work, depth)
+            continue
+        }
+        ints_set(work, 384 + nd, bt_child)
+        depth = nd
+    }
+
+    return DPOR_OK()
+}

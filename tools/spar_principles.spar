@@ -1,0 +1,709 @@
+# tools/spar_principles.spar — Pure-SparLang Constitutional & Principles Verification Gate
+# Zero C, Zero LLVM, Zero Python, Zero Perl, Zero Bash — 0 B compiler bloat (outside `bin/spar`).
+#
+# Replaces `scripts/check_principles.sh` with a standalone cross-OS static binary verifying all 9 checks:
+#   1.  Compiler Binary Purity (ELF64 / Mach-O 64 / PE32+ auto-detected from binary magic)
+#   2a. Floor: aarch64 Linux (exact 680 B, EM_AARCH64, W^X, zero-libc, live exec on ARM64 Linux)
+#   2b. Floor: x86_64 Linux (exact 568 B, EM_X86_64, W^X, zero-libc, live exec on x86_64 Linux)
+#   2c. Floor: macos-arm64 (<= 34000 B, MH_MAGIC_64, libSystem-only, LC_CODE_SIGNATURE, 0 svc #0)
+#   2d. Floor: windows-x86_64 (<= 4096 B, kernel32-only + --sandbox W^X 0x8160 + E0410 fail-closed)
+#   2e. Floor: windows-arm64 (<= 4096 B, 0xAA64, 0 svc #0, kernel32-only + --sandbox + E0410 fail-closed)
+#   3.  Pure Stdlib Authority (11 core std/*.spar -> "allowed":"pure", "alloc_budget":0)
+#   4.  macOS Seatbelt Sandbox (W^X Mach-O, libSystem-only, SBPL + _sandbox_init, 0 svc #0, extern fail-closed)
+#   5.  Docs Hygiene Guard (all tracked *.md via git ls-files: 0 local paths, 0 legacy names)
+
+allow stdout
+allow fs.read
+allow fs.write
+allow alloc
+allow proc
+allow env
+allow clock
+allow rand
+
+use tools/spar_principles_core
+
+pure fn str_eq(a: str, b: str) int {
+    if len(a) != len(b) { return 0 }
+    for i in 0..len(a) {
+        if str_byte(a, i) != str_byte(b, i) { return 0 }
+    }
+    return 1
+}
+
+pure fn hex_nib(v: int) int {
+    x = v & 15
+    if x < 10 { return 48 + x }
+    return 87 + x
+}
+
+pure fn str_contains(hay: str, needle: str) int {
+    hn = len(hay)
+    nn = len(needle)
+    if nn == 0 { return 1 }
+    if nn > hn { return 0 }
+    c0 = str_byte(needle, 0)
+    lim = hn - nn + 1
+    for i in 0..lim {
+        if str_byte(hay, i) == c0 {
+            ok = 1
+            for j in 1..nn {
+                if str_byte(hay, i + j) != str_byte(needle, j) {
+                    ok = 0
+                    break
+                }
+            }
+            if ok == 1 { return 1 }
+        }
+    }
+    return 0
+}
+
+fn rand_hex16() str {
+    rb = bytes_new(16)
+    got = rand_bytes(rb, 16)
+    if got != 16 or len(rb) != 16 { return "" }
+    out = bytes_new(32)
+    for i in 0..16 {
+        b = bytes_get(rb, i)
+        bytes_push(out, hex_nib(b >> 4))
+        bytes_push(out, hex_nib(b))
+    }
+    return bytes_take_str(out)
+}
+
+fn json_esc(s: str) str {
+    out = bytes_new(len(s) + 16)
+    for i in 0..len(s) {
+        c = str_byte(s, i)
+        if c == 34 or c == 92 {
+            bytes_push(out, 92)
+            bytes_push(out, c)
+        } elif c >= 32 and c <= 126 {
+            bytes_push(out, c)
+        } else {
+            bytes_push(out, 32)
+        }
+    }
+    return bytes_take_str(out)
+}
+
+fn pad_right(s: str, width: int) str {
+    n = len(s)
+    if n >= width { return s }
+    out = bytes_new(width)
+    for i in 0..n { bytes_push(out, str_byte(s, i)) }
+    for k in n..width { bytes_push(out, 32) }
+    return bytes_take_str(out)
+}
+
+fn str_bytes(s: str) bytes {
+    b = bytes_new(len(s))
+    bytes_push_str(b, s)
+    return b
+}
+
+fn validate_no_nul(s: str) int {
+    for i in 0..len(s) {
+        c = str_byte(s, i)
+        if c == 0 { return 0 }
+    }
+    return 1
+}
+
+fn validate_rel_md_path(p: str) int {
+    n = len(p)
+    if n == 0 or n > 1024 { return 0 }
+    if str_byte(p, 0) == 47 or str_byte(p, 0) == 92 { return 0 }
+    for i in 0..n {
+        c = str_byte(p, i)
+        if c == 0 or c == 10 or c == 13 { return 0 }
+        if c == 46 and (i + 1) < n and str_byte(p, i + 1) == 46 {
+            prev_ok = 0
+            if i == 0 or str_byte(p, i - 1) == 47 or str_byte(p, i - 1) == 92 { prev_ok = 1 }
+            next_ok = 0
+            if (i + 2) == n or str_byte(p, i + 2) == 47 or str_byte(p, i + 2) == 92 { next_ok = 1 }
+            if prev_ok == 1 and next_ok == 1 { return 0 }
+        }
+    }
+    return 1
+}
+
+fn trim_crlf(s: str) str {
+    n = len(s)
+    for n > 0 {
+        c = str_byte(s, n - 1)
+        if c == 10 or c == 13 { n -= 1 }
+        else { break }
+    }
+    return str_slice(s, 0, n)
+}
+
+fn trim_trailing_seps(p: str) str {
+    n = len(p)
+    for n > 1 {
+        c = str_byte(p, n - 1)
+        if c == 47 or c == 92 { n -= 1 }
+        else { break }
+    }
+    return str_slice(p, 0, n)
+}
+
+fn bound_path_env(path_s: str, sep: int, max_len: int) str {
+    if len(path_s) <= max_len { return path_s }
+    cut = max_len
+    for cut > 0 {
+        if str_byte(path_s, cut) == sep { break }
+        cut -= 1
+    }
+    if cut <= 0 { return str_slice(path_s, 0, max_len) }
+    return str_slice(path_s, 0, cut)
+}
+
+fn resolve_git_bin(path_env: str, is_win: int) str {
+    sep = 58
+    exe = "/git"
+    if is_win == 1 {
+        sep = 59
+        exe = "\\git.exe"
+    }
+    n = len(path_env)
+    s = 0
+    for i in 0..(n + 1) {
+        at_end = 0
+        if i == n { at_end = 1 }
+        elif str_byte(path_env, i) == sep { at_end = 1 }
+        if at_end == 1 {
+            if i > s {
+                dir = trim_trailing_seps(str_slice(path_env, s, i))
+                cand = dir + exe
+                if fs_stat_size(cand) > 0 { return cand }
+            }
+            s = i + 1
+        }
+    }
+    if is_win == 1 {
+        if fs_stat_size("C:\\Program Files\\Git\\cmd\\git.exe") > 0 { return "C:\\Program Files\\Git\\cmd\\git.exe" }
+        if fs_stat_size("C:\\Program Files\\Git\\mingw64\\bin\\git.exe") > 0 { return "C:\\Program Files\\Git\\mingw64\\bin\\git.exe" }
+        return "git.exe"
+    }
+    if fs_stat_size("/usr/bin/git") > 0 { return "/usr/bin/git" }
+    if fs_stat_size("/opt/homebrew/bin/git") > 0 { return "/opt/homebrew/bin/git" }
+    if fs_stat_size("/usr/local/bin/git") > 0 { return "/usr/local/bin/git" }
+    return "/usr/bin/git"
+}
+
+fn run_cmd(bin: str, argv: [str], envp: [str], rc_out: [int]) str {
+    ints_set(rc_out, 0, -1)
+    raw = proc_exec_env(bin, argv, envp, [0, 60], rc_out)
+    return sanitize(raw)
+}
+
+fn detect_host_kind(spar_bin_data: bytes) int {
+    # 1 = Linux aarch64, 2 = Linux x86_64, 3 = macOS arm64, 4 = Windows x86_64, 5 = Windows arm64
+    if len(spar_bin_data) >= 20 and bytes_get(spar_bin_data, 0) == 0x7F and bytes_get(spar_bin_data, 1) == 69 {
+        em = pr_u16_le(spar_bin_data, 18)
+        if em == 183 { return 1 }
+        if em == 62 { return 2 }
+    }
+    if len(spar_bin_data) >= 8 and pr_u32_le(spar_bin_data, 0) == 0xFEEDFACF {
+        return 3
+    }
+    if len(spar_bin_data) >= 64 and bytes_get(spar_bin_data, 0) == 0x4D and bytes_get(spar_bin_data, 1) == 0x5A {
+        lf = pr_u32_le(spar_bin_data, 0x3C)
+        if lf >= 0x40 and (lf + 6) <= len(spar_bin_data) {
+            cm = pr_u16_le(spar_bin_data, lf + 4)
+            if cm == 0x8664 { return 4 }
+            if cm == 0xAA64 { return 5 }
+        }
+    }
+    return 0
+}
+
+fn host_label(hk: int) str {
+    if hk == 1 { return "Linux aarch64" }
+    if hk == 2 { return "Linux x86_64" }
+    if hk == 3 { return "Darwin arm64" }
+    if hk == 4 { return "Windows x86_64" }
+    if hk == 5 { return "Windows arm64" }
+    return "unknown"
+}
+
+fn record_check(names: [str], stats: [int], details: [str], idx: int, name: str, ok: int, detail: str) {
+    names[idx] = name
+    ints_set(stats, idx, ok)
+    details[idx] = detail
+}
+
+run {
+    t0 = clock_ns()
+    json_mode = 0
+    raw_spar_env = env_get("SPAR_BIN") or ""
+    spar_bin = "bin/spar"
+    spar_explicit = 0
+    if len(raw_spar_env) > 0 {
+        s_env = sanitize(raw_spar_env)
+        if validate_no_nul(s_env) == 1 {
+            spar_bin = s_env
+            spar_explicit = 1
+        }
+    }
+
+    ac = arg_count()
+    i = 1
+    for i < ac {
+        a = sanitize(arg_at(i))
+        if str_eq(a, "--json") == 1 {
+            json_mode = 1
+        } elif len(a) > 7 and str_eq(str_slice(a, 0, 7), "--spar=") == 1 {
+            cand = str_slice(a, 7, len(a))
+            if validate_no_nul(cand) == 0 or len(cand) > 4096 {
+                print("spar-principles: invalid --spar path")
+                exit(2)
+            }
+            spar_bin = cand
+            spar_explicit = 1
+        } elif str_eq(a, "--help") == 1 or str_eq(a, "-h") == 1 {
+            print("usage: spar-principles [--spar=<path>] [--json]")
+            exit(0)
+        } else {
+            print("spar-principles: unknown argument: " + a)
+            exit(2)
+        }
+        i += 1
+    }
+
+    if spar_explicit == 0 and fs_stat_size("bin/spar") <= 0 and fs_stat_size("bin/spar.exe") > 0 {
+        spar_bin = "bin/spar.exe"
+    }
+
+    raw_spar_data = fs_read_nofollow(spar_bin, 33554432)
+    spar_read_rc = len(raw_spar_data)
+    spar_data = sanitize(raw_spar_data)
+    hk = detect_host_kind(spar_data)
+    is_win = 0
+    if hk == 4 or hk == 5 { is_win = 1 }
+
+    path_raw = sanitize(env_get("PATH") or "")
+    path_sep = 58
+    if is_win == 1 { path_sep = 59 }
+    path_env = bound_path_env(path_raw, path_sep, 4080)
+    home_env = sanitize(env_get("HOME") or "")
+    spar_home_env = sanitize(env_get("SPAR_HOME") or "")
+    userprof_env = sanitize(env_get("USERPROFILE") or "")
+    temp_env = sanitize(env_get("TEMP") or "")
+    tmp_env = sanitize(env_get("TMP") or "")
+
+    child_env = ["PATH=" + path_env]
+    if is_win == 1 {
+        if len(temp_env) > 0 and len(temp_env) <= 4000 and len(userprof_env) > 0 and len(userprof_env) <= 4000 {
+            child_env = ["PATH=" + path_env, "TEMP=" + temp_env, "TMP=" + temp_env, "USERPROFILE=" + userprof_env]
+        } elif len(temp_env) > 0 and len(temp_env) <= 4000 {
+            child_env = ["PATH=" + path_env, "TEMP=" + temp_env, "TMP=" + temp_env]
+        }
+    } else {
+        if len(home_env) > 0 and len(home_env) <= 4000 { child_env = ["PATH=" + path_env, "HOME=" + home_env] }
+        if len(spar_home_env) > 0 and len(spar_home_env) <= 4000 {
+            if len(home_env) > 0 and len(home_env) <= 4000 { child_env = ["PATH=" + path_env, "HOME=" + home_env, "SPAR_HOME=" + spar_home_env] }
+            else { child_env = ["PATH=" + path_env, "SPAR_HOME=" + spar_home_env] }
+        }
+    }
+
+    tmp_root = sanitize(env_get("TMPDIR") or "")
+    if len(tmp_root) == 0 or validate_no_nul(tmp_root) == 0 {
+        tmp_root = temp_env
+    }
+    if len(tmp_root) == 0 or validate_no_nul(tmp_root) == 0 {
+        tmp_root = tmp_env
+    }
+    if len(tmp_root) == 0 or validate_no_nul(tmp_root) == 0 {
+        tmp_root = "/tmp"
+    }
+    tmp_root = trim_trailing_seps(tmp_root)
+
+    run_id = rand_hex16()
+    if len(run_id) != 32 {
+        print("spar-principles: CSPRNG failure generating temp prefix")
+        exit(2)
+    }
+    psep = "/"
+    if is_win == 1 { psep = "\\" }
+    tmp_pfx = tmp_root + psep + "spar_pr_" + run_id + "_"
+    hello_src = "benchmarks/site_bench/hello_bench/hello.spar"
+    hello_tmp_created = 0
+    if fs_stat_size(hello_src) <= 0 {
+        hello_src = tmp_pfx + "hello.spar"
+        h_bytes = str_bytes("allow stdout\n\nrun \{\n    print(\"hello\")\n\}\n")
+        if fs_create_excl_nofollow(hello_src, h_bytes) != len(h_bytes) {
+            print("spar-principles: failed to create temp hello.spar")
+            exit(2)
+        }
+        hello_tmp_created = 1
+    }
+
+    names = ["", "", "", "", "", "", "", "", ""]
+    stats = ints_new(9)
+    details = ["", "", "", "", "", "", "", "", ""]
+    rc_buf = ints_new(2)
+    sect_buf = ints_new(256)
+
+    # ---- Check 0: 1. Compiler Binary Purity ----
+    if spar_read_rc == -2 {
+        record_check(names, stats, details, 0, "1. Compiler Binary Purity", 0, spar_bin + " rejected (symlink; pass direct binary path)")
+    } elif spar_read_rc <= 0 {
+        record_check(names, stats, details, 0, "1. Compiler Binary Purity", 0, spar_bin + " missing or unreadable")
+    } elif hk == 1 or hk == 2 {
+        want_m = 183
+        if hk == 2 { want_m = 62 }
+        erc = pr_verify_elf64(spar_data, want_m)
+        if erc == 0 {
+            record_check(names, stats, details, 0, "1. Compiler Binary Purity", 1, spar_bin + " (" + int_to_str(len(spar_data)) + " B, static zero-libc, strict W^X, no INTERP/DYNAMIC)")
+        } else {
+            record_check(names, stats, details, 0, "1. Compiler Binary Purity", 0, "ELF64 check failed code=" + int_to_str(erc))
+        }
+    } elif hk == 3 {
+        mrc = pr_verify_macho_arm64(spar_data, 0, 0)
+        if mrc == 0 {
+            _ = run_cmd("/usr/bin/codesign", ["/usr/bin/codesign", "--verify", "--verbose", spar_bin], child_env, rc_buf)
+            if rc_buf[0] == 0 {
+                record_check(names, stats, details, 0, "1. Compiler Binary Purity", 1, spar_bin + " (" + int_to_str(len(spar_data)) + " B, codesign OK, ONLY /usr/lib/libSystem.B.dylib)")
+            } else {
+                record_check(names, stats, details, 0, "1. Compiler Binary Purity", 0, "codesign --verify failed rc=" + int_to_str(rc_buf[0]))
+            }
+        } else {
+            record_check(names, stats, details, 0, "1. Compiler Binary Purity", 0, "Mach-O check failed code=" + int_to_str(mrc))
+        }
+    } elif hk == 4 or hk == 5 {
+        wm = 0x8664
+        nsvc = 0
+        if hk == 5 { wm = 0xAA64; nsvc = 1 }
+        prc = pr_verify_pe64(spar_data, wm, 0, nsvc, sect_buf)
+        if prc == 0 {
+            record_check(names, stats, details, 0, "1. Compiler Binary Purity", 1, spar_bin + " (" + int_to_str(len(spar_data)) + " B, PE32+ W^X 0x8160, OS-only Win32 DLLs, 0 CRT)")
+        } else {
+            record_check(names, stats, details, 0, "1. Compiler Binary Purity", 0, "PE32+ check failed code=" + int_to_str(prc))
+        }
+    } else {
+        record_check(names, stats, details, 0, "1. Compiler Binary Purity", 0, "unrecognized compiler binary format")
+    }
+
+    # ---- Check 1: 2a. Floor: aarch64 Linux ----
+    a64_out = tmp_pfx + "hello_a64"
+    _ = run_cmd(spar_bin, [spar_bin, "build", hello_src, "--target=aarch64", "-o", a64_out], child_env, rc_buf)
+    if rc_buf[0] != 0 {
+        record_check(names, stats, details, 1, "2a. Floor: aarch64 Linux", 0, "build failed rc=" + int_to_str(rc_buf[0]))
+    } else {
+        d_a64 = sanitize(fs_read_nofollow(a64_out, 1048576))
+        erc = pr_verify_elf64(d_a64, 183)
+        if len(d_a64) != 680 {
+            record_check(names, stats, details, 1, "2a. Floor: aarch64 Linux", 0, "expected exact 680 B, got " + int_to_str(len(d_a64)) + " B")
+        } elif erc != 0 {
+            record_check(names, stats, details, 1, "2a. Floor: aarch64 Linux", 0, "ELF64 check failed code=" + int_to_str(erc))
+        } elif hk == 1 {
+            got = trim_crlf(run_cmd(a64_out, [a64_out], [], rc_buf))
+            if rc_buf[0] == 0 and str_eq(got, "hello") == 1 {
+                record_check(names, stats, details, 1, "2a. Floor: aarch64 Linux", 1, "680 B exact, EM_AARCH64, strict W^X, zero-libc (exec='hello')")
+            } else {
+                record_check(names, stats, details, 1, "2a. Floor: aarch64 Linux", 0, "runtime mismatch rc=" + int_to_str(rc_buf[0]) + " out='" + got + "'")
+            }
+        } else {
+            record_check(names, stats, details, 1, "2a. Floor: aarch64 Linux", 1, "680 B exact, EM_AARCH64, strict W^X, zero-libc (cross-verified)")
+        }
+    }
+    _ = fs_unlink(a64_out)
+
+    # ---- Check 2: 2b. Floor: x86_64 Linux ----
+    x64_out = tmp_pfx + "hello_x64"
+    _ = run_cmd(spar_bin, [spar_bin, "build", hello_src, "--target=x86_64", "-o", x64_out], child_env, rc_buf)
+    if rc_buf[0] != 0 {
+        record_check(names, stats, details, 2, "2b. Floor: x86_64 Linux", 0, "build failed rc=" + int_to_str(rc_buf[0]))
+    } else {
+        d_x64 = sanitize(fs_read_nofollow(x64_out, 1048576))
+        erc = pr_verify_elf64(d_x64, 62)
+        if len(d_x64) != 568 {
+            record_check(names, stats, details, 2, "2b. Floor: x86_64 Linux", 0, "expected exact 568 B, got " + int_to_str(len(d_x64)) + " B")
+        } elif erc != 0 {
+            record_check(names, stats, details, 2, "2b. Floor: x86_64 Linux", 0, "ELF64 check failed code=" + int_to_str(erc))
+        } elif hk == 2 {
+            got = trim_crlf(run_cmd(x64_out, [x64_out], [], rc_buf))
+            if rc_buf[0] == 0 and str_eq(got, "hello") == 1 {
+                record_check(names, stats, details, 2, "2b. Floor: x86_64 Linux", 1, "568 B exact, EM_X86_64, strict W^X, zero-libc (exec='hello')")
+            } else {
+                record_check(names, stats, details, 2, "2b. Floor: x86_64 Linux", 0, "runtime mismatch rc=" + int_to_str(rc_buf[0]))
+            }
+        } else {
+            record_check(names, stats, details, 2, "2b. Floor: x86_64 Linux", 1, "568 B exact, EM_X86_64, strict W^X, zero-libc (cross-verified)")
+        }
+    }
+    _ = fs_unlink(x64_out)
+
+    # ---- Check 3: 2c. Floor: macos-arm64 ----
+    mac_out = tmp_pfx + "hello_mac"
+    _ = run_cmd(spar_bin, [spar_bin, "build", hello_src, "--target=macos-arm64", "-o", mac_out], child_env, rc_buf)
+    if rc_buf[0] != 0 {
+        record_check(names, stats, details, 3, "2c. Floor: macos-arm64", 0, "build failed rc=" + int_to_str(rc_buf[0]))
+    } else {
+        d_mac = sanitize(fs_read_nofollow(mac_out, 1048576))
+        mrc = pr_verify_macho_arm64(d_mac, 0, 1)
+        if len(d_mac) > 34000 {
+            record_check(names, stats, details, 3, "2c. Floor: macos-arm64", 0, "expected <= 34000 B, got " + int_to_str(len(d_mac)) + " B")
+        } elif mrc != 0 {
+            record_check(names, stats, details, 3, "2c. Floor: macos-arm64", 0, "Mach-O check failed code=" + int_to_str(mrc))
+        } elif hk == 3 {
+            _ = run_cmd("/usr/bin/codesign", ["/usr/bin/codesign", "--verify", "--verbose", mac_out], child_env, rc_buf)
+            cs_rc = rc_buf[0]
+            got = trim_crlf(run_cmd(mac_out, [mac_out], [], rc_buf))
+            if cs_rc == 0 and rc_buf[0] == 0 and str_eq(got, "hello") == 1 {
+                record_check(names, stats, details, 3, "2c. Floor: macos-arm64", 1, int_to_str(len(d_mac)) + " B (<= 34000 B), MH_MAGIC_64, libSystem-only (codesign OK, exec='hello')")
+            } else {
+                record_check(names, stats, details, 3, "2c. Floor: macos-arm64", 0, "live Darwin check failed cs=" + int_to_str(cs_rc) + " rc=" + int_to_str(rc_buf[0]))
+            }
+        } else {
+            record_check(names, stats, details, 3, "2c. Floor: macos-arm64", 1, int_to_str(len(d_mac)) + " B (<= 34000 B), MH_MAGIC_64, libSystem-only (Mach-O + LC_CODE_SIGNATURE verified)")
+        }
+    }
+    _ = fs_unlink(mac_out)
+
+    # ---- Check 4: 2d. Floor: windows-x86_64 ----
+    wx64_out = tmp_pfx + "hello_wx64.exe"
+    wx64_sb = tmp_pfx + "hello_wx64_sb.exe"
+    wbad_src = tmp_pfx + "bad_wscope.spar"
+    wbad_out = tmp_pfx + "bad_wx64.exe"
+    wbad_bytes = str_bytes("allow stdout\nallow fs.read(\"..\\\\escape\")\nrun \{ print(\"no\") \}\n")
+    wbad_wr = fs_create_excl_nofollow(wbad_src, wbad_bytes)
+    _ = run_cmd(spar_bin, [spar_bin, "build", hello_src, "--target=windows-x86_64", "-o", wx64_out], child_env, rc_buf)
+    brc1 = rc_buf[0]
+    _ = run_cmd(spar_bin, [spar_bin, "build", hello_src, "--target=windows-x86_64", "--sandbox", "-o", wx64_sb], child_env, rc_buf)
+    brc2 = rc_buf[0]
+    bad_out1 = run_cmd(spar_bin, [spar_bin, "build", wbad_src, "--target=windows-x86_64", "--sandbox", "-o", wbad_out], child_env, rc_buf)
+    bad_rc1 = rc_buf[0]
+    d_wx = sanitize(fs_read_nofollow(wx64_out, 1048576))
+    d_wxsb = sanitize(fs_read_nofollow(wx64_sb, 1048576))
+    prc1 = pr_verify_pe64(d_wx, 0x8664, 1, 0, sect_buf)
+    prc2 = pr_verify_pe64(d_wxsb, 0x8664, 2, 0, sect_buf)
+    if wbad_wr != len(wbad_bytes) {
+        record_check(names, stats, details, 4, "2d. Floor: windows-x86_64", 0, "failed to create temp bad_wscope.spar")
+    } elif brc1 != 0 or brc2 != 0 {
+        record_check(names, stats, details, 4, "2d. Floor: windows-x86_64", 0, "build failed rc=" + int_to_str(brc1) + "/" + int_to_str(brc2))
+    } elif len(d_wx) > 4096 {
+        record_check(names, stats, details, 4, "2d. Floor: windows-x86_64", 0, "expected <= 4096 B, got " + int_to_str(len(d_wx)) + " B")
+    } elif prc1 != 0 or prc2 != 0 {
+        record_check(names, stats, details, 4, "2d. Floor: windows-x86_64", 0, "PE32+ verify failed plain=" + int_to_str(prc1) + " sb=" + int_to_str(prc2))
+    } elif bad_rc1 <= 0 or fs_stat_size(wbad_out) >= 0 or str_contains(bad_out1, "E0410") == 0 {
+        record_check(names, stats, details, 4, "2d. Floor: windows-x86_64", 0, "invalid Windows scoped path did not fail closed with E0410")
+    } else {
+        record_check(names, stats, details, 4, "2d. Floor: windows-x86_64", 1, int_to_str(len(d_wx)) + " B (<= 4096 B) kernel32-only; --sandbox " + int_to_str(len(d_wxsb)) + " B (JobObj+Mitigations+LowIL+E0410, W^X 0x8160)")
+    }
+    _ = fs_unlink(wx64_out)
+    _ = fs_unlink(wx64_sb)
+    _ = fs_unlink(wbad_out)
+
+    # ---- Check 5: 2e. Floor: windows-arm64 ----
+    wa64_out = tmp_pfx + "hello_wa64.exe"
+    wa64_sb = tmp_pfx + "hello_wa64_sb.exe"
+    wbad_a64 = tmp_pfx + "bad_wa64.exe"
+    _ = run_cmd(spar_bin, [spar_bin, "build", hello_src, "--target=windows-arm64", "-o", wa64_out], child_env, rc_buf)
+    brc3 = rc_buf[0]
+    _ = run_cmd(spar_bin, [spar_bin, "build", hello_src, "--target=windows-arm64", "--sandbox", "-o", wa64_sb], child_env, rc_buf)
+    brc4 = rc_buf[0]
+    bad_out2 = run_cmd(spar_bin, [spar_bin, "build", wbad_src, "--target=windows-arm64", "--sandbox", "-o", wbad_a64], child_env, rc_buf)
+    bad_rc2 = rc_buf[0]
+    d_wa = sanitize(fs_read_nofollow(wa64_out, 1048576))
+    d_wasb = sanitize(fs_read_nofollow(wa64_sb, 1048576))
+    prc3 = pr_verify_pe64(d_wa, 0xAA64, 1, 1, sect_buf)
+    prc4 = pr_verify_pe64(d_wasb, 0xAA64, 2, 1, sect_buf)
+    if wbad_wr != len(wbad_bytes) {
+        record_check(names, stats, details, 5, "2e. Floor: windows-arm64", 0, "failed to create temp bad_wscope.spar")
+    } elif brc3 != 0 or brc4 != 0 {
+        record_check(names, stats, details, 5, "2e. Floor: windows-arm64", 0, "build failed rc=" + int_to_str(brc3) + "/" + int_to_str(brc4))
+    } elif len(d_wa) > 4096 {
+        record_check(names, stats, details, 5, "2e. Floor: windows-arm64", 0, "expected <= 4096 B, got " + int_to_str(len(d_wa)) + " B")
+    } elif prc3 != 0 or prc4 != 0 {
+        record_check(names, stats, details, 5, "2e. Floor: windows-arm64", 0, "PE32+ ARM64 verify failed plain=" + int_to_str(prc3) + " sb=" + int_to_str(prc4))
+    } elif bad_rc2 <= 0 or fs_stat_size(wbad_a64) >= 0 or str_contains(bad_out2, "E0410") == 0 {
+        record_check(names, stats, details, 5, "2e. Floor: windows-arm64", 0, "invalid Windows ARM64 scoped path did not fail closed with E0410")
+    } else {
+        record_check(names, stats, details, 5, "2e. Floor: windows-arm64", 1, int_to_str(len(d_wa)) + " B (<= 4096 B) 0xAA64 kernel32-only; --sandbox " + int_to_str(len(d_wasb)) + " B (0 svc #0, JobObj+Mitigations+LowIL+E0410)")
+    }
+    _ = fs_unlink(wa64_out)
+    _ = fs_unlink(wa64_sb)
+    _ = fs_unlink(wbad_a64)
+    _ = fs_unlink(wbad_src)
+
+    # ---- Check 6: 3. Pure Stdlib Authority ----
+    pure_mods = [
+        "std/path.spar", "std/path_safe.spar", "std/json.spar", "std/test.spar",
+        "std/math.spar", "std/time.spar", "std/mem.spar", "std/fixed.spar",
+        "std/dfa.spar", "std/net_wire.spar", "std/codec.spar"
+    ]
+    bad_mods_b = bytes_new(128)
+    for mi in 0..len(pure_mods) {
+        mpath = pure_mods[mi]
+        if fs_stat_size(mpath) <= 0 {
+            bytes_push_str(bad_mods_b, " ")
+            bytes_push_str(bad_mods_b, mpath)
+            bytes_push_str(bad_mods_b, "(missing)")
+            continue
+        }
+        iout = run_cmd(spar_bin, [spar_bin, "inspect", "--json", mpath], child_env, rc_buf)
+        if rc_buf[0] != 0 {
+            bytes_push_str(bad_mods_b, " ")
+            bytes_push_str(bad_mods_b, mpath)
+            bytes_push_str(bad_mods_b, "(inspect-err)")
+            continue
+        }
+        irc = pr_check_inspect_pure(str_bytes(iout))
+        if irc != 0 {
+            bytes_push_str(bad_mods_b, " ")
+            bytes_push_str(bad_mods_b, mpath)
+            bytes_push_str(bad_mods_b, "(code=")
+            bytes_push_str(bad_mods_b, int_to_str(irc))
+            bytes_push_str(bad_mods_b, ")")
+        }
+    }
+    bad_mods = bytes_take_str(bad_mods_b)
+    if len(bad_mods) == 0 {
+        record_check(names, stats, details, 6, "3. Pure Stdlib Authority", 1, "std/\{path,path_safe,json,test,math,time,mem,fixed,dfa,net_wire,codec\}.spar -> \"allowed\":\"pure\", \"alloc_budget\":0")
+    } else {
+        record_check(names, stats, details, 6, "3. Pure Stdlib Authority", 0, "violations:" + bad_mods)
+    }
+
+    # ---- Check 7: 4. macOS Seatbelt Sandbox ----
+    mac_sb = tmp_pfx + "hello_mac_sb"
+    ffi_src = tmp_pfx + "ffi_mac.spar"
+    ffi_out = tmp_pfx + "ffi_mac_out"
+    ffi_bytes = str_bytes("allow stdout\nallow ffi\nextern \"libc.so.6\" fn getpid() int\nrun \{ print(\"\{getpid()\}\") \}\n")
+    ffi_wr = fs_create_excl_nofollow(ffi_src, ffi_bytes)
+    _ = run_cmd(spar_bin, [spar_bin, "build", hello_src, "--target=macos-arm64", "--sandbox", "-o", mac_sb], child_env, rc_buf)
+    msb_rc = rc_buf[0]
+    ffi_diag = run_cmd(spar_bin, [spar_bin, "build", ffi_src, "--target=macos-arm64", "-o", ffi_out], child_env, rc_buf)
+    ffi_rc = rc_buf[0]
+    d_msb = sanitize(fs_read_nofollow(mac_sb, 1048576))
+    msrc = pr_verify_macho_arm64(d_msb, 1, 0)
+    if ffi_wr != len(ffi_bytes) {
+        record_check(names, stats, details, 7, "4. macOS Seatbelt Sandbox", 0, "failed to create temp ffi_mac.spar")
+    } elif msb_rc != 0 {
+        record_check(names, stats, details, 7, "4. macOS Seatbelt Sandbox", 0, "sandboxed macos-arm64 build failed rc=" + int_to_str(msb_rc))
+    } elif msrc != 0 {
+        record_check(names, stats, details, 7, "4. macOS Seatbelt Sandbox", 0, "sandboxed Mach-O invalid code=" + int_to_str(msrc))
+    } elif ffi_rc <= 0 or fs_stat_size(ffi_out) >= 0 or str_contains(ffi_diag, "macos-arm64") == 0 {
+        record_check(names, stats, details, 7, "4. macOS Seatbelt Sandbox", 0, "extern fn on --target=macos-arm64 did not fail closed cleanly")
+    } elif hk == 3 {
+        _ = run_cmd("/usr/bin/codesign", ["/usr/bin/codesign", "--verify", "--verbose", mac_sb], child_env, rc_buf)
+        cs_sb_rc = rc_buf[0]
+        got_sb = trim_crlf(run_cmd(mac_sb, [mac_sb], [], rc_buf))
+        if cs_sb_rc == 0 and rc_buf[0] == 0 and str_eq(got_sb, "hello") == 1 {
+            record_check(names, stats, details, 7, "4. macOS Seatbelt Sandbox", 1, int_to_str(len(d_msb)) + " B W^X Mach-O, libSystem-only (codesign OK, live Darwin Seatbelt exec='hello', 0 svc #0, extern fail-closed)")
+        } else {
+            record_check(names, stats, details, 7, "4. macOS Seatbelt Sandbox", 0, "live macOS Seatbelt check failed cs=" + int_to_str(cs_sb_rc) + " rc=" + int_to_str(rc_buf[0]))
+        }
+    } else {
+        record_check(names, stats, details, 7, "4. macOS Seatbelt Sandbox", 1, int_to_str(len(d_msb)) + " B W^X Mach-O, libSystem-only (Seatbelt SBPL + _sandbox_init verified, 0 svc #0, extern fail-closed)")
+    }
+    _ = fs_unlink(mac_sb)
+    _ = fs_unlink(ffi_src)
+    _ = fs_unlink(ffi_out)
+    if hello_tmp_created == 1 { _ = fs_unlink(hello_src) }
+
+    # ---- Check 8: 5. Docs Hygiene Guard ----
+    git_bin = resolve_git_bin(path_raw, is_win)
+    md_list = run_cmd(git_bin, [git_bin, "ls-files", "-z", "*.md"], child_env, rc_buf)
+    if rc_buf[0] != 0 {
+        record_check(names, stats, details, 8, "5. Docs Hygiene Guard", 0, "git ls-files -z '*.md' failed rc=" + int_to_str(rc_buf[0]))
+    } else {
+        md_cnt = 0
+        hits_b = bytes_new(256)
+        n_ml = len(md_list)
+        ls = 0
+        for p_i in 0..(n_ml + 1) {
+            is_end = 0
+            if p_i == n_ml { is_end = 1 }
+            elif str_byte(md_list, p_i) == 0 { is_end = 1 }
+            if is_end == 1 {
+                le = p_i
+                if le > ls {
+                    md_path = str_slice(md_list, ls, le)
+                    if validate_rel_md_path(md_path) == 0 {
+                        if len(hits_b) < 256 {
+                            bytes_push_str(hits_b, md_path)
+                            bytes_push_str(hits_b, "(unsafe-path); ")
+                        }
+                    } else {
+                        raw_md = fs_read_nofollow(md_path, 8388608)
+                        md_rc = len(raw_md)
+                        if md_rc < 0 {
+                            if md_rc == -1 and fs_stat_size(md_path) < 0 {
+                                # Tracked file removed in working tree (parity with [[ -f ]] || continue)
+                            } elif len(hits_b) < 256 {
+                                bytes_push_str(hits_b, md_path)
+                                bytes_push_str(hits_b, "(read-err=")
+                                bytes_push_str(hits_b, int_to_str(md_rc))
+                                bytes_push_str(hits_b, "); ")
+                            }
+                        } else {
+                            md_data = sanitize(raw_md)
+                            md_cnt += 1
+                            hl = pr_check_md_hygiene(md_data)
+                            if hl > 0 and len(hits_b) < 256 {
+                                bytes_push_str(hits_b, md_path)
+                                bytes_push_str(hits_b, ":")
+                                bytes_push_str(hits_b, int_to_str(hl))
+                                bytes_push_str(hits_b, "; ")
+                            }
+                        }
+                    }
+                }
+                ls = p_i + 1
+            }
+        }
+        hits = bytes_take_str(hits_b)
+        if md_cnt == 0 {
+            record_check(names, stats, details, 8, "5. Docs Hygiene Guard", 0, "0 tracked *.md files found (run from repo root)")
+        } elif len(hits) == 0 {
+            record_check(names, stats, details, 8, "5. Docs Hygiene Guard", 1, int_to_str(md_cnt) + " tracked *.md files clean (0 local paths, 0 legacy names)")
+        } else {
+            record_check(names, stats, details, 8, "5. Docs Hygiene Guard", 0, "forbidden references found: " + hits)
+        }
+    }
+
+    t1 = clock_ns()
+    dt_ms = (t1 - t0) / 1000000
+    if dt_ms < 0 { dt_ms = 0 }
+
+    pass_cnt = 0
+    fail_cnt = 0
+    for ci in 0..9 {
+        if stats[ci] == 1 { pass_cnt += 1 }
+        else { fail_cnt += 1 }
+    }
+
+    if json_mode == 1 {
+        ok_s = "true"
+        if fail_cnt > 0 { ok_s = "false" }
+        out_j = bytes_new(2048)
+        bytes_push_str(out_j, "\{\"tool\":\"spar-principles\",\"ok\":" + ok_s + ",\"host\":\"" + host_label(hk) + "\",\"passed\":" + int_to_str(pass_cnt) + ",\"failed\":" + int_to_str(fail_cnt) + ",\"elapsed_ms\":" + int_to_str(dt_ms) + ",\"checks\":[")
+        for ci in 0..9 {
+            if ci > 0 { bytes_push_str(out_j, ",") }
+            st_s = "FAIL"
+            if stats[ci] == 1 { st_s = "PASS" }
+            bytes_push_str(out_j, "\{\"name\":\"" + json_esc(names[ci]) + "\",\"status\":\"" + st_s + "\",\"detail\":\"" + json_esc(details[ci]) + "\"\}")
+        }
+        bytes_push_str(out_j, "]\}")
+        print(bytes_take_str(out_j))
+    } else {
+        print("================================================================================")
+        print("SPAR PRINCIPLES GATE (Pure SparLang)  |  Host: " + host_label(hk) + "  |  Elapsed: " + int_to_str(dt_ms) + "ms")
+        print("================================================================================")
+        for ci in 0..9 {
+            st_s = "FAIL"
+            if stats[ci] == 1 { st_s = "PASS" }
+            print("  [" + st_s + "] " + pad_right(names[ci], 28) + "  " + details[ci])
+        }
+        print("================================================================================")
+        print("SUMMARY: " + int_to_str(pass_cnt) + " passed, " + int_to_str(fail_cnt) + " failed (total 9 checks)")
+        print("================================================================================")
+    }
+
+    if fail_cnt > 0 { exit(1) }
+    exit(0)
+}

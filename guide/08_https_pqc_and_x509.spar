@@ -1,0 +1,100 @@
+# @guide id: https_pqc_and_x509
+# @title: Offline-Runnable DNS, X.509 System CA, TLS 1.3 Hybrid PQC & HTTPS URL Validation
+# @tags: https, tls, pqc, x509, dns, security, networking
+# @allows: stdout, alloc, clock, net.connect, fs.read
+# @antipattern: Never leave TlsConfig with both ca_pem and cert_pin_sha256 empty (fails closed) or set insecure_skip_verify: true in production; never accept unvalidated HTTP URLs
+
+allow stdout
+allow alloc
+allow clock
+allow net.connect
+allow fs.read("/etc/ssl/certs")
+
+use std/crypto allow alloc
+use std/dns allow net.connect, fs.read, alloc
+use std/x509 allow alloc
+use std/tls allow net.connect, alloc
+use std/https allow net.connect, fs.read, clock, alloc
+
+run {
+    # 1. Strict HTTPS URL parsing (rejects plain http://, fragments #, userinfo @)
+    u = https_parse_url("https://api.example.com:8443/v1/models") catch e {
+        print("url parse failed: {e}")
+        exit(1)
+        ParsedUrl(host: "", port: 0, path: "")
+    }
+    bad_rejected = false
+    _bad = https_parse_url("http://insecure.example.com/") catch _e {
+        bad_rejected = true
+        ParsedUrl(host: "", port: 0, path: "")
+    }
+
+    # 2. Pure RFC 1035 DNS packet builder & resolv.conf parser (offline)
+    dns_pkt = dns_build_query(0x4242, u.host) catch e {
+        print("dns query failed: {e}")
+        exit(1)
+        bytes_new(1)
+    }
+    ns_csv = dns_parse_resolv_conf("nameserver 1.1.1.1\nnameserver 9.9.9.9\n")
+
+    # 3. Load & parse Linux system root CA bundle with pure-Spar X.509 DER/PEM parser
+    ca_pem = https_load_system_ca() catch e {
+        print("system CA load failed: {e}")
+        exit(1)
+        ""
+    }
+    packed_roots = x509_pem_to_der_list(ca_pem) catch e {
+        print("PEM parse failed: {e}")
+        exit(1)
+        bytes_new(1)
+    }
+    root_count = x509_pack_count(packed_roots) catch _e { 0 }
+    first_der = x509_pack_get(packed_roots, 0) catch _e { bytes_new(1) }
+    first_cert = x509_parse_cert(first_der) catch e {
+        print("cert parse failed: {e}")
+        exit(1)
+        _x509_empty_cert()
+    }
+
+    # 4. Construct fail-closed Hybrid PQC TLS 1.3 config & RFC 8446 0x11EC ClientHello
+    now = clock_unix_sec()
+    cfg = TlsConfig(
+        port: u.port,
+        sni: u.host,
+        ca_pem: ca_pem,
+        now_unix_s: now,
+        timeout_ms: 5000,
+        hybrid_pqc: true,
+        require_pqc: true,
+        insecure_skip_verify: false
+    )
+
+    # Verify fail-closed TlsConfig rejects missing trust anchor BEFORE opening a socket
+    empty_cfg = TlsConfig(port: 443, sni: u.host, timeout_ms: 1000)
+    fail_closed_ok = false
+    _r = tls_exchange_config("127.0.0.1", empty_cfg, str_to_bytes("GET / HTTP/1.1\r\n\r\n")) catch _e {
+        fail_closed_ok = true
+        TlsResult(data: bytes_new(1), negotiated_group: 0, cert_sha256: "", chain_depth: 0, got_close_notify: false)
+    }
+
+    # Build a real Hybrid X25519+ML-KEM-768 (0x11EC) ClientHello offline
+    seed_d = bytes_new(32)
+    seed_z = bytes_new(32)
+    x_priv = bytes_new(32)
+    for i in 0..32 {
+        bytes_push(seed_d, (i + 11) % 251)
+        bytes_push(seed_z, (i + 47) % 251)
+        bytes_push(x_priv, (i + 83) % 251)
+    }
+    hpk = bytes_new(1232)
+    hsk = bytes_new(2448)
+    _hkg = hybrid_kem_keygen(seed_d, seed_z, x_priv, hpk, hsk)
+    ch = tls_build_hybrid_pqc_client_hello(cfg.sni, seed_d, hpk, x25519_public_key(x_priv))
+
+    ok = bad_rejected and ((len(dns_pkt) > 20) and ((root_count > 10) and (first_cert.is_ca and (fail_closed_ok and (len(ch) > 1300)))))
+    if not ok {
+        print("https/pqc/x509 verification failed")
+        exit(1)
+    }
+    print("url={u.host}:{u.port}{u.path} dns_ns={ns_csv} ca_roots={root_count} pqc_ch_bytes={len(ch)} fail_closed={fail_closed_ok}")
+}

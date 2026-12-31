@@ -1,0 +1,14 @@
+# Build artifacts (keep bin/spar tracked as the zero-C self-hosted compiler!)
+stage0/neo0
+stage0/build/
+*.o
+a.out
+*.scir
+__pycache__/
+*.pyc
+.DS_Store
+
+website-copy/
+.spar-ci/
+bin/spar-ci
+bin/spar-ci.exe

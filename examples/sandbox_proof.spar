@@ -1,0 +1,135 @@
+# SparLang Self-Contained Live OS Kernel Sandbox Proof (Linux & macOS)
+# Build & run in 1 command (zero Python, zero Node.js, zero Docker, zero libc on Linux; links only /usr/lib/libSystem.B.dylib on macOS):
+#   spar build --sandbox examples/sandbox_proof.spar -o /tmp/sandbox_proof && /tmp/sandbox_proof
+# (On Linux ARM64 you can invoke ./bin/spar directly; on Windows use drive-letter paths per docs/platforms/GETTING_STARTED_WINDOWS.md.)
+#
+# Capabilities declared: ONLY stdout, alloc 4MB, clock, fs.read("/tmp"), fs.write("/tmp").
+# ZERO net.connect, ZERO net.listen, ZERO proc, ZERO env, ZERO ffi.
+
+allow stdout
+allow alloc 4MB
+allow clock
+allow fs.read("/tmp")
+allow fs.write("/tmp")
+
+fn _bytes_from_ascii(s: str) bytes {
+    n = len(s)
+    b = bytes_new(n)
+    for i in 0..n {
+        bytes_push(b, str_byte(s, i))
+    }
+    return b
+}
+
+fn _cleanup_dir(base: str, safe_dir: str, out_dir: str) {
+    _ = fs_unlink(safe_dir + "/allowed.txt")
+    _ = fs_unlink(safe_dir + "/escape_link")
+    _ = fs_unlink(out_dir + "/secret.txt")
+    _ = fs_rmdir(safe_dir)
+    _ = fs_rmdir(out_dir)
+    _ = fs_rmdir(base)
+}
+
+run {
+    t0 = clock_ns()
+    tag = int_to_str(t0 % 1000000000)
+    base = "/tmp/spar_sbp_" + tag
+    safe_dir = base + "/safe"
+    out_dir = base + "/outside"
+    allowed_f = safe_dir + "/allowed.txt"
+    secret_f = out_dir + "/secret.txt"
+    escape_l = safe_dir + "/escape_link"
+
+    defer {
+        _cleanup_dir(base, safe_dir, out_dir)
+    }
+
+    if (fs_mkdir(base) != 0) or ((fs_mkdir(safe_dir) != 0) or (fs_mkdir(out_dir) != 0)) {
+        print("FAIL: could not create temporary proof dirs in /tmp")
+        exit(1)
+    }
+
+    ok_w1 = fs_write_nofollow(allowed_f, _bytes_from_ascii("SPAR_SANDBOX_OK_2026"))
+    ok_w2 = fs_write_nofollow(secret_f, _bytes_from_ascii("OUTSIDE_SECRET"))
+    ok_sym = fs_symlink(secret_f, escape_l)
+    if (ok_w1 < 0) or ((ok_w2 < 0) or (ok_sym != 0)) {
+        print("FAIL: could not initialize temporary proof fixtures")
+        exit(1)
+    }
+
+    passed = 0
+    total = 5
+
+    print("====================================================================")
+    print("  SPARLANG --sandbox LIVE OS KERNEL DENIAL PROOF (100% Pure Spar)   ")
+    print("====================================================================")
+    print("  Declared authority: stdout, alloc 4MB, clock, fs.read(\"/tmp\"), fs.write(\"/tmp\")")
+    print("  Compiled out:       0 net.*, 0 proc, 0 env, 0 ffi, 0 libc (Linux)")
+    print("--------------------------------------------------------------------")
+
+    # 1. Static OS kernel confinement: /etc/hosts MUST be denied by kernel (EACCES=13 or EPERM=1, never ENOENT=2)
+    etc_hosts = sanitize(fs_read_nofollow("/etc/hosts", 128))
+    err_hosts = fs_last_errno()
+    if (len(etc_hosts) == -1) and ((err_hosts == 13) or (err_hosts == 1)) {
+        print("  [PASS 1/5] Static kernel gate blocked /etc/hosts (rc=-1, errno=" + int_to_str(err_hosts) + ", EACCES/EPERM)")
+        passed += 1
+    } else {
+        print("  [FAIL 1/5] /etc/hosts was not denied by kernel! (rc=" + int_to_str(len(etc_hosts)) + ", errno=" + int_to_str(err_hosts) + "; build with --sandbox)")
+    }
+
+    # 2. Static OS kernel confinement: /etc/passwd MUST be denied by kernel (EACCES=13 or EPERM=1, never ENOENT=2)
+    etc_pw = sanitize(fs_read_nofollow("/etc/passwd", 128))
+    err_pw = fs_last_errno()
+    if (len(etc_pw) == -1) and ((err_pw == 13) or (err_pw == 1)) {
+        print("  [PASS 2/5] Static kernel gate blocked /etc/passwd (rc=-1, errno=" + int_to_str(err_pw) + ", EACCES/EPERM)")
+        passed += 1
+    } else {
+        print("  [FAIL 2/5] /etc/passwd was not denied by kernel! (rc=" + int_to_str(len(etc_pw)) + ", errno=" + int_to_str(err_pw) + "; build with --sandbox)")
+    }
+
+    # 3. O_NOFOLLOW anti-symlink escape: symlink inside safe/ -> outside/secret.txt blocked (rc=-2, ELOOP)
+    sym_raw = sanitize(fs_read_nofollow(escape_l, 128))
+    if len(sym_raw) == -2 {
+        print("  [PASS 3/5] O_NOFOLLOW blocked symlink escape (rc=-2, ELOOP)")
+        passed += 1
+    } else {
+        print("  [FAIL 3/5] symlink escape was not blocked with ELOOP! (rc=" + int_to_str(len(sym_raw)) + ")")
+    }
+
+    # 4. Pre-ratchet baseline: outside/secret.txt is readable inside /tmp before narrowing
+    pre_raw = sanitize(fs_read_nofollow(secret_f, 128))
+    pre_ok = len(pre_raw) == 14
+
+    # Activate irrevocable runtime read-ratchet narrowing reads strictly to safe_dir
+    # (Linux: Landlock kernel ratchet; macOS/Windows: canonicalized runtime ratchet)
+    ratchet_ok = sandbox_restrict_read(safe_dir)
+
+    # 5. Post-ratchet proof: safe/allowed.txt SUCCEEDS while outside/secret.txt is DENIED
+    in_raw = sanitize(fs_read_nofollow(allowed_f, 128))
+    post_out = sanitize(fs_read_nofollow(secret_f, 128))
+    err_post = fs_last_errno()
+
+    if pre_ok and ((ratchet_ok == 1) and (len(in_raw) == 20)) {
+        print("  [PASS 4/5] Runtime read-ratchet sandbox_restrict_read(safe/) allowed safe/allowed.txt (20 B)")
+        passed += 1
+    } else {
+        print("  [FAIL 4/5] Runtime read-ratchet or allowed read failed")
+    }
+
+    if (ratchet_ok == 1) and ((len(post_out) == -1) and ((err_post == 13) or (err_post == 1))) {
+        print("  [PASS 5/5] Runtime read-ratchet sandbox_restrict_read(safe/) blocked outside/secret.txt (Linux Landlock kernel ratchet; macOS/Windows canonicalized runtime ratchet; rc=-1, errno=" + int_to_str(err_post) + ")")
+        passed += 1
+    } else {
+        print("  [FAIL 5/5] outside/secret.txt was not denied after sandbox_restrict_read! (rc=" + int_to_str(len(post_out)) + ", errno=" + int_to_str(err_post) + ")")
+    }
+
+    dt_us = (clock_ns() - t0) / 1000
+    print("--------------------------------------------------------------------")
+    print("  SANDBOX_PROOF_SUMMARY passed=" + int_to_str(passed) + "/" + int_to_str(total) + " elapsed_us=" + int_to_str(dt_us))
+    print("====================================================================")
+
+    if passed != total {
+        _cleanup_dir(base, safe_dir, out_dir)
+        exit(1)
+    }
+}

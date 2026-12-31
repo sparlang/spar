@@ -1,0 +1,775 @@
+# std/kv.spar — Pure Zero-C Durable Embedded Key-Value Store (WAL + MemTable + SSTable)
+# Features O(1) open-addressed hash-indexed lookups, O(1) fdatasync'd WAL appends
+# (fs_append_file), atomic crash-safe SSTable compaction & WAL tail cleanup
+# (fs_write_file_sync + fs_rename), SHA-256 integrity checksums per record,
+# lexicographically sorted SSTables, and tombstone deletes.
+# Import with: `use std/kv allow fs.read, fs.write, alloc`
+
+allow fs.read
+allow fs.write
+allow alloc
+
+use std/path
+use std/fs allow fs.read, fs.write, alloc
+use std/crypto allow alloc
+
+# -----------------------------------------------------------------------------
+# 1. Checksummed WAL / SSTable Frame Codec (`OP|key_hex|val_hex|sha256_16\n`)
+# -----------------------------------------------------------------------------
+
+pure fn _kv_has_nul(s: str) bool {
+    n = len(s)
+    for i in 0..n {
+        if str_byte(s, i) == 0 { return true }
+    }
+    return false
+}
+
+pure fn _kv_is_valid_hex(s: str) bool {
+    n = len(s)
+    if (n % 2) != 0 { return false }
+    for i in 0..n {
+        c = str_byte(s, i)
+        is_d = (c >= 48) and (c <= 57)
+        is_lo = (c >= 97) and (c <= 102)
+        is_hi = (c >= 65) and (c <= 70)
+        if not ((is_d or is_lo) or is_hi) {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn _kv_starts_with(s: str, prefix: str) bool {
+    np = len(prefix)
+    if len(s) < np { return false }
+    for i in 0..np {
+        if str_byte(s, i) != str_byte(prefix, i) { return false }
+    }
+    return true
+}
+
+pure fn _kv_hash(s: str) int {
+    h = 2166136261
+    n = len(s)
+    for i in 0..n {
+        h = ((h ^ str_byte(s, i)) * 16777619) & 0xFFFFFFFF
+    }
+    return (h ^ (h >> 16)) & 0xFFFFFFFF
+}
+
+pure fn _kv_hash_no_nul(s: str) int {
+    h = 2166136261
+    n = len(s)
+    for i in 0..n {
+        c = str_byte(s, i)
+        if c == 0 { return -1 }
+        h = ((h ^ c) * 16777619) & 0xFFFFFFFF
+    }
+    return (h ^ (h >> 16)) & 0xFFFFFFFF
+}
+
+fn _kv_checksum(payload: str) str {
+    h = sha256_hex(payload)
+    return str_slice(h, 0, 16)
+}
+
+fn _kv_encode_frame(op: str, key: str, val: str) str {
+    kh = bytes_to_hex(str_to_bytes(key))
+    vh = bytes_to_hex(str_to_bytes(val))
+    body = op + "|" + kh + "|" + vh
+    chk = _kv_checksum(body)
+    return body + "|" + chk + "\n"
+}
+
+fn _kv_append_str_bytes(dst: bytes, s: str) {
+    n = len(s)
+    for i in 0..n {
+        bytes_push(dst, str_byte(s, i))
+    }
+}
+
+pure fn _kv_str_lt(a: str, b: str) bool {
+    na = len(a)
+    nb = len(b)
+    lim = na
+    if nb < lim { lim = nb }
+    for i in 0..lim {
+        ca = str_byte(a, i)
+        cb = str_byte(b, i)
+        if ca < cb { return true }
+        if ca > cb { return false }
+    }
+    return na < nb
+}
+
+fn _kv_find_pipe(s: str, start: int) int {
+    n = len(s)
+    for i in start..n {
+        if str_byte(s, i) == 124 { return i }
+    }
+    return -1
+}
+
+# -----------------------------------------------------------------------------
+# 2. KvStore: O(1) Hash-Indexed MemTable + Atomic WAL + Sorted SSTable
+# -----------------------------------------------------------------------------
+
+record KvStore {
+    dir: str
+    wal_path: str
+    sst_path: str
+    wal_buf: str
+    keys: [str]
+    vals: [str]
+    alive: [int]
+    live_count: int
+    wal_records: int
+    corrupt_frames: int
+    ht_slots: [int]
+    ht_cap: int = 0
+    wal_dirty: int = 0
+
+    fn _reset_mem() {
+        keys = seq_new(32)
+        vals = seq_new(32)
+        alive = seq_new(32)
+        ht_cap = 64
+        ht_slots = ints_new(64)
+        live_count = 0
+        wal_records = 0
+        corrupt_frames = 0
+        wal_buf = ""
+        wal_dirty = 0
+    }
+
+    fn init(store_dir: str) {
+        dir = store_dir
+        if (len(store_dir) == 0) or _kv_has_nul(store_dir) {
+            wal_path = ""
+            sst_path = ""
+        } else {
+            wal_path = path_join(store_dir, "wal.log")
+            sst_path = path_join(store_dir, "data.sst")
+        }
+        _reset_mem()
+    }
+
+    fn _ht_rehash(new_cap: int) {
+        cap = new_cap
+        if cap < 64 { cap = 64 }
+        tbl = ints_new(cap)
+        mask = cap - 1
+        nk = len(keys)
+        for i in 0..nk {
+            b = _kv_hash(keys[i]) & mask
+            for tbl[b] != 0 {
+                b = (b + 1) & mask
+            }
+            ints_set(tbl, b, i + 1)
+        }
+        ht_slots = tbl
+        ht_cap = cap
+    }
+
+    fn _find_slot_hashed(k: str, kh: int) int {
+        if ht_cap <= 0 { return -1 }
+        mask = ht_cap - 1
+        b = kh & mask
+        tbl = ht_slots
+        probes = 0
+        for probes < ht_cap {
+            entry = tbl[b]
+            if entry == 0 { return -1 }
+            slot = entry - 1
+            if keys[slot] == k { return slot }
+            b = (b + 1) & mask
+            probes += 1
+        }
+        return -1
+    }
+
+    fn _find_slot(k: str) int {
+        return _find_slot_hashed(k, _kv_hash(k))
+    }
+
+    fn _apply_put_mem_hashed(k: str, v: str, kh: int) {
+        if ht_cap <= 0 {
+            ht_cap = 64
+            ht_slots = ints_new(64)
+        }
+        idx = _find_slot_hashed(k, kh)
+        if idx >= 0 {
+            vs = vals
+            vs[idx] = v
+            al = alive
+            if al[idx] == 0 {
+                al[idx] = 1
+                live_count += 1
+            }
+            return
+        }
+        if ((len(keys) + 1) * 10) >= (ht_cap * 7) {
+            _ht_rehash(ht_cap * 2)
+        }
+        slot = len(keys)
+        push(keys, k)
+        push(vals, v)
+        push(alive, 1)
+        mask = ht_cap - 1
+        b = kh & mask
+        tbl = ht_slots
+        for tbl[b] != 0 {
+            b = (b + 1) & mask
+        }
+        ints_set(tbl, b, slot + 1)
+        live_count += 1
+    }
+
+    fn _apply_put_mem(k: str, v: str) {
+        _apply_put_mem_hashed(k, v, _kv_hash(k))
+    }
+
+    fn _apply_del_mem_hashed(k: str, kh: int) {
+        idx = _find_slot_hashed(k, kh)
+        if idx >= 0 {
+            al = alive
+            if al[idx] == 1 {
+                al[idx] = 0
+                vs = vals
+                vs[idx] = ""
+                live_count -= 1
+            }
+        }
+    }
+
+    fn _apply_del_mem(k: str) {
+        _apply_del_mem_hashed(k, _kv_hash(k))
+    }
+
+    fn _replay_text(text: str) int {
+        applied = 0
+        n = len(text)
+        pos = 0
+        for pos < n {
+            nl = pos
+            for (nl < n) and (str_byte(text, nl) != 10) {
+                nl += 1
+            }
+            if nl >= n {
+                if nl > pos {
+                    corrupt_frames += 1
+                }
+                break
+            }
+            line = str_slice(text, pos, nl)
+            pos = nl + 1
+            if len(line) == 0 {
+                corrupt_frames += 1
+                continue
+            }
+            p1 = _kv_find_pipe(line, 0)
+            if p1 != 1 {
+                corrupt_frames += 1
+                continue
+            }
+            p2 = _kv_find_pipe(line, p1 + 1)
+            if p2 < 0 {
+                corrupt_frames += 1
+                continue
+            }
+            p3 = _kv_find_pipe(line, p2 + 1)
+            if p3 < 0 {
+                corrupt_frames += 1
+                continue
+            }
+            body = str_slice(line, 0, p3)
+            got_chk = str_slice(line, p3 + 1, len(line))
+            exp_chk = _kv_checksum(body)
+            if got_chk != exp_chk {
+                corrupt_frames += 1
+                continue
+            }
+            op = str_slice(line, 0, 1)
+            if (op != "P") and (op != "D") {
+                corrupt_frames += 1
+                continue
+            }
+            kh = str_slice(line, p1 + 1, p2)
+            vh = str_slice(line, p2 + 1, p3)
+            if (not _kv_is_valid_hex(kh)) or (not _kv_is_valid_hex(vh)) {
+                corrupt_frames += 1
+                continue
+            }
+            if (op == "D") and (len(vh) != 0) {
+                corrupt_frames += 1
+                continue
+            }
+            kb = hex_to_bytes(kh)
+            vb = hex_to_bytes(vh)
+            k = str_slice(kb, 0, len(kb))
+            v = str_slice(vb, 0, len(vb))
+            if _kv_has_nul(k) {
+                corrupt_frames += 1
+                continue
+            }
+            if op == "P" {
+                _apply_put_mem(k, v)
+                applied += 1
+            } else {
+                _apply_del_mem(k)
+                applied += 1
+            }
+        }
+        return applied
+    }
+
+    fn _replay_wal_into(text: str, clean_wal: bytes) int {
+        applied = 0
+        n = len(text)
+        pos = 0
+        corrupted = false
+        for pos < n {
+            frame_start = pos
+            nl = pos
+            for (nl < n) and (str_byte(text, nl) != 10) {
+                nl += 1
+            }
+            if nl >= n {
+                if nl > pos {
+                    corrupt_frames += 1
+                }
+                break
+            }
+            line = str_slice(text, pos, nl)
+            pos = nl + 1
+            if corrupted {
+                corrupt_frames += 1
+                continue
+            }
+            if len(line) == 0 {
+                corrupt_frames += 1
+                corrupted = true
+                continue
+            }
+            p1 = _kv_find_pipe(line, 0)
+            if p1 != 1 {
+                corrupt_frames += 1
+                corrupted = true
+                continue
+            }
+            p2 = _kv_find_pipe(line, p1 + 1)
+            if p2 < 0 {
+                corrupt_frames += 1
+                corrupted = true
+                continue
+            }
+            p3 = _kv_find_pipe(line, p2 + 1)
+            if p3 < 0 {
+                corrupt_frames += 1
+                corrupted = true
+                continue
+            }
+            body = str_slice(line, 0, p3)
+            got_chk = str_slice(line, p3 + 1, len(line))
+            exp_chk = _kv_checksum(body)
+            if got_chk != exp_chk {
+                corrupt_frames += 1
+                corrupted = true
+                continue
+            }
+            op = str_slice(line, 0, 1)
+            if (op != "P") and (op != "D") {
+                corrupt_frames += 1
+                corrupted = true
+                continue
+            }
+            kh = str_slice(line, p1 + 1, p2)
+            vh = str_slice(line, p2 + 1, p3)
+            if (not _kv_is_valid_hex(kh)) or (not _kv_is_valid_hex(vh)) {
+                corrupt_frames += 1
+                corrupted = true
+                continue
+            }
+            if (op == "D") and (len(vh) != 0) {
+                corrupt_frames += 1
+                corrupted = true
+                continue
+            }
+            kb = hex_to_bytes(kh)
+            vb = hex_to_bytes(vh)
+            k = str_slice(kb, 0, len(kb))
+            v = str_slice(vb, 0, len(vb))
+            if _kv_has_nul(k) {
+                corrupt_frames += 1
+                corrupted = true
+                continue
+            }
+            if op == "P" {
+                _apply_put_mem(k, v)
+                for ci in frame_start..(nl + 1) {
+                    bytes_push(clean_wal, str_byte(text, ci))
+                }
+                applied += 1
+            } else {
+                _apply_del_mem(k)
+                for ci in frame_start..(nl + 1) {
+                    bytes_push(clean_wal, str_byte(text, ci))
+                }
+                applied += 1
+            }
+        }
+        return applied
+    }
+
+    fn open() int {
+        _reset_mem()
+        if ((len(dir) == 0) or _kv_has_nul(dir)) or
+           ((len(wal_path) == 0) or (_kv_has_nul(wal_path) or _kv_has_nul(sst_path))) {
+            return -1
+        }
+
+        sst_corrupt = 0
+        wal_corrupt = 0
+        total = 0
+        if fs_exists(sst_path) {
+            sst_txt = fs_read_str(sst_path) catch _e {
+                _reset_mem()
+                return -1
+                ""
+            }
+            total += _replay_text(sst_txt)
+            sst_corrupt = corrupt_frames
+        }
+        if fs_exists(wal_path) {
+            w_txt = fs_read_str(wal_path) catch _e {
+                _reset_mem()
+                return -2
+                ""
+            }
+            before_wal = corrupt_frames
+            clean_wal = bytes_new(len(w_txt) + 64)
+            n_w = _replay_wal_into(w_txt, clean_wal)
+            wal_corrupt = corrupt_frames - before_wal
+            wal_records = n_w
+            total += n_w
+            if wal_corrupt > 0 {
+                wal_tmp = path_join(dir, "wal.log.tmp")
+                clen = len(clean_wal)
+                wrc = fs_write_file_sync(wal_tmp, clean_wal)
+                if (wrc < 0) or (wrc != clen) {
+                    _reset_mem()
+                    return -1
+                }
+                rrc = fs_rename(wal_tmp, wal_path)
+                if rrc < 0 {
+                    _reset_mem()
+                    return -1
+                }
+            }
+        }
+        if wal_corrupt == 0 {
+            chk_w = fs_append_file(wal_path, bytes_new(0))
+            if chk_w < 0 {
+                _reset_mem()
+                return -1
+            }
+        }
+        corrupt_frames = sst_corrupt + wal_corrupt
+        wal_dirty = 0
+        return total
+    }
+
+    fn put(k: str, v: str) int {
+        if wal_dirty != 0 {
+            return -1
+        }
+        if (len(wal_path) == 0) or _kv_has_nul(wal_path) {
+            return -1
+        }
+        kh = _kv_hash_no_nul(k)
+        if kh < 0 {
+            return -1
+        }
+        frame = _kv_encode_frame("P", k, v)
+        fbytes = str_to_bytes(frame)
+        flen = len(fbytes)
+        wrc = fs_append_file(wal_path, fbytes)
+        if (wrc < 0) or (wrc != flen) {
+            wal_dirty = 1
+            corrupt_frames += 1
+            return -1
+        }
+        _apply_put_mem_hashed(k, v, kh)
+        wal_records += 1
+        return live_count
+    }
+
+    fn put_batch(ks: [str], vs: [str]) int {
+        if wal_dirty != 0 {
+            return -1
+        }
+        if (len(wal_path) == 0) or _kv_has_nul(wal_path) {
+            return -1
+        }
+        n = len(ks)
+        if n != len(vs) {
+            return -1
+        }
+        if n == 0 {
+            return live_count
+        }
+        hashes = ints_new(n)
+        exact_total = 0
+        for i in 0..n {
+            kh = _kv_hash_no_nul(ks[i])
+            if kh < 0 {
+                return -1
+            }
+            ints_set(hashes, i, kh)
+            exact_total += 21 + (2 * (len(ks[i]) + len(vs[i])))
+        }
+        batch_bytes = bytes_new(exact_total + 64)
+        for i in 0..n {
+            bytes_push_str(batch_bytes, _kv_encode_frame("P", ks[i], vs[i]))
+        }
+        blen = len(batch_bytes)
+        wrc = fs_append_file(wal_path, batch_bytes)
+        if (wrc < 0) or (wrc != blen) {
+            wal_dirty = 1
+            corrupt_frames += 1
+            return -1
+        }
+        if ht_cap <= 0 {
+            ht_cap = 64
+            ht_slots = ints_new(64)
+        }
+        need_slots = len(keys) + n
+        if (need_slots * 10) >= (ht_cap * 7) {
+            new_cap = ht_cap
+            for (need_slots * 10) >= (new_cap * 7) {
+                new_cap = new_cap * 2
+            }
+            _ht_rehash(new_cap)
+        }
+        for i in 0..n {
+            _apply_put_mem_hashed(ks[i], vs[i], hashes[i])
+        }
+        wal_records += n
+        return live_count
+    }
+
+    fn delete(k: str) int {
+        if wal_dirty != 0 {
+            return -1
+        }
+        if (len(wal_path) == 0) or _kv_has_nul(wal_path) {
+            return -1
+        }
+        kh = _kv_hash_no_nul(k)
+        if kh < 0 {
+            return -1
+        }
+        frame = _kv_encode_frame("D", k, "")
+        fbytes = str_to_bytes(frame)
+        flen = len(fbytes)
+        wrc = fs_append_file(wal_path, fbytes)
+        if (wrc < 0) or (wrc != flen) {
+            wal_dirty = 1
+            corrupt_frames += 1
+            return -1
+        }
+        _apply_del_mem_hashed(k, kh)
+        wal_records += 1
+        return live_count
+    }
+
+    fn get(k: str) str? {
+        kh = _kv_hash_no_nul(k)
+        if kh < 0 { return none }
+        idx = _find_slot_hashed(k, kh)
+        if (idx >= 0) and (alive[idx] == 1) {
+            return vals[idx]
+        }
+        return none
+    }
+
+    fn has(k: str) bool {
+        kh = _kv_hash_no_nul(k)
+        if kh < 0 { return false }
+        idx = _find_slot_hashed(k, kh)
+        return (idx >= 0) and (alive[idx] == 1)
+    }
+
+    fn count() int {
+        return live_count
+    }
+
+    fn live_keys() [str] {
+        out = seq_new(live_count + 8)
+        nk = len(keys)
+        for i in 0..nk {
+            if alive[i] == 1 {
+                push(out, keys[i])
+            }
+        }
+        return out
+    }
+
+    fn scan_prefix(prefix: str) [str] {
+        out = seq_new(16)
+        nk = len(keys)
+        for i in 0..nk {
+            if (alive[i] == 1) and _kv_starts_with(keys[i], prefix) {
+                push(out, keys[i])
+            }
+        }
+        return out
+    }
+
+    fn compact() int {
+        if ((len(dir) == 0) or _kv_has_nul(dir)) or
+           ((len(sst_path) == 0) or (_kv_has_nul(sst_path) or _kv_has_nul(wal_path))) {
+            return -1
+        }
+        # 1. Collect live entries and sort lexicographically by key (Shell sort)
+        live_k = seq_new(live_count + 8)
+        live_v = seq_new(live_count + 8)
+        live_a = seq_new(live_count + 8)
+        nk = len(keys)
+        for i in 0..nk {
+            if alive[i] == 1 {
+                push(live_k, keys[i])
+                push(live_v, vals[i])
+                push(live_a, 1)
+            }
+        }
+        nl = len(live_k)
+        if nl > 1 {
+            h = 1
+            for ((h * 3) + 1) < nl {
+                h = (h * 3) + 1
+            }
+            for h >= 1 {
+                for i in h..nl {
+                    ck = live_k[i]
+                    cv = live_v[i]
+                    j = i
+                    for (j >= h) and _kv_str_lt(ck, live_k[j - h]) {
+                        live_k[j] = live_k[j - h]
+                        live_v[j] = live_v[j - h]
+                        j -= h
+                    }
+                    live_k[j] = ck
+                    live_v[j] = cv
+                }
+                h = h / 3
+            }
+        }
+
+        # 2. Pre-compute exact required byte length and serialize sorted SSTable entries
+        exact_total = 0
+        for i in 0..nl {
+            exact_total += 21 + (2 * (len(live_k[i]) + len(live_v[i])))
+        }
+        sst_bytes = bytes_new(exact_total + 64)
+        for i in 0..nl {
+            _kv_append_str_bytes(sst_bytes, _kv_encode_frame("P", live_k[i], live_v[i]))
+        }
+
+        # 3. Write & fdatasync temp SSTable, then atomically replace data.sst
+        sst_tmp = path_join(dir, "data.sst.tmp")
+        sst_len = len(sst_bytes)
+        w1 = fs_write_file_sync(sst_tmp, sst_bytes)
+        if (w1 < 0) or (w1 != sst_len) { return -1 }
+        r1 = fs_rename(sst_tmp, sst_path)
+        if r1 < 0 { return -1 }
+
+        # 4. Write & fdatasync empty temp WAL, then atomically replace wal.log
+        wal_tmp = path_join(dir, "wal.log.tmp")
+        empty_wal = bytes_new(0)
+        w2 = fs_write_file_sync(wal_tmp, empty_wal)
+        if (w2 < 0) or (w2 != 0) { return -2 }
+        r2 = fs_rename(wal_tmp, wal_path)
+        if r2 < 0 { return -2 }
+
+        # 5. Swap in-memory tables and rebuild O(1) open-addressed hash index
+        new_cap = 64
+        for ((nl + 1) * 10) >= (new_cap * 7) {
+            new_cap = new_cap * 2
+        }
+        new_tbl = ints_new(new_cap)
+        mask = new_cap - 1
+        for i in 0..nl {
+            b = _kv_hash(live_k[i]) & mask
+            for new_tbl[b] != 0 {
+                b = (b + 1) & mask
+            }
+            ints_set(new_tbl, b, i + 1)
+        }
+        wal_buf = ""
+        keys = live_k
+        vals = live_v
+        alive = live_a
+        ht_slots = new_tbl
+        ht_cap = new_cap
+        live_count = nl
+        wal_records = 0
+        wal_dirty = 0
+        return nl
+    }
+}
+
+# -----------------------------------------------------------------------------
+# 3. Ergonomic Functional Wrappers
+# -----------------------------------------------------------------------------
+
+fn kv_open(store_dir: str) KvStore ! str {
+    kv = KvStore(dir: "", wal_path: "", sst_path: "", wal_buf: "", keys: seq_new(1), vals: seq_new(1), alive: seq_new(1), live_count: 0, wal_records: 0, corrupt_frames: 0)
+    kv.init(store_dir)
+    rc = kv.open()
+    if rc < 0 {
+        fail "kv: open failed"
+    }
+    return kv
+}
+
+fn kv_put(kv: KvStore, k: str, v: str) int {
+    s = kv
+    return s.put(k, v)
+}
+
+fn kv_put_batch(kv: KvStore, ks: [str], vs: [str]) int {
+    s = kv
+    return s.put_batch(ks, vs)
+}
+
+fn kv_get(kv: KvStore, k: str) str? {
+    return kv.get(k)
+}
+
+fn kv_delete(kv: KvStore, k: str) int {
+    s = kv
+    return s.delete(k)
+}
+
+fn kv_has(kv: KvStore, k: str) bool {
+    return kv.has(k)
+}
+
+fn kv_count(kv: KvStore) int {
+    return kv.count()
+}
+
+fn kv_compact(kv: KvStore) int {
+    s = kv
+    return s.compact()
+}
+
+fn kv_keys(kv: KvStore) [str] {
+    return kv.live_keys()
+}
+
+fn kv_scan_prefix(kv: KvStore, prefix: str) [str] {
+    return kv.scan_prefix(prefix)
+}

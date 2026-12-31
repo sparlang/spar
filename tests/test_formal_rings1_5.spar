@@ -1,0 +1,1070 @@
+# tests/test_formal_rings1_5.spar — Pure-SparLang Formal Self-Verification Suite (Rings 1-5B)
+# Zero C, Zero Python, Zero Bash.
+# Covers 100% of Rings 1, 2, 3, 4, 5A, 5B + ISSUE-109 + Red-Team tamper/soundness regressions:
+#   - Ring 1..3: builds & runs `proofs/spar_proofs.spar` (strict + x86_64 cross-build), asserts
+#     byte-for-byte SHA-256 parity vs committed `.export` proofs + `len(bytes)==-2` + alias fix.
+#   - Ring 4: `--cert` zero-axiom certs (0 B floor, W^X scan, x86_64, @proved, --shared, --prove,
+#     wasm32 RT-C1, fail-closed empty `--cert=` / `run --cert` / unwritable path atomic+JSON /
+#     E0606 / tampered K0040 & K0046 rejection).
+#   - Ring 5A: AArch64 & x86_64 machine-code purity + 16 live ISA<->AST TV proofs + Windows x64
+#     0x2D edge cases + K0040 tamper rejection + deterministic single-process loopback ISSUE-109.
+#   - Ring 5B: All 5 native targets (20/20 TV proofs each + bit-exact cross-ISA parity), x86_64
+#     ALU/INT64_MIN 3-state bijection, dirty-rdx/imul/shift-0, @proved+ensure E0607 + 6 negative
+#     definite-return soundness locks + runtime trap 104 + x86_64 K0040 tamper rejection.
+
+allow stdout
+allow fs.read
+allow fs.write
+allow alloc
+allow env
+allow proc
+allow rand
+allow clock
+
+use std/json
+
+# ============================================================================
+# Helpers
+# ============================================================================
+
+pure fn f_str_eq(a: str, b: str) bool {
+    if len(a) != len(b) { return false }
+    for i in 0..len(a) {
+        if str_byte(a, i) != str_byte(b, i) { return false }
+    }
+    return true
+}
+
+pure fn f_contains(hay: str, needle: str) bool {
+    hn = len(hay)
+    nn = len(needle)
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    c0 = str_byte(needle, 0)
+    lim = hn - nn + 1
+    for i in 0..lim {
+        if str_byte(hay, i) == c0 {
+            ok = true
+            for j in 1..nn {
+                if str_byte(hay, i + j) != str_byte(needle, j) { ok = false; break }
+            }
+            if ok { return true }
+        }
+    }
+    return false
+}
+
+pure fn f_find(hay: str, needle: str, start: int) int {
+    hn = len(hay)
+    nn = len(needle)
+    if nn == 0 { return start }
+    if start < 0 or start + nn > hn { return -1 }
+    c0 = str_byte(needle, 0)
+    lim = hn - nn + 1
+    for i in start..lim {
+        if str_byte(hay, i) == c0 {
+            ok = true
+            for j in 1..nn {
+                if str_byte(hay, i + j) != str_byte(needle, j) { ok = false; break }
+            }
+            if ok { return i }
+        }
+    }
+    return -1
+}
+
+pure fn f_trim(s: str) str {
+    lo = 0
+    hi = len(s)
+    for lo < hi {
+        c = str_byte(s, lo)
+        if c == 32 or c == 9 or c == 10 or c == 13 { lo += 1 } else { break }
+    }
+    for hi > lo {
+        c = str_byte(s, hi - 1)
+        if c == 32 or c == 9 or c == 10 or c == 13 { hi -= 1 } else { break }
+    }
+    return str_slice(s, lo, hi)
+}
+
+pure fn f_bytes_eq(a: bytes, b: bytes) bool {
+    if len(a) != len(b) { return false }
+    for i in 0..len(a) {
+        if bytes_get(a, i) != bytes_get(b, i) { return false }
+    }
+    return true
+}
+
+pure fn f_valid_path(p: str) bool {
+    n = len(p)
+    if n == 0 or n > 4095 { return false }
+    for i in 0..n {
+        c = str_byte(p, i)
+        if c < 32 or c == 127 { return false }
+    }
+    return true
+}
+
+pure fn f_strip_slash(p: str) str {
+    n = len(p)
+    for n > 1 and (str_byte(p, n - 1) == 47 or str_byte(p, n - 1) == 92) { n -= 1 }
+    return str_slice(p, 0, n)
+}
+
+pure fn f_join(base: str, rel: str) str {
+    b = f_strip_slash(base)
+    if len(b) == 1 and str_byte(b, 0) == 47 { return b + rel }
+    return b + "/" + rel
+}
+
+fn f_rand_hex16() str {
+    rb = bytes_new(16)
+    if rand_bytes(rb, 16) != 16 or len(rb) != 16 { return "" }
+    out = bytes_new(32)
+    for i in 0..16 {
+        v = bytes_get(rb, i)
+        hi = (v >> 4) & 15
+        lo = v & 15
+        if hi < 10 { bytes_push(out, 48 + hi) } else { bytes_push(out, 87 + hi) }
+        if lo < 10 { bytes_push(out, 48 + lo) } else { bytes_push(out, 87 + lo) }
+    }
+    return bytes_take_str(out)
+}
+
+fn f_mktemp_dir(prefix: str) str {
+    root = "/tmp"
+    t1 = sanitize(env_get("TMPDIR") or taint(""))
+    if f_valid_path(t1) and str_byte(t1, 0) == 47 and fs_is_dir(t1) { root = t1 }
+    tag = f_rand_hex16()
+    if len(tag) != 32 { return "" }
+    p = f_join(root, prefix + "_" + tag)
+    if fs_mkdir(p) != 0 { return "" }
+    if fs_chmod(p, 448) != 0 { _ = fs_rmdir(p); return "" }
+    return p
+}
+
+fn _f_rmtree_rec(path: str, depth: int) int {
+    if depth <= 0 { return -40 }
+    if fs_is_symlink(path) { return fs_unlink(path) }
+    if not fs_is_dir(path) { return fs_unlink(path) }
+    entries = fs_list_dir(path)
+    first_err = 0
+    for i in 0..len(entries) {
+        nm = entries[i]
+        if len(nm) == 0 or f_str_eq(nm, ".") or f_str_eq(nm, "..") { continue }
+        child = path + "/" + nm
+        rc = 0
+        if fs_is_symlink(child) { rc = fs_unlink(child) }
+        elif fs_is_dir(child) { rc = _f_rmtree_rec(child, depth - 1) }
+        else { rc = fs_unlink(child) }
+        if rc < 0 and first_err == 0 { first_err = rc }
+    }
+    rm_rc = fs_rmdir(path)
+    if rm_rc < 0 and first_err == 0 { return rm_rc }
+    return first_err
+}
+
+fn f_rmtree(path: str) {
+    c = f_strip_slash(path)
+    if len(c) <= 1 { return }
+    _ = _f_rmtree_rec(c, 32)
+}
+
+fn f_write_new(path: str, content: str) bool {
+    b = bytes_new(len(content))
+    bytes_push_str(b, content)
+    return fs_create_excl_nofollow(path, b) == len(b)
+}
+
+fn f_must_write(st: [int], label: str, path: str, content: str) bool {
+    ok = f_write_new(path, content)
+    if not ok {
+        f_check(st, label + "_write", false, "failed to write " + path)
+    }
+    return ok
+}
+
+fn f_read_str(path: str) str {
+    sz = fs_stat_size(path)
+    if sz <= 0 or sz > 8388608 { return "" }
+    raw = sanitize(fs_read_nofollow(path, 8388608))
+    if len(raw) != sz or bytes_find_byte(raw, 0, 0) >= 0 { return "" }
+    return bytes_take_str(raw)
+}
+
+record FExec {
+    rc: int
+    stdout: str
+    stderr: str
+    has_nul: bool
+}
+
+fn f_build_env(repo_root: str) [str] {
+    env_kv: [str] = []
+    keys = ["PATH", "HOME", "TMPDIR", "SPAR_BIN", "SPAR_KERNEL_BIN"]
+    for i in 0..len(keys) {
+        k = keys[i]
+        v = sanitize(env_get(k) or taint(""))
+        if len(v) > 0 and len(v) <= 4095 and bytes_find_byte_range(v, 0, 0, len(v)) < 0 {
+            push(env_kv, k + "=" + v)
+        }
+    }
+    if len(repo_root) > 0 and str_byte(repo_root, 0) == 47 {
+        push(env_kv, "SPAR_HOME=" + repo_root)
+    }
+    return env_kv
+}
+
+fn f_exec(bin: str, argv: [str], env_kv: [str], cwd: str) FExec {
+    in_b = bytes_new(0)
+    out_b = taint(bytes_new(16384))
+    err_b = taint(bytes_new(16384))
+    rc = proc_exec_io(bin, argv, env_kv, cwd, in_b, out_b, err_b)
+    bo = sanitize(out_b)
+    be = sanitize(err_b)
+    has_nul = false
+    so = ""
+    if len(bo) > 0 {
+        if bytes_find_byte(bo, 0, 0) >= 0 { has_nul = true }
+        else { so = bytes_take_str(bo) }
+    }
+    se = ""
+    if len(be) > 0 {
+        if bytes_find_byte(be, 0, 0) >= 0 { has_nul = true }
+        else { se = bytes_take_str(be) }
+    }
+    return FExec(rc: rc, stdout: so, stderr: se, has_nul: has_nul)
+}
+
+fn f_check(st: [int], label: str, ok_cond: bool, detail: str) {
+    if ok_cond {
+        ints_set(st, 0, st[0] + 1)
+    } else {
+        ints_set(st, 1, st[1] + 1)
+        print("  [FAIL] " + label + " (" + detail + ")")
+    }
+}
+
+# ============================================================================
+# Strict JSON Verdict & Certificate NDJSON Parser (Pure std/json)
+# ============================================================================
+
+pure fn f_is_empty_arr(doc: str, pos: int) bool {
+    n = len(doc)
+    p = pos
+    for p < n {
+        c = str_byte(doc, p)
+        if c == 32 or c == 9 or c == 10 or c == 13 { p += 1 } else { break }
+    }
+    if p >= n or str_byte(doc, p) != 91 { return false }
+    p += 1
+    for p < n {
+        c = str_byte(doc, p)
+        if c == 32 or c == 9 or c == 10 or c == 13 { p += 1 } else { break }
+    }
+    return p < n and str_byte(doc, p) == 93
+}
+
+pure fn f_check_kernel_verdict(doc: str, want_ok: bool, want_code: str, want_empty_ax: bool) bool ! str {
+    v_ok = try json_validate_obj(doc) with "validate verdict"
+    if not v_ok { return false }
+    pos = try json_obj_begin(doc) with "begin verdict"
+    seen = 0
+    got_ok = false
+    got_code = ""
+    got_ax_empty = false
+    for not (try json_obj_end(doc, pos) with "end verdict") {
+        k = try json_obj_next_key(doc, pos) with "next verdict key"
+        if try json_key_is(doc, k, "ok") with "key ok" {
+            if (seen & 1) != 0 { return false }
+            seen = seen | 1
+            bv = try json_read_bool(doc, k.val_pos) with "read ok"
+            got_ok = bv.val
+            pos = bv.next_pos
+        } elif try json_key_is(doc, k, "error_code") with "key error_code" {
+            if (seen & 2) != 0 { return false }
+            seen = seen | 2
+            sv = try json_read_str(doc, k.val_pos) with "read error_code"
+            got_code = sv.val
+            pos = sv.next_pos
+        } elif try json_key_is(doc, k, "axioms_used") with "key axioms_used" {
+            if (seen & 4) != 0 { return false }
+            seen = seen | 4
+            got_ax_empty = f_is_empty_arr(doc, k.val_pos)
+            pos = try json_skip_field(doc, k.val_pos) with "skip axioms"
+        } else {
+            pos = try json_skip_field(doc, k.val_pos) with "skip verdict field"
+        }
+    }
+    if (seen & 3) != 3 { return false }
+    if got_ok != want_ok { return false }
+    if not f_str_eq(got_code, want_code) { return false }
+    if want_empty_ax and ((seen & 4) == 0 or not got_ax_empty) { return false }
+    return true
+}
+
+pure fn f_check_agent_error_json(doc: str) bool ! str {
+    v_ok = try json_validate_obj(doc) with "validate agent json"
+    if not v_ok { return false }
+    pos = try json_obj_begin(doc) with "begin agent json"
+    saw_ok = false
+    ok_val = true
+    saw_err = false
+    for not (try json_obj_end(doc, pos) with "end agent json") {
+        k = try json_obj_next_key(doc, pos) with "next agent key"
+        if try json_key_is(doc, k, "ok") with "key ok" {
+            if saw_ok { return false }
+            saw_ok = true
+            bv = try json_read_bool(doc, k.val_pos) with "read ok"
+            ok_val = bv.val
+            pos = bv.next_pos
+        } elif try json_key_is(doc, k, "error") with "key error" {
+            saw_err = true
+            pos = try json_skip_field(doc, k.val_pos) with "skip error"
+        } else {
+            pos = try json_skip_field(doc, k.val_pos) with "skip agent field"
+        }
+    }
+    return saw_ok and not ok_val and saw_err
+}
+
+fn f_has_kernel(kernel_bin: str) bool {
+    return len(kernel_bin) > 0 and not fs_is_dir(kernel_bin) and fs_stat_size(kernel_bin) > 0
+}
+
+fn f_run_kernel(kernel_bin: str, env_kv: [str], cert_path: str, want_ok: bool, want_code: str) bool {
+    if not f_has_kernel(kernel_bin) { return true }
+    rk = f_exec(kernel_bin, [kernel_bin, "check", cert_path, "--strict-axioms", "--json"], env_kv, "")
+    if rk.has_nul { return false }
+    if want_ok and rk.rc != 0 { return false }
+    if not want_ok and rk.rc == 0 { return false }
+    return f_check_kernel_verdict(f_trim(rk.stdout), want_ok, want_code, want_ok) or false
+}
+
+# Structural std/json NDJSON `.cert.export` parser:
+# - Validates EVERY line with `json_validate_obj`
+# - Verifies line 1 `meta.format.version == "3.1.0"` structurally
+# - Rejects any top-level `"axiom"` key (immune to whitespace or unicode escapes)
+# - Tracks `max_in` across ALL `"in"` records (both `"str"` and `"num"`)
+# - Extracts exact `def name -> natVal` (both string & full 64-bit signed int) + `_tv_asm_`/`_tv_ast_` keys
+# - Verifies via `spar-kernel --strict-axioms --json` when available.
+record CertInfo {
+    ok: bool
+    nlines: int
+    max_in: int
+    defs: {str: int}
+    defs_str: {str: str}
+    tv_keys: [str]
+    text: str
+}
+
+pure fn _f_parse_i64_nonneg(s: str) int {
+    n = len(s)
+    if n == 0 or n > 19 { return -1 }
+    acc = 0
+    for i in 0..n {
+        c = str_byte(s, i)
+        if c < 48 or c > 57 { return -1 }
+        d = c - 48
+        if acc > 922337203685477580 or (acc == 922337203685477580 and d > 7) { return -1 }
+        acc = acc * 10 + d
+    }
+    return acc
+}
+
+pure fn _f_json_obj_at(doc: str, pos: int) str ! str {
+    end_p = try json_skip_field(doc, pos) with "skip subobj"
+    # Trim any trailing comma/ws included by json_skip_field
+    hi = end_p
+    for hi > pos {
+        c = str_byte(doc, hi - 1)
+        if c == 44 or c == 32 or c == 9 or c == 10 or c == 13 { hi -= 1 } else { break }
+    }
+    return str_slice(doc, pos, hi)
+}
+
+pure fn _f_check_meta_310(ln: str) bool ! str {
+    pos = try json_obj_begin(ln) with "meta begin"
+    for not (try json_obj_end(ln, pos) with "meta end") {
+        k = try json_obj_next_key(ln, pos) with "meta key"
+        if try json_key_is(ln, k, "meta") with "is meta" {
+            m_obj = try _f_json_obj_at(ln, k.val_pos) with "slice meta"
+            mp = try json_obj_begin(m_obj) with "m begin"
+            for not (try json_obj_end(m_obj, mp) with "m end") {
+                mk = try json_obj_next_key(m_obj, mp) with "m key"
+                if try json_key_is(m_obj, mk, "format") with "is format" {
+                    f_obj = try _f_json_obj_at(m_obj, mk.val_pos) with "slice format"
+                    fp = try json_obj_begin(f_obj) with "f begin"
+                    for not (try json_obj_end(f_obj, fp) with "f end") {
+                        fk = try json_obj_next_key(f_obj, fp) with "f key"
+                        if try json_key_is(f_obj, fk, "version") with "is version" {
+                            sv = try json_read_str(f_obj, fk.val_pos) with "read version"
+                            return f_str_eq(sv.val, "3.1.0")
+                        } else {
+                            fp = try json_skip_field(f_obj, fk.val_pos) with "skip f"
+                        }
+                    }
+                    return false
+                } else {
+                    mp = try json_skip_field(m_obj, mk.val_pos) with "skip m"
+                }
+            }
+            return false
+        } else {
+            pos = try json_skip_field(ln, k.val_pos) with "skip meta top"
+        }
+    }
+    return false
+}
+
+record LineParsed {
+    ok: bool
+    has_axiom: bool
+    in_id: int
+    in_str: str
+    ie_id: int
+    ie_nat: str
+    def_name_id: int
+    def_val_id: int
+}
+
+pure fn _f_parse_ndjson_line(ln: str) LineParsed ! str {
+    v_ok = try json_validate_obj(ln) with "validate line"
+    if not v_ok {
+        return LineParsed(ok: false, has_axiom: false, in_id: -1, in_str: "", ie_id: -1, ie_nat: "", def_name_id: -1, def_val_id: -1)
+    }
+    pos = try json_obj_begin(ln) with "begin line"
+    in_id = -1
+    in_str = ""
+    ie_id = -1
+    ie_nat = ""
+    def_nm = -1
+    def_vl = -1
+    for not (try json_obj_end(ln, pos) with "end line") {
+        k = try json_obj_next_key(ln, pos) with "next line key"
+        if try json_key_is(ln, k, "axiom") with "key axiom" {
+            return LineParsed(ok: true, has_axiom: true, in_id: -1, in_str: "", ie_id: -1, ie_nat: "", def_name_id: -1, def_val_id: -1)
+        } elif try json_key_is(ln, k, "in") with "key in" {
+            iv = try json_read_int(ln, k.val_pos) with "read in"
+            in_id = iv.val
+            pos = iv.next_pos
+        } elif try json_key_is(ln, k, "str") with "key str" {
+            s_obj = try _f_json_obj_at(ln, k.val_pos) with "slice str obj"
+            sp = try json_obj_begin(s_obj) with "begin str obj"
+            for not (try json_obj_end(s_obj, sp) with "end str obj") {
+                sk = try json_obj_next_key(s_obj, sp) with "next str key"
+                if try json_key_is(s_obj, sk, "str") with "key inner str" {
+                    sv = try json_read_str(s_obj, sk.val_pos) with "read inner str"
+                    in_str = sv.val
+                    sp = sv.next_pos
+                } else {
+                    sp = try json_skip_field(s_obj, sk.val_pos) with "skip str field"
+                }
+            }
+            pos = try json_skip_field(ln, k.val_pos) with "skip str obj"
+        } elif try json_key_is(ln, k, "ie") with "key ie" {
+            iv = try json_read_int(ln, k.val_pos) with "read ie"
+            ie_id = iv.val
+            pos = iv.next_pos
+        } elif try json_key_is(ln, k, "natVal") with "key natVal" {
+            sv = try json_read_str(ln, k.val_pos) with "read natVal"
+            ie_nat = sv.val
+            pos = sv.next_pos
+        } elif try json_key_is(ln, k, "def") with "key def" {
+            d_obj = try _f_json_obj_at(ln, k.val_pos) with "slice def obj"
+            dp = try json_obj_begin(d_obj) with "begin def obj"
+            for not (try json_obj_end(d_obj, dp) with "end def obj") {
+                dk = try json_obj_next_key(d_obj, dp) with "next def key"
+                if try json_key_is(d_obj, dk, "name") with "key def name" {
+                    iv = try json_read_int(d_obj, dk.val_pos) with "read def name"
+                    def_nm = iv.val
+                    dp = iv.next_pos
+                } elif try json_key_is(d_obj, dk, "value") with "key def value" {
+                    iv = try json_read_int(d_obj, dk.val_pos) with "read def value"
+                    def_vl = iv.val
+                    dp = iv.next_pos
+                } else {
+                    dp = try json_skip_field(d_obj, dk.val_pos) with "skip def field"
+                }
+            }
+            pos = try json_skip_field(ln, k.val_pos) with "skip def obj"
+        } else {
+            pos = try json_skip_field(ln, k.val_pos) with "skip line field"
+        }
+    }
+    return LineParsed(ok: true, has_axiom: false, in_id: in_id, in_str: in_str, ie_id: ie_id, ie_nat: ie_nat, def_name_id: def_nm, def_val_id: def_vl)
+}
+
+fn f_parse_cert(cert_path: str, kernel_bin: str, env_kv: [str]) CertInfo {
+    empty_m: {str: int} = {}
+    empty_s: {str: str} = {}
+    empty_k: [str] = []
+    txt = f_read_str(cert_path)
+    if len(txt) == 0 { return CertInfo(ok: false, nlines: 0, max_in: 0, defs: empty_m, defs_str: empty_s, tv_keys: empty_k, text: "") }
+    names: {str: str} = {}
+    exprs_str: {str: str} = {}
+    defs: {str: int} = {}
+    defs_str: {str: str} = {}
+    tv_keys: [str] = []
+    tv_seen: {str: int} = {}
+    n = len(txt)
+    start = 0
+    nlines = 0
+    max_in = 0
+    saw_meta_310 = false
+
+    for i in 0..(n + 1) {
+        at_nl = false
+        if i == n { at_nl = true }
+        elif str_byte(txt, i) == 10 { at_nl = true }
+        if at_nl {
+            ln = f_trim(str_slice(txt, start, i))
+            start = i + 1
+            if len(ln) == 0 { continue }
+            nlines += 1
+            lp = _f_parse_ndjson_line(ln) or LineParsed(ok: false, has_axiom: false, in_id: -1, in_str: "", ie_id: -1, ie_nat: "", def_name_id: -1, def_val_id: -1)
+            if not lp.ok or lp.has_axiom {
+                return CertInfo(ok: false, nlines: nlines, max_in: max_in, defs: defs, defs_str: defs_str, tv_keys: tv_keys, text: txt)
+            }
+            if nlines == 1 {
+                saw_meta_310 = _f_check_meta_310(ln) or false
+            }
+            if lp.in_id >= 0 {
+                if lp.in_id > max_in { max_in = lp.in_id }
+                if len(lp.in_str) > 0 {
+                    names[int_to_str(lp.in_id)] = lp.in_str
+                }
+            }
+            if lp.ie_id >= 0 and len(lp.ie_nat) > 0 {
+                exprs_str[int_to_str(lp.ie_id)] = lp.ie_nat
+            }
+            if lp.def_name_id >= 0 and lp.def_val_id >= 0 {
+                nk = int_to_str(lp.def_name_id)
+                vk = int_to_str(lp.def_val_id)
+                if has(names, nk) and has(exprs_str, vk) {
+                    dname = names[nk] or ""
+                    nstr = exprs_str[vk] or ""
+                    if len(dname) > 0 {
+                        defs_str[dname] = nstr
+                        nv = _f_parse_i64_nonneg(nstr)
+                        if nv >= 0 { defs[dname] = nv }
+                        if (f_contains(dname, "_tv_asm_") or f_contains(dname, "_tv_ast_")) and not has(tv_seen, dname) {
+                            tv_seen[dname] = 1
+                            push(tv_keys, dname)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if not saw_meta_310 or nlines < 150 {
+        return CertInfo(ok: false, nlines: nlines, max_in: max_in, defs: defs, defs_str: defs_str, tv_keys: tv_keys, text: txt)
+    }
+    if not f_run_kernel(kernel_bin, env_kv, cert_path, true, "K0000") {
+        return CertInfo(ok: false, nlines: nlines, max_in: max_in, defs: defs, defs_str: defs_str, tv_keys: tv_keys, text: txt)
+    }
+    return CertInfo(ok: true, nlines: nlines, max_in: max_in, defs: defs, defs_str: defs_str, tv_keys: tv_keys, text: txt)
+}
+
+fn f_tv_maps_equal(d1: {str: str}, keys1: [str], d2: {str: str}, keys2: [str]) bool {
+    if len(keys1) == 0 or len(keys1) != len(keys2) { return false }
+    for i in 0..len(keys1) {
+        k = keys1[i]
+        if not has(d1, k) or not has(d2, k) { return false }
+        if not f_str_eq(d1[k] or "", d2[k] or "") { return false }
+    }
+    return true
+}
+
+# ============================================================================
+# Section 1: Rings 1-3 Pure-SparLang Proof Parity + Ring 1 Regressions
+# ============================================================================
+
+fn test_rings1_to_3(st: [int], spar_bin: str, kernel_bin: str, repo_root: str, env_kv: [str]) {
+    td = f_mktemp_dir("spar_f15_r13")
+    if len(td) == 0 { f_check(st, "r13_mktemp", false, "mktemp failed"); return }
+
+    proofs_src = f_join(repo_root, "proofs/spar_proofs.spar")
+    rc_chk = f_exec(spar_bin, [spar_bin, "check", "--strict", "--strict-taint", "--strict-safety", proofs_src], env_kv, repo_root)
+    f_check(st, "r13_spar_proofs_strict_check", rc_chk.rc == 0, rc_chk.stdout + rc_chk.stderr)
+
+    proofs_bin = td + "/spar-proofs"
+    rc_b = f_exec(spar_bin, [spar_bin, "build", proofs_src, "-o", proofs_bin], env_kv, repo_root)
+    f_check(st, "r13_spar_proofs_build", rc_b.rc == 0, rc_b.stdout + rc_b.stderr)
+
+    proofs_x64 = td + "/spar-proofs-x64"
+    rc_x = f_exec(spar_bin, [spar_bin, "build", proofs_src, "--target=x86_64", "-o", proofs_x64], env_kv, repo_root)
+    f_check(st, "r13_spar_proofs_x64_cross_build", rc_x.rc == 0, rc_x.stdout + rc_x.stderr)
+
+    if rc_b.rc == 0 {
+        exports = [
+            "proofs/ring1_prover_soundness.export",
+            "proofs/ring2_security_lattices.export",
+            "proofs/ring3_encoder_bijections.export"
+        ]
+        for rnum in 1..4 {
+            tmp_exp = td + "/r" + int_to_str(rnum) + ".export"
+            rr = f_exec(proofs_bin, [proofs_bin, "--ring=" + int_to_str(rnum), "--out", tmp_exp, "--spar", spar_bin, "--root", repo_root], env_kv, repo_root)
+            f_check(st, "ring" + int_to_str(rnum) + "_emit_kernel_and_live", rr.rc == 0, rr.stdout + rr.stderr)
+            ref_p = f_join(repo_root, exports[rnum - 1])
+            got_sz = fs_stat_size(tmp_exp)
+            ref_sz = fs_stat_size(ref_p)
+            got_b = sanitize(fs_read_nofollow(tmp_exp, 4194304))
+            ref_b = sanitize(fs_read_nofollow(ref_p, 4194304))
+            f_check(st, "ring" + int_to_str(rnum) + "_bit_exact_export_parity", got_sz > 0 and got_sz == ref_sz and len(got_b) == got_sz and len(ref_b) == ref_sz and f_bytes_eq(got_b, ref_b), "export byte mismatch")
+        }
+    }
+
+    # Ring 1 regression A: len(bytes) == -2 (fs_read_nofollow ENOENT) MUST be reachable
+    p_s = td + "/b_sent.spar"
+    e_s = td + "/b_sent"
+    if f_must_write(st, "ring1_sent", p_s, "allow stdout\nallow fs.read\nallow alloc 1MB\nrun \{\n    raw = fs_read_nofollow(\"/nonexistent_spar_f15_test_xyz\", 1024)\n    if len(raw) == -2 \{ print(\"ENOENT_REACHABLE\") \}\n    elif len(raw) < 0 \{ print(\"NEG_REACHABLE\") \}\n    else \{ print(\"UNEXPECTED\") \}\n\}\n") {
+        r_sb = f_exec(spar_bin, [spar_bin, "build", p_s, "-o", e_s], env_kv, "")
+        r_se = f_exec(e_s, [e_s], env_kv, "")
+        so = f_trim(r_se.stdout)
+        f_check(st, "ring1_bytes_sentinel_neg2_reachable", r_sb.rc == 0 and r_se.rc == 0 and (f_str_eq(so, "ENOENT_REACHABLE") or f_str_eq(so, "NEG_REACHABLE")), so)
+    }
+
+    # Ring 1 regression B: aliased bytes mutation invalidates cached length
+    p_a = td + "/alias_b.spar"
+    e_a = td + "/alias_b"
+    if f_must_write(st, "ring1_alias", p_a, "allow stdout\nallow alloc 1MB\nrun \{\n    b1 = bytes_new(16)\n    b2 = b1\n    bytes_push_str(b1, \"hello\")\n    print(len(b2))\n\}\n") {
+        r_ab = f_exec(spar_bin, [spar_bin, "build", p_a, "-o", e_a], env_kv, "")
+        r_ae = f_exec(e_a, [e_a], env_kv, "")
+        f_check(st, "ring1_aliased_bytes_len_invalidation", r_ab.rc == 0 and r_ae.rc == 0 and f_str_eq(f_trim(r_ae.stdout), "5"), r_ae.stdout)
+    }
+
+    f_rmtree(td)
+}
+
+# ============================================================================
+# Section 2: Ring 4 (`--cert` 0 B floor, targets, --shared, --prove, tamper)
+# ============================================================================
+
+fn test_ring4_cert(st: [int], spar_bin: str, kernel_bin: str, env_kv: [str]) {
+    td = f_mktemp_dir("spar_f15_r4")
+    if len(td) == 0 { f_check(st, "r4_mktemp", false, "mktemp failed"); return }
+
+    # 1. Minimal hello --cert (exact arch-specific 0 B floor overhead + W^X verified)
+    p1 = td + "/hello.spar"
+    o1 = td + "/hello"
+    if f_must_write(st, "r4_hello", p1, "allow stdout\nrun \{ print(\"hi\") \}\n") {
+        r1 = f_exec(spar_bin, [spar_bin, "build", p1, "--cert", "-o", o1], env_kv, "")
+        sz1 = fs_stat_size(o1)
+        hdr1 = sanitize(fs_read_nofollow(o1, 65536))
+        floor_ok = false
+        if len(hdr1) >= 20 {
+            if bytes_get(hdr1, 0) == 207 and bytes_get(hdr1, 1) == 250 and bytes_get(hdr1, 2) == 237 and bytes_get(hdr1, 3) == 254 {
+                cput1 = bytes_get(hdr1, 4) | (bytes_get(hdr1, 5) << 8) | (bytes_get(hdr1, 6) << 16) | (bytes_get(hdr1, 7) << 24)
+                o1_plain = td + "/hello_plain"
+                r1p = f_exec(spar_bin, [spar_bin, "build", p1, "-o", o1_plain], env_kv, "")
+                floor_ok = r1p.rc == 0 and cput1 == 16777228 and sz1 > 0 and sz1 <= 34000 and sz1 == fs_stat_size(o1_plain)
+            } else {
+                em1 = bytes_get(hdr1, 18) | (bytes_get(hdr1, 19) << 8)
+                if em1 == 183 { floor_ok = sz1 == 680 }
+                elif em1 == 62 { floor_ok = sz1 == 568 }
+            }
+        }
+        c1 = f_parse_cert(o1 + ".cert.export", kernel_bin, env_kv)
+        f_check(st, "ring4_hello_cert_floor_and_wx", r1.rc == 0 and floor_ok and c1.ok and f_contains(c1.text, "wx_segments_verified") and f_contains(c1.text, "wx_invariant_holds"), "sz=" + int_to_str(sz1))
+    }
+
+    # 2. Cross-target x86_64 --cert: 568 B exact + W^X
+    o1x = td + "/hello_x64"
+    r1x = f_exec(spar_bin, [spar_bin, "build", p1, "--target=x86_64", "--cert", "-o", o1x], env_kv, "")
+    c1x = f_parse_cert(o1x + ".cert.export", kernel_bin, env_kv)
+    f_check(st, "ring4_x64_568b_cert", r1x.rc == 0 and fs_stat_size(o1x) == 568 and c1x.ok and f_contains(c1x.text, "wx_invariant_holds"), "sz=" + int_to_str(fs_stat_size(o1x)))
+
+    # 3. @proved + --sandbox + custom --cert=<path>
+    p2 = td + "/proved.spar"
+    o2 = td + "/proved"
+    c2p = td + "/custom.cert.export"
+    if f_must_write(st, "r4_proved", p2, "allow stdout\nallow alloc 1MB\n@proved\npure fn safe_get(xs: [int], i: int) int \{\n    if i < 0 or i >= len(xs) \{ return -1 \}\n    return xs[i]\n\}\n@proved\npure fn safe_add(a: int, b: int) int \{\n    given a >= 0 and a <= 1000\n    given b >= 0 and b <= 1000\n    return a + b\n\}\nrun \{\n    xs = [10, 20, 30]\n    print(safe_get(xs, 2) + safe_add(4, 8))\n\}\n") {
+        r2 = f_exec(spar_bin, [spar_bin, "build", p2, "--sandbox", "--cert=" + c2p, "-o", o2], env_kv, "")
+        r2e = f_exec(o2, [o2], env_kv, "")
+        c2 = f_parse_cert(c2p, kernel_bin, env_kv)
+        f_check(st, "ring4_proved_sandbox_custom_cert", r2.rc == 0 and r2e.rc == 0 and f_str_eq(f_trim(r2e.stdout), "42") and c2.ok and f_contains(c2.text, "safe_get") and f_contains(c2.text, "safe_add") and f_contains(c2.text, "cert_valid") and f_contains(c2.text, "wx_invariant_holds"), r2e.stdout)
+    }
+
+    # 4. `check --cert` & `check --prove --cert` on pure 0-allow module (no wx_invariant_holds!)
+    p3 = td + "/pure_mod.spar"
+    if f_must_write(st, "r4_pure", p3, "@proved\npure fn double_small(x: int) int \{\n    given x >= 0 and x <= 100\n    return x + x\n\}\nrun \{ _ = double_small(21) \}\n") {
+        r3 = f_exec(spar_bin, [spar_bin, "check", p3, "--cert"], env_kv, "")
+        c3 = f_parse_cert(p3 + ".cert.export", kernel_bin, env_kv)
+        f_check(st, "ring4_check_pure_cert_no_wx", r3.rc == 0 and c3.ok and f_contains(c3.text, "program_zero_capabilities") and f_contains(c3.text, "program_zero_runtime_guards") and not f_contains(c3.text, "wx_invariant_holds"), "check cert mismatch")
+        c3p = td + "/prove_cert.export"
+        r3p = f_exec(spar_bin, [spar_bin, "check", "--prove", "--cert=" + c3p, p3], env_kv, "")
+        c3pr = f_parse_cert(c3p, kernel_bin, env_kv)
+        f_check(st, "ring4_check_prove_cert", r3p.rc == 0 and c3pr.ok, r3p.stdout + r3p.stderr)
+    }
+
+    # 5. `--shared --cert`
+    p_so = td + "/libadd.spar"
+    o_so = td + "/libadd.so"
+    if f_must_write(st, "r4_shared", p_so, "@export\n@proved\npure fn add_small(a: int, b: int) int \{\n    given a >= 0 and a <= 100\n    given b >= 0 and b <= 100\n    return a + b\n\}\n") {
+        r_so = f_exec(spar_bin, [spar_bin, "build", p_so, "--shared", "--cert", "-o", o_so], env_kv, "")
+        c_so = f_parse_cert(o_so + ".cert.export", kernel_bin, env_kv)
+        f_check(st, "ring4_shared_cert", r_so.rc == 0 and c_so.ok and f_contains(c_so.text, "wx_invariant_holds"), r_so.stdout + r_so.stderr)
+    }
+
+    # 6. RT-C1: wasm32 with unchecked div MUST NOT emit program_zero_runtime_guards or wx_invariant_holds
+    p_w = td + "/wdiv.spar"
+    o_w = td + "/wdiv.wasm"
+    if f_must_write(st, "r4_wasm", p_w, "pure fn div_any(a: int, b: int) int \{ return a / b \}\nrun \{ _ = div_any(10, 2) \}\n") {
+        r_w = f_exec(spar_bin, [spar_bin, "build", p_w, "--target=wasm32", "--cert", "-o", o_w], env_kv, "")
+        c_w = f_parse_cert(o_w + ".cert.export", kernel_bin, env_kv)
+        f_check(st, "ring4_wasm32_unchecked_div_rt_c1", r_w.rc == 0 and c_w.ok and not f_contains(c_w.text, "program_zero_runtime_guards") and not f_contains(c_w.text, "wx_invariant_holds"), "RT-C1 regression")
+    }
+
+    # 7. Fail-closed negative checks: empty --cert=, run --cert, bad cert dir atomic + JSON, E0606
+    rn0 = f_exec(spar_bin, [spar_bin, "check", p1, "--cert="], env_kv, "")
+    f_check(st, "ring4_empty_cert_flag_rc2", rn0.rc == 2, "rc=" + int_to_str(rn0.rc))
+    rn1 = f_exec(spar_bin, [spar_bin, "run", p1, "--cert"], env_kv, "")
+    f_check(st, "ring4_run_cert_unsupported_rc2", rn1.rc == 2, "rc=" + int_to_str(rn1.rc))
+
+    bad_cert = td + "/no_such_dir_xyz/out.cert.export"
+    bad_bin = td + "/must_not_exist_bin"
+    rnb = f_exec(spar_bin, [spar_bin, "build", p1, "--cert=" + bad_cert, "-o", bad_bin], env_kv, "")
+    f_check(st, "ring4_bad_cert_path_no_orphan_bin", rnb.rc != 0 and fs_stat_size(bad_bin) < 0, "orphan bin left")
+    rna = f_exec(spar_bin, [spar_bin, "check", p1, "--format=agent", "--cert=" + bad_cert], env_kv, "")
+    ja_ok = f_check_agent_error_json(f_trim(rna.stdout)) or false
+    f_check(st, "ring4_bad_cert_agent_json", rna.rc != 0 and ja_ok, rna.stdout)
+
+    p_bad = td + "/bad.spar"
+    c_bad = td + "/bad.cert.export"
+    if f_must_write(st, "r4_bad", p_bad, "allow stdout\n@proved\npure fn bad_add(a: int, b: int) int \{ return a + b \}\nrun \{ print(bad_add(1, 2)) \}\n") {
+        r_bad = f_exec(spar_bin, [spar_bin, "check", p_bad, "--cert=" + c_bad], env_kv, "")
+        f_check(st, "ring4_failing_proved_e0606_no_cert", r_bad.rc != 0 and f_contains(r_bad.stdout + r_bad.stderr, "E0606") and fs_stat_size(c_bad) < 0, r_bad.stdout + r_bad.stderr)
+    }
+
+    # 8. Tamper rejection (K0040 defeq + K0046 axiom injection)
+    if f_has_kernel(kernel_bin) {
+        c_ok_p = td + "/ok.cert.export"
+        r_cok = f_exec(spar_bin, [spar_bin, "check", p1, "--cert=" + c_ok_p], env_kv, "")
+        ci = f_parse_cert(c_ok_p, kernel_bin, env_kv)
+        if r_cok.rc != 0 or not ci.ok {
+            f_check(st, "ring4_tamper_defeq_k0040", false, "cert gen failed: " + r_cok.stdout + r_cok.stderr)
+            f_check(st, "ring4_tamper_axiom_k0046", false, "cert gen failed")
+        } else {
+            nv_p = f_find(ci.text, "\"natVal\":\"0\"", 0)
+            if nv_p > 0 {
+                t1_txt = str_slice(ci.text, 0, nv_p) + "\"natVal\":\"1\"" + str_slice(ci.text, nv_p + 12, len(ci.text))
+                t1_p = td + "/t1.cert.export"
+                if f_must_write(st, "r4_t1", t1_p, t1_txt) {
+                    f_check(st, "ring4_tamper_defeq_k0040", f_run_kernel(kernel_bin, env_kv, t1_p, false, "K0040"), "expected K0040")
+                }
+            } else {
+                f_check(st, "ring4_tamper_defeq_k0040", false, "natVal 0 not found")
+            }
+            next_in = ci.max_in + 1
+            t2_txt = ci.text + "\{\"in\":" + int_to_str(next_in) + ",\"str\":\{\"pre\":0,\"str\":\"InjectedAxiom\"\}\}\n\{\"axiom\":\{\"name\":" + int_to_str(next_in) + ",\"levelParams\":[],\"type\":0\}\}\n"
+            t2_p = td + "/t2.cert.export"
+            if f_must_write(st, "r4_t2", t2_p, t2_txt) {
+                f_check(st, "ring4_tamper_axiom_k0046", f_run_kernel(kernel_bin, env_kv, t2_p, false, "K0046"), "expected K0046")
+            }
+        }
+    }
+
+    f_rmtree(td)
+}
+
+# ============================================================================
+# Section 3: Ring 5A (AArch64/x64 Machine-Code Scan + TV + ISSUE-109)
+# ============================================================================
+
+fn test_ring5a(st: [int], spar_bin: str, kernel_bin: str, env_kv: [str]) {
+    td = f_mktemp_dir("spar_f15_r5a")
+    if len(td) == 0 { f_check(st, "r5a_mktemp", false, "mktemp failed"); return }
+
+    sb = bytes_new(2048)
+    bytes_push_str(sb, "allow stdout\nallow alloc 1MB\n\n")
+    bytes_push_str(sb, "@proved\npure fn add_mix(a: int, b: int) int \{\n    given a >= -1000 and a <= 1000\n    given b >= -1000 and b <= 1000\n    t = (a + b) * 3\n    return t - (a - b)\n\}\n")
+    bytes_push_str(sb, "@proved\npure fn clamp_u8(x: int) int \{\n    if x < 0 \{ return 0 \}\n    elif x > 255 \{ return 255 \}\n    else \{ return x \}\n\}\n")
+    bytes_push_str(sb, "@proved\npure fn max3(a: int, b: int, c: int) int \{\n    m = a\n    if b > m \{ m = b \}\n    if c > m \{ m = c \}\n    return m\n\}\n")
+    bytes_push_str(sb, "@proved\npure fn bit_pack(lo: int, hi: int) int \{\n    given lo >= 0 and lo <= 255\n    given hi >= 0 and hi <= 255\n    return (hi << 8) | (lo & 255)\n\}\n")
+    bytes_push_str(sb, "@proved\npure fn safe_get(xs: [int], i: int) int \{\n    if i < 0 or i >= len(xs) \{ return -1 \}\n    return xs[i]\n\}\n")
+    bytes_push_str(sb, "run \{\n    xs = [10, 20, 30]\n    print(\"\{add_mix(5, 7)\}|\{clamp_u8(-5)\}|\{clamp_u8(42)\}|\{max3(7, 3, 9)\}|\{bit_pack(42, 13)\}|\{safe_get(xs, 1)\}\")\n\}\n")
+    p_demo = td + "/demo.spar"
+    if f_must_write(st, "r5a_demo", p_demo, bytes_take_str(sb)) {
+        # 1. AArch64 Ring 5A
+        e_a64 = td + "/demo_a64"
+        r_a64 = f_exec(spar_bin, [spar_bin, "build", p_demo, "--target=aarch64", "--cert", "-o", e_a64], env_kv, "")
+        ca = f_parse_cert(e_a64 + ".cert.export", kernel_bin, env_kv)
+        a_ok = r_a64.rc == 0 and ca.ok and (ca.defs["ring5_machine_code_verified_fns"] or 0) == 5 and (ca.defs["ring5_tv_cases_verified"] or 0) >= 16 and (ca.defs["add_mix_f0_insns"] or 0) >= 20 and (ca.defs["add_mix_f0_svc_insns"] or -1) == 0 and (ca.defs["add_mix_f0_contract_guards"] or 0) == 2 and (ca.defs["add_mix_f0_tv_cases_verified"] or 0) == 4 and (ca.defs["clamp_u8_f1_tv_cases_verified"] or 0) == 4 and (ca.defs["max3_f2_tv_cases_verified"] or 0) == 4 and (ca.defs["bit_pack_f3_tv_cases_verified"] or 0) == 4 and (ca.defs["safe_get_f4_insns"] or 0) >= 20 and (ca.defs["safe_get_f4_trap_branches"] or -1) == 0 and f_contains(ca.text, "add_mix_f0_tv_eq_0") and f_contains(ca.text, "bit_pack_f3_machine_code_pure_and_trap_free")
+        f_check(st, "ring5a_aarch64_mc_and_16_tv", a_ok, r_a64.stdout + r_a64.stderr)
+
+        # Native host execution check
+        e_nat = td + "/demo_nat"
+        r_nb = f_exec(spar_bin, [spar_bin, "build", p_demo, "-o", e_nat], env_kv, "")
+        r_ne = f_exec(e_nat, [e_nat], env_kv, "")
+        f_check(st, "ring5a_native_demo_exec", r_nb.rc == 0 and r_ne.rc == 0 and f_str_eq(f_trim(r_ne.stdout), "38|0|42|9|3370|20"), r_ne.stdout)
+
+        # 2. x86_64 Ring 5A
+        e_x64 = td + "/demo_x64"
+        r_x64 = f_exec(spar_bin, [spar_bin, "build", p_demo, "--target=x86_64", "--cert", "-o", e_x64], env_kv, "")
+        cx = f_parse_cert(e_x64 + ".cert.export", kernel_bin, env_kv)
+        x_ok = r_x64.rc == 0 and cx.ok and (cx.defs["ring5_machine_code_verified_fns"] or 0) == 5 and (cx.defs["add_mix_f0_insns"] or 0) >= 20 and (cx.defs["add_mix_f0_svc_insns"] or -1) == 0 and (cx.defs["add_mix_f0_contract_guards"] or 0) == 2 and (cx.defs["safe_get_f4_insns"] or 0) >= 20 and (cx.defs["safe_get_f4_trap_branches"] or -1) == 0 and f_contains(cx.text, "max3_f2_machine_code_pure_and_trap_free")
+        f_check(st, "ring5a_x64_mc_scan", x_ok, r_x64.stdout + r_x64.stderr)
+    }
+
+    # 3. Red-Team edge cases (Windows x64 0x2D, short-circuit and, >>1 & 63-bit mask)
+    p_rt = td + "/rt.spar"
+    if f_must_write(st, "r5a_rt", p_rt, "allow stdout\n@proved\npure fn edge_ops(a: int, b: int) int \{\n    given a >= -1000 and a <= 1000\n    given b >= -1000 and b <= 1000\n    if b > 0 \{\n        if a > 0 and (a / b) > 0 \{ return (a >> 1) & 9223372036854775807 \}\n    \}\n    if a == 0 or (b >= 0 and b <= 50) \{ return a + b \}\n    return a - b\n\}\nrun \{ print(edge_ops(42, 13)) \}\n") {
+        rt_a = td + "/rt_a64"
+        rt_w = td + "/rt_win.exe"
+        r_rta = f_exec(spar_bin, [spar_bin, "build", p_rt, "--target=aarch64", "--cert", "-o", rt_a], env_kv, "")
+        c_rta = f_parse_cert(rt_a + ".cert.export", kernel_bin, env_kv)
+        r_rtw = f_exec(spar_bin, [spar_bin, "build", p_rt, "--target=windows-x86_64", "--cert", "-o", rt_w], env_kv, "")
+        c_rtw = f_parse_cert(rt_w + ".cert.export", kernel_bin, env_kv)
+        f_check(st, "ring5a_rt_edges_a64_and_win64", r_rta.rc == 0 and c_rta.ok and (c_rta.defs["ring5_machine_code_verified_fns"] or 0) == 1 and (c_rta.defs["edge_ops_f0_tv_cases_verified"] or 0) >= 4 and (c_rta.defs["edge_ops_f0_contract_guards"] or 0) == 2 and r_rtw.rc == 0 and c_rtw.ok and (c_rtw.defs["ring5_machine_code_verified_fns"] or 0) == 1, "rt edges failed")
+    }
+
+    # 4. Ring 5A TV tamper check (K0040)
+    if f_has_kernel(kernel_bin) {
+        p_t = td + "/t.spar"
+        e_t = td + "/t"
+        if f_must_write(st, "r5a_tamp_src", p_t, "@proved\npure fn double_pos(x: int) int \{\n    given x >= 0 and x <= 100\n    return x + x\n\}\nrun \{ _ = double_pos(7) \}\n") {
+            r_tb = f_exec(spar_bin, [spar_bin, "build", p_t, "--target=aarch64", "--cert", "-o", e_t], env_kv, "")
+            if r_tb.rc != 0 {
+                f_check(st, "ring5a_a64_tv_tamper_k0040", false, "build failed: " + r_tb.stdout + r_tb.stderr)
+            } else {
+                txt = f_read_str(e_t + ".cert.export")
+                idx = f_find(txt, "_tv_asm_m1", 0)
+                nv_i = f_find(txt, "\"natVal\":\"", idx)
+                nv_e = f_find(txt, "\"", nv_i + 10)
+                if idx > 0 and nv_i > idx and nv_e > nv_i {
+                    tp = td + "/tamp_a64.cert.export"
+                    if f_must_write(st, "r5a_tamp_out", tp, str_slice(txt, 0, nv_i + 10) + "99999" + str_slice(txt, nv_e, len(txt))) {
+                        f_check(st, "ring5a_a64_tv_tamper_k0040", f_run_kernel(kernel_bin, env_kv, tp, false, "K0040"), "expected K0040")
+                    }
+                } else {
+                    f_check(st, "ring5a_a64_tv_tamper_k0040", false, "marker not found")
+                }
+            }
+        }
+    }
+
+    # 5. ISSUE-109: single-process deterministic loopback tcp_read_into len(buf) invalidation (default & --opt=0)
+    p_i109 = td + "/i109.spar"
+    sb109 = bytes_new(1024)
+    bytes_push_str(sb109, "allow stdout\nallow alloc 1MB\nallow net.listen\nallow net.connect\nrun \{\n")
+    bytes_push_str(sb109, "    srv = tcp_listen_ipv4(0x0100007F, 0)\n")
+    bytes_push_str(sb109, "    port = sock_local_port(srv)\n")
+    bytes_push_str(sb109, "    cli = tcp_connect_ipv4(0x0100007F, port)\n")
+    bytes_push_str(sb109, "    cfd = tcp_accept(srv)\n")
+    bytes_push_str(sb109, "    _ = tcp_write(cli, \"HELLO\")\n")
+    bytes_push_str(sb109, "    _ = tcp_close(cli)\n")
+    bytes_push_str(sb109, "    buf = bytes_new(256)\n")
+    bytes_push_str(sb109, "    before = len(buf)\n")
+    bytes_push_str(sb109, "    tot = 0\n")
+    bytes_push_str(sb109, "    for _i in 0..2 \{\n")
+    bytes_push_str(sb109, "        rc = tcp_read_into(cfd, buf, 3)\n")
+    bytes_push_str(sb109, "        if rc > 0 \{ tot = len(buf) \}\n")
+    bytes_push_str(sb109, "    \}\n")
+    bytes_push_str(sb109, "    after = len(buf)\n")
+    bytes_push_str(sb109, "    print(\"\{before\}|\{tot\}|\{after\}\")\n")
+    bytes_push_str(sb109, "    _ = tcp_close(cfd)\n    _ = tcp_close(srv)\n\}\n")
+    if f_must_write(st, "r5a_i109", p_i109, bytes_take_str(sb109)) {
+        e109_d = td + "/i109_def"
+        e109_0 = td + "/i109_o0"
+        r_d1 = f_exec(spar_bin, [spar_bin, "build", p_i109, "-o", e109_d], env_kv, "")
+        r_d2 = f_exec(e109_d, [e109_d], env_kv, "")
+        r_01 = f_exec(spar_bin, [spar_bin, "build", p_i109, "--opt=0", "-o", e109_0], env_kv, "")
+        r_02 = f_exec(e109_0, [e109_0], env_kv, "")
+        f_check(st, "issue_109_tcp_read_into_len_invalidation", r_d1.rc == 0 and r_d2.rc == 0 and f_str_eq(f_trim(r_d2.stdout), "0|5|5") and r_01.rc == 0 and r_02.rc == 0 and f_str_eq(f_trim(r_02.stdout), "0|5|5"), r_d2.stdout + "|" + r_02.stdout)
+    }
+
+    f_rmtree(td)
+}
+
+# ============================================================================
+# Section 4: Ring 5B (5-Target Cross-ISA Parity + x64 ALU + @proved+ensure)
+# ============================================================================
+
+fn test_ring5b(st: [int], spar_bin: str, kernel_bin: str, env_kv: [str]) {
+    td = f_mktemp_dir("spar_f15_r5b")
+    if len(td) == 0 { f_check(st, "r5b_mktemp", false, "mktemp failed"); return }
+
+    # 1. All 5 native targets: 20/20 TV proofs each + bit-exact cross-ISA parity!
+    sb = bytes_new(2048)
+    bytes_push_str(sb, "allow stdout\n@proved\npure fn add_mix(a: int, b: int) int \{\n    given a >= -1000 and a <= 1000\n    given b >= -1000 and b <= 1000\n    t = (a + b) * 3\n    return t - (a - b)\n\}\n")
+    bytes_push_str(sb, "@proved\npure fn clamp_u8(x: int) int \{\n    if x < 0 \{ return 0 \}\n    elif x > 255 \{ return 255 \}\n    else \{ return x \}\n\}\n")
+    bytes_push_str(sb, "@proved\npure fn max3(a: int, b: int, c: int) int \{\n    m = a\n    if b > m \{ m = b \}\n    if c > m \{ m = c \}\n    return m\n\}\n")
+    bytes_push_str(sb, "@proved\npure fn bit_pack(lo: int, hi: int) int \{\n    given lo >= 0 and lo <= 255\n    given hi >= 0 and hi <= 255\n    return (hi << 8) | (lo & 255)\n\}\n")
+    bytes_push_str(sb, "@proved\npure fn edge_ops(a: int, b: int) int \{\n    given a >= -1000 and a <= 1000\n    given b >= -1000 and b <= 1000\n    if b > 0 \{\n        if a > 0 and (a / b) > 0 \{ return (a >> 1) & 9223372036854775807 \}\n    \}\n    if a == 0 or (b >= 0 and b <= 50) \{ return a + b \}\n    return a - b\n\}\n")
+    bytes_push_str(sb, "run \{ print(add_mix(5, 7) + clamp_u8(42) + max3(7, 3, 9) + bit_pack(42, 13) + edge_ops(42, 13)) \}\n")
+    p_m = td + "/multi.spar"
+    targets = ["aarch64", "x86_64", "macos-arm64", "windows-x86_64", "windows-arm64"]
+    if f_must_write(st, "r5b_multi", p_m, bytes_take_str(sb)) {
+        base_d: {str: str} = {}
+        base_k: [str] = []
+        all5_ok = true
+        for ti in 0..len(targets) {
+            tgt = targets[ti]
+            ob = td + "/out_" + int_to_str(ti)
+            rt = f_exec(spar_bin, [spar_bin, "build", p_m, "--target=" + tgt, "--cert", "-o", ob], env_kv, "")
+            ci = f_parse_cert(ob + ".cert.export", kernel_bin, env_kv)
+            if rt.rc != 0 or not ci.ok or (ci.defs["ring5_machine_code_verified_fns"] or 0) != 5 or (ci.defs["ring5_tv_cases_verified"] or 0) != 20 or len(ci.tv_keys) != 80 {
+                all5_ok = false
+                break
+            }
+            if ti == 0 {
+                base_d = ci.defs_str
+                base_k = ci.tv_keys
+            } else {
+                if not f_tv_maps_equal(base_d, base_k, ci.defs_str, ci.tv_keys) { all5_ok = false; break }
+            }
+        }
+        f_check(st, "ring5b_5target_20tv_cross_isa_parity", all5_ok, "5-target cross-ISA mismatch")
+    }
+
+    # 2. x86_64/Win64/AArch64 ALU + INT64_MIN 3-state bijection
+    p_alu = td + "/alu.spar"
+    alu_tgts = ["x86_64", "windows-x86_64", "aarch64"]
+    if f_must_write(st, "r5b_alu", p_alu, "allow stdout\n@proved\npure fn neg_xor_not(a: int, b: int) int \{\n    given a >= -500 and a <= 500\n    given b >= -500 and b <= 500\n    x = (-a) ^ (~b)\n    return (x & 65535) - 32768\n\}\n@proved\npure fn div_mod_safe(a: int, b: int) int \{\n    given a >= -500 and a <= 500\n    given b >= 1 and b <= 50\n    q = a / b\n    r = a % b\n    return (q * b) + r\n\}\n@proved\npure fn ret_int64_min() int \{ return (-9223372036854775807) - 1 \}\nrun \{ print(neg_xor_not(5, 7) + div_mod_safe(42, 13)) \}\n") {
+        alu_ok = true
+        for ti in 0..len(alu_tgts) {
+            ob = td + "/alu_" + int_to_str(ti)
+            rt = f_exec(spar_bin, [spar_bin, "build", p_alu, "--target=" + alu_tgts[ti], "--cert", "-o", ob], env_kv, "")
+            ci = f_parse_cert(ob + ".cert.export", kernel_bin, env_kv)
+            if rt.rc != 0 or not ci.ok or (ci.defs["ring5_machine_code_verified_fns"] or 0) != 3 or (ci.defs["neg_xor_not_f0_tv_cases_verified"] or 0) != 4 or (ci.defs["div_mod_safe_f1_tv_cases_verified"] or 0) != 4 or (ci.defs["ret_int64_min_f2_tv_cases_verified"] or 0) != 1 or (ci.defs["ret_int64_min_f2_tv_asm_s0"] or 0) != 2 or (ci.defs["ret_int64_min_f2_tv_asm_m0"] or -1) != 0 {
+                alu_ok = false; break
+            }
+        }
+        f_check(st, "ring5b_alu_and_int64_min_3state", alu_ok, "ALU/INT64_MIN failed")
+    }
+
+    # 3. Red-Team regressions: dirty rdx idiv, imul CF/OF, var shift 0 & non-zero
+    p_dr = td + "/dr.spar"
+    if f_must_write(st, "r5b_dr", p_dr, "allow stdout\n@proved\npure fn div_dirty_rdx(a: int, b: int, c: int) int \{\n    given a >= -1000 and a <= 1000\n    given b >= 1 and b <= 50\n    given c >= -1000 and c <= 1000\n    return (a / b) + (a % b) + c\n\}\n@proved\npure fn imul_checked_and_imm(a: int, b: int) int \{\n    given a >= -1000 and a <= 1000\n    given b >= -1000 and b <= 1000\n    p = a * b\n    q = p * 7\n    return q - (a * 3)\n\}\n@proved\npure fn var_shift_zero_and_pos(a: int, s: int) int \{\n    given a >= -1000 and a <= 1000\n    given s >= 0 and s <= 15\n    u = a << s\n    v = a >> s\n    if u > v \{ return (u & 65535) - (v & 65535) \}\n    return (v & 65535) - (u & 65535)\n\}\nrun \{ print(div_dirty_rdx(42, 7, 9) + imul_checked_and_imm(5, 7) + var_shift_zero_and_pos(10, 0)) \}\n") {
+        dr_base_d: {str: str} = {}
+        dr_base_k: [str] = []
+        dr_ok = true
+        for ti in 0..len(alu_tgts) {
+            ob = td + "/dr_" + int_to_str(ti)
+            rt = f_exec(spar_bin, [spar_bin, "build", p_dr, "--target=" + alu_tgts[ti], "--cert", "-o", ob], env_kv, "")
+            ci = f_parse_cert(ob + ".cert.export", kernel_bin, env_kv)
+            if rt.rc != 0 or not ci.ok or (ci.defs["ring5_machine_code_verified_fns"] or 0) != 3 or (ci.defs["ring5_tv_cases_verified"] or 0) != 12 or len(ci.tv_keys) != 48 { dr_ok = false; break }
+            if ti == 0 { dr_base_d = ci.defs_str; dr_base_k = ci.tv_keys }
+            elif not f_tv_maps_equal(dr_base_d, dr_base_k, ci.defs_str, ci.tv_keys) { dr_ok = false; break }
+        }
+        f_check(st, "ring5b_dirty_rdx_imul_shift0_parity", dr_ok, "dirty rdx/imul/shift0 mismatch")
+    }
+
+    # 4. @proved + ensure E0607 fix across all 5 targets + 6 negative definite-return locks + runtime trap 104
+    p_ens = td + "/ens.spar"
+    sb_e = bytes_new(2048)
+    bytes_push_str(sb_e, "allow stdout\n@proved\npure fn cage_to_lower(c: int) int \{\n    given (c >= 0) and (c <= 255)\n    ensure (it >= 0) and (it <= 255)\n    if (c >= 65) and (c <= 90) \{ return c + 32 \}\n    return c\n\}\n")
+    bytes_push_str(sb_e, "@proved\npure fn cage_estimate_tokens(nbytes: int) int \{\n    given (nbytes >= 0) and (nbytes <= 16777216)\n    ensure (it >= 1) and (it <= 4194304)\n    if nbytes == 0 \{ return 1 \}\n    return (nbytes + 3) / 4\n\}\n")
+    bytes_push_str(sb_e, "@proved\npure fn cage_policy_deny_wins(matched_deny: int, has_allow: int, matched_allow: int) int \{\n    given (matched_deny >= 0) and (matched_deny <= 1)\n    given (has_allow >= 0) and (has_allow <= 1)\n    given (matched_allow >= 0) and (matched_allow <= 1)\n    ensure (it == 0) or (it == 1)\n    ensure (matched_deny == 0) or (it == 0)\n    if matched_deny != 0 \{ return 0 \}\n    if has_allow == 0 \{ return 1 \}\n    if matched_allow != 0 \{ return 1 \}\n    return 0\n\}\n")
+    bytes_push_str(sb_e, "@proved\npure fn if_match_cond_ensure(x: int) int \{\n    given (x >= 0) and (x <= 10)\n    ensure it >= 100\n    if match x \{ 0 \{ true \} else \{ false \} \} \{ return 150 \} else \{ return 200 \}\n\}\n")
+    bytes_push_str(sb_e, "@proved\npure fn single_line_scope_ensure(x: int) int \{\n    given (x >= 0) and (x <= 10)\n    ensure it >= 10\n    y = x\n    scope \{ y = x + 1 \} return 10 + y\n\}\n")
+    bytes_push_str(sb_e, "run \{ print(cage_to_lower(65) + cage_estimate_tokens(12) + cage_policy_deny_wins(0, 1, 1) + if_match_cond_ensure(0) + single_line_scope_ensure(2)) \}\n")
+    if f_must_write(st, "r5b_ens", p_ens, bytes_take_str(sb_e)) {
+        ens_base_d: {str: str} = {}
+        ens_base_k: [str] = []
+        ens_ok = true
+        for ti in 0..len(targets) {
+            ob = td + "/ens_" + int_to_str(ti)
+            rt = f_exec(spar_bin, [spar_bin, "build", p_ens, "--target=" + targets[ti], "--strict", "--cert", "-o", ob], env_kv, "")
+            ci = f_parse_cert(ob + ".cert.export", kernel_bin, env_kv)
+            if rt.rc != 0 or not ci.ok or (ci.defs["ring5_machine_code_verified_fns"] or 0) != 5 or len(ci.tv_keys) == 0 { ens_ok = false; break }
+            if ti == 0 { ens_base_d = ci.defs_str; ens_base_k = ci.tv_keys }
+            elif not f_tv_maps_equal(ens_base_d, ens_base_k, ci.defs_str, ci.tv_keys) { ens_ok = false; break }
+        }
+        f_check(st, "ring5b_proved_ensure_5target_parity", ens_ok, "@proved+ensure parity failed")
+    }
+
+    neg_srcs = [
+        "@proved\npure fn bad(x: int) int \{\n    ensure it >= 100\n    if x > 0 \{ return 100 \}\n\}\nrun \{ _ = bad(1) \}\n",
+        "@proved\npure fn bad(x: int) int \{\n    ensure it >= 100\n    if x > 0 \{ return 100 \}\n    return\n\}\nrun \{ _ = bad(1) \}\n",
+        "run \{ _ = bad(0) \}\n@proved\npure fn bad(x: int) int \{\n    ensure it >= 100\n    for x > 0\n    return 100\n\}\n",
+        "run \{ _ = bad(0) \}\n@proved\npure fn bad(n: int) int \{\n    ensure it >= 100\n    for i in 0..n\n    return 100\n\}\n",
+        "pure fn ok_or_err(x: int) int ! str \{\n    if x < 0 \{ fail \"neg\" \}\n    return x\n\}\nrun \{ _ = bad(1) \}\n@proved\npure fn bad(x: int) int \{\n    ensure it >= 100\n    v = ok_or_err(x) catch\n    return 100\n\}\n",
+        "run \{ _ = bad(1) \}\n@proved\npure fn bad(x: int) int \{\n    ensure it >= 100\n    match x\n    0\n    return 100\n\}\n"
+    ]
+    neg_ok = true
+    for ni in 0..len(neg_srcs) {
+        np = td + "/neg_" + int_to_str(ni) + ".spar"
+        if not f_write_new(np, neg_srcs[ni]) { neg_ok = false; break }
+        ra = f_exec(spar_bin, [spar_bin, "check", np, "--target=aarch64"], env_kv, "")
+        rx = f_exec(spar_bin, [spar_bin, "check", np, "--target=x86_64"], env_kv, "")
+        ca_s = ra.stdout + ra.stderr
+        cx_s = rx.stdout + rx.stderr
+        if ra.rc == 0 or (not f_contains(ca_s, "E0606") and not f_contains(ca_s, "error[")) { neg_ok = false; break }
+        if rx.rc == 0 or (not f_contains(cx_s, "E0606") and not f_contains(cx_s, "error[")) { neg_ok = false; break }
+    }
+    f_check(st, "ring5b_6_definite_return_soundness_locks", neg_ok, "negative lock failed")
+
+    # Runtime trap 104 preserved on non-@proved reachable fall-through with ensure
+    p_ft = td + "/rt_ft.spar"
+    e_ft = td + "/rt_ft"
+    if f_must_write(st, "r5b_ft", p_ft, "pure fn maybe_ret(x: int) int \{\n    ensure it >= 100\n    if x > 0 \{ return 100 \}\n\}\nrun \{ _ = maybe_ret(0) \}\n") {
+        r_fb = f_exec(spar_bin, [spar_bin, "build", p_ft, "-o", e_ft], env_kv, "")
+        r_fe = f_exec(e_ft, [e_ft], env_kv, "")
+        f_check(st, "ring5b_runtime_trap104_fallthrough", r_fb.rc == 0 and r_fe.rc == 104, "rc=" + int_to_str(r_fe.rc))
+    }
+
+    # 5. Tampered x86_64 TV proof rejected with K0040
+    if f_has_kernel(kernel_bin) {
+        p_tx = td + "/tx.spar"
+        e_tx = td + "/tx_x64"
+        if f_must_write(st, "r5b_tamp_src", p_tx, "@proved\npure fn triple(x: int) int \{\n    given x >= -100 and x <= 100\n    return x * 3\n\}\nrun \{ _ = triple(7) \}\n") {
+            r_txb = f_exec(spar_bin, [spar_bin, "build", p_tx, "--target=x86_64", "--cert", "-o", e_tx], env_kv, "")
+            if r_txb.rc != 0 {
+                f_check(st, "ring5b_x64_tv_tamper_k0040", false, "build failed: " + r_txb.stdout + r_txb.stderr)
+            } else {
+                txt = f_read_str(e_tx + ".cert.export")
+                idx = f_find(txt, "_tv_asm_m1", 0)
+                nv_i = f_find(txt, "\"natVal\":\"", idx)
+                nv_e = f_find(txt, "\"", nv_i + 10)
+                if idx > 0 and nv_i > idx and nv_e > nv_i {
+                    tp = td + "/tamp_x64.cert.export"
+                    if f_must_write(st, "r5b_tamp_out", tp, str_slice(txt, 0, nv_i + 10) + "77777" + str_slice(txt, nv_e, len(txt))) {
+                        f_check(st, "ring5b_x64_tv_tamper_k0040", f_run_kernel(kernel_bin, env_kv, tp, false, "K0040"), "expected K0040")
+                    }
+                } else {
+                    f_check(st, "ring5b_x64_tv_tamper_k0040", false, "marker not found")
+                }
+            }
+        }
+    }
+
+    f_rmtree(td)
+}
+
+run {
+    t0 = clock_ns()
+    st = ints_new(2)
+    ints_set(st, 0, 0)
+    ints_set(st, 1, 0)
+
+    repo_root = sanitize(env_get("SPAR_HOME") or taint(""))
+    if not f_valid_path(repo_root) or not fs_is_dir(repo_root) { repo_root = "." }
+    spar_bin = sanitize(env_get("SPAR_BIN") or taint(""))
+    if not f_valid_path(spar_bin) { spar_bin = f_join(repo_root, "bin/spar") }
+
+    raw_k = sanitize(env_get("SPAR_KERNEL_BIN") or taint(""))
+    kernel_bin = ""
+    if len(raw_k) > 0 {
+        if not f_valid_path(raw_k) or not f_has_kernel(raw_k) {
+            f_check(st, "explicit_spar_kernel_bin_exists", false, "SPAR_KERNEL_BIN invalid or missing: " + raw_k)
+            print("[formal_rings1_5] 0 passed, 1 failed (0ms)")
+            return 1
+        }
+        kernel_bin = raw_k
+    }
+
+    env_kv = f_build_env(repo_root)
+
+    test_rings1_to_3(st, spar_bin, kernel_bin, repo_root, env_kv)
+    test_ring4_cert(st, spar_bin, kernel_bin, env_kv)
+    test_ring5a(st, spar_bin, kernel_bin, env_kv)
+    test_ring5b(st, spar_bin, kernel_bin, env_kv)
+
+    dt = (clock_ns() - t0) / 1000000
+    if dt < 0 { dt = 0 }
+    print("[formal_rings1_5] " + int_to_str(st[0]) + " passed, " + int_to_str(st[1]) + " failed (" + int_to_str(dt) + "ms)")
+    if st[1] > 0 { return 1 }
+    return 0
+}

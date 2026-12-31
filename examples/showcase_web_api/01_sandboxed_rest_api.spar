@@ -1,0 +1,428 @@
+# SparLang Flagship Showcase: Sandboxed Zero-C REST API Engine
+# Combines:
+#   - std/router  (`allow alloc` — anti-smuggling HTTP/1.1 parser, :param/*wild router, response builder)
+#   - std/json    (`0 allow` pure — compile-time RFC 8259 `json_decode<T>` with range & `check` invariants)
+#   - std/time    (`0 allow` pure — proleptic Gregorian calendar & RFC 3339 timestamps)
+#   - std/regex   (`allow alloc` — linear-time ReDoS-immune Thompson NFA email & bearer token validation)
+#   - arena       (scoped 256 KiB slab with O(1) `arena_reset()` across 1,000 request cycles)
+#
+# Least-privilege manifest: ONLY `allow stdout` + `allow alloc` (runs deterministically under `--sandbox`).
+
+allow stdout
+allow alloc
+
+use std/json
+use std/time
+use std/regex allow alloc
+use std/router allow alloc
+
+# -----------------------------------------------------------------------------
+# 1. Schema-Validated API Payload (`lo..hi` ranges + inline `check` invariants)
+# -----------------------------------------------------------------------------
+
+@schema
+record JobRequest {
+    name: str
+    email: str
+    priority: 1..10
+    timeout_sec: 5..3600 = 60
+    retries: 0..5 = 2
+    dry_run: bool = false
+    check (len(name) >= 2) and (len(name) <= 64)
+    check len(email) >= 5
+}
+
+record ApiValidators {
+    email_re: Regex
+    token_re: Regex
+    uid_re: Regex
+}
+
+record DispatchOutcome {
+    status: int
+    handler_id: int
+    resp_bytes: int
+    rejected_smuggle: bool
+    rejected_validation: bool
+    sample_resp: str
+}
+
+# -----------------------------------------------------------------------------
+# 2. Pure Helpers & Request Dispatch Pipeline
+# -----------------------------------------------------------------------------
+
+pure fn decode_job_payload(body: str) JobRequest ! str {
+    return try json_decode<JobRequest>(body)
+}
+
+pure fn status_from_response(resp: str) int {
+    if str_starts_with(resp, "HTTP/1.1 200") { return 200 }
+    if str_starts_with(resp, "HTTP/1.1 201") { return 201 }
+    if str_starts_with(resp, "HTTP/1.1 400") { return 400 }
+    if str_starts_with(resp, "HTTP/1.1 401") { return 401 }
+    if str_starts_with(resp, "HTTP/1.1 404") { return 404 }
+    if str_starts_with(resp, "HTTP/1.1 422") { return 422 }
+    return 500
+}
+
+fn build_router() HttpRouter {
+    r = http_router_new()
+    _r1 = http_route_add(r, "GET", "/health", 1)
+    _r2 = http_route_add(r, "GET", "/api/v1/users/:id", 2)
+    _r3 = http_route_add(r, "POST", "/api/v1/jobs", 3)
+    _r4 = http_route_add(r, "GET", "/static/*path", 4)
+    return r
+}
+
+fn handle_request(r: HttpRouter, v: ApiValidators, raw_http: str, now_unix: int) DispatchOutcome {
+    # 1. Hardened HTTP/1.1 parse (rejects TE+CL smuggling, bare LF/CR, duplicate Host/CL)
+    req = http_parse_server_request(raw_http) catch err {
+        resp = http_res_error_json(400, err)
+        return DispatchOutcome(
+            status: 400,
+            handler_id: 0,
+            resp_bytes: len(resp),
+            rejected_smuggle: true,
+            rejected_validation: false,
+            sample_resp: resp
+        )
+    }
+
+    # 2. Match route (:param and *wildcard)
+    m = http_route_match(r, req.method, req.path)
+    if not m.matched {
+        resp = http_res_error_json(404, "route not found: " + req.path)
+        return DispatchOutcome(
+            status: 404,
+            handler_id: -1,
+            resp_bytes: len(resp),
+            rejected_smuggle: false,
+            rejected_validation: false,
+            sample_resp: resp
+        )
+    }
+
+    # 3. Format RFC 3339 UTC timestamp via pure std/time
+    now_dt = time_from_unix(now_unix)
+    ts_rfc = time_format_rfc3339(now_dt) or "1970-01-01T00:00:00Z"
+
+    # 4. Dispatch handler
+    if m.handler_id == 1 {
+        # GET /health
+        body = "\{" +
+            json_kv_str("status", "ok") + "," +
+            json_kv_str("sandbox", "landlock+seccomp") + "," +
+            json_kv_str("timestamp", ts_rfc) + "\}"
+        resp = http_res_json(200, body)
+        return DispatchOutcome(
+            status: 200,
+            handler_id: 1,
+            resp_bytes: len(resp),
+            rejected_smuggle: false,
+            rejected_validation: false,
+            sample_resp: resp
+        )
+    }
+
+    if m.handler_id == 2 {
+        # GET /api/v1/users/:id?fields=profile&include=roles
+        uid = route_param(m, "id")
+        if not regex_is_match(v.uid_re, uid) {
+            resp = http_res_error_json(422, "invalid user id format")
+            return DispatchOutcome(
+                status: 422,
+                handler_id: 2,
+                resp_bytes: len(resp),
+                rejected_smuggle: false,
+                rejected_validation: true,
+                sample_resp: resp
+            )
+        }
+        q = http_parse_query(req.query) catch err {
+            resp = http_res_error_json(400, err)
+            return DispatchOutcome(
+                status: 400,
+                handler_id: 2,
+                resp_bytes: len(resp),
+                rejected_smuggle: true,
+                rejected_validation: false,
+                sample_resp: resp
+            )
+        }
+        fields = query_get(q, "fields")
+        if len(fields) == 0 { fields = "basic" }
+        body = "\{" +
+            json_kv_str("user_id", uid) + "," +
+            json_kv_str("fields", fields) + "," +
+            json_kv_str("served_at", ts_rfc) + "\}"
+        resp = http_res_json(200, body)
+        return DispatchOutcome(
+            status: 200,
+            handler_id: 2,
+            resp_bytes: len(resp),
+            rejected_smuggle: false,
+            rejected_validation: false,
+            sample_resp: resp
+        )
+    }
+
+    if m.handler_id == 3 {
+        # POST /api/v1/jobs — requires Bearer token, RFC 8259 json_decode<JobRequest>, email regex
+        auth = http_req_header(req, "Authorization")
+        if not regex_is_match(v.token_re, auth) {
+            resp = http_res_error_json(401, "missing or invalid bearer token")
+            return DispatchOutcome(
+                status: 401,
+                handler_id: 3,
+                resp_bytes: len(resp),
+                rejected_smuggle: false,
+                rejected_validation: true,
+                sample_resp: resp
+            )
+        }
+        job = decode_job_payload(req.body) catch err {
+            resp = http_res_error_json(422, "schema error: " + err)
+            return DispatchOutcome(
+                status: 422,
+                handler_id: 3,
+                resp_bytes: len(resp),
+                rejected_smuggle: false,
+                rejected_validation: true,
+                sample_resp: resp
+            )
+        }
+        if not regex_is_match(v.email_re, job.email) {
+            resp = http_res_error_json(422, "invalid notification email")
+            return DispatchOutcome(
+                status: 422,
+                handler_id: 3,
+                resp_bytes: len(resp),
+                rejected_smuggle: false,
+                rejected_validation: true,
+                sample_resp: resp
+            )
+        }
+        deadline_dt = time_add_sec(now_dt, job.timeout_sec) or now_dt
+        deadline_rfc = time_format_rfc3339(deadline_dt) or ts_rfc
+        body = "\{" +
+            json_kv_str("queued", job.name) + "," +
+            json_kv_str("owner", job.email) + "," +
+            json_kv_int("priority", job.priority) + "," +
+            json_kv_int("retries", job.retries) + "," +
+            json_kv_bool("dry_run", job.dry_run) + "," +
+            json_kv_str("created_at", ts_rfc) + "," +
+            json_kv_str("deadline", deadline_rfc) + "\}"
+        resp = http_res_json(201, body)
+        return DispatchOutcome(
+            status: 201,
+            handler_id: 3,
+            resp_bytes: len(resp),
+            rejected_smuggle: false,
+            rejected_validation: false,
+            sample_resp: resp
+        )
+    }
+
+    # GET /static/*path — decode percent-encoding FIRST, then reject traversal/absolute/backslash paths
+    rel = route_param(m, "path")
+    decoded_rel = http_path_decode(rel) catch err {
+        resp = http_res_error_json(400, err)
+        return DispatchOutcome(
+            status: 400,
+            handler_id: 4,
+            resp_bytes: len(resp),
+            rejected_smuggle: true,
+            rejected_validation: false,
+            sample_resp: resp
+        )
+    }
+    bad_path = len(decoded_rel) == 0
+    if not bad_path {
+        if ((str_index_of(decoded_rel, "..") >= 0) or (str_index_of(decoded_rel, "\\") >= 0)) or (str_byte(decoded_rel, 0) == 47) {
+            bad_path = true
+        }
+    }
+    if bad_path {
+        resp = http_res_error_json(400, "invalid static asset path")
+        return DispatchOutcome(
+            status: 400,
+            handler_id: 4,
+            resp_bytes: len(resp),
+            rejected_smuggle: false,
+            rejected_validation: true,
+            sample_resp: resp
+        )
+    }
+    resp = http_res_text(200, "asset:" + decoded_rel + " @" + ts_rfc)
+    return DispatchOutcome(
+        status: 200,
+        handler_id: 4,
+        resp_bytes: len(resp),
+        rejected_smuggle: false,
+        rejected_validation: false,
+        sample_resp: resp
+    )
+}
+
+fn run_showcase() bool ! str {
+    r0 = build_router()
+    # Pin long-lived handles on the stack across >128 KB of B10 request/match returns
+    router = HttpRouter(methods: r0.methods, patterns: r0.patterns, handler_ids: r0.handler_ids)
+    e0 = try regex_compile("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]\{2,12\}$")
+    t0 = try regex_compile("^Bearer [A-Za-z0-9_-]\{16,64\}$")
+    u0 = try regex_compile("^[1-9][0-9]\{0,7\}$")
+    e_re = Regex(pattern: e0.pattern, op: e0.op, arg1: e0.arg1, out1: e0.out1, out2: e0.out2, cc_words: e0.cc_words, start: e0.start, nstates: e0.nstates)
+    t_re = Regex(pattern: t0.pattern, op: t0.op, arg1: t0.arg1, out1: t0.out1, out2: t0.out2, cc_words: t0.cc_words, start: t0.start, nstates: t0.nstates)
+    u_re = Regex(pattern: u0.pattern, op: u0.op, arg1: u0.arg1, out1: u0.out1, out2: u0.out2, cc_words: u0.cc_words, start: u0.start, nstates: u0.nstates)
+    validators = ApiValidators(email_re: e_re, token_re: t_re, uid_re: u_re)
+    base_unix = 1796990400
+
+    # Verify RFC 3339 round-trip via pure std/time
+    base_dt = time_from_unix(base_unix)
+    base_rfc = try time_format_rfc3339(base_dt)
+    parsed_dt = try time_parse_rfc3339(base_rfc)
+    roundtrip_diff = try time_diff_sec(parsed_dt, base_dt)
+
+    # -------------------------------------------------------------------------
+    # A. Functional Route Verification (All 4 Endpoints)
+    # -------------------------------------------------------------------------
+    req_health = "GET /health HTTP/1.1\r\nHost: api.sparlang.dev\r\n\r\n"
+    req_user = "GET /api/v1/users/4207?fields=profile+audit HTTP/1.1\r\nHost: api.sparlang.dev\r\n\r\n"
+    job_body = "\{\"name\":\"nightly-embed\",\"email\":\"ml-ops@sparlang.dev\",\"priority\":8,\"timeout_sec\":300\}"
+    req_job = "POST /api/v1/jobs HTTP/1.1\r\nHost: api.sparlang.dev\r\n" +
+        "Authorization: Bearer spar_tok_9f8e7d6c5b4a3210\r\n" +
+        "Content-Type: application/json\r\n" +
+        "Content-Length: " + int_to_str(len(job_body)) + "\r\n\r\n" + job_body
+    req_static = "GET /static/docs/v06/overview%20guide.txt HTTP/1.1\r\nHost: api.sparlang.dev\r\n\r\n"
+
+    o1 = handle_request(router, validators, req_health, base_unix)
+    o1_status = o1.status
+    o2 = handle_request(router, validators, req_user, base_unix + 10)
+    o2_status = o2.status
+    o3 = handle_request(router, validators, req_job, base_unix + 20)
+    o3_status = o3.status
+    o3_sample = o3.sample_resp
+    o4 = handle_request(router, validators, req_static, base_unix + 30)
+    o4_status = o4.status
+    routes_ok = ((o1_status == 200) and (o2_status == 200)) and ((o3_status == 201) and (o4_status == 200))
+    resp_check_ok = (status_from_response(o3_sample) == 201) and
+        (str_index_of(o3_sample, "nightly-embed") >= 0)
+
+    # -------------------------------------------------------------------------
+    # B. Security & Adversarial Validation Suite (Smuggling + Schema + Regex)
+    # -------------------------------------------------------------------------
+    # 1. TE + CL HTTP Request Smuggling
+    smuggle_te_cl = "POST /api/v1/jobs HTTP/1.1\r\nHost: api.sparlang.dev\r\n" +
+        "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n"
+    # 2. Bare-LF Header Injection Smuggling
+    smuggle_bare_lf = "GET /health HTTP/1.1\nHost: api.sparlang.dev\r\n\r\n"
+    # 3. Duplicate Content-Length Smuggling
+    smuggle_dup_cl = "POST /api/v1/jobs HTTP/1.1\r\nHost: api.sparlang.dev\r\n" +
+        "Content-Length: 2\r\nContent-Length: 4\r\n\r\n\{\}"
+    # 4. Schema Range Violation (`priority: 99` outside 1..10)
+    bad_range_body = "\{\"name\":\"bad-prio\",\"email\":\"ops@sparlang.dev\",\"priority\":99\}"
+    req_bad_range = "POST /api/v1/jobs HTTP/1.1\r\nHost: api.sparlang.dev\r\n" +
+        "Authorization: Bearer spar_tok_9f8e7d6c5b4a3210\r\n" +
+        "Content-Length: " + int_to_str(len(bad_range_body)) + "\r\n\r\n" + bad_range_body
+    # 5. Regex Email Rejection
+    bad_email_body = "\{\"name\":\"bad-mail\",\"email\":\"not-an-email\",\"priority\":5\}"
+    req_bad_email = "POST /api/v1/jobs HTTP/1.1\r\nHost: api.sparlang.dev\r\n" +
+        "Authorization: Bearer spar_tok_9f8e7d6c5b4a3210\r\n" +
+        "Content-Length: " + int_to_str(len(bad_email_body)) + "\r\n\r\n" + bad_email_body
+    # 6. Regex Bearer Token Rejection
+    req_bad_tok = "POST /api/v1/jobs HTTP/1.1\r\nHost: api.sparlang.dev\r\n" +
+        "Authorization: Bearer short\r\n" +
+        "Content-Length: " + int_to_str(len(job_body)) + "\r\n\r\n" + job_body
+    # 7. Percent-Encoded Path Traversal Rejection (`%2e%2e`)
+    req_bad_trav = "GET /static/%2e%2e/%2e%2e/etc/passwd HTTP/1.1\r\nHost: api.sparlang.dev\r\n\r\n"
+
+    s1 = handle_request(router, validators, smuggle_te_cl, base_unix)
+    s2 = handle_request(router, validators, smuggle_bare_lf, base_unix)
+    s3 = handle_request(router, validators, smuggle_dup_cl, base_unix)
+    v1 = handle_request(router, validators, req_bad_range, base_unix)
+    v2 = handle_request(router, validators, req_bad_email, base_unix)
+    v3 = handle_request(router, validators, req_bad_tok, base_unix)
+    v4 = handle_request(router, validators, req_bad_trav, base_unix)
+    v4_status = v4.status
+
+    smuggle_blocked = 0
+    if s1.rejected_smuggle and (s1.status == 400) { smuggle_blocked += 1 }
+    if s2.rejected_smuggle and (s2.status == 400) { smuggle_blocked += 1 }
+    if s3.rejected_smuggle and (s3.status == 400) { smuggle_blocked += 1 }
+
+    validation_blocked = 0
+    if v1.rejected_validation and (v1.status == 422) { validation_blocked += 1 }
+    if v2.rejected_validation and (v2.status == 422) { validation_blocked += 1 }
+    if v3.rejected_validation and (v3.status == 401) { validation_blocked += 1 }
+    if v4.rejected_validation and (v4.status == 400) { validation_blocked += 1 }
+
+    # -------------------------------------------------------------------------
+    # C. Deterministic O(1) Arena Loop — 1,000 Request Cycles with `arena_reset()`
+    # -------------------------------------------------------------------------
+    cycles = 1000
+    ok_200 = 0
+    ok_201 = 0
+    total_resp_bytes = 0
+    handler_checksum = 0
+
+    arena 262144 {
+        for i in 0..cycles {
+            rem = i % 4
+            ts = base_unix + i
+            out = DispatchOutcome(
+                status: 500,
+                handler_id: 0,
+                resp_bytes: 0,
+                rejected_smuggle: false,
+                rejected_validation: false,
+                sample_resp: ""
+            )
+            if rem == 0 {
+                out = handle_request(router, validators, req_health, ts)
+            } elif rem == 1 {
+                out = handle_request(router, validators, req_user, ts)
+            } elif rem == 2 {
+                out = handle_request(router, validators, req_job, ts)
+            } else {
+                out = handle_request(router, validators, req_static, ts)
+            }
+            if out.status == 200 { ok_200 += 1 }
+            if out.status == 201 { ok_201 += 1 }
+            total_resp_bytes += out.resp_bytes
+            handler_checksum += out.handler_id
+            arena_reset()
+        }
+    }
+
+    arena_ok = ((ok_200 == 750) and (ok_201 == 250)) and (handler_checksum == 2500)
+    sec_ok = (smuggle_blocked == 3) and (validation_blocked == 4)
+    time_ok = roundtrip_diff == 0
+
+    print("=== SparLang Sandboxed Zero-C REST API Showcase ===")
+    print("TIMESTAMP_RFC3339=" + base_rfc)
+    print("ROUTES_4_STATUS=" + int_to_str(o1_status) + "," + int_to_str(o2_status) + "," +
+        int_to_str(o3_status) + "," + int_to_str(o4_status))
+    print("SMUGGLING_BLOCKED=" + int_to_str(smuggle_blocked) + "/3")
+    print("VALIDATION_BLOCKED=" + int_to_str(validation_blocked) + "/4")
+    print("TRAVERSAL_STATUS=" + int_to_str(v4_status))
+    print("ARENA_CYCLES=" + int_to_str(cycles) + " OK_200=" + int_to_str(ok_200) +
+        " OK_201=" + int_to_str(ok_201) + " RESP_BYTES=" + int_to_str(total_resp_bytes))
+    print("JOB_SCHEMA_SAMPLE=" + o3_sample)
+    all_ok = ((routes_ok and resp_check_ok) and (arena_ok and sec_ok)) and time_ok
+    if all_ok {
+        print("STATUS=PASS")
+    } else {
+        print("STATUS=FAIL")
+    }
+    return all_ok
+}
+
+run {
+    ok = run_showcase() catch err {
+        print("SHOWCASE_ERROR=" + err)
+        exit(1)
+    }
+    if not ok {
+        exit(1)
+    }
+}

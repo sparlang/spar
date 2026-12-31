@@ -1,0 +1,381 @@
+name: SparLang Release
+
+# Manual on-demand only (dispatch against the target `v*` tag ref) — routine releases are built & ML-DSA-65 signed locally via make seeds + tools/spar_release_prov.spar.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.9.5 — select the matching tag ref when dispatching)'
+        required: true
+        default: 'v0.9.5'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify-linux-aarch64:
+    name: Build, Verify, Sign (ML-DSA-65) & Package (Linux ARM64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_TAG}"
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "[ERROR] Invalid release tag: '${TAG}'" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "[release] Tag: ${TAG}"
+
+      - name: Ensure compiler is executable and print version
+        run: |
+          chmod +x bin/spar
+          ./bin/spar --version
+
+      - name: Enforce engineering principles (9/9 checks across 5 platforms)
+        run: make check-principles
+
+      - name: Verify 3-stage exact bootstrap fixed point
+        run: make verify-bootstrap
+
+      - name: Verify canonical formatting
+        run: |
+          make fmt-check
+          ./bin/spar fmt --check tools/spar_release_prov.spar
+
+      - name: Run all 105 comprehensive test suites
+        run: make test
+
+      - name: Cross-compile all platform bootstrap seeds
+        run: make seeds
+
+      - name: Build standalone ML-DSA-65 provenance signer (--sandbox)
+        run: |
+          ./bin/spar build tools/spar_release_prov.spar --sandbox -o /tmp/spar_release_prov
+          chmod +x /tmp/spar_release_prov
+
+      - name: Sign 5 platform binaries (FIPS 204 ML-DSA-65) & package release archives
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          SPAR_RELEASE_SIGN_SEED: ${{ secrets.SPAR_RELEASE_SIGN_SEED }}
+        run: |
+          set -euo pipefail
+          DIST="${PWD}/release_dist"
+          STAGE="$(mktemp -d "${TMPDIR:-/tmp}/spar_release_stage_XXXXXX")"
+          trap 'rm -rf "${STAGE}"' EXIT
+          rm -rf "${DIST}"
+          mkdir -p "${DIST}"
+
+          # 1. Stage raw binaries (5 platforms)
+          cp bin/spar                     "${DIST}/spar-${TAG}-linux-aarch64"
+          cp bin/spar-x86_64              "${DIST}/spar-${TAG}-linux-x86_64"
+          cp bin/spar-macos-arm64         "${DIST}/spar-${TAG}-macos-arm64"
+          cp bin/spar-windows-x86_64.exe  "${DIST}/spar-${TAG}-windows-x86_64.exe"
+          cp bin/spar-windows-arm64.exe   "${DIST}/spar-${TAG}-windows-arm64.exe"
+          chmod +x \
+            "${DIST}/spar-${TAG}-linux-aarch64" \
+            "${DIST}/spar-${TAG}-linux-x86_64" \
+            "${DIST}/spar-${TAG}-macos-arm64"
+
+          # 2. Sign all 5 raw platform binaries with FIPS 204 ML-DSA-65 + BLAKE3
+          PUBKEY="${DIST}/sparlang-release-pubkey.ml-dsa-65.hex"
+          for plat in linux-aarch64 linux-x86_64 macos-arm64; do
+            bin_name="spar-${TAG}-${plat}"
+            /tmp/spar_release_prov sign \
+              "${DIST}/${bin_name}" \
+              "sparlang-${TAG}-${plat}" \
+              "${DIST}/${bin_name}.sparprov.json" \
+              "${PUBKEY}"
+            /tmp/spar_release_prov verify \
+              "${DIST}/${bin_name}.sparprov.json" \
+              "${PUBKEY}" \
+              "${DIST}/${bin_name}"
+          done
+
+          for wplat in windows-x86_64 windows-arm64; do
+            win_bin="spar-${TAG}-${wplat}.exe"
+            /tmp/spar_release_prov sign \
+              "${DIST}/${win_bin}" \
+              "sparlang-${TAG}-${wplat}" \
+              "${DIST}/${win_bin}.sparprov.json" \
+              "${PUBKEY}"
+            /tmp/spar_release_prov verify \
+              "${DIST}/${win_bin}.sparprov.json" \
+              "${PUBKEY}" \
+              "${DIST}/${win_bin}"
+          done
+
+          # 3. Package clean release archives (Option-1 naming)
+          for plat in linux-aarch64 linux-x86_64 macos-arm64; do
+            pkg="sparlang-${TAG}-${plat}"
+            pdir="${STAGE}/${pkg}"
+            mkdir -p "${pdir}"
+            cp "${DIST}/spar-${TAG}-${plat}" "${pdir}/spar"
+            chmod +x "${pdir}/spar"
+            cp LICENSE-APACHE LICENSE-MIT NOTICE README.md "${pdir}/"
+            cp -R std examples "${pdir}/"
+            mkdir -p "${pdir}/docs"
+            cp -R docs/diagnostics "${pdir}/docs/"
+            tar -C "${STAGE}" -czf "${DIST}/${pkg}.tar.gz" "${pkg}"
+          done
+
+          for wplat in windows-x86_64 windows-arm64; do
+            win_pkg="sparlang-${TAG}-${wplat}"
+            wdir="${STAGE}/${win_pkg}"
+            mkdir -p "${wdir}"
+            cp "${DIST}/spar-${TAG}-${wplat}.exe" "${wdir}/spar.exe"
+            cp LICENSE-APACHE LICENSE-MIT NOTICE README.md "${wdir}/"
+            cp -R std examples "${wdir}/"
+            mkdir -p "${wdir}/docs"
+            cp -R docs/diagnostics "${wdir}/docs/"
+            python3 - "${STAGE}" "${win_pkg}" "${DIST}/${win_pkg}.zip" <<'PY'
+          import os, sys, zipfile
+          stage, pkg, out_zip = sys.argv[1], sys.argv[2], sys.argv[3]
+          root = os.path.join(stage, pkg)
+          with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for dirpath, dirnames, filenames in os.walk(root):
+                  dirnames.sort()
+                  filenames.sort()
+                  for fn in filenames:
+                      full = os.path.join(dirpath, fn)
+                      arc = os.path.relpath(full, stage)
+                      zf.write(full, arc)
+          PY
+          done
+
+          # 4. Generate and verify SHA256SUMS.txt covering every release file
+          (
+            cd "${DIST}"
+            LC_ALL=C sha256sum \
+              "sparlang-${TAG}-linux-aarch64.tar.gz" \
+              "sparlang-${TAG}-linux-x86_64.tar.gz" \
+              "sparlang-${TAG}-macos-arm64.tar.gz" \
+              "sparlang-${TAG}-windows-x86_64.zip" \
+              "sparlang-${TAG}-windows-arm64.zip" \
+              "spar-${TAG}-linux-aarch64" \
+              "spar-${TAG}-linux-x86_64" \
+              "spar-${TAG}-macos-arm64" \
+              "spar-${TAG}-windows-x86_64.exe" \
+              "spar-${TAG}-windows-arm64.exe" \
+              "spar-${TAG}-linux-aarch64.sparprov.json" \
+              "spar-${TAG}-linux-x86_64.sparprov.json" \
+              "spar-${TAG}-macos-arm64.sparprov.json" \
+              "spar-${TAG}-windows-x86_64.exe.sparprov.json" \
+              "spar-${TAG}-windows-arm64.exe.sparprov.json" \
+              "sparlang-release-pubkey.ml-dsa-65.hex" \
+              > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          ls -lh "${DIST}"
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-bundle
+          path: release_dist
+          retention-days: 14
+          if-no-files-found: error
+
+  smoke-linux-x86_64:
+    name: Smoke Test Release Archive (Linux x86_64)
+    needs: build-and-verify-linux-aarch64
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TAG: ${{ needs.build-and-verify-linux-aarch64.outputs.tag }}
+    steps:
+      - name: Download release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-bundle
+          path: release_dist
+
+      - name: Verify SHA-256, extract archive, check --version, run hello & verify 568 B floor
+        run: |
+          set -euo pipefail
+          ARCHIVE="sparlang-${TAG}-linux-x86_64.tar.gz"
+          (
+            cd release_dist
+            LINE="$(awk -v f="${ARCHIVE}" '$2 == f { print }' SHA256SUMS.txt)"
+            [[ -n "${LINE}" ]]
+            printf '%s\n' "${LINE}" | sha256sum -c -
+          )
+
+          WORK="$(mktemp -d "${TMPDIR:-/tmp}/spar_smoke_x64_XXXXXX")"
+          trap 'rm -rf "${WORK}"' EXIT
+          tar -xzf "release_dist/${ARCHIVE}" -C "${WORK}"
+          cd "${WORK}/sparlang-${TAG}-linux-x86_64"
+
+          VER="$(./spar --version)"
+          VER_NUM="${TAG#v}"
+          echo "[smoke-x86_64] --version -> ${VER}"
+          [[ "${VER}" == *"spar ${VER_NUM}"* && "${VER}" == *"SparLang"* ]]
+
+          ./spar build examples/hello.spar -o "${WORK}/ex_hello"
+          chmod +x "${WORK}/ex_hello"
+          EX_OUT="$("${WORK}/ex_hello")"
+          echo "[smoke-x86_64] examples/hello -> ${EX_OUT}"
+          [[ -n "${EX_OUT}" ]]
+
+          printf 'allow stdout\nrun { print("hello") }\n' > "${WORK}/min.spar"
+          ./spar build "${WORK}/min.spar" -o "${WORK}/min_hello"
+          chmod +x "${WORK}/min_hello"
+          SZ="$(stat -c%s "${WORK}/min_hello")"
+          OUT="$("${WORK}/min_hello")"
+          echo "[smoke-x86_64] minimal hello: ${SZ} B, stdout='${OUT}'"
+          [[ "${SZ}" -eq 568 && "${OUT}" == "hello" ]]
+
+  smoke-macos-arm64:
+    name: Smoke Test Release Archive (Apple Silicon macOS)
+    needs: build-and-verify-linux-aarch64
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      TAG: ${{ needs.build-and-verify-linux-aarch64.outputs.tag }}
+    steps:
+      - name: Download release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-bundle
+          path: release_dist
+
+      - name: Verify SHA-256, codesign, --version, and sandboxed examples/hello.spar
+        run: |
+          set -euo pipefail
+          ARCHIVE="sparlang-${TAG}-macos-arm64.tar.gz"
+          (
+            cd release_dist
+            LINE="$(awk -v f="${ARCHIVE}" '$2 == f { print }' SHA256SUMS.txt)"
+            [[ -n "${LINE}" ]]
+            printf '%s\n' "${LINE}" | shasum -a 256 -c -
+          )
+
+          WORK="$(mktemp -d "${TMPDIR:-/tmp}/spar_smoke_macos_XXXXXX")"
+          trap 'rm -rf "${WORK}"' EXIT
+          tar -xzf "release_dist/${ARCHIVE}" -C "${WORK}"
+          cd "${WORK}/sparlang-${TAG}-macos-arm64"
+
+          codesign --verify --verbose ./spar
+          VER="$(./spar --version)"
+          VER_NUM="${TAG#v}"
+          echo "[smoke-macos] --version -> ${VER}"
+          [[ "${VER}" == *"spar ${VER_NUM}"* && "${VER}" == *"SparLang"* ]]
+
+          ./spar build examples/hello.spar --sandbox -o "${WORK}/hello_sb"
+          chmod +x "${WORK}/hello_sb"
+          codesign --verify --verbose "${WORK}/hello_sb"
+          OUT="$("${WORK}/hello_sb")"
+          echo "[smoke-macos] sandboxed examples/hello -> ${OUT}"
+          [[ -n "${OUT}" ]]
+
+  smoke-windows-x86_64:
+    name: Smoke Test Release Archive (Windows x86_64)
+    needs: build-and-verify-linux-aarch64
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      TAG: ${{ needs.build-and-verify-linux-aarch64.outputs.tag }}
+    steps:
+      - name: Download release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-bundle
+          path: release_dist
+
+      - name: Verify SHA-256, extract archive, check --version, and run examples\hello.spar
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:TAG
+          $archive = "sparlang-$tag-windows-x86_64.zip"
+          $archivePath = Join-Path "release_dist" $archive
+
+          $sumLine = Select-String -Path "release_dist\SHA256SUMS.txt" -Pattern "  $([regex]::Escape($archive))$"
+          if (-not $sumLine) { throw "Missing $archive entry in SHA256SUMS.txt" }
+          $expected = ($sumLine.Line -split '\s+')[0].ToLowerInvariant()
+          $actual = (Get-FileHash $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "[smoke-win64] SHA-256 expected=$expected actual=$actual"
+          if ($actual -ne $expected) { throw "SHA-256 mismatch for $archive" }
+
+          $work = Join-Path $env:TEMP ("spar_smoke_win64_" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $work | Out-Null
+          try {
+            Expand-Archive -Path $archivePath -DestinationPath $work -Force
+            Push-Location (Join-Path $work "sparlang-$tag-windows-x86_64")
+            try {
+              $ver = (& .\spar.exe --version | Out-String).Trim()
+              $verNum = $tag.TrimStart('v')
+              Write-Host "[smoke-win64] --version -> $ver"
+              if ($LASTEXITCODE -ne 0 -or ($ver -notlike "*spar $verNum*") -or ($ver -notlike "*SparLang*")) {
+                throw "Unexpected --version output: rc=$LASTEXITCODE out='$ver'"
+              }
+
+              $out = (& .\spar.exe run examples\hello.spar | Out-String).Trim()
+              Write-Host "[smoke-win64] spar.exe run examples\hello.spar -> $out"
+              if ($LASTEXITCODE -ne 0 -or $out -eq "") {
+                throw "spar.exe run examples\hello.spar failed: rc=$LASTEXITCODE out='$out'"
+              }
+
+              $sbOut = Join-Path $work "win_sb_hello.exe"
+              & .\spar.exe build examples\hello.spar --target=windows-x86_64 --sandbox -o $sbOut
+              if ($LASTEXITCODE -ne 0 -or -not (Test-Path $sbOut)) {
+                throw "Native Windows --sandbox build failed: rc=$LASTEXITCODE"
+              }
+              $sbRun = (& $sbOut | Out-String).Trim()
+              if ($LASTEXITCODE -ne 0 -or $sbRun -eq "") {
+                throw "Native Windows --sandbox execution failed: rc=$LASTEXITCODE out='$sbRun'"
+              }
+              Write-Host "[smoke-win64] Native Windows --sandbox live OK (rc=0): $sbRun"
+            } finally {
+              Pop-Location
+            }
+          } finally {
+            Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+          }
+          exit 0
+
+  publish-release:
+    name: Publish GitHub Release
+    permissions:
+      contents: write
+    needs:
+      - build-and-verify-linux-aarch64
+      - smoke-linux-x86_64
+      - smoke-macos-arm64
+      - smoke-windows-x86_64
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-bundle
+          path: release_dist
+
+      - name: Verify full SHA256SUMS.txt before publishing
+        run: |
+          cd release_dist
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Create GitHub Release with all archives, binaries & ML-DSA-65 provenance
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
+        with:
+          files: release_dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

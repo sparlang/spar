@@ -1,0 +1,127 @@
+# std/fs_safe.spar — Audited Symlink-Resistant & Errno-Aware Filesystem Helpers
+# Import with: `use std/fs_safe allow fs.read, alloc`
+# Keeps pure path validation cleanly separated in `std/path_safe` (`0 allow`).
+
+allow fs.read
+allow alloc
+
+use std/path_safe
+
+pure fn _fs_lstat_check(st: [int]) int {
+    if len(st) < 6 { return -3 }
+    if st[0] == 3 { return -2 }
+    if st[0] == 0 {
+        # Fail closed on lstat errors (ELOOP=40 -> -2; EACCES/ENAMETOOLONG/ENOTDIR/etc. -> -3; allow ENOENT=2 only)
+        if st[5] == 40 { return -2 }
+        if st[5] != 0 and st[5] != 2 { return -3 }
+    }
+    return 0
+}
+
+# Walk every ancestor component of `path` using `fs_lstat` and fail closed on any symlink (-2)
+# or lstat error (-3: EACCES/ENAMETOOLONG/ENOTDIR/etc.). Returns 0 when clean, -1 on invalid path.
+fn fs_check_no_symlink_ancestors(path: str) int {
+    n = len(path)
+    if not path_cli_is_safe(path) { return -1 }
+    for i in 1..n {
+        c = str_byte(path, i)
+        if c == 47 or c == 92 {
+            if i == 2 and str_byte(path, 1) == 58 { continue }
+            pfx = str_slice(path, 0, i)
+            rc = _fs_lstat_check(fs_lstat(pfx))
+            if rc != 0 { return rc }
+        }
+    }
+    return _fs_lstat_check(fs_lstat(path))
+}
+
+# Walk ONLY the relative components under `root` (`rel` must pass `path_rel_is_safe` and joined len <= 4094).
+# macOS-safe when `root` itself sits under `/tmp`, `/var`, or `/etc` (system symlinks to `/private/*`).
+fn fs_check_no_symlink_under(root: str, rel: str) int {
+    full = path_join_safe(root, rel)
+    if len(full) == 0 { return -1 }
+    rend = len(root)
+    for rend > 1 and (str_byte(root, rend - 1) == 47 or str_byte(root, rend - 1) == 92) {
+        rend -= 1
+    }
+    base = str_slice(root, 0, rend)
+    rn = len(rel)
+    for i in 0..rn {
+        c = str_byte(rel, i)
+        if c == 47 or c == 92 {
+            sub = str_slice(rel, 0, i)
+            cur = base + "/" + sub
+            if rend == 1 and (str_byte(root, 0) == 47 or str_byte(root, 0) == 92) {
+                cur = "/" + sub
+            }
+            rc = _fs_lstat_check(fs_lstat(cur))
+            if rc != 0 { return rc }
+        }
+    }
+    return _fs_lstat_check(fs_lstat(full))
+}
+
+# Human-readable POSIX errno label for `fs_last_errno()` (Wave 10C).
+pure fn fs_errno_name(err: int) str {
+    if err == 0 { return "OK" }
+    if err == 1 { return "EPERM" }
+    if err == 2 { return "ENOENT" }
+    if err == 5 { return "EIO" }
+    if err == 11 { return "EAGAIN" }
+    if err == 13 { return "EACCES" }
+    if err == 20 { return "ENOTDIR" }
+    if err == 21 { return "EISDIR" }
+    if err == 22 { return "EINVAL" }
+    if err == 27 { return "EFBIG" }
+    if err == 36 { return "ENAMETOOLONG" }
+    if err == 40 { return "ELOOP" }
+    return "EIO"
+}
+
+# Fail-closed safe file read combining `path_cli_is_safe`, `fs_read_nofollow`, and `fs_last_errno()`.
+# Note: Linux uses `openat2(RESOLVE_NO_SYMLINKS)` (blocking mid-dir symlinks); on macOS/Windows,
+# pair with `fs_read_safe_under(root, rel, max_bytes)` when intermediate directory symlinks must be blocked.
+fn fs_read_safe_nofollow(path: str, max_bytes: int) bytes ! str {
+    if not path_cli_is_safe(path) {
+        fail "unsafe path rejected: " + path
+    }
+    if max_bytes < 0 {
+        fail "invalid negative max_bytes"
+    }
+    raw = fs_read_nofollow(path, max_bytes)
+    n = len(raw)
+    if n < 0 {
+        err = fs_last_errno()
+        ename = fs_errno_name(err)
+        fail "fs_read_nofollow failed (" + ename + "): " + path
+    }
+    return raw
+}
+
+# Cross-OS root-confined read: runs `fs_check_no_symlink_under(root, rel)` BEFORE `fs_read_nofollow`
+# (blocking intermediate directory symlinks/junctions on Linux, macOS, AND Windows while remaining
+# compatible with macOS `/tmp -> /private/tmp` system roots).
+fn fs_read_safe_under(root: str, rel: str, max_bytes: int) bytes ! str {
+    full = path_join_safe(root, rel)
+    if len(full) == 0 {
+        fail "unsafe root/relative path rejected"
+    }
+    if max_bytes < 0 {
+        fail "invalid negative max_bytes"
+    }
+    arc = fs_check_no_symlink_under(root, rel)
+    if arc == -2 {
+        fail "symlink/reparse ancestor refused: " + full
+    }
+    if arc != 0 {
+        fail "ancestor lstat check failed closed: " + full
+    }
+    raw = fs_read_nofollow(full, max_bytes)
+    n = len(raw)
+    if n < 0 {
+        err = fs_last_errno()
+        ename = fs_errno_name(err)
+        fail "fs_read_nofollow failed (" + ename + "): " + full
+    }
+    return raw
+}

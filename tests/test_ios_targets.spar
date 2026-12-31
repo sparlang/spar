@@ -1,0 +1,244 @@
+# tests/test_ios_targets.spar — Pure-SparLang Cross-Platform Verification for `--target=ios-arm64` & `--target=ios-sim-arm64`
+# Verifies Mach-O 64 MH_EXECUTE & MH_DYLIB headers, LC_BUILD_VERSION (PLATFORM_IOS=2 / PLATFORM_IOSSIMULATOR=7,
+# minos=16.0), LC_ID_DYLIB (@rpath/...), LC_UUID platform separation (XCFramework-ready), LC_CODE_SIGNATURE,
+# 0 raw `svc #0`, and fail-closed CLI guards (--sandbox E0411, spar run rejection) on ALL hosts (Linux + macOS).
+
+allow stdout
+allow fs.read
+allow fs.write
+allow alloc
+allow proc
+allow rand
+allow clock
+allow env
+
+use std/harness allow stdout, fs.read, fs.write, alloc, proc, rand, clock
+
+pure fn u32_le(s: str, off: int) int {
+    b0 = str_byte(s, off)
+    b1 = str_byte(s, off + 1)
+    b2 = str_byte(s, off + 2)
+    b3 = str_byte(s, off + 3)
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pure fn check_macho_header_and_lcs(raw: str, want_ftype: int, want_plat: int, want_minos: int, want_id: str) [int] {
+    # Returns [ok_hdr, ok_bv, ok_sig, ok_id, ok_libsys, ok_uuid, has_svc, uuid_lo, uuid_hi]
+    res = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    n = len(raw)
+    if n < 64 { return res }
+    magic = u32_le(raw, 0)
+    cputype = u32_le(raw, 4)
+    ftype = u32_le(raw, 12)
+    ncmds = u32_le(raw, 16)
+    if magic == 0xFEEDFACF and cputype == 0x0100000C and ftype == want_ftype {
+        ints_set(res, 0, 1)
+    }
+    off = 32
+    dylib_cnt = 0
+    libsys_ok = 0
+    for _ci in 0..ncmds {
+        if off + 8 > n { break }
+        cmd = u32_le(raw, off)
+        cmdsize = u32_le(raw, off + 4)
+        if cmdsize < 8 or off + cmdsize > n { break }
+        if cmd == 0x32 and cmdsize >= 24 {
+            plat = u32_le(raw, off + 8)
+            minos = u32_le(raw, off + 12)
+            sdk = u32_le(raw, off + 16)
+            if plat == want_plat and minos == want_minos and sdk == want_minos {
+                ints_set(res, 1, 1)
+            }
+        } elif cmd == 0x1D and cmdsize >= 16 {
+            cs_off = u32_le(raw, off + 8)
+            cs_sz = u32_le(raw, off + 12)
+            if cs_off > 0 and cs_sz > 0 and cs_off + cs_sz <= n {
+                ints_set(res, 2, 1)
+            }
+        } elif cmd == 0x0D and cmdsize >= 24 {
+            noff = u32_le(raw, off + 8)
+            if noff >= 24 and off + noff + len(want_id) < off + cmdsize {
+                ok_m = 1
+                for k in 0..len(want_id) {
+                    if str_byte(raw, off + noff + k) != str_byte(want_id, k) { ok_m = 0 }
+                }
+                if str_byte(raw, off + noff + len(want_id)) != 0 { ok_m = 0 }
+                ints_set(res, 3, ok_m)
+            }
+        } elif cmd == 0x0C and cmdsize >= 24 {
+            dylib_cnt += 1
+            noff = u32_le(raw, off + 8)
+            ls = "/usr/lib/libSystem.B.dylib"
+            if noff >= 24 and off + noff + len(ls) < off + cmdsize {
+                ok_l = 1
+                for k in 0..len(ls) {
+                    if str_byte(raw, off + noff + k) != str_byte(ls, k) { ok_l = 0 }
+                }
+                if str_byte(raw, off + noff + len(ls)) != 0 { ok_l = 0 }
+                if ok_l == 1 { libsys_ok += 1 }
+            }
+        } elif cmd == 0x1B and cmdsize == 24 {
+            lo = u32_le(raw, off + 8) | (u32_le(raw, off + 12) << 32)
+            hi = u32_le(raw, off + 16) | (u32_le(raw, off + 20) << 32)
+            if lo != 0 or hi != 0 {
+                ints_set(res, 5, 1)
+                ints_set(res, 7, lo)
+                ints_set(res, 8, hi)
+            }
+        } elif cmd == 0x19 and cmdsize >= 72 {
+            # Check __TEXT segment (fileoff=0, filesize=16384..n) for raw `svc #0` (0xD4000001)
+            if str_byte(raw, off + 8) == 95 and str_byte(raw, off + 9) == 95 and str_byte(raw, off + 10) == 84 {
+                nsects = u32_le(raw, off + 64)
+                if nsects >= 1 and cmdsize >= 72 + 80 {
+                    t_off = u32_le(raw, off + 72 + 48)
+                    t_sz = u32_le(raw, off + 72 + 40)
+                    p = t_off
+                    for p + 4 <= t_off + t_sz and p + 4 <= n {
+                        if u32_le(raw, p) == 0xD4000001 {
+                            ints_set(res, 6, 1)
+                        }
+                        p += 4
+                    }
+                }
+            }
+        }
+        off += cmdsize
+    }
+    if dylib_cnt == 1 and libsys_ok == 1 {
+        ints_set(res, 4, 1)
+    }
+    return res
+}
+
+run {
+    s = h_new_suite()
+    raw_spar = sanitize(env_get("SPAR_BIN") or "")
+    spar_bin = "./bin/spar"
+    if len(raw_spar) > 0 { spar_bin = raw_spar }
+    if arg_count() > 1 {
+        spar_bin = sanitize(arg_at(1))
+    }
+    root = h_mktemp_dir("/tmp", "spar_ios")
+    h_check(s, "h_mktemp_dir created", len(root) > 10 and fs_is_dir(root), root)
+    if len(root) == 0 { exit(h_finish(s, "ios_targets")) }
+
+    out_b = bytes_new(4096)
+    err_b = bytes_new(4096)
+
+    # 1. Minimal executables (--target=ios-arm64 & --target=ios-sim-arm64)
+    hi_src = root + "/hi.spar"
+    hi_ios = root + "/hi_ios"
+    hi_sim = root + "/hi_sim"
+    h_assert_eq(s, "write hi.spar", h_write_excl(hi_src, "allow stdout\nrun \{\n    print(\"hello\")\n\}\n"), 0)
+
+    rc_hi_ios = h_exec_io(spar_bin, [spar_bin, "build", "--target=ios-arm64", hi_src, "-o", hi_ios], [], "", "", out_b, err_b)
+    h_assert_eq(s, "build --target=ios-arm64 executable rc=0", rc_hi_ios, 0)
+    h_assert_contains(s, "ios-arm64 build summary", h_bytes_copy_str(out_b), "arm64 iOS Mach-O 64")
+    raw_hi_ios = fs_read_nofollow(hi_ios, 262144)
+    h_assert_eq(s, "ios-arm64 hello exact 33300 B floor", len(raw_hi_ios), 33300)
+    r_ios = check_macho_header_and_lcs(raw_hi_ios, 2, 2, 0x00100000, "")
+    h_assert_eq(s, "ios-arm64 MH_EXECUTE header", r_ios[0], 1)
+    h_assert_eq(s, "ios-arm64 LC_BUILD_VERSION PLATFORM_IOS=2 minos=16.0", r_ios[1], 1)
+    h_assert_eq(s, "ios-arm64 LC_CODE_SIGNATURE valid bounds", r_ios[2], 1)
+    h_assert_eq(s, "ios-arm64 libSystem.B.dylib-only", r_ios[4], 1)
+    h_assert_eq(s, "ios-arm64 0 raw svc #0", r_ios[6], 0)
+
+    rc_hi_sim = h_exec_io(spar_bin, [spar_bin, "build", "--target=ios-sim-arm64", hi_src, "-o", hi_sim], [], "", "", out_b, err_b)
+    h_assert_eq(s, "build --target=ios-sim-arm64 executable rc=0", rc_hi_sim, 0)
+    h_assert_contains(s, "ios-sim-arm64 build summary", h_bytes_copy_str(out_b), "arm64 iOS Simulator Mach-O 64")
+    raw_hi_sim = fs_read_nofollow(hi_sim, 262144)
+    h_assert_eq(s, "ios-sim-arm64 hello exact 33300 B floor", len(raw_hi_sim), 33300)
+    r_sim = check_macho_header_and_lcs(raw_hi_sim, 2, 7, 0x00100000, "")
+    h_assert_eq(s, "ios-sim-arm64 MH_EXECUTE header", r_sim[0], 1)
+    h_assert_eq(s, "ios-sim-arm64 LC_BUILD_VERSION PLATFORM_IOSSIMULATOR=7 minos=16.0", r_sim[1], 1)
+    h_assert_eq(s, "ios-sim-arm64 LC_CODE_SIGNATURE valid bounds", r_sim[2], 1)
+    h_assert_eq(s, "ios-sim-arm64 libSystem.B.dylib-only", r_sim[4], 1)
+    h_assert_eq(s, "ios-sim-arm64 0 raw svc #0", r_sim[6], 0)
+
+    # 2. Shared libraries (--shared MH_DYLIB) across ios-arm64, ios-sim-arm64, and macos-arm64
+    lib_src = root + "/lib_ios.spar"
+    lib_ios = root + "/libtest_ios.dylib"
+    lib_sim = root + "/sim/libtest_ios.dylib"
+    lib_mac = root + "/mac/libtest_ios.dylib"
+    h_assert_eq(s, "mkdir sim", fs_mkdir(root + "/sim"), 0)
+    h_assert_eq(s, "mkdir mac", fs_mkdir(root + "/mac"), 0)
+    h_assert_eq(s, "write lib_ios.spar", h_write_excl(lib_src, "allow alloc\n@export\npure fn ios_add(a: int, b: int) int \{\n    return a + b\n\}\n"), 0)
+
+    rc_dl_ios = h_exec_io(spar_bin, [spar_bin, "build", "--shared", "--target=ios-arm64", lib_src, "-o", lib_ios], [], "", "", out_b, err_b)
+    h_assert_eq(s, "build --shared --target=ios-arm64 rc=0", rc_dl_ios, 0)
+    h_assert_contains(s, "ios-arm64 dylib summary", h_bytes_copy_str(out_b), "arm64 iOS Mach-O 64 shared library")
+    raw_dl_ios = fs_read_nofollow(lib_ios, 262144)
+    d_ios = check_macho_header_and_lcs(raw_dl_ios, 6, 2, 0x00100000, "@rpath/libtest_ios.dylib")
+    h_assert_eq(s, "ios-arm64 MH_DYLIB header", d_ios[0], 1)
+    h_assert_eq(s, "ios-arm64 dylib LC_BUILD_VERSION PLATFORM_IOS=2", d_ios[1], 1)
+    h_assert_eq(s, "ios-arm64 dylib LC_CODE_SIGNATURE", d_ios[2], 1)
+    h_assert_eq(s, "ios-arm64 dylib LC_ID_DYLIB @rpath/libtest_ios.dylib", d_ios[3], 1)
+    h_assert_eq(s, "ios-arm64 dylib libSystem.B.dylib-only", d_ios[4], 1)
+    h_assert_eq(s, "ios-arm64 dylib LC_UUID present", d_ios[5], 1)
+    h_assert_eq(s, "ios-arm64 dylib 0 raw svc #0", d_ios[6], 0)
+
+    rc_dl_sim = h_exec_io(spar_bin, [spar_bin, "build", "--shared", "--target=ios-sim-arm64", lib_src, "-o", lib_sim], [], "", "", out_b, err_b)
+    h_assert_eq(s, "build --shared --target=ios-sim-arm64 rc=0", rc_dl_sim, 0)
+    h_assert_contains(s, "ios-sim-arm64 dylib summary", h_bytes_copy_str(out_b), "arm64 iOS Simulator Mach-O 64 shared library")
+    raw_dl_sim = fs_read_nofollow(lib_sim, 262144)
+    d_sim = check_macho_header_and_lcs(raw_dl_sim, 6, 7, 0x00100000, "@rpath/libtest_ios.dylib")
+    h_assert_eq(s, "ios-sim-arm64 MH_DYLIB header", d_sim[0], 1)
+    h_assert_eq(s, "ios-sim-arm64 dylib LC_BUILD_VERSION PLATFORM_IOSSIMULATOR=7", d_sim[1], 1)
+    h_assert_eq(s, "ios-sim-arm64 dylib LC_CODE_SIGNATURE", d_sim[2], 1)
+    h_assert_eq(s, "ios-sim-arm64 dylib LC_ID_DYLIB @rpath/libtest_ios.dylib", d_sim[3], 1)
+    h_assert_eq(s, "ios-sim-arm64 dylib libSystem.B.dylib-only", d_sim[4], 1)
+    h_assert_eq(s, "ios-sim-arm64 dylib LC_UUID present", d_sim[5], 1)
+    h_assert_eq(s, "ios-sim-arm64 dylib 0 raw svc #0", d_sim[6], 0)
+
+    rc_dl_mac = h_exec_io(spar_bin, [spar_bin, "build", "--shared", "--target=macos-arm64", lib_src, "-o", lib_mac], [], "", "", out_b, err_b)
+    h_assert_eq(s, "build --shared --target=macos-arm64 rc=0", rc_dl_mac, 0)
+    raw_dl_mac = fs_read_nofollow(lib_mac, 262144)
+    d_mac = check_macho_header_and_lcs(raw_dl_mac, 6, 1, 0x000E0000, "@rpath/libtest_ios.dylib")
+    h_assert_eq(s, "macos-arm64 dylib LC_BUILD_VERSION PLATFORM_MACOS=1 minos=14.0", d_mac[1], 1)
+    h_assert_eq(s, "macos-arm64 dylib LC_UUID present", d_mac[5], 1)
+    h_check(s, "XCFramework distinct LC_UUID: ios-arm64 != ios-sim-arm64", d_ios[7] != d_sim[7] or d_ios[8] != d_sim[8], "UUID collision ios vs sim")
+    h_check(s, "XCFramework distinct LC_UUID: ios-arm64 != macos-arm64", d_ios[7] != d_mac[7] or d_ios[8] != d_mac[8], "UUID collision ios vs mac")
+    h_check(s, "XCFramework distinct LC_UUID: ios-sim-arm64 != macos-arm64", d_sim[7] != d_mac[7] or d_sim[8] != d_mac[8], "UUID collision sim vs mac")
+
+    # 3. Fail-closed CLI/security guards & trust ledger metadata
+    rc_sb_ios = h_exec_io(spar_bin, [spar_bin, "build", "--target=ios-arm64", "--sandbox", hi_src, "-o", hi_ios], [], "", "", out_b, err_b)
+    h_check(s, "ios-arm64 --sandbox rejected fail-closed", rc_sb_ios != 0, "expected non-zero")
+    h_assert_contains(s, "ios-arm64 --sandbox E0411", h_bytes_copy_str(out_b), "E0411")
+
+    rc_sb_sim = h_exec_io(spar_bin, [spar_bin, "build", "--target=ios-sim-arm64", "--sandbox", hi_src, "-o", hi_sim], [], "", "", out_b, err_b)
+    h_check(s, "ios-sim-arm64 --sandbox rejected fail-closed", rc_sb_sim != 0, "expected non-zero")
+    h_assert_contains(s, "ios-sim-arm64 --sandbox E0411", h_bytes_copy_str(out_b), "E0411")
+
+    scoped_src = root + "/scoped_fs.spar"
+    h_assert_eq(s, "write scoped_fs.spar", h_write_excl(scoped_src, "allow stdout\nallow fs.read(\"/tmp\")\nrun \{\n    print(\"x\")\n\}\n"), 0)
+    rc_sc_ios = h_exec_io(spar_bin, [spar_bin, "build", "--target=ios-arm64", scoped_src, "-o", hi_ios], [], "", "", out_b, err_b)
+    h_check(s, "ios-arm64 scoped fs.read rejected fail-closed (no private _sandbox_init)", rc_sc_ios != 0, "expected non-zero")
+    h_assert_contains(s, "ios-arm64 scoped fs.read E0411", h_bytes_copy_str(out_b), "E0411")
+
+    rc_sc_sim = h_exec_io(spar_bin, [spar_bin, "build", "--target=ios-sim-arm64", scoped_src, "-o", hi_sim], [], "", "", out_b, err_b)
+    h_check(s, "ios-sim-arm64 scoped fs.read rejected fail-closed", rc_sc_sim != 0, "expected non-zero")
+    h_assert_contains(s, "ios-sim-arm64 scoped fs.read E0411", h_bytes_copy_str(out_b), "E0411")
+
+    rc_run_ios = h_exec_io(spar_bin, [spar_bin, "run", "--target=ios-arm64", hi_src], [], "", "", out_b, err_b)
+    h_check(s, "spar run --target=ios-arm64 rejected", rc_run_ios != 0, "expected non-zero")
+
+    rc_run_sim = h_exec_io(spar_bin, [spar_bin, "run", "--target=ios-sim-arm64", hi_src], [], "", "", out_b, err_b)
+    h_check(s, "spar run --target=ios-sim-arm64 rejected", rc_run_sim != 0, "expected non-zero")
+
+    rc_prv_ios = h_exec_io(spar_bin, [spar_bin, "prove", "--target=ios-arm64", hi_src], [], "", "", out_b, err_b)
+    h_check(s, "spar prove --target=ios-arm64 rejected", rc_prv_ios != 0, "expected non-zero")
+
+    rc_tr_ios = h_exec_io(spar_bin, [spar_bin, "inspect", "--trust", "--target=ios-arm64", hi_src], [], "", "", out_b, err_b)
+    h_assert_eq(s, "inspect --trust --target=ios-arm64 rc=0", rc_tr_ios, 0)
+    tr_ios_s = h_bytes_copy_str(out_b)
+    h_assert_contains(s, "inspect --trust ios-arm64 target", tr_ios_s, "\"target\":\"ios-arm64\"")
+    h_assert_contains(s, "inspect --trust ios-arm64 os=ios", tr_ios_s, "\"os\":\"ios\"")
+    h_assert_contains(s, "inspect --trust ios-arm64 layer", tr_ios_s, "ios-app-container")
+
+    rc_tr_sim = h_exec_io(spar_bin, [spar_bin, "inspect", "--trust", "--target=ios-sim-arm64", hi_src], [], "", "", out_b, err_b)
+    h_assert_eq(s, "inspect --trust --target=ios-sim-arm64 rc=0", rc_tr_sim, 0)
+    h_assert_contains(s, "inspect --trust ios-sim-arm64 target", h_bytes_copy_str(out_b), "\"target\":\"ios-sim-arm64\"")
+
+    h_assert_eq(s, "h_rmtree root", h_rmtree(root), 0)
+    exit(h_finish(s, "ios_targets"))
+}

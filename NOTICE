@@ -1,0 +1,19 @@
+SparLang Programming Language & Self-Hosted Compiler (`spar`)
+Copyright (c) 2026 Kirtan Desai (@kirtandesai)
+
+Created by Kirtan Desai (v0.1–v0.9.5, 2026).
+Original 13-module self-hosted zero-C compiler, 5-platform native + WebAssembly backends
+(Linux AArch64, Linux x86_64, Apple Silicon macOS, Windows x86_64, Windows ARM64, wasm32),
+runtime, and 43-module standard library.
+Repository: https://github.com/sparlang/spar
+
+This project is dual-licensed under either of:
+  - Apache License, Version 2.0 (LICENSE-APACHE)
+  - MIT License (LICENSE-MIT)
+at your option.
+
+Compiled Output Clarification:
+Standalone executables compiled by SparLang (`spar`) — including embedded
+minimal SparLang runtime routines — belong solely to the author of the
+compiled program and may be distributed under any license without attribution
+requirements for the embedded SparLang runtime.

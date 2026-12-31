@@ -1,0 +1,21 @@
+# Step 2: Variables, types, conditionals, and loops
+allow stdout
+
+run {
+    name = "Spar"
+    version = 1
+    pi = 3.14159
+    print("Welcome to {name} v{version} (pi is about {pi})")
+
+    total = 0
+    for i in 1..6 {
+        total += i
+        if i == 1 {
+            print("  step {i}: getting started (sum={total})")
+        } elif i < 5 {
+            print("  step {i}: building momentum (sum={total})")
+        } else {
+            print("  step {i}: finished! final sum={total}")
+        }
+    }
+}

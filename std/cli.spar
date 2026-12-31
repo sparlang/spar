@@ -1,0 +1,139 @@
+# std/cli.spar — Zero-C command-line argument & environment helpers
+# Import with: `use std/cli allow env, alloc`
+# (Caller must declare `allow env` and `allow alloc` because `arg_at` reads argv
+#  and allocates Spar strings; importing without explicit grants triggers E0406.)
+
+allow env
+allow alloc
+
+fn cli_has_flag(flag: str) bool {
+    argc = arg_count()
+    for i in 1..argc {
+        a = arg_at(i)
+        if a == "--" {
+            return false
+        }
+        if a == flag {
+            return true
+        }
+    }
+    return false
+}
+
+fn cli_get_opt(flag: str) str? {
+    argc = arg_count()
+    prefix = flag + "="
+    plen = len(prefix)
+    for i in 1..argc {
+        a = arg_at(i)
+        if a == "--" {
+            return none
+        }
+        if a == flag {
+            if (i + 1) < argc {
+                nxt = arg_at(i + 1)
+                if nxt == "--" {
+                    return none
+                }
+                return nxt
+            }
+            return none
+        }
+        if str_starts_with(a, prefix) {
+            return str_slice(a, plen, len(a))
+        }
+    }
+    return none
+}
+
+pure fn _cli_is_flag(a: str) bool {
+    return ((len(a) > 1) and (str_byte(a, 0) == 45)) and (a != "--")
+}
+
+pure fn _cli_has_eq(a: str) bool {
+    n = len(a)
+    for i in 0..n {
+        if str_byte(a, i) == 61 {
+            return true
+        }
+    }
+    return false
+}
+
+pure fn _cli_in_csv(flag: str, csv: str) bool {
+    n = len(csv)
+    if n == 0 { return false }
+    seg = 0
+    for i in 0..n {
+        if str_byte(csv, i) == 44 {
+            if str_slice(csv, seg, i) == flag {
+                return true
+            }
+            seg = i + 1
+        }
+    }
+    return str_slice(csv, seg, n) == flag
+}
+
+fn cli_pos_arg(idx: int) str? {
+    if idx < 0 { return none }
+    argc = arg_count()
+    pos = 0
+    after_sep = false
+    i = 1
+    for i < argc {
+        a = arg_at(i)
+        if (not after_sep) and (a == "--") {
+            after_sep = true
+            i += 1
+            continue
+        }
+        if (not after_sep) and _cli_is_flag(a) {
+            i += 1
+            continue
+        }
+        if pos == idx {
+            return a
+        }
+        pos += 1
+        i += 1
+    }
+    return none
+}
+
+fn cli_pos_arg_skip(idx: int, opt_flags: str) str? {
+    if idx < 0 { return none }
+    argc = arg_count()
+    pos = 0
+    after_sep = false
+    i = 1
+    for i < argc {
+        a = arg_at(i)
+        if (not after_sep) and (a == "--") {
+            after_sep = true
+            i += 1
+            continue
+        }
+        if (not after_sep) and _cli_is_flag(a) {
+            if (not _cli_has_eq(a)) and (_cli_in_csv(a, opt_flags) and ((i + 1) < argc)) {
+                nxt = arg_at(i + 1)
+                if nxt != "--" {
+                    i += 2
+                    continue
+                }
+            }
+            i += 1
+            continue
+        }
+        if pos == idx {
+            return a
+        }
+        pos += 1
+        i += 1
+    }
+    return none
+}
+
+fn cli_env_get(key: str) str? {
+    return env_get(key)
+}

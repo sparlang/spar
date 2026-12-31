@@ -1,0 +1,148 @@
+# std/test.spar — Pure assertions & deterministic boundary+PRNG property fuzzing
+# Zero C, Zero ambient authority — import with: `use std/test` (ZERO `allow`)
+
+pure fn assert_eq_int(actual: int, expected: int, label: str) bool ! str {
+    if actual == expected {
+        return true
+    }
+    fail "{label}: expected {expected}, got {actual}"
+}
+
+pure fn assert_eq_str(actual: str, expected: str, label: str) bool ! str {
+    if actual == expected {
+        return true
+    }
+    fail "{label}: expected \"{expected}\", got \"{actual}\""
+}
+
+pure fn assert_true(cond: bool, label: str) bool ! str {
+    if cond {
+        return true
+    }
+    fail "{label}: assertion failed"
+}
+
+pure fn fuzz_prng_next(state: int) int {
+    return (state *% 6364136223846793005) +% 1442695040888963407
+}
+
+pure fn _test_clamp_range(v: int, lo: int, hi: int) int {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+pure fn _test_hex_digit(v: int) str {
+    digits = "0123456789abcdef"
+    return str_slice(digits, v & 15, (v & 15) + 1)
+}
+
+pure fn _test_json_escape(s: str) str {
+    n = len(s)
+    out = ""
+    seg = 0
+    for i in 0..n {
+        c = str_byte(s, i)
+        esc = ""
+        need = false
+        if c == 34 {
+            esc = "\\\""
+            need = true
+        } elif c == 92 {
+            esc = "\\\\"
+            need = true
+        } elif c == 10 {
+            esc = "\\n"
+            need = true
+        } elif c == 13 {
+            esc = "\\r"
+            need = true
+        } elif c == 9 {
+            esc = "\\t"
+            need = true
+        } elif c == 8 {
+            esc = "\\b"
+            need = true
+        } elif c == 12 {
+            esc = "\\f"
+            need = true
+        } elif c < 32 {
+            esc = "\\u00" + _test_hex_digit((c >> 4) & 15) + _test_hex_digit(c & 15)
+            need = true
+        }
+        if need {
+            if i > seg {
+                out = out + str_slice(s, seg, i)
+            }
+            out = out + esc
+            seg = i + 1
+        }
+    }
+    if seg == 0 { return s }
+    if seg < n {
+        out = out + str_slice(s, seg, n)
+    }
+    return out
+}
+
+pure fn fuzz_sample_int(lo: int, hi: int, idx: int, seed: int) int {
+    if lo >= hi { return lo }
+    if idx == 0 { return lo }
+    if idx == 1 { return hi }
+    if idx == 2 { return _test_clamp_range(0, lo, hi) }
+    if idx == 3 { return _test_clamp_range(1, lo, hi) }
+    if idx == 4 { return _test_clamp_range(-1, lo, hi) }
+    if idx == 5 { return _test_clamp_range(lo + 1, lo, hi) }
+    if idx == 6 { return _test_clamp_range(hi - 1, lo, hi) }
+    if idx == 7 {
+        return ((lo / 2) + (hi / 2)) + (((lo % 2) + (hi % 2)) / 2)
+    }
+
+    s = fuzz_prng_next(seed +% (idx *% 2685821657736338717))
+    s = fuzz_prng_next(s ^ (s >> 17))
+    u = s & 0x7FFFFFFFFFFFFFFF
+
+    # Overflow-safe uniform-style sampling across full 64-bit signed ranges
+    if (lo < 0) and (hi >= 0) {
+        if hi > (0x7FFFFFFFFFFFFFFF + lo) {
+            if s < 0 {
+                # Sample from [lo, -1]
+                neg_diff = (-1) - lo
+                if neg_diff < 0x7FFFFFFFFFFFFFFF {
+                    return lo + (u % (neg_diff + 1))
+                }
+                return lo + u
+            }
+            # Sample from [0, hi]
+            if hi < 0x7FFFFFFFFFFFFFFF {
+                return u % (hi + 1)
+            }
+            return u
+        }
+    }
+    diff = hi - lo
+    if diff < 0x7FFFFFFFFFFFFFFF {
+        return lo + (u % (diff + 1))
+    }
+    return lo + u
+}
+
+pure fn fuzz_find_counterexample(lo: int, hi: int, trials: int, seed: int, ok_lo: int, ok_hi: int) int? {
+    if (lo > hi) or (trials <= 0) {
+        return none
+    }
+    for i in 0..trials {
+        cand = fuzz_sample_int(lo, hi, i, seed)
+        if (cand < ok_lo) or (cand > ok_hi) {
+            return cand
+        }
+    }
+    return none
+}
+
+pure fn format_test_summary(suite: str, passed: int, failed: int) str {
+    ok_s = "true"
+    if failed > 0 { ok_s = "false" }
+    esc_suite = _test_json_escape(suite)
+    return "\{\"suite\":\"{esc_suite}\",\"passed\":{passed},\"failed\":{failed},\"ok\":{ok_s}\}"
+}

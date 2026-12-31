@@ -1,0 +1,65 @@
+# @guide id: trace_and_visual_view
+# @title: Zero-Pixel .spartrace Flight Recorder & Visual Notebook API
+# @tags: trace, view, observability, tensor, notebook, spartrace
+# @allows: stdout, clock, alloc, fs.read, fs.write
+# @antipattern: Never emit ad-hoc print debugging for tensors and DAGs in production pipelines; record structured `.spartrace` frames via `std/view` and strip cleanly with `--strip-view`
+
+allow stdout
+allow clock
+allow alloc
+allow fs.read("/tmp")
+allow fs.write("/tmp")
+
+use std/trace allow clock, alloc, fs.read, fs.write
+use std/view allow clock, alloc, fs.read, fs.write
+
+run {
+    tr = TraceRecorder(
+        buf: bytes_new(1),
+        meta: ints_new(1),
+        idx_ts: ints_new(1),
+        idx_off: ints_new(1)
+    )
+    tr.init(65536)
+
+    sid = view_section_begin(tr, "Inference Diagnostics")
+    t0 = tr.span_start_ns()
+    view_md(tr, "# Spar Trace Guide\nStructured flight-recorder trace ready for `spar view --tui` or `--html`.")
+    view_dag(tr, "Pipeline", "Load->Quantize\nQuantize->Decode")
+
+    ref_t = tensor_zeros(4, 4)
+    q8_t = tensor_zeros(4, 4)
+    for r in 0..4 {
+        for c in 0..4 {
+            v = (((r * 4) + c) as float) * 0.125
+            tensor_set(ref_t, r, c, v)
+            tensor_set(q8_t, r, c, v + 0.004)
+        }
+    }
+    view_tensor(tr, "FP64 Reference", ref_t)
+    view_diff_tensor(tr, "FP64 vs Q8 Diff", ref_t, q8_t)
+    view_infer_token(tr, "\"ok\"", 10.5, 2, 32000)
+    view_metric(tr, "snr_db", 44.2)
+    view_section_end(tr, sid, t0, "Inference Diagnostics")
+    tr.log(TRACE_LVL_INFO(), "guide trace completed")
+
+    data = tr.finalize()
+    if not trace_verify_header(data) {
+        print("in-memory spartrace verification failed")
+        exit(1)
+    }
+
+    out_path = "/tmp/spar_guide_trace.spartrace"
+    written = trace_save_file(out_path, data) catch e {
+        print("save failed: {e}")
+        exit(1)
+        0
+    }
+    disk = fs_read(out_path)
+    if (len(disk) != written) or (not trace_verify_header(disk)) {
+        print("on-disk spartrace verification failed")
+        exit(1)
+    }
+
+    print("trace_ok=true bytes={written} frames={tr.frame_count()} index={tr.index_count()} path={out_path}")
+}

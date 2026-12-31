@@ -1,0 +1,92 @@
+# Pure 0-allow Vector Compute & Static .rodata Byte Search for WebAssembly.
+# Uses static .rodata const tables, bytes_find_byte, and IEEE-754 f64 kernels.
+
+const WEIGHTS: [int] = [
+    3, -1, 4, 1, -5, 9, -2, 6,
+    5, -3, 5, 8, -9, 7, -9, 3,
+    2, -3, 8, 4, -6, 2, -6, 4,
+    3, -3, 8, 3, -2, 7, -9, 5
+]
+
+const SIGNAL: [int] = [
+    12, 7, -4, 19, 8, -3, 15, 2,
+    -6, 11, 9, -8, 14, 5, -1, 13,
+    6, -10, 4, 17, -2, 8, 3, -7,
+    16, 1, -5, 10, 12, -9, 7, 4
+]
+
+const CORPUS: str = "sparlang:zero-c:wasm32:simd128:pure-compute:zero-imports:deterministic:sparlang:v0.8.0"
+
+const MAGIC_BYTES: bytes = [0x53, 0x50, 0x41, 0x52, 0x30, 0x39, 0x35, 0x21]
+
+pure fn magic_byte(idx: int) int {
+    given idx >= 0 and idx < 8
+    return bytes_get(MAGIC_BYTES, idx)
+}
+
+pure fn dot_i64_rodata(scale: int, repeats: int) int {
+    given repeats > 0
+    total = 0
+    for _r in 0..repeats {
+        acc0 = 0
+        acc1 = 0
+        acc2 = 0
+        acc3 = 0
+        i = 0
+        for i < 32 {
+            acc0 += WEIGHTS[i] * SIGNAL[i]
+            acc1 += WEIGHTS[i + 1] * SIGNAL[i + 1]
+            acc2 += WEIGHTS[i + 2] * SIGNAL[i + 2]
+            acc3 += WEIGHTS[i + 3] * SIGNAL[i + 3]
+            i += 4
+        }
+        total += ((acc0 + acc1) + (acc2 + acc3)) * scale
+    }
+    return total
+}
+
+pure fn dot_f64_kernel(n: int, alpha: float) float {
+    given n > 0
+    acc = 0.0
+    norm_a = 0.0
+    norm_b = 0.0
+    for i in 0..n {
+        w = WEIGHTS[i & 31] as float
+        s = SIGNAL[i & 31] as float
+        x = (w * alpha) + 0.125
+        y = (s * 0.5) - 0.25
+        acc += x * y
+        norm_a += x * x
+        norm_b += y * y
+    }
+    denom = f64_sqrt(norm_a * norm_b)
+    if denom == 0.0 {
+        return 0.0
+    }
+    return acc / denom
+}
+
+pure fn corpus_len() int {
+    return len(CORPUS)
+}
+
+pure fn corpus_find_byte(target: int, start: int) int {
+    given start >= 0
+    if start >= len(CORPUS) {
+        return -1
+    }
+    return bytes_find_byte(CORPUS, target, start)
+}
+
+pure fn corpus_count_byte(target: int) int {
+    cnt = 0
+    pos = 0
+    n = len(CORPUS)
+    for pos < n {
+        hit = bytes_find_byte(CORPUS, target, pos)
+        if hit < 0 { break }
+        cnt += 1
+        pos = hit + 1
+    }
+    return cnt
+}

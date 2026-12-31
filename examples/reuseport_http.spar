@@ -1,0 +1,343 @@
+# SparLang R1 Showcase: Multi-Core SO_REUSEPORT HTTP Worker Fan-Out Server
+# Zero-C, kernel-sandboxed (`--sandbox`), shared-nothing epoll reactor per core.
+# Each worker binds its own `tcp_listen_reuseport(port)` socket, enables
+# `TCP_NODELAY`, pre-allocates fixed per-worker scratch buffers (0 heap
+# allocations per request), and writes responses zero-copy via `tcp_write_slice`.
+#
+# Build & run:
+#   ./bin/spar build --sandbox examples/reuseport_http.spar -o /tmp/reuseport_http
+#   SPAR_HTTP_PORT=18080 /tmp/reuseport_http
+
+allow stdout
+allow alloc 4MB
+allow net.listen
+allow env
+
+pure fn _is_ows(c: int) bool {
+    return (c == 32) or (c == 9)
+}
+
+pure fn _ascii_lower(c: int) int {
+    if (c >= 65) and (c <= 90) {
+        return c + 32
+    }
+    return c
+}
+
+pure fn _is_tchar(c: int) bool {
+    if ((c >= 65) and (c <= 90)) or ((c >= 97) and (c <= 122)) {
+        return true
+    }
+    if (c >= 48) and (c <= 57) {
+        return true
+    }
+    return ((c == 45) or (c == 46)) or ((c == 95) or (c == 126))
+}
+
+pure fn _bytes_eq_str(b: bytes, s: str) bool {
+    n = len(s)
+    if len(b) != n {
+        return false
+    }
+    for i in 0..n {
+        if bytes_get(b, i) != str_byte(s, i) {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn _is_close_tok(req: bytes, start: int, end: int) bool {
+    a = start
+    b = end
+    for (a < b) and _is_ows(bytes_get(req, a)) {
+        a += 1
+    }
+    for (b > a) and _is_ows(bytes_get(req, b - 1)) {
+        b -= 1
+    }
+    if (b - a) != 5 {
+        return false
+    }
+    return (((_ascii_lower(bytes_get(req, a)) == 99) and (_ascii_lower(bytes_get(req, a + 1)) == 108)) and
+        (_ascii_lower(bytes_get(req, a + 2)) == 111)) and
+        ((_ascii_lower(bytes_get(req, a + 3)) == 115) and (_ascii_lower(bytes_get(req, a + 4)) == 101))
+}
+
+pure fn parse_req_target(req: bytes, out_method: bytes, out_path: bytes) bool {
+    bytes_clear(out_method)
+    bytes_clear(out_path)
+    n = len(req)
+    if n < 14 {
+        return false
+    }
+    le = -1
+    for i in 0..(n - 1) {
+        if (bytes_get(req, i) == 13) and (bytes_get(req, i + 1) == 10) {
+            le = i
+            break
+        }
+    }
+    if le < 12 {
+        return false
+    }
+    sp1 = -1
+    for i in 0..le {
+        if bytes_get(req, i) == 32 {
+            sp1 = i
+            break
+        }
+    }
+    if (sp1 <= 0) or (sp1 > 16) {
+        return false
+    }
+    sp2 = -1
+    for i in (sp1 + 1)..le {
+        if bytes_get(req, i) == 32 {
+            sp2 = i
+            break
+        }
+    }
+    if (sp2 <= (sp1 + 1)) or ((le - sp2) != 9) {
+        return false
+    }
+    if (((bytes_get(req, sp2 + 1) != 72) or (bytes_get(req, sp2 + 2) != 84)) or
+        ((bytes_get(req, sp2 + 3) != 84) or (bytes_get(req, sp2 + 4) != 80))) or
+        (((bytes_get(req, sp2 + 5) != 47) or (bytes_get(req, sp2 + 6) != 49)) or
+        (bytes_get(req, sp2 + 7) != 46)) {
+        return false
+    }
+    minor = bytes_get(req, sp2 + 8)
+    if (minor != 48) and (minor != 49) {
+        return false
+    }
+    for i in 0..sp1 {
+        c = bytes_get(req, i)
+        if not _is_tchar(c) {
+            bytes_clear(out_method)
+            return false
+        }
+        bytes_push(out_method, c)
+    }
+    for i in (sp1 + 1)..sp2 {
+        c = bytes_get(req, i)
+        if (c <= 32) or (c >= 127) {
+            bytes_clear(out_method)
+            bytes_clear(out_path)
+            return false
+        }
+        bytes_push(out_path, c)
+    }
+    return true
+}
+
+pure fn req_wants_close(req: bytes) bool {
+    n = len(req)
+    if n < 14 {
+        return true
+    }
+    le = -1
+    for i in 0..(n - 1) {
+        if (bytes_get(req, i) == 13) and (bytes_get(req, i + 1) == 10) {
+            le = i
+            break
+        }
+    }
+    if le < 12 {
+        return true
+    }
+    if ((le >= 8) and (bytes_get(req, le - 3) == 49)) and
+        ((bytes_get(req, le - 2) == 46) and (bytes_get(req, le - 1) == 48)) {
+        return true
+    }
+    pos = le + 2
+    for pos < n {
+        he = -1
+        for i in pos..(n - 1) {
+            if (bytes_get(req, i) == 13) and (bytes_get(req, i + 1) == 10) {
+                he = i
+                break
+            }
+        }
+        if (he < 0) or (he == pos) {
+            break
+        }
+        if (he - pos) >= 16 {
+            if ((((_ascii_lower(bytes_get(req, pos)) == 99) and (_ascii_lower(bytes_get(req, pos + 1)) == 111)) and
+                ((_ascii_lower(bytes_get(req, pos + 2)) == 110) and (_ascii_lower(bytes_get(req, pos + 3)) == 110))) and
+                (((_ascii_lower(bytes_get(req, pos + 4)) == 101) and (_ascii_lower(bytes_get(req, pos + 5)) == 99)) and
+                ((_ascii_lower(bytes_get(req, pos + 6)) == 116) and (_ascii_lower(bytes_get(req, pos + 7)) == 105)))) and
+                (((_ascii_lower(bytes_get(req, pos + 8)) == 111) and (_ascii_lower(bytes_get(req, pos + 9)) == 110)) and
+                (bytes_get(req, pos + 10) == 58)) {
+                vp = pos + 11
+                seg = vp
+                for j in vp..he {
+                    if bytes_get(req, j) == 44 {
+                        if _is_close_tok(req, seg, j) {
+                            return true
+                        }
+                        seg = j + 1
+                    }
+                }
+                if _is_close_tok(req, seg, he) {
+                    return true
+                }
+            }
+        }
+        pos = he + 2
+    }
+    return false
+}
+
+pure fn format_http_into(out: bytes, status: int, reason: str, ctype: str, body: str, close_conn: bool) int {
+    bytes_clear(out)
+    bytes_push_str(out, "HTTP/1.1 ")
+    bytes_push_int(out, status)
+    bytes_push(out, 32)
+    bytes_push_str(out, reason)
+    bytes_push_str(out, "\r\nContent-Type: ")
+    bytes_push_str(out, ctype)
+    bytes_push_str(out, "\r\nContent-Length: ")
+    bytes_push_int(out, len(body))
+    if close_conn {
+        bytes_push_str(out, "\r\nConnection: close\r\n\r\n")
+    } else {
+        bytes_push_str(out, "\r\nConnection: keep-alive\r\n\r\n")
+    }
+    bytes_push_str(out, body)
+    return len(out)
+}
+
+pure fn format_json_worker_into(out: bytes, worker_id: int) int {
+    bytes_clear(out)
+    bytes_push_str(out, "\{\"message\":\"Hello, World!\",\"worker\":")
+    bytes_push_int(out, worker_id)
+    bytes_push(out, 125)
+    return len(out)
+}
+
+fn reuseport_worker(worker_id: int, port: int, max_reqs: int, stop_flag: [int]) int {
+    srv = tcp_listen_reuseport(port)
+    if srv < 0 {
+        return -1
+    }
+    defer {
+        tcp_close(srv)
+    }
+
+    ep = epoll_new()
+    if ep < 0 {
+        return -1
+    }
+    defer {
+        fd_close(ep)
+    }
+    _a = epoll_add(ep, srv, 1)
+
+    evs = ints_new(128)
+    rbuf = bytes_new(2048)
+    wbuf = bytes_new(512)
+    jbuf = bytes_new(128)
+    mbuf = bytes_new(32)
+    pbuf = bytes_new(256)
+    _jl = format_json_worker_into(jbuf, worker_id)
+    jbody = bytes_take_str(jbuf)
+    handled = 0
+
+    for {
+        if atomic_load_i64(stop_flag, 0) != 0 {
+            break
+        }
+        n = epoll_wait(ep, evs, 100)
+        if atomic_load_i64(stop_flag, 0) != 0 {
+            break
+        }
+        if n <= 0 {
+            if (max_reqs > 0) and (handled >= max_reqs) {
+                break
+            }
+            continue
+        }
+        stop = false
+        for i in 0..n {
+            fd = evs[i]
+            if fd == srv {
+                cfd = tcp_accept(srv)
+                if cfd >= 0 {
+                    _nd = tcp_set_nodelay(cfd, 1)
+                    _c = epoll_add(ep, cfd, 1)
+                }
+            } else {
+                bytes_clear(rbuf)
+                nr = tcp_read_into(fd, rbuf, 2048)
+                if nr <= 0 {
+                    _d = epoll_del(ep, fd)
+                    _cl = tcp_close(fd)
+                } else {
+                    handled += 1
+                    wlen = 0
+                    close_conn = req_wants_close(rbuf)
+                    if not parse_req_target(rbuf, mbuf, pbuf) {
+                        close_conn = true
+                        wlen = format_http_into(wbuf, 400, "Bad Request", "application/json", "\{\"error\":\"bad_request\"\}", true)
+                    } elif not _bytes_eq_str(mbuf, "GET") {
+                        wlen = format_http_into(wbuf, 405, "Method Not Allowed", "application/json", "\{\"error\":\"method_not_allowed\"\}", close_conn)
+                    } elif _bytes_eq_str(pbuf, "/health") {
+                        wlen = format_http_into(wbuf, 200, "OK", "application/json", "\{\"status\":\"ok\",\"mode\":\"so_reuseport\"\}", close_conn)
+                    } elif _bytes_eq_str(pbuf, "/json") {
+                        wlen = format_http_into(wbuf, 200, "OK", "application/json", jbody, close_conn)
+                    } elif _bytes_eq_str(pbuf, "/shutdown") {
+                        close_conn = true
+                        stop = true
+                        atomic_store_i64(stop_flag, 0, 1)
+                        wlen = format_http_into(wbuf, 200, "OK", "application/json", "\{\"shutdown\":true\}", true)
+                    } elif _bytes_eq_str(pbuf, "/") {
+                        wlen = format_http_into(wbuf, 200, "OK", "text/plain", "Hello, World!", close_conn)
+                    } else {
+                        wlen = format_http_into(wbuf, 404, "Not Found", "application/json", "\{\"error\":\"not_found\"\}", close_conn)
+                    }
+                    _w = tcp_write_slice(fd, wbuf, 0, wlen)
+                    if close_conn or stop {
+                        _d2 = epoll_del(ep, fd)
+                        _cl2 = tcp_close(fd)
+                    }
+                    if stop {
+                        break
+                    }
+                }
+            }
+        }
+        if (stop or (atomic_load_i64(stop_flag, 0) != 0)) or ((max_reqs > 0) and (handled >= max_reqs)) {
+            break
+        }
+    }
+    return handled
+}
+
+run {
+    port = str_to_int(env_get("SPAR_HTTP_PORT") or "18080") or 18080
+    max_reqs = str_to_int(env_get("SPAR_HTTP_MAX_REQS") or "0") or 0
+    if (port < 1) or (port > 65535) {
+        print("invalid SPAR_HTTP_PORT: {port}")
+        exit(1)
+    }
+    print("SO_REUSEPORT_READY:{port}:4")
+    stop_flag = ints_new(1)
+    atomic_store_i64(stop_flag, 0, 0)
+    w0 = 0
+    w1 = 0
+    w2 = 0
+    w3 = 0
+    parallel {
+        w0 = reuseport_worker(0, port, max_reqs, stop_flag)
+        w1 = reuseport_worker(1, port, max_reqs, stop_flag)
+        w2 = reuseport_worker(2, port, max_reqs, stop_flag)
+        w3 = reuseport_worker(3, port, max_reqs, stop_flag)
+    }
+    if ((w0 < 0) or (w1 < 0)) or ((w2 < 0) or (w3 < 0)) {
+        print("worker bind/epoll failure")
+        exit(1)
+    }
+    total = (w0 + w1) + (w2 + w3)
+    print("SO_REUSEPORT_DONE:{total}")
+}

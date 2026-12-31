@@ -1,0 +1,306 @@
+# stage2_proto/emit_pe64.spar — Target #8: Pure Zero-C Windows x86_64 PE32+ Emitter
+# 100% PURE (0 allow, 0 heap alloc): imports `stage2_proto/ir`, `stage2_proto/emit_a64`, `stage2_proto/emit_x64`.
+#
+# Emits minimal, strict-W^X, ASLR/DEP/HIGH_ENTROPY_VA (0x8160) Windows x86_64 PE32+ executables
+# (`--target=windows-x86_64`, `1,536 B` minimal hello.exe <= 2,048 B floor!):
+#   - 2 sections ONLY: `.text` (0x60000020 R-X) + `.rdata` (0x40000040 R--) — ZERO `.reloc` needed
+#     because 100% of code, string literals, and Win32 IAT calls are RIP-relative PIC!
+#   - Links ONLY OS-mandatory `kernel32.dll` (tree-shaken `ExitProcess`, `GetStdHandle`, `WriteFile`,
+#     `VirtualAlloc`; ZERO CRT DLLs, ZERO raw `syscall` instructions!)
+#   - Full Win64 ABI compliance: 32-byte shadow space, dynamic 16-byte stack alignment at all Win32 calls,
+#     4 KB guard-page stack probing for large frames.
+
+use stage2_proto/ir
+use stage2_proto/emit_a64
+use stage2_proto/emit_x64
+
+pure fn pe_align_up(v: int, al: int) int {
+    return ((v + (al - 1)) / al) * al
+}
+
+pure fn pe_str8(out: bytes, s: str) {
+    n = len(s)
+    if n > 8 { n = 8 }
+    for i in 0..n { bytes_push(out, str_byte(s, i)) }
+    for i in n..8 { bytes_push(out, 0) }
+}
+
+pure fn pe_cstr(out: bytes, s: str) {
+    for i in 0..len(s) { bytes_push(out, str_byte(s, i)) }
+    bytes_push(out, 0)
+}
+
+pure fn pe_sym_name(sid: int) str {
+    if sid == 0 { return "ExitProcess" }
+    if sid == 1 { return "GetStdHandle" }
+    if sid == 2 { return "WriteFile" }
+    if sid == 3 { return "VirtualAlloc" }
+    return "VirtualFree"
+}
+
+pure fn pe_sym_len(sid: int) int {
+    if sid == 0 { return 11 }
+    if sid == 1 { return 12 }
+    if sid == 2 { return 9 }
+    if sid == 3 { return 12 }
+    return 11
+}
+
+# Build strict-W^X + ASLR/DEP (0x8160) Windows x86_64 PE32+ executable directly into `out` (0 heap alloc!).
+# Caller passes `ws: [int]` with `len(ws) >= 16` (ws[0..3] stores per-symbol IAT RVAs, ws[4..7] Hint/Name RVAs).
+# Returns 0 on success or positive error code on failure.
+pure fn s2_emit_pe64_x64(ir: SSA, ec: EmitCtx, code: bytes, out: bytes, ws: [int]) int {
+    if len(code) != 0 or len(out) != 0 or len(ec.ec_st) < 22 or len(ws) < 16 { return 9601 }
+    crc = s2_emit_x64_core(ir, ec, code, 1)
+    if crc != 0 { return crc }
+
+    main_fid = ir.meta[8]
+    main_off = ir.fn_code_off[main_fid]
+    text_vsz = len(code)
+    win_mask = ec.ec_st[12]
+    if text_vsz <= 0 or main_off < 0 or main_off >= text_vsz { return 9602 }
+    if (win_mask & 1) == 0 or (win_mask & (~31)) != 0 { return 9603 }
+
+    # Count tree-shaken kernel32.dll imports (1..5)
+    n_syms = 0
+    for s in 0..5 {
+        if (win_mask & (1 << s)) != 0 { n_syms += 1 }
+    }
+    if n_syms < 1 or n_syms > 5 { return 9603 }
+
+    image_base = 0x140000000
+    sect_align = 0x1000
+    file_align = 0x200
+    text_rva = 0x1000
+
+    text_raw_sz = pe_align_up(text_vsz, file_align)
+    if text_raw_sz < file_align { text_raw_sz = file_align }
+    text_va_sz = pe_align_up(text_vsz, sect_align)
+    if text_va_sz < sect_align { text_va_sz = sect_align }
+    if text_va_sz > 0x40000000 { return 9604 }
+
+    rdata_rva = text_rva + text_va_sz
+
+    # Pre-compute exact .rdata layout (0 heap allocs — emit directly to `out`!):
+    #   [0 .. iat_sz)           : IAT ((n_syms + 1) * 8 B, DataDirectory[12])
+    #   [idt_off .. idt_off+40) : IDT (2 * 20 = 40 B: kernel32.dll + zero terminator, DataDirectory[1])
+    #   [ilt_off .. ilt_off+sz) : ILT (8B-aligned mirror of IAT)
+    #   [dll_off ..)            : "kernel32.dll\0" (13 B)
+    #   [hn_off ..)             : 2B-aligned IMAGE_IMPORT_BY_NAME entries ({u16 hint=0, name, NUL})
+    iat_off = 0
+    iat_sz = (n_syms + 1) * 8
+    idt_off = iat_sz
+    idt_sz = 40
+    ilt_off = pe_align_up(idt_off + idt_sz, 8)
+    dll_off = ilt_off + iat_sz
+    dll_rva = rdata_rva + dll_off
+    cur_off = dll_off + 13  # len("kernel32.dll\0") == 13
+
+    slot = 0
+    for s in 0..5 {
+        ints_set(ws, s, 0)
+        ints_set(ws, 5 + s, 0)
+        if (win_mask & (1 << s)) != 0 {
+            if (cur_off & 1) != 0 { cur_off += 1 }
+            ints_set(ws, s, (rdata_rva + iat_off) + (slot * 8))
+            ints_set(ws, 5 + s, rdata_rva + cur_off)
+            cur_off += 2 + pe_sym_len(s) + 1
+            slot += 1
+        }
+    }
+
+    # H1: Place ONLY live string literals & 8B-aligned const [int] tables in non-executable `.rdata` (0x40000040 R--)!
+    nstrs = ir.meta[6]
+    ncints = ir.meta[20]
+    for sid in 0..nstrs {
+        if ir.work1[sid] == 1 {
+            cur_off = pe_align_up(cur_off, 8)
+            ints_set(ir.work1, sid, (rdata_rva + cur_off) + 8)
+            cur_off += 8 + ir.str_len[sid] + 1
+        }
+    }
+    for cid in 0..ncints {
+        if ir.work1[MAX_STRS() + cid] == 1 {
+            cur_off = pe_align_up(cur_off, 8)
+            ints_set(ir.work1, MAX_STRS() + cid, rdata_rva + cur_off)
+            cur_off += ir.cint_len[cid] * 8
+        }
+    }
+
+    rdata_vsz = cur_off
+    rdata_raw_sz = pe_align_up(rdata_vsz, file_align)
+    if rdata_raw_sz < file_align { rdata_raw_sz = file_align }
+    rdata_va_sz = pe_align_up(rdata_vsz, sect_align)
+    if rdata_va_sz < sect_align { rdata_va_sz = sect_align }
+    if rdata_va_sz > 0x40000000 { return 9604 }
+
+    # Patch every RIP-relative Win32 IAT call (`FF 15 <disp32>`) in `.text`!
+    ncall = ec.ec_st[1]
+    for i in 0..ncall {
+        poff = ec.call_patch[i * 2]
+        tfid = ec.call_patch[(i * 2) + 1]
+        if tfid < 0 {
+            sid = (0 - tfid) - 1
+            if sid < 0 or sid > 4 or ws[sid] == 0 { return 9605 }
+            disp = ws[sid] - ((text_rva + poff) + 4)
+            if disp < -2147483648 or disp > 2147483647 { return 9606 }
+            x_p32(code, poff, disp)
+        }
+    }
+
+    # Patch every RIP-relative live string literal load (`48 8D 35 <disp32>`) in `.text` to `.rdata`!
+    nstrp = ec.ec_st[2]
+    for i in 0..nstrp {
+        b = i * 3
+        poff = ec.str_patch[b]
+        sid = ec.str_patch[b + 1]
+        str_rva = ir.work1[sid]
+        if str_rva < rdata_rva { return 9605 }
+        disp_s = str_rva - ((text_rva + poff) + 4)
+        if disp_s < -2147483648 or disp_s > 2147483647 { return 9606 }
+        x_p32(code, poff, disp_s)
+    }
+
+    hdrs_raw_sz = file_align
+    text_file_off = hdrs_raw_sz
+    rdata_file_off = text_file_off + text_raw_sz
+    size_of_image = rdata_rva + rdata_va_sz
+
+    # 1. Compact DOS Header (64 B: "MZ", e_lfanew = 0x40 at offset 0x3C)
+    bytes_push(out, 0x4D)
+    bytes_push(out, 0x5A)
+    for zi in 0..58 { bytes_push(out, 0) }
+    e_u32(out, 0x40)
+
+    # 2. PE Signature ("PE\0\0", 4 B at offset 0x40)
+    bytes_push(out, 0x50)
+    bytes_push(out, 0x45)
+    bytes_push(out, 0x00)
+    bytes_push(out, 0x00)
+
+    # 3. COFF File Header (20 B at offset 0x44)
+    e_u16(out, 0x8664)              # IMAGE_FILE_MACHINE_AMD64
+    e_u16(out, 2)                   # NumberOfSections = 2 (.text, .rdata)
+    e_u32(out, 0)                   # TimeDateStamp = 0 (deterministic!)
+    e_u32(out, 0)                   # PointerToSymbolTable
+    e_u32(out, 0)                   # NumberOfSymbols
+    e_u16(out, 0xF0)                # SizeOfOptionalHeader = 240
+    e_u16(out, 0x0022)              # EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    # 4. PE32+ Optional Header (240 B at offset 0x58)
+    e_u16(out, 0x020B)              # PE32+ magic
+    bytes_push(out, 0)              # MajorLinkerVersion
+    bytes_push(out, 9)              # MinorLinkerVersion
+    e_u32(out, text_raw_sz)         # SizeOfCode
+    e_u32(out, rdata_raw_sz)        # SizeOfInitializedData
+    e_u32(out, 0)                   # SizeOfUninitializedData
+    e_u32(out, text_rva + main_off) # AddressOfEntryPoint
+    e_u32(out, text_rva)            # BaseOfCode
+    e_u64(out, image_base)          # ImageBase = 0x140000000
+    e_u32(out, sect_align)          # SectionAlignment = 0x1000
+    e_u32(out, file_align)          # FileAlignment = 0x200
+    e_u16(out, 6); e_u16(out, 0)    # Major/MinorOSVersion = 6.0
+    e_u16(out, 0); e_u16(out, 9)    # Major/MinorImageVersion = 0.9
+    e_u16(out, 6); e_u16(out, 0)    # Major/MinorSubsystemVersion = 6.0
+    e_u32(out, 0)                   # Win32VersionValue
+    e_u32(out, size_of_image)       # SizeOfImage
+    e_u32(out, hdrs_raw_sz)         # SizeOfHeaders = 512
+    e_u32(out, 0)                   # CheckSum
+    e_u16(out, 3)                   # Subsystem = IMAGE_SUBSYSTEM_WINDOWS_CUI
+    e_u16(out, 0x8160)              # HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE
+    e_u64(out, 0x1000000)           # SizeOfStackReserve (16 MiB)
+    e_u64(out, 0x10000)             # SizeOfStackCommit (64 KiB)
+    e_u64(out, 0x100000)            # SizeOfHeapReserve (1 MiB)
+    e_u64(out, 0x1000)              # SizeOfHeapCommit (4 KiB)
+    e_u32(out, 0)                   # LoaderFlags
+    e_u32(out, 16)                  # NumberOfRvaAndSizes
+
+    # Data Directories [0..15] (128 B)
+    e_u32(out, 0); e_u32(out, 0)                    # [0] Export
+    e_u32(out, rdata_rva + idt_off); e_u32(out, idt_sz)  # [1] Import Directory Table
+    for di in 0..20 { e_u32(out, 0) }               # [2..11] Resource..BoundImport (0 .reloc: 100% PIC!)
+    e_u32(out, rdata_rva + iat_off); e_u32(out, iat_sz)  # [12] IAT
+    for di in 0..6 { e_u32(out, 0) }                # [13..15] DelayImport..Reserved
+
+    # 5. Section Table (2 * 40 = 80 B, strict W^X!)
+    # Section 0: .text (R-X: CNT_CODE | MEM_EXECUTE | MEM_READ = 0x60000020)
+    pe_str8(out, ".text")
+    e_u32(out, text_vsz)
+    e_u32(out, text_rva)
+    e_u32(out, text_raw_sz)
+    e_u32(out, text_file_off)
+    e_u32(out, 0); e_u32(out, 0); e_u16(out, 0); e_u16(out, 0)
+    e_u32(out, 0x60000020)
+
+    # Section 1: .rdata (R--: CNT_INITIALIZED_DATA | MEM_READ = 0x40000040)
+    pe_str8(out, ".rdata")
+    e_u32(out, rdata_vsz)
+    e_u32(out, rdata_rva)
+    e_u32(out, rdata_raw_sz)
+    e_u32(out, rdata_file_off)
+    e_u32(out, 0); e_u32(out, 0); e_u16(out, 0); e_u16(out, 0)
+    e_u32(out, 0x40000040)
+
+    if len(out) != 408 { return 9607 }
+    for len(out) < text_file_off { bytes_push(out, 0) }
+
+    # 6. Emit .text raw bytes (padded to FileAlignment)
+    for i in 0..text_vsz { bytes_push(out, bytes_get(code, i)) }
+    for len(out) < rdata_file_off { bytes_push(out, 0) }
+
+    # 7. Emit .rdata directly (IAT | IDT | pad8 | ILT | "kernel32.dll\0" | 2B-aligned Hint/Name entries)
+    # 7a. IAT
+    for s in 0..5 {
+        if (win_mask & (1 << s)) != 0 { e_u64(out, ws[5 + s]) }
+    }
+    e_u64(out, 0)
+    # 7b. IDT: kernel32.dll IMAGE_IMPORT_DESCRIPTOR (20 B) + 20 B null terminator
+    e_u32(out, rdata_rva + ilt_off) # OriginalFirstThunk (ILT)
+    e_u32(out, 0)                   # TimeDateStamp
+    e_u32(out, 0)                   # ForwarderChain
+    e_u32(out, dll_rva)             # Name ("kernel32.dll")
+    e_u32(out, rdata_rva + iat_off) # FirstThunk (IAT)
+    for zi in 0..5 { e_u32(out, 0) }
+    # Pad to 8B-aligned ILT
+    for len(out) < (rdata_file_off + ilt_off) { bytes_push(out, 0) }
+    # 7c. ILT (mirrors IAT)
+    for s in 0..5 {
+        if (win_mask & (1 << s)) != 0 { e_u64(out, ws[5 + s]) }
+    }
+    e_u64(out, 0)
+    # 7d. DLL ASCII name + 2B-aligned Hint/Name entries
+    pe_cstr(out, "kernel32.dll")
+    for s in 0..5 {
+        if (win_mask & (1 << s)) != 0 {
+            if ((len(out) - rdata_file_off) & 1) != 0 { bytes_push(out, 0) }
+            if (rdata_rva + (len(out) - rdata_file_off)) != ws[5 + s] { return 9608 }
+            e_u16(out, 0)           # Hint = 0
+            pe_cstr(out, pe_sym_name(s))
+        }
+    }
+    # 7e. Live string literals & 8B-aligned const [int] tables (strictly non-executable .rdata)
+    for sid in 0..nstrs {
+        if ir.work1[sid] >= rdata_rva {
+            for ((len(out) - rdata_file_off) & 7) != 0 { bytes_push(out, 0) }
+            sl = ir.str_len[sid]
+            e_u64(out, sl)
+            if (rdata_rva + (len(out) - rdata_file_off)) != ir.work1[sid] { return 9608 }
+            so = ir.str_off[sid]
+            for j in 0..sl { bytes_push(out, bytes_get(ir.str_buf, so + j)) }
+            bytes_push(out, 10)
+        }
+    }
+    for cid in 0..ncints {
+        if ir.work1[MAX_STRS() + cid] >= rdata_rva {
+            for ((len(out) - rdata_file_off) & 7) != 0 { bytes_push(out, 0) }
+            if (rdata_rva + (len(out) - rdata_file_off)) != ir.work1[MAX_STRS() + cid] { return 9608 }
+            co = ir.cint_off[cid]
+            cl = ir.cint_len[cid]
+            for j in 0..cl { e_u64(out, ir.cint_buf[co + j]) }
+        }
+    }
+    if (len(out) - rdata_file_off) != rdata_vsz { return 9609 }
+    rdata_end = rdata_file_off + rdata_raw_sz
+    for len(out) < rdata_end { bytes_push(out, 0) }
+    return 0
+}

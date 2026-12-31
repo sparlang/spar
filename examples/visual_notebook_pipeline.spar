@@ -1,0 +1,143 @@
+# examples/visual_notebook_pipeline.spar — Zero-Pixel Visual Notebook Pipeline
+# Demonstrates `.spartrace` v1.0 flight recording + `std/view` declarative notebook frames
+# under strict kernel sandboxing (`--sandbox`) and deterministic simulation (`spar sim --seed=42`).
+
+allow stdout
+allow clock
+allow alloc
+allow fs.read("/tmp")
+allow fs.write("/tmp")
+
+use std/table allow alloc
+use std/trace allow clock, alloc, fs.read, fs.write
+use std/view allow clock, alloc, fs.read, fs.write
+
+fn stage_ingest(tr: TraceRecorder) {
+    sid = view_section_begin(tr, "1. Data Ingest & Quarantine")
+    t0 = tr.span_start_ns()
+    defer { view_section_end(tr, sid, t0, "1. Data Ingest & Quarantine") }
+
+    view_md(tr, "# Spar Visual Notebook Pipeline\nZero-pixel binary trace combining Arrow Quarantine tables, Tensor diagnostics, DAG topology, and constrained token traces.")
+    view_dag(tr, "Pipeline Topology", "Ingest->Quarantine\nQuarantine->Normalize\nNormalize->Embed\nEmbed->Decode")
+
+    csv_batch = "sensor,reading\nalpha,120\nbeta,null\ngamma,245\ndelta,NaN\nepsilon,185\nbad_no_comma\nzeta,99999\neta,160\n"
+    q = CsvQuarantine(
+        clean_keys: table_empty_strs(),
+        clean_vals: table_empty_ints(),
+        valid_bm: table_empty_ints(),
+        bad_rows: table_empty_strs(),
+        bad_reasons: table_empty_strs()
+    )
+    q.ingest_kv_csv(csv_batch, true, 0, 1000)
+
+    stats4 = ints_new(4)
+    ints_set(stats4, 0, q.total_rows)
+    ints_set(stats4, 1, q.clean_rows)
+    ints_set(stats4, 2, q.null_cells)
+    ints_set(stats4, 3, q.quarantined_rows)
+
+    preview = "sensor\treading\tvalid\n"
+    for i in 0..q.clean_rows {
+        k = q.clean_keys[i]
+        if bitmap_is_valid(q.valid_bm, i) {
+            preview = preview + k + "\t" + int_to_str(q.clean_vals[i]) + "\tok\n"
+        } else {
+            preview = preview + k + "\tnull\tnull\n"
+        }
+    }
+
+    view_table_preview(tr, "Telemetry Batch (Arrow Quarantine)", stats4, preview)
+    view_table(tr, "Quarantine Counts", q.total_rows, q.clean_rows, q.null_cells, q.quarantined_rows)
+
+    valid_sum = table_filter_gt_sum(q.clean_vals, q.valid_bm, q.clean_rows, 100)
+    view_metric(tr, "ingest.clean_rows", q.clean_rows as float)
+    view_metric(tr, "ingest.valid_sum_gt_100", valid_sum as float)
+    tr.log(TRACE_LVL_INFO(), "ingested telemetry batch with quarantine routing")
+}
+
+fn stage_tensor_embed(tr: TraceRecorder) {
+    sid = view_section_begin(tr, "2. Embedding & Quantization Diff")
+    t0 = tr.span_start_ns()
+    defer { view_section_end(tr, sid, t0, "2. Embedding & Quantization Diff") }
+
+    view_md(tr, "## Activation Telemetry\nComparing 8x12 FP64 reference activations against Q8-simulated quantized outputs.")
+
+    rows = 8
+    cols = 12
+    expected = tensor_zeros(rows, cols)
+    actual = tensor_zeros(rows, cols)
+
+    for r in 0..rows {
+        for c in 0..cols {
+            idx = (r * cols) + c
+            base = (((idx as float) - 48.0) * 0.0625)
+            # Small deterministic quantization residual
+            err = (((((idx * 7) % 11) - 5) as float) * 0.002)
+            tensor_set(expected, r, c, base)
+            tensor_set(actual, r, c, base + err)
+        }
+    }
+
+    view_tensor(tr, "FP64 Reference Activations", expected)
+    view_tensor(tr, "Q8 Quantized Activations", actual)
+    view_diff_tensor(tr, "FP64 vs Q8 Activation Diff", expected, actual)
+    view_metric(tr, "embed.snr_db", 42.75)
+    tr.log(TRACE_LVL_INFO(), "completed activation comparison")
+}
+
+fn stage_constrained_decode(tr: TraceRecorder) {
+    sid = view_section_begin(tr, "3. Constrained Schema Decoding")
+    t0 = tr.span_start_ns()
+    defer { view_section_end(tr, sid, t0, "3. Constrained Schema Decoding") }
+
+    view_md(tr, "## Constrained JSON Decoding Trace\nToken logits and grammar-valid mask cardinality over a 32,000-token vocabulary.")
+
+    view_infer_token(tr, "\{", 9.42, 1, 32000)
+    view_infer_token(tr, "\"status\":", 8.85, 3, 32000)
+    view_infer_token(tr, "\"ok\"", 11.14, 2, 32000)
+    view_infer_token(tr, ",\"score\":", 7.91, 1, 32000)
+    view_infer_token(tr, "0.98", 10.37, 10, 32000)
+    view_infer_token(tr, "\}", 12.05, 1, 32000)
+
+    view_metric(tr, "decode.tokens_per_sec", 148.6)
+    tr.log(TRACE_LVL_INFO(), "constrained schema decoding completed")
+}
+
+run {
+    tr = TraceRecorder(
+        buf: bytes_new(1),
+        meta: ints_new(1),
+        idx_ts: ints_new(1),
+        idx_off: ints_new(1)
+    )
+    tr.init(131072)
+
+    tr.log(TRACE_LVL_INFO(), "visual_notebook_pipeline started")
+    stage_ingest(tr)
+    stage_tensor_embed(tr)
+    stage_constrained_decode(tr)
+    tr.log(TRACE_LVL_INFO(), "visual_notebook_pipeline finished")
+
+    data = tr.finalize()
+    if not trace_verify_header(data) {
+        print("ERROR: in-memory .spartrace verification failed")
+        exit(1)
+    }
+
+    out_path = "/tmp/spar_notebook_demo.spartrace"
+    written = trace_save_file(out_path, data) catch err {
+        print("ERROR: " + err)
+        exit(1)
+        0
+    }
+
+    disk = fs_read(out_path)
+    if (len(disk) != written) or (not trace_verify_header(disk)) {
+        print("ERROR: on-disk .spartrace verification failed")
+        exit(1)
+    }
+
+    fc = tr.frame_count()
+    ic = tr.index_count()
+    print("OK: wrote {written} bytes ({fc} frames, {ic} seek-index entries) -> {out_path}")
+}

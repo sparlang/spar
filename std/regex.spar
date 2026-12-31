@@ -1,0 +1,1826 @@
+# std/regex.spar — Linear-Time ReDoS-Immune Thompson NFA Regular Expression Engine
+# Zero C, Zero ambient I/O authority — `allow alloc` ONLY.
+# Import with: `use std/regex allow alloc`
+# (Importing without explicit `allow alloc` is rejected with E0406.)
+#
+# Guarantees:
+#   - Classic Thompson NFA lockstep simulation with generation stamps:
+#     O(N * M) worst-case matching time, ZERO exponential backtracking (ReDoS-immune).
+#   - Bounded compile limits: max 4096 NFA states, max 64 bounded repetitions `{n,m}`,
+#     max 64 group nesting depth, max 256 character classes (anti-zip-bomb).
+
+allow alloc
+
+# -----------------------------------------------------------------------------
+# 1. Public Records
+# -----------------------------------------------------------------------------
+
+record Regex {
+    pattern: str
+    op: [int]
+    arg1: [int]
+    out1: [int]
+    out2: [int]
+    cc_words: [int]
+    start: int
+    nstates: int
+}
+
+record RegexMatch {
+    matched: bool
+    start: int
+    end: int
+    text: str
+}
+
+record RegexMatchList {
+    count: int
+    starts: [int]
+    ends: [int]
+    texts: [str]
+}
+
+# -----------------------------------------------------------------------------
+# 2. Internal Constants & Character Class Helpers (_re_*)
+# -----------------------------------------------------------------------------
+# Opcodes:
+#   1 = LITERAL (arg1 = byte 0..255, out1)
+#   2 = ANY     (any byte != '\n', out1)
+#   3 = CLASS   (arg1 = class index into cc_words[idx*4..idx*4+3], out1)
+#   4 = SPLIT   (epsilon to out1 and out2)
+#   5 = START   (^ anchor: pos == 0, out1)
+#   6 = END     ($ anchor: pos == len(text), out1)
+#   7 = MATCH   (accepting state)
+#   8 = EPS     (single unconditional epsilon to out1)
+#
+# Compiler builder state `bst[8]`:
+#   bst[0] = parser cursor pos in pat
+#   bst[1] = nstates (<= 4096)
+#   bst[2] = nclasses (<= 256)
+#   bst[3] = error code (0 = ok)
+#   bst[4] = last fragment entry state
+#   bst[5] = last fragment exit state
+#   bst[6] = recursion depth
+#   bst[7] = pat length
+
+pure fn _re_max_states() int { return 4096 }
+
+pure fn _re_max_classes() int { return 256 }
+
+pure fn _re_max_rep() int { return 64 }
+
+pure fn _re_max_depth() int { return 64 }
+
+pure fn _re_is_digit(c: int) bool {
+    return (c >= 48) and (c <= 57)
+}
+
+pure fn _re_is_word(c: int) bool {
+    if (c >= 48) and (c <= 57) { return true }
+    if (c >= 65) and (c <= 90) { return true }
+    if (c >= 97) and (c <= 122) { return true }
+    return c == 95
+}
+
+pure fn _re_is_space(c: int) bool {
+    if (c == 32) or (c == 9) { return true }
+    if (c == 10) or (c == 13) { return true }
+    return (c == 12) or (c == 11)
+}
+
+fn _re_cc_set(cc_words: [int], cid: int, ch: int) {
+    if (ch < 0) or (ch > 255) { return }
+    widx = (cid * 4) + (ch >> 6)
+    bit = 1 << (ch & 63)
+    ints_set(cc_words, widx, cc_words[widx] | bit)
+}
+
+pure fn _re_cc_test(cc_words: [int], cid: int, ch: int) bool {
+    if (ch < 0) or (ch > 255) { return false }
+    widx = (cid * 4) + (ch >> 6)
+    return ((cc_words[widx] >> (ch & 63)) & 1) == 1
+}
+
+fn _re_cc_add_range(cc_words: [int], cid: int, lo: int, hi: int) {
+    c = lo
+    for c <= hi {
+        _re_cc_set(cc_words, cid, c)
+        c += 1
+    }
+}
+
+fn _re_cc_add_shorthand(cc_words: [int], cid: int, code: int) {
+    if code == 100 {
+        # \d
+        _re_cc_add_range(cc_words, cid, 48, 57)
+    } elif code == 68 {
+        # \D
+        for c in 0..256 {
+            if not _re_is_digit(c) { _re_cc_set(cc_words, cid, c) }
+        }
+    } elif code == 119 {
+        # \w
+        for c in 0..256 {
+            if _re_is_word(c) { _re_cc_set(cc_words, cid, c) }
+        }
+    } elif code == 87 {
+        # \W
+        for c in 0..256 {
+            if not _re_is_word(c) { _re_cc_set(cc_words, cid, c) }
+        }
+    } elif code == 115 {
+        # \s
+        for c in 0..256 {
+            if _re_is_space(c) { _re_cc_set(cc_words, cid, c) }
+        }
+    } elif code == 83 {
+        # \S
+        for c in 0..256 {
+            if not _re_is_space(c) { _re_cc_set(cc_words, cid, c) }
+        }
+    }
+}
+
+pure fn _re_is_shorthand_esc(c: int) bool {
+    if (c == 100) or (c == 68) { return true }
+    if (c == 119) or (c == 87) { return true }
+    return (c == 115) or (c == 83)
+}
+
+pure fn _re_decode_escape_byte(c: int) int {
+    if c == 110 { return 10 }
+    if c == 114 { return 13 }
+    if c == 116 { return 9 }
+    if (c == 46) or ((c == 42) or ((c == 43) or (c == 63))) { return c }
+    if (c == 40) or ((c == 41) or ((c == 91) or (c == 93))) { return c }
+    if (c == 123) or ((c == 125) or ((c == 94) or (c == 36))) { return c }
+    if (c == 124) or ((c == 92) or (c == 45)) { return c }
+    return -1
+}
+
+# -----------------------------------------------------------------------------
+# 3. NFA Builder Primitives
+# -----------------------------------------------------------------------------
+
+fn _re_add_state(bst: [int], op: [int], arg1: [int], out1: [int], out2: [int], kind: int, a1: int, o1: int, o2: int) int {
+    n = bst[1]
+    if n >= len(op) {
+        ints_set(bst, 3, 10)
+        return -1
+    }
+    ints_set(op, n, kind)
+    ints_set(arg1, n, a1)
+    ints_set(out1, n, o1)
+    ints_set(out2, n, o2)
+    ints_set(bst, 1, n + 1)
+    return n
+}
+
+fn _re_alloc_class(bst: [int], cc_words: [int]) int {
+    cid = bst[2]
+    if ((cid + 1) * 4) > len(cc_words) {
+        ints_set(bst, 3, 11)
+        return -1
+    }
+    base = cid * 4
+    ints_set(cc_words, base, 0)
+    ints_set(cc_words, base + 1, 0)
+    ints_set(cc_words, base + 2, 0)
+    ints_set(cc_words, base + 3, 0)
+    ints_set(bst, 2, cid + 1)
+    return cid
+}
+
+# Clone NFA subgraph in contiguous state range [src_lo..src_hi) and return delta.
+fn _re_clone_range(bst: [int], op: [int], arg1: [int], out1: [int], out2: [int], src_lo: int, src_hi: int) int {
+    cnt = src_hi - src_lo
+    cur = bst[1]
+    if (cur + cnt) > len(op) {
+        ints_set(bst, 3, 10)
+        return -1
+    }
+    delta = cur - src_lo
+    for i in 0..cnt {
+        si = src_lo + i
+        di = cur + i
+        ints_set(op, di, op[si])
+        ints_set(arg1, di, arg1[si])
+        o1 = out1[si]
+        if (o1 >= src_lo) and (o1 < src_hi) {
+            ints_set(out1, di, o1 + delta)
+        } else {
+            ints_set(out1, di, o1)
+        }
+        o2 = out2[si]
+        if (o2 >= src_lo) and (o2 < src_hi) {
+            ints_set(out2, di, o2 + delta)
+        } else {
+            ints_set(out2, di, o2)
+        }
+    }
+    ints_set(bst, 1, cur + cnt)
+    return delta
+}
+
+fn _re_parse_class(pat: str, bst: [int], op: [int], arg1: [int], out1: [int], out2: [int], cc_words: [int]) {
+    n = bst[7]
+    # Skip opening '['
+    p = bst[0] + 1
+    if p >= n {
+        ints_set(bst, 3, 3)
+        return
+    }
+    neg = false
+    if str_byte(pat, p) == 94 {
+        neg = true
+        p += 1
+    }
+    cid = _re_alloc_class(bst, cc_words)
+    if cid < 0 { return }
+
+    items = 0
+    closed = false
+    for p < n {
+        c = str_byte(pat, p)
+        if c == 93 {
+            p += 1
+            closed = true
+            break
+        }
+        is_sh = false
+        val = 0
+        if c == 92 {
+            p += 1
+            if p >= n {
+                ints_set(bst, 3, 4)
+                return
+            }
+            ec = str_byte(pat, p)
+            if _re_is_shorthand_esc(ec) {
+                is_sh = true
+                _re_cc_add_shorthand(cc_words, cid, ec)
+                p += 1
+                items += 1
+            } else {
+                dec = _re_decode_escape_byte(ec)
+                if dec < 0 {
+                    ints_set(bst, 3, 4)
+                    return
+                }
+                val = dec
+                p += 1
+            }
+        } else {
+            val = c
+            p += 1
+        }
+
+        if is_sh {
+            if ((p + 1) < n) and ((str_byte(pat, p) == 45) and (str_byte(pat, p + 1) != 93)) {
+                ints_set(bst, 3, 5)
+                return
+            }
+            continue
+        }
+
+        # Check for range `a-z`
+        if ((p + 1) < n) and ((str_byte(pat, p) == 45) and (str_byte(pat, p + 1) != 93)) {
+            p += 1
+            hi_c = str_byte(pat, p)
+            hi_val = hi_c
+            if hi_c == 92 {
+                p += 1
+                if p >= n {
+                    ints_set(bst, 3, 4)
+                    return
+                }
+                ec2 = str_byte(pat, p)
+                if _re_is_shorthand_esc(ec2) {
+                    ints_set(bst, 3, 5)
+                    return
+                }
+                dec2 = _re_decode_escape_byte(ec2)
+                if dec2 < 0 {
+                    ints_set(bst, 3, 4)
+                    return
+                }
+                hi_val = dec2
+                p += 1
+            } else {
+                p += 1
+            }
+            if hi_val < val {
+                ints_set(bst, 3, 5)
+                return
+            }
+            _re_cc_add_range(cc_words, cid, val, hi_val)
+            items += 1
+        } else {
+            _re_cc_set(cc_words, cid, val)
+            items += 1
+        }
+    }
+
+    if (not closed) or (items == 0) {
+        ints_set(bst, 3, 3)
+        return
+    }
+    if neg {
+        base = cid * 4
+        for w in 0..4 {
+            ints_set(cc_words, base + w, ~cc_words[base + w])
+        }
+    }
+    ints_set(bst, 0, p)
+    e = _re_add_state(bst, op, arg1, out1, out2, 8, 0, -1, -1)
+    if e < 0 { return }
+    s = _re_add_state(bst, op, arg1, out1, out2, 3, cid, e, -1)
+    if s < 0 { return }
+    ints_set(bst, 4, s)
+    ints_set(bst, 5, e)
+}
+
+fn _re_parse_rep_bounds(pat: str, bst: [int], out_bounds: [int]) bool {
+    # Parses `{n}`, `{n,}`, `{n,m}` starting at `{`.
+    # out_bounds[0] = min_rep, out_bounds[1] = max_rep (-1 = unbounded)
+    n = bst[7]
+    p = bst[0] + 1
+    if p >= n {
+        ints_set(bst, 3, 7)
+        return false
+    }
+    if not _re_is_digit(str_byte(pat, p)) {
+        ints_set(bst, 3, 7)
+        return false
+    }
+    lo = 0
+    for (p < n) and _re_is_digit(str_byte(pat, p)) {
+        lo = (lo * 10) + (str_byte(pat, p) - 48)
+        if lo > _re_max_rep() {
+            ints_set(bst, 3, 8)
+            return false
+        }
+        p += 1
+    }
+    if p >= n {
+        ints_set(bst, 3, 7)
+        return false
+    }
+    c = str_byte(pat, p)
+    if c == 125 {
+        ints_set(bst, 0, p + 1)
+        ints_set(out_bounds, 0, lo)
+        ints_set(out_bounds, 1, lo)
+        return true
+    }
+    if c != 44 {
+        ints_set(bst, 3, 7)
+        return false
+    }
+    p += 1
+    if p >= n {
+        ints_set(bst, 3, 7)
+        return false
+    }
+    if str_byte(pat, p) == 125 {
+        ints_set(bst, 0, p + 1)
+        ints_set(out_bounds, 0, lo)
+        ints_set(out_bounds, 1, -1)
+        return true
+    }
+    if not _re_is_digit(str_byte(pat, p)) {
+        ints_set(bst, 3, 7)
+        return false
+    }
+    hi = 0
+    for (p < n) and _re_is_digit(str_byte(pat, p)) {
+        hi = (hi * 10) + (str_byte(pat, p) - 48)
+        if hi > _re_max_rep() {
+            ints_set(bst, 3, 8)
+            return false
+        }
+        p += 1
+    }
+    if (p >= n) or (str_byte(pat, p) != 125) {
+        ints_set(bst, 3, 7)
+        return false
+    }
+    if hi < lo {
+        ints_set(bst, 3, 7)
+        return false
+    }
+    ints_set(bst, 0, p + 1)
+    ints_set(out_bounds, 0, lo)
+    ints_set(out_bounds, 1, hi)
+    return true
+}
+
+pure fn _re_is_quantifier_byte(c: int) bool {
+    if (c == 42) or (c == 43) { return true }
+    return (c == 63) or (c == 123)
+}
+
+fn _re_parse_atom(pat: str, bst: [int], op: [int], arg1: [int], out1: [int], out2: [int], cc_words: [int], rep_buf: [int]) {
+    n = bst[7]
+    p = bst[0]
+    if p >= n {
+        ints_set(bst, 3, 1)
+        return
+    }
+    c = str_byte(pat, p)
+    if _re_is_quantifier_byte(c) {
+        # Unattached quantifier like `*abc`, `+a`, `?a`, `{2}`
+        ints_set(bst, 3, 6)
+        return
+    }
+    if c == 40 {
+        # Group `(...)`
+        d = bst[6]
+        if d >= _re_max_depth() {
+            ints_set(bst, 3, 9)
+            return
+        }
+        ints_set(bst, 6, d + 1)
+        ints_set(bst, 0, p + 1)
+        _re_parse_alt(pat, bst, op, arg1, out1, out2, cc_words, rep_buf)
+        ints_set(bst, 6, d)
+        if bst[3] != 0 { return }
+        p2 = bst[0]
+        if (p2 >= n) or (str_byte(pat, p2) != 41) {
+            ints_set(bst, 3, 2)
+            return
+        }
+        ints_set(bst, 0, p2 + 1)
+        return
+    }
+    if c == 91 {
+        _re_parse_class(pat, bst, op, arg1, out1, out2, cc_words)
+        return
+    }
+    if c == 46 {
+        ints_set(bst, 0, p + 1)
+        e = _re_add_state(bst, op, arg1, out1, out2, 8, 0, -1, -1)
+        if e < 0 { return }
+        s = _re_add_state(bst, op, arg1, out1, out2, 2, 0, e, -1)
+        if s < 0 { return }
+        ints_set(bst, 4, s)
+        ints_set(bst, 5, e)
+        return
+    }
+    if c == 94 {
+        ints_set(bst, 0, p + 1)
+        e = _re_add_state(bst, op, arg1, out1, out2, 8, 0, -1, -1)
+        if e < 0 { return }
+        s = _re_add_state(bst, op, arg1, out1, out2, 5, 0, e, -1)
+        if s < 0 { return }
+        ints_set(bst, 4, s)
+        ints_set(bst, 5, e)
+        return
+    }
+    if c == 36 {
+        ints_set(bst, 0, p + 1)
+        e = _re_add_state(bst, op, arg1, out1, out2, 8, 0, -1, -1)
+        if e < 0 { return }
+        s = _re_add_state(bst, op, arg1, out1, out2, 6, 0, e, -1)
+        if s < 0 { return }
+        ints_set(bst, 4, s)
+        ints_set(bst, 5, e)
+        return
+    }
+    if c == 92 {
+        if (p + 1) >= n {
+            ints_set(bst, 3, 4)
+            return
+        }
+        ec = str_byte(pat, p + 1)
+        ints_set(bst, 0, p + 2)
+        if _re_is_shorthand_esc(ec) {
+            cid = _re_alloc_class(bst, cc_words)
+            if cid < 0 { return }
+            _re_cc_add_shorthand(cc_words, cid, ec)
+            e = _re_add_state(bst, op, arg1, out1, out2, 8, 0, -1, -1)
+            if e < 0 { return }
+            s = _re_add_state(bst, op, arg1, out1, out2, 3, cid, e, -1)
+            if s < 0 { return }
+            ints_set(bst, 4, s)
+            ints_set(bst, 5, e)
+            return
+        }
+        dec = _re_decode_escape_byte(ec)
+        if dec < 0 {
+            ints_set(bst, 3, 4)
+            return
+        }
+        e = _re_add_state(bst, op, arg1, out1, out2, 8, 0, -1, -1)
+        if e < 0 { return }
+        s = _re_add_state(bst, op, arg1, out1, out2, 1, dec, e, -1)
+        if s < 0 { return }
+        ints_set(bst, 4, s)
+        ints_set(bst, 5, e)
+        return
+    }
+    if c == 125 {
+        ints_set(bst, 3, 7)
+        return
+    }
+    # Literal character
+    ints_set(bst, 0, p + 1)
+    e = _re_add_state(bst, op, arg1, out1, out2, 8, 0, -1, -1)
+    if e < 0 { return }
+    s = _re_add_state(bst, op, arg1, out1, out2, 1, c, e, -1)
+    if s < 0 { return }
+    ints_set(bst, 4, s)
+    ints_set(bst, 5, e)
+}
+
+fn _re_parse_piece(pat: str, bst: [int], op: [int], arg1: [int], out1: [int], out2: [int], cc_words: [int], rep_buf: [int]) {
+    n = bst[7]
+    atom_lo = bst[1]
+    _re_parse_atom(pat, bst, op, arg1, out1, out2, cc_words, rep_buf)
+    if bst[3] != 0 { return }
+    atom_hi = bst[1]
+    a_start = bst[4]
+    a_end = bst[5]
+
+    p = bst[0]
+    if p >= n { return }
+    q = str_byte(pat, p)
+    if not _re_is_quantifier_byte(q) { return }
+
+    if q == 42 {
+        # `*` (0 or more)
+        ints_set(bst, 0, p + 1)
+        e = _re_add_state(bst, op, arg1, out1, out2, 8, 0, -1, -1)
+        if e < 0 { return }
+        s = _re_add_state(bst, op, arg1, out1, out2, 4, 0, a_start, e)
+        if s < 0 { return }
+        ints_set(out1, a_end, s)
+        ints_set(bst, 4, s)
+        ints_set(bst, 5, e)
+    } elif q == 43 {
+        # `+` (1 or more)
+        ints_set(bst, 0, p + 1)
+        e = _re_add_state(bst, op, arg1, out1, out2, 8, 0, -1, -1)
+        if e < 0 { return }
+        s = _re_add_state(bst, op, arg1, out1, out2, 4, 0, a_start, e)
+        if s < 0 { return }
+        ints_set(out1, a_end, s)
+        ints_set(bst, 4, a_start)
+        ints_set(bst, 5, e)
+    } elif q == 63 {
+        # `?` (0 or 1)
+        ints_set(bst, 0, p + 1)
+        e = _re_add_state(bst, op, arg1, out1, out2, 8, 0, -1, -1)
+        if e < 0 { return }
+        s = _re_add_state(bst, op, arg1, out1, out2, 4, 0, a_start, e)
+        if s < 0 { return }
+        ints_set(out1, a_end, e)
+        ints_set(bst, 4, s)
+        ints_set(bst, 5, e)
+    } elif q == 123 {
+        # `{n}`, `{n,}`, `{n,m}`
+        if not _re_parse_rep_bounds(pat, bst, rep_buf) { return }
+        lo = rep_buf[0]
+        hi = rep_buf[1]
+
+        # Build chain using cloned subgraphs of [atom_lo..atom_hi)
+        head = -1
+        tail = -1
+        if lo == 0 {
+            if hi == 0 {
+                # `{0}` -> empty epsilon fragment
+                e0 = _re_add_state(bst, op, arg1, out1, out2, 8, 0, -1, -1)
+                if e0 < 0 { return }
+                head = e0
+                tail = e0
+            } elif hi < 0 {
+                # `{0,}` -> same as `*`
+                e0 = _re_add_state(bst, op, arg1, out1, out2, 8, 0, -1, -1)
+                if e0 < 0 { return }
+                s0 = _re_add_state(bst, op, arg1, out1, out2, 4, 0, a_start, e0)
+                if s0 < 0 { return }
+                ints_set(out1, a_end, s0)
+                head = s0
+                tail = e0
+            } else {
+                # `{0,m}` -> m optional copies
+                for k in 0..hi {
+                    cs = a_start
+                    ce = a_end
+                    if k > 0 {
+                        dlt = _re_clone_range(bst, op, arg1, out1, out2, atom_lo, atom_hi)
+                        if dlt < 0 { return }
+                        cs = a_start + dlt
+                        ce = a_end + dlt
+                    }
+                    oe = _re_add_state(bst, op, arg1, out1, out2, 8, 0, -1, -1)
+                    if oe < 0 { return }
+                    os = _re_add_state(bst, op, arg1, out1, out2, 4, 0, cs, oe)
+                    if os < 0 { return }
+                    ints_set(out1, ce, oe)
+                    if head < 0 {
+                        head = os
+                        tail = oe
+                    } else {
+                        ints_set(out1, tail, os)
+                        tail = oe
+                    }
+                }
+            }
+        } else {
+            # `lo >= 1`: first copy is the original atom
+            head = a_start
+            tail = a_end
+            # `lo - 1` more required copies (cloning pristine template? Wait:
+            # original a_end.out1 is still -1 while we clone before chaining!)
+            k = 1
+            for k < lo {
+                dlt = _re_clone_range(bst, op, arg1, out1, out2, atom_lo, atom_hi)
+                if dlt < 0 { return }
+                cs = a_start + dlt
+                ce = a_end + dlt
+                # Note: if k == 1, original a_end was still -1 when cloned;
+                # clear cloned ce.out1 just in case original was already linked!
+                ints_set(out1, ce, -1)
+                ints_set(out1, tail, cs)
+                tail = ce
+                k += 1
+            }
+            if hi < 0 {
+                # `{n,}` -> append one `A*` copy
+                dlt = _re_clone_range(bst, op, arg1, out1, out2, atom_lo, atom_hi)
+                if dlt < 0 { return }
+                cs = a_start + dlt
+                ce = a_end + dlt
+                ints_set(out1, ce, -1)
+                oe = _re_add_state(bst, op, arg1, out1, out2, 8, 0, -1, -1)
+                if oe < 0 { return }
+                os = _re_add_state(bst, op, arg1, out1, out2, 4, 0, cs, oe)
+                if os < 0 { return }
+                ints_set(out1, ce, os)
+                ints_set(out1, tail, os)
+                tail = oe
+            } elif hi > lo {
+                # `{n,m}` -> append `hi - lo` optional `A?` copies
+                rem = hi - lo
+                for _r in 0..rem {
+                    dlt = _re_clone_range(bst, op, arg1, out1, out2, atom_lo, atom_hi)
+                    if dlt < 0 { return }
+                    cs = a_start + dlt
+                    ce = a_end + dlt
+                    ints_set(out1, ce, -1)
+                    oe = _re_add_state(bst, op, arg1, out1, out2, 8, 0, -1, -1)
+                    if oe < 0 { return }
+                    os = _re_add_state(bst, op, arg1, out1, out2, 4, 0, cs, oe)
+                    if os < 0 { return }
+                    ints_set(out1, ce, oe)
+                    ints_set(out1, tail, os)
+                    tail = oe
+                }
+            }
+        }
+        ints_set(bst, 4, head)
+        ints_set(bst, 5, tail)
+    }
+
+    # Reject chained/double quantifiers like `a**`, `a++`, `a+?`, `a{2}*`
+    p_after = bst[0]
+    if (p_after < n) and _re_is_quantifier_byte(str_byte(pat, p_after)) {
+        ints_set(bst, 3, 6)
+        return
+    }
+}
+
+fn _re_parse_concat(pat: str, bst: [int], op: [int], arg1: [int], out1: [int], out2: [int], cc_words: [int], rep_buf: [int]) {
+    n = bst[7]
+    has_any = false
+    c_start = -1
+    c_end = -1
+    for bst[0] < n {
+        ch = str_byte(pat, bst[0])
+        if (ch == 124) or (ch == 41) { break }
+        _re_parse_piece(pat, bst, op, arg1, out1, out2, cc_words, rep_buf)
+        if bst[3] != 0 { return }
+        ps = bst[4]
+        pe = bst[5]
+        if not has_any {
+            c_start = ps
+            c_end = pe
+            has_any = true
+        } else {
+            ints_set(out1, c_end, ps)
+            c_end = pe
+        }
+    }
+    if not has_any {
+        e = _re_add_state(bst, op, arg1, out1, out2, 8, 0, -1, -1)
+        if e < 0 { return }
+        ints_set(bst, 4, e)
+        ints_set(bst, 5, e)
+        return
+    }
+    ints_set(bst, 4, c_start)
+    ints_set(bst, 5, c_end)
+}
+
+fn _re_parse_alt(pat: str, bst: [int], op: [int], arg1: [int], out1: [int], out2: [int], cc_words: [int], rep_buf: [int]) {
+    n = bst[7]
+    _re_parse_concat(pat, bst, op, arg1, out1, out2, cc_words, rep_buf)
+    if bst[3] != 0 { return }
+    a_start = bst[4]
+    a_end = bst[5]
+    for (bst[0] < n) and (str_byte(pat, bst[0]) == 124) {
+        ints_set(bst, 0, bst[0] + 1)
+        _re_parse_concat(pat, bst, op, arg1, out1, out2, cc_words, rep_buf)
+        if bst[3] != 0 { return }
+        b_start = bst[4]
+        b_end = bst[5]
+        e = _re_add_state(bst, op, arg1, out1, out2, 8, 0, -1, -1)
+        if e < 0 { return }
+        s = _re_add_state(bst, op, arg1, out1, out2, 4, 0, a_start, b_start)
+        if s < 0 { return }
+        ints_set(out1, a_end, e)
+        ints_set(out1, b_end, e)
+        a_start = s
+        a_end = e
+    }
+    ints_set(bst, 4, a_start)
+    ints_set(bst, 5, a_end)
+}
+
+pure fn _re_err_msg(code: int) str {
+    if code == 1 { return "regex: unexpected end of pattern" }
+    if code == 2 { return "regex: unbalanced parenthesis" }
+    if code == 3 { return "regex: invalid or unclosed character class" }
+    if code == 4 { return "regex: invalid or truncated escape sequence" }
+    if code == 5 { return "regex: invalid character range in class" }
+    if code == 6 { return "regex: unattached or repeated quantifier" }
+    if code == 7 { return "regex: invalid bounded repetition syntax" }
+    if code == 8 { return "regex: repetition bound exceeds safety limit (64)" }
+    if code == 9 { return "regex: group nesting depth exceeds limit (64)" }
+    if code == 10 { return "regex: compiled NFA exceeds state limit (4096)" }
+    if code == 11 { return "regex: pattern exceeds character class limit (256)" }
+    return "regex: invalid pattern"
+}
+
+# -----------------------------------------------------------------------------
+# 4. Public Compile API
+# -----------------------------------------------------------------------------
+
+pure fn _re_resolve_eps(op: [int], out1: [int], s: int, limit: int) int {
+    cur = s
+    steps = 0
+    for (cur >= 0) and (steps < limit) {
+        if op[cur] != 8 {
+            return cur
+        }
+        nxt = out1[cur]
+        if nxt < 0 {
+            return cur
+        }
+        cur = nxt
+        steps += 1
+    }
+    return cur
+}
+
+fn regex_compile(pat: str) Regex ! str {
+    max_s = _re_max_states()
+    max_c = _re_max_classes()
+    plen = len(pat)
+    cap_s = (plen * 6) + 32
+    if cap_s < 64 { cap_s = 64 }
+    if cap_s > max_s { cap_s = max_s }
+    cap_c = 4
+    for pi in 0..plen {
+        pcb = str_byte(pat, pi)
+        if (pcb == 91) or (pcb == 92) { cap_c += 1 }
+    }
+    if cap_c > max_c { cap_c = max_c }
+    op = ints_new(cap_s)
+    arg1 = ints_new(cap_s)
+    out1 = ints_new(cap_s)
+    out2 = ints_new(cap_s)
+    cc_words = ints_new(cap_c * 4)
+    bst = ints_new(8)
+    rep_buf = ints_new(2)
+    ints_set(bst, 7, plen)
+
+    _re_parse_alt(pat, bst, op, arg1, out1, out2, cc_words, rep_buf)
+    if (((bst[3] == 10) or (bst[3] == 11)) or ((bst[3] == 0) and (bst[1] >= cap_s))) and ((cap_s < max_s) or (cap_c < max_c)) {
+        op = ints_new(max_s)
+        arg1 = ints_new(max_s)
+        out1 = ints_new(max_s)
+        out2 = ints_new(max_s)
+        cc_words = ints_new(max_c * 4)
+        for bi in 0..8 { ints_set(bst, bi, 0) }
+        ints_set(bst, 7, plen)
+        _re_parse_alt(pat, bst, op, arg1, out1, out2, cc_words, rep_buf)
+    }
+    if bst[3] != 0 {
+        fail _re_err_msg(bst[3])
+    }
+    if bst[0] != len(pat) {
+        fail "regex: unexpected closing parenthesis"
+    }
+    f_start = bst[4]
+    f_end = bst[5]
+    m_state = _re_add_state(bst, op, arg1, out1, out2, 7, 0, -1, -1)
+    if m_state < 0 {
+        fail _re_err_msg(bst[3])
+    }
+    ints_set(out1, f_end, m_state)
+
+    nstates = bst[1]
+    ncc = bst[2]
+
+    # Short-circuit unconditional EPS (op == 8) chains so runtime never hops dead EPS nodes.
+    f_start = _re_resolve_eps(op, out1, f_start, nstates)
+    for i in 0..nstates {
+        if out1[i] >= 0 {
+            ints_set(out1, i, _re_resolve_eps(op, out1, out1[i], nstates))
+        }
+        if out2[i] >= 0 {
+            ints_set(out2, i, _re_resolve_eps(op, out1, out2[i], nstates))
+        }
+    }
+
+    # Compute sound compile-time first-byte prefilter bitmask & start-anchor metadata.
+    # Stored in a 9-int tail of cc_words (tagged with magic 1380271942) so Regex ABI is unchanged.
+    pf_seen = ints_new(nstates)
+    pf_stk = ints_new(nstates)
+    fm0 = 0
+    fm1 = 0
+    fm2 = 0
+    fm3 = 0
+    can_empty = false
+    has_any = false
+    if f_start >= 0 {
+        ints_set(pf_seen, f_start, 1)
+        ints_set(pf_stk, 0, f_start)
+        pf_sp = 1
+        for pf_sp > 0 {
+            pf_sp -= 1
+            s = pf_stk[pf_sp]
+            k = op[s]
+            if k == 7 {
+                can_empty = true
+            } elif k == 2 {
+                has_any = true
+            } elif k == 1 {
+                ch = arg1[s]
+                if (ch >= 0) and (ch < 64) {
+                    fm0 = fm0 | (1 << ch)
+                } elif ch < 128 {
+                    fm1 = fm1 | (1 << (ch - 64))
+                } elif ch < 192 {
+                    fm2 = fm2 | (1 << (ch - 128))
+                } elif ch < 256 {
+                    fm3 = fm3 | (1 << (ch - 192))
+                }
+            } elif k == 3 {
+                cbase = arg1[s] * 4
+                fm0 = fm0 | cc_words[cbase]
+                fm1 = fm1 | cc_words[cbase + 1]
+                fm2 = fm2 | cc_words[cbase + 2]
+                fm3 = fm3 | cc_words[cbase + 3]
+            } elif (k == 8) or ((k == 5) or (k == 6)) {
+                t = out1[s]
+                if (t >= 0) and (pf_seen[t] == 0) {
+                    ints_set(pf_seen, t, 1)
+                    ints_set(pf_stk, pf_sp, t)
+                    pf_sp += 1
+                }
+            } elif k == 4 {
+                t1 = out1[s]
+                if (t1 >= 0) and (pf_seen[t1] == 0) {
+                    ints_set(pf_seen, t1, 1)
+                    ints_set(pf_stk, pf_sp, t1)
+                    pf_sp += 1
+                }
+                t2 = out2[s]
+                if (t2 >= 0) and (pf_seen[t2] == 0) {
+                    ints_set(pf_seen, t2, 1)
+                    ints_set(pf_stk, pf_sp, t2)
+                    pf_sp += 1
+                }
+            }
+        }
+    }
+
+    anchored = 0
+    if (f_start >= 0) and (op[f_start] == 5) {
+        anchored = 1
+    }
+    pf_mode = 0
+    pf_byte = 0
+    pf_extra = 0
+    if (not can_empty) and (not has_any) {
+        all_ones = (fm0 == -1) and ((fm1 == -1) and ((fm2 == -1) and (fm3 == -1)))
+        if not all_ones {
+            bit_cnt = 0
+            only_b0 = 0
+            only_b1 = 0
+            only_b2 = 0
+            for b in 0..256 {
+                w = fm0
+                if b >= 192 {
+                    w = fm3
+                } elif b >= 128 {
+                    w = fm2
+                } elif b >= 64 {
+                    w = fm1
+                }
+                if ((w >> (b & 63)) & 1) != 0 {
+                    if bit_cnt == 0 { only_b0 = b }
+                    elif bit_cnt == 1 { only_b1 = b }
+                    elif bit_cnt == 2 { only_b2 = b }
+                    bit_cnt += 1
+                    if bit_cnt > 3 { break }
+                }
+            }
+            if bit_cnt == 1 {
+                pf_mode = 2
+                pf_byte = only_b0
+            } elif bit_cnt == 2 {
+                pf_mode = 5
+                pf_byte = only_b0 | ((only_b1 << 8) | (only_b1 << 16))
+            } elif bit_cnt == 3 {
+                pf_mode = 5
+                pf_byte = only_b0 | ((only_b1 << 8) | (only_b2 << 16))
+            } elif (fm1 == 0) and ((fm2 == 0) and (fm3 == 0)) {
+                pf_mode = 3
+            } elif (fm0 == 0) and ((fm2 == 0) and (fm3 == 0)) {
+                pf_mode = 4
+            } else {
+                pf_mode = 1
+            }
+        }
+    }
+
+    # Extract leading literal chain for pure-literal fast path (pf_mode=7) & multi-byte prefix prefilter (pf_mode=6)
+    if (pf_mode == 2) and (anchored == 0) {
+        cur_l = f_start
+        hop = 0
+        for (cur_l >= 0 and hop < nstates) and (op[cur_l] == 8) {
+            cur_l = out1[cur_l]
+            hop += 1
+        }
+        first_lit_s = cur_l
+        lit_len = 0
+        pfx_w0 = 0
+        pfx_w1 = 0
+        b_first = 0
+        b_last = 0
+        b_pfx_last = 0
+        after_8 = -1
+        no_self_ovf = 1
+        for (cur_l >= 0 and lit_len < nstates) and (op[cur_l] == 1) {
+            cb = arg1[cur_l] & 255
+            if lit_len == 0 {
+                b_first = cb
+            } elif lit_len < 8 and cb == b_first {
+                no_self_ovf = 0
+            }
+            if lit_len < 8 {
+                pfx_w0 = pfx_w0 | (cb << (lit_len * 8))
+                b_pfx_last = cb
+                after_8 = out1[cur_l]
+            } elif lit_len < 16 {
+                pfx_w1 = pfx_w1 | (cb << ((lit_len - 8) * 8))
+            }
+            b_last = cb
+            lit_len += 1
+            cur_l = out1[cur_l]
+            hop2 = 0
+            for (cur_l >= 0 and hop2 < nstates) and (op[cur_l] == 8) {
+                cur_l = out1[cur_l]
+                hop2 += 1
+            }
+        }
+        if (lit_len >= 2) and ((cur_l >= 0) and (op[cur_l] == 7)) {
+            # Pure literal fast path (OP_BYTE chain -> OP_MATCH): rare-byte SIMD scan + boundary reject!
+            # Pick rarest byte in literal[0..min(lit_len,16)-1] (avoids common letters/spaces like ripgrep memmem).
+            best_off = 0
+            best_b = b_first
+            best_rank = 100
+            r_lim = lit_len
+            if r_lim > 16 { r_lim = 16 }
+            for ri in 0..r_lim {
+                rb = 0
+                if ri < 8 { rb = (pfx_w0 >> (ri * 8)) & 255 }
+                else { rb = (pfx_w1 >> ((ri - 8) * 8)) & 255 }
+                rk = 10
+                if rb == 32 or ((rb == 101) or (rb == 116)) { rk = 90 }
+                elif ((rb == 97) or (rb == 111)) or ((rb == 105) or (rb == 110)) { rk = 80 }
+                elif ((rb == 115) or (rb == 114)) or ((rb == 104) or (rb == 108)) { rk = 70 }
+                elif ((rb >= 48) and (rb <= 57)) or ((rb == 69) or (rb == 84)) { rk = 55 }
+                elif (rb >= 97) and (rb <= 122) { rk = 40 }
+                elif (rb >= 65) and (rb <= 90) { rk = 30 }
+                elif (rb == 95) or ((rb == 58) or (rb == 47)) { rk = 15 }
+                if rk < best_rank {
+                    best_rank = rk
+                    best_off = ri
+                    best_b = rb
+                }
+            }
+            pf_mode = 7
+            fm0 = pfx_w0
+            fm1 = pfx_w1
+            fm2 = lit_len
+            fm3 = first_lit_s
+            pf_byte = b_first | ((b_last << 8) | (best_b << 16))
+            pf_extra = best_off
+        } elif lit_len >= 2 {
+            # Multi-byte literal prefix prefilter (up to 8 bytes) + rare-byte SIMD scan + zero-self-overlap NFA skip!
+            pfx_k = lit_len
+            if pfx_k > 8 { pfx_k = 8 }
+            best_off = 0
+            best_b = b_first
+            best_rank = 100
+            for ri in 0..pfx_k {
+                rb = (pfx_w0 >> (ri * 8)) & 255
+                rk = 10
+                if rb == 32 or ((rb == 101) or (rb == 116)) { rk = 90 }
+                elif ((rb == 97) or (rb == 111)) or ((rb == 105) or (rb == 110)) { rk = 80 }
+                elif ((rb == 115) or (rb == 114)) or ((rb == 104) or (rb == 108)) { rk = 70 }
+                elif ((rb >= 48) and (rb <= 57)) or ((rb == 69) or (rb == 84)) { rk = 55 }
+                elif (rb >= 97) and (rb <= 122) { rk = 40 }
+                elif (rb >= 65) and (rb <= 90) { rk = 30 }
+                elif (rb == 95) or ((rb == 58) or (rb == 47)) { rk = 15 }
+                if rk < best_rank {
+                    best_rank = rk
+                    best_off = ri
+                    best_b = rb
+                }
+            }
+            pf_mode = 6
+            fm0 = pfx_w0
+            fm1 = pfx_k
+            fm2 = after_8
+            fm3 = no_self_ovf
+            pf_byte = b_first | ((b_pfx_last << 8) | (best_b << 16))
+            pf_extra = best_off
+        }
+    }
+
+    # Trim tables to exact compiled size so Regex objects are compact.
+    t_op = ints_new(nstates)
+    t_arg1 = ints_new(nstates)
+    t_out1 = ints_new(nstates)
+    t_out2 = ints_new(nstates)
+    for i in 0..nstates {
+        ints_set(t_op, i, op[i])
+        ints_set(t_arg1, i, arg1[i])
+        ints_set(t_out1, i, out1[i])
+        ints_set(t_out2, i, out2[i])
+    }
+    cc_base = ncc * 4
+    t_cc = ints_new(cc_base + 9)
+    for i in 0..cc_base {
+        ints_set(t_cc, i, cc_words[i])
+    }
+    ints_set(t_cc, cc_base, 1380271942)
+    ints_set(t_cc, cc_base + 1, pf_mode)
+    ints_set(t_cc, cc_base + 2, fm0)
+    ints_set(t_cc, cc_base + 3, fm1)
+    ints_set(t_cc, cc_base + 4, fm2)
+    ints_set(t_cc, cc_base + 5, fm3)
+    ints_set(t_cc, cc_base + 6, pf_byte)
+    ints_set(t_cc, cc_base + 7, anchored)
+    ints_set(t_cc, cc_base + 8, pf_extra)
+
+    return Regex(
+        pattern: pat,
+        op: t_op,
+        arg1: t_arg1,
+        out1: t_out1,
+        out2: t_out2,
+        cc_words: t_cc,
+        start: f_start,
+        nstates: nstates
+    )
+}
+
+# -----------------------------------------------------------------------------
+# 5. Linear-Time Thompson NFA Lockstep Engine (O(N * M), ReDoS-Immune)
+# -----------------------------------------------------------------------------
+# Uses iterative epsilon-closure with per-step generation stamps (`vis`) and
+# per-state earliest match start tracking (`st_arr`) so:
+#   - Epsilon cycles (e.g. `(a*)*`) terminate cleanly in O(M).
+#   - Leftmost-longest (POSIX/Thompson greedy) match semantics are preserved in O(N * M).
+#   - Only byte-consuming states (LITERAL/ANY/CLASS) enter active lists; MATCH updates
+#     `meta[1..2]` immediately.
+
+fn _re_add_eps_closure(
+    op: [int],
+    out1: [int],
+    out2: [int],
+    list_buf: [int],
+    cnt: int,
+    vis: [int],
+    st_arr: [int],
+    stk_s: [int],
+    stamp: int,
+    init_s: int,
+    mstart: int,
+    at_pos: int,
+    tlen: int,
+    meta: [int]
+) int {
+    if init_s < 0 { return cnt }
+    ik = op[init_s]
+    if (ik == 1) or ((ik == 3) or (ik == 2)) {
+        if vis[init_s] != stamp {
+            ints_set(vis, init_s, stamp)
+            ints_set(st_arr, init_s, mstart)
+            ints_set(list_buf, cnt, init_s)
+            return cnt + 1
+        }
+        if mstart < st_arr[init_s] {
+            ints_set(st_arr, init_s, mstart)
+        }
+        return cnt
+    }
+    if ik == 7 {
+        bs = meta[1]
+        if (bs < 0) or (mstart < bs) {
+            ints_set(meta, 1, mstart)
+            ints_set(meta, 2, at_pos)
+        } elif (mstart == bs) and (at_pos > meta[2]) {
+            ints_set(meta, 2, at_pos)
+        }
+        return cnt
+    }
+    if vis[init_s] == stamp {
+        if mstart >= st_arr[init_s] { return cnt }
+        ints_set(st_arr, init_s, mstart)
+    } else {
+        ints_set(vis, init_s, stamp)
+        ints_set(st_arr, init_s, mstart)
+    }
+    ints_set(stk_s, 0, init_s)
+    sp = 1
+    out_cnt = cnt
+    stk_cap = len(stk_s)
+
+    for sp > 0 {
+        sp -= 1
+        s = stk_s[sp]
+        kind = op[s]
+        t1 = -1
+        t2 = -1
+        if kind == 4 {
+            t1 = out2[s]
+            t2 = out1[s]
+        } elif kind == 8 {
+            t1 = out1[s]
+        } elif kind == 5 {
+            if at_pos == 0 {
+                t1 = out1[s]
+            }
+        } elif kind == 6 {
+            if at_pos == tlen {
+                t1 = out1[s]
+            }
+        }
+        if t1 >= 0 {
+            k1 = op[t1]
+            if (k1 == 1) or ((k1 == 3) or (k1 == 2)) {
+                if vis[t1] != stamp {
+                    ints_set(vis, t1, stamp)
+                    ints_set(st_arr, t1, mstart)
+                    ints_set(list_buf, out_cnt, t1)
+                    out_cnt += 1
+                } elif mstart < st_arr[t1] {
+                    ints_set(st_arr, t1, mstart)
+                }
+            } elif k1 == 7 {
+                bs = meta[1]
+                if (bs < 0) or (mstart < bs) {
+                    ints_set(meta, 1, mstart)
+                    ints_set(meta, 2, at_pos)
+                } elif (mstart == bs) and (at_pos > meta[2]) {
+                    ints_set(meta, 2, at_pos)
+                }
+            } else {
+                if vis[t1] == stamp {
+                    if mstart < st_arr[t1] {
+                        ints_set(st_arr, t1, mstart)
+                        if sp < stk_cap {
+                            ints_set(stk_s, sp, t1)
+                            sp += 1
+                        }
+                    }
+                } else {
+                    ints_set(vis, t1, stamp)
+                    ints_set(st_arr, t1, mstart)
+                    if sp < stk_cap {
+                        ints_set(stk_s, sp, t1)
+                        sp += 1
+                    }
+                }
+            }
+        }
+        if t2 >= 0 {
+            k2 = op[t2]
+            if (k2 == 1) or ((k2 == 3) or (k2 == 2)) {
+                if vis[t2] != stamp {
+                    ints_set(vis, t2, stamp)
+                    ints_set(st_arr, t2, mstart)
+                    ints_set(list_buf, out_cnt, t2)
+                    out_cnt += 1
+                } elif mstart < st_arr[t2] {
+                    ints_set(st_arr, t2, mstart)
+                }
+            } elif k2 == 7 {
+                bs = meta[1]
+                if (bs < 0) or (mstart < bs) {
+                    ints_set(meta, 1, mstart)
+                    ints_set(meta, 2, at_pos)
+                } elif (mstart == bs) and (at_pos > meta[2]) {
+                    ints_set(meta, 2, at_pos)
+                }
+            } else {
+                if vis[t2] == stamp {
+                    if mstart < st_arr[t2] {
+                        ints_set(st_arr, t2, mstart)
+                        if sp < stk_cap {
+                            ints_set(stk_s, sp, t2)
+                            sp += 1
+                        }
+                    }
+                } else {
+                    ints_set(vis, t2, stamp)
+                    ints_set(st_arr, t2, mstart)
+                    if sp < stk_cap {
+                        ints_set(stk_s, sp, t2)
+                        sp += 1
+                    }
+                }
+            }
+        }
+    }
+    return out_cnt
+}
+
+# Internal lockstep search writing `[best_start, best_end]` into `meta[1..2]` and
+# advancing generation stamp `meta[0]`. Returns `true` iff matched (zero B10 record returns).
+fn _re_find_from_scratch(
+    re: Regex,
+    text: str,
+    offset: int,
+    cur_list: [int],
+    nxt_list: [int],
+    cur_vis: [int],
+    nxt_vis: [int],
+    cur_start: [int],
+    nxt_start: [int],
+    stk_s: [int],
+    meta: [int]
+) bool {
+    tlen = len(text)
+    if (offset < 0) or (offset > tlen) {
+        ints_set(meta, 1, -1)
+        ints_set(meta, 2, -1)
+        return false
+    }
+    ns = re.nstates
+    if ns <= 0 {
+        ints_set(meta, 1, -1)
+        ints_set(meta, 2, -1)
+        return false
+    }
+    op = re.op
+    arg1 = re.arg1
+    out1 = re.out1
+    out2 = re.out2
+    cc_words = re.cc_words
+    rstart = re.start
+    if (rstart < 0) or (rstart >= ns) {
+        ints_set(meta, 1, -1)
+        ints_set(meta, 2, -1)
+        return false
+    }
+
+    # Read compile-time first-byte prefilter metadata from cc_words tail (if present).
+    pf_mode = 0
+    m0 = 0
+    m1 = 0
+    m2 = 0
+    m3 = 0
+    pf_byte = 0
+    anchored = 0
+    pf_extra = 0
+    cclen = len(cc_words)
+    if (cclen >= 9) and ((cclen & 3) == 1) {
+        mbase = cclen - 9
+        if cc_words[mbase] == 1380271942 {
+            pf_mode = cc_words[mbase + 1]
+            m0 = cc_words[mbase + 2]
+            m1 = cc_words[mbase + 3]
+            m2 = cc_words[mbase + 4]
+            m3 = cc_words[mbase + 5]
+            pf_byte = cc_words[mbase + 6]
+            anchored = cc_words[mbase + 7]
+            pf_extra = cc_words[mbase + 8]
+        }
+    }
+
+    if (anchored == 1) and (offset > 0) {
+        ints_set(meta, 1, -1)
+        ints_set(meta, 2, -1)
+        return false
+    }
+
+    # Pure literal fast path (pf_mode == 7): rare-byte SIMD bytes_find_byte + boundary reject, 0 NFA overhead!
+    if pf_mode == 7 {
+        lit_len = m2
+        if (offset + lit_len) > tlen {
+            ints_set(meta, 1, -1)
+            ints_set(meta, 2, -1)
+            return false
+        }
+        lb0 = pf_byte & 255
+        lbl = (pf_byte >> 8) & 255
+        lrare = (pf_byte >> 16) & 255
+        roff = pf_extra
+        if (roff < 0) or (roff >= lit_len) {
+            roff = 0
+            lrare = lb0
+        }
+        lim_p = tlen - lit_len
+        p = offset
+        for p <= lim_p {
+            hit = bytes_find_byte(text, lrare, p + roff)
+            if hit < 0 { break }
+            p = hit - roff
+            if p > lim_p { break }
+            if (str_byte(text, p) != lb0) or (str_byte(text, (p + lit_len) - 1) != lbl) {
+                p += 1
+                continue
+            }
+            ok = true
+            if lit_len <= 16 {
+                j = 1
+                end_j = lit_len - 1
+                for j < end_j {
+                    exp_b = 0
+                    if j < 8 {
+                        exp_b = (m0 >> (j * 8)) & 255
+                    } else {
+                        exp_b = (m1 >> ((j - 8) * 8)) & 255
+                    }
+                    if str_byte(text, p + j) != exp_b {
+                        ok = false
+                        break
+                    }
+                    j += 1
+                }
+            } else {
+                s_cur = m3
+                j = 0
+                for j < lit_len {
+                    if (s_cur < 0) or (s_cur >= ns) {
+                        ok = false
+                        break
+                    }
+                    if str_byte(text, p + j) != arg1[s_cur] {
+                        ok = false
+                        break
+                    }
+                    s_cur = out1[s_cur]
+                    hop_l = 0
+                    for ((s_cur >= 0) and (s_cur < ns)) and ((op[s_cur] == 8) and (hop_l < ns)) {
+                        s_cur = out1[s_cur]
+                        hop_l += 1
+                    }
+                    j += 1
+                }
+            }
+            if ok {
+                ints_set(meta, 1, p)
+                ints_set(meta, 2, p + lit_len)
+                return true
+            }
+            p += 1
+        }
+        ints_set(meta, 1, -1)
+        ints_set(meta, 2, -1)
+        return false
+    }
+
+    # Monotonic generation stamp invalidates prior call entries in O(1) without zeroing.
+    # Reset cleanly before any possibility of int64 overflow.
+    stamp = meta[0] + 1
+    if stamp > 1000000000000000000 {
+        for i in 0..ns {
+            ints_set(cur_vis, i, 0)
+            ints_set(nxt_vis, i, 0)
+        }
+        stamp = 1
+    }
+    ints_set(meta, 1, -1)
+    ints_set(meta, 2, -1)
+
+    c_list = cur_list
+    n_list = nxt_list
+    c_vis = cur_vis
+    n_vis = nxt_vis
+    c_start = cur_start
+    n_start = nxt_start
+    cc = 0
+    start_op = op[rstart]
+    pos = offset
+
+    pf_b0 = pf_byte & 255
+    pf_b1 = (pf_byte >> 8) & 255
+    pf_b2 = (pf_byte >> 16) & 255
+
+    for pos <= tlen {
+        # Sound first-byte / multi-byte prefix prefilter: when no active states and no match yet,
+        # advance `pos` directly to the next byte that can legally start the NFA.
+        skipped_pfx = 0
+        if (cc == 0) and (meta[1] < 0) {
+            if anchored == 1 {
+                if pos > 0 { break }
+            } elif pf_mode == 6 {
+                pfx_k = m1
+                lim_p = tlen - pfx_k
+                proff = pf_extra
+                prare = pf_b2
+                if (proff < 0) or (proff >= pfx_k) {
+                    proff = 0
+                    prare = pf_b0
+                }
+                found_p = 0
+                for pos <= lim_p {
+                    hit_p = bytes_find_byte(text, prare, pos + proff)
+                    if hit_p < 0 { break }
+                    pos = hit_p - proff
+                    if pos > lim_p { break }
+                    if (str_byte(text, pos) != pf_b0) or (str_byte(text, (pos + pfx_k) - 1) != pf_b1) {
+                        pos += 1
+                        continue
+                    }
+                    pok = 1
+                    pj = 1
+                    p_end = pfx_k - 1
+                    for pj < p_end {
+                        if str_byte(text, pos + pj) != ((m0 >> (pj * 8)) & 255) {
+                            pok = 0
+                            break
+                        }
+                        pj += 1
+                    }
+                    if pok == 1 {
+                        found_p = 1
+                        break
+                    }
+                    pos += 1
+                }
+                if found_p == 0 { break }
+                # If prefix has zero self-overlap (m3 == 1) and valid post-prefix state (m2 >= 0),
+                # skip all pfx_k NFA lockstep steps in O(1) directly to pos + pfx_k!
+                if (m3 == 1) and (m2 >= 0) {
+                    mstart_p = pos
+                    pos = pos + pfx_k
+                    cc = _re_add_eps_closure(op, out1, out2, c_list, cc, c_vis, c_start, stk_s, stamp, m2, mstart_p, pos, tlen, meta)
+                    skipped_pfx = 1
+                }
+            } elif pf_mode == 2 {
+                pos = bytes_find_byte(text, pf_byte, pos)
+                if pos < 0 { break }
+            } elif pf_mode == 5 {
+                pos = bytes_find_any3(text, pf_b0, pf_b1, pf_b2, pos)
+                if pos < 0 { break }
+            } elif pf_mode == 3 {
+                for pos < tlen {
+                    b = str_byte(text, pos)
+                    if (b < 64) and (((m0 >> b) & 1) != 0) { break }
+                    pos += 1
+                }
+                if pos >= tlen { break }
+            } elif pf_mode == 4 {
+                for pos < tlen {
+                    b = str_byte(text, pos)
+                    if ((b >= 64) and (b < 128)) and (((m1 >> (b - 64)) & 1) != 0) { break }
+                    pos += 1
+                }
+                if pos >= tlen { break }
+            } elif pf_mode == 1 {
+                for pos < tlen {
+                    b = str_byte(text, pos)
+                    w = m0
+                    if b >= 192 {
+                        w = m3
+                    } elif b >= 128 {
+                        w = m2
+                    } elif b >= 64 {
+                        w = m1
+                    }
+                    if ((w >> (b & 63)) & 1) != 0 { break }
+                    pos += 1
+                }
+                if pos >= tlen { break }
+            }
+        }
+
+        # Seed new match start at `pos` only while no earlier match has been found.
+        if (meta[1] < 0) and ((anchored == 0) or (pos == 0)) {
+            if skipped_pfx == 0 or (pos < tlen and str_byte(text, pos) == pf_b0) {
+                if (start_op == 1) or ((start_op == 3) or (start_op == 2)) {
+                    if c_vis[rstart] != stamp {
+                        ints_set(c_vis, rstart, stamp)
+                        ints_set(c_start, rstart, pos)
+                        ints_set(c_list, cc, rstart)
+                        cc += 1
+                    } elif pos < c_start[rstart] {
+                        ints_set(c_start, rstart, pos)
+                    }
+                } else {
+                    cc = _re_add_eps_closure(op, out1, out2, c_list, cc, c_vis, c_start, stk_s, stamp, rstart, pos, pos, tlen, meta)
+                }
+            }
+        }
+
+        if pos == tlen { break }
+        if (meta[1] >= 0) and (cc == 0) { break }
+        if cc == 0 {
+            stamp += 1
+            if stamp > 1000000000000000000 {
+                for i in 0..ns {
+                    ints_set(c_vis, i, 0)
+                    ints_set(n_vis, i, 0)
+                }
+                stamp = 1
+            }
+            pos += 1
+            continue
+        }
+
+        # Consume byte at `pos` and build next active consuming-state set.
+        ch = str_byte(text, pos)
+        nxt_stamp = stamp + 1
+        if nxt_stamp > 1000000000000000000 {
+            for i in 0..ns {
+                ints_set(c_vis, i, 0)
+                ints_set(n_vis, i, 0)
+            }
+            nxt_stamp = 1
+        }
+        nc = 0
+        bs = meta[1]
+
+        for i in 0..cc {
+            s = c_list[i]
+            ms = c_start[s]
+            # Prune starts strictly later than an already-found leftmost match.
+            if (bs >= 0) and (ms > bs) { continue }
+            kind = op[s]
+            hit = false
+            if kind == 1 {
+                hit = ch == arg1[s]
+            } elif kind == 3 {
+                cid = arg1[s]
+                hit = ((cc_words[(cid * 4) + (ch >> 6)] >> (ch & 63)) & 1) != 0
+            } else {
+                hit = ch != 10
+            }
+            if hit {
+                t = out1[s]
+                if t >= 0 {
+                    tk = op[t]
+                    if (tk == 1) or ((tk == 3) or (tk == 2)) {
+                        if n_vis[t] != nxt_stamp {
+                            ints_set(n_vis, t, nxt_stamp)
+                            ints_set(n_start, t, ms)
+                            ints_set(n_list, nc, t)
+                            nc += 1
+                        } elif ms < n_start[t] {
+                            ints_set(n_start, t, ms)
+                        }
+                    } elif tk == 7 {
+                        if (bs < 0) or (ms < bs) {
+                            bs = ms
+                            ints_set(meta, 1, ms)
+                            ints_set(meta, 2, pos + 1)
+                        } elif (ms == bs) and ((pos + 1) > meta[2]) {
+                            ints_set(meta, 2, pos + 1)
+                        }
+                    } else {
+                        nc = _re_add_eps_closure(op, out1, out2, n_list, nc, n_vis, n_start, stk_s, nxt_stamp, t, ms, pos + 1, tlen, meta)
+                        bs = meta[1]
+                    }
+                }
+            }
+        }
+
+        # Ping-pong swap active sets in O(1) without copying.
+        tmp_l = c_list
+        c_list = n_list
+        n_list = tmp_l
+        tmp_v = c_vis
+        c_vis = n_vis
+        n_vis = tmp_v
+        tmp_s = c_start
+        c_start = n_start
+        n_start = tmp_s
+        cc = nc
+        stamp = nxt_stamp
+
+        # Early exit: we already have a match and no active state can beat or extend it.
+        if (meta[1] >= 0) and (cc == 0) { break }
+        pos += 1
+    }
+
+    ints_set(meta, 0, stamp)
+    return meta[1] >= 0
+}
+
+fn regex_find_from(re: Regex, text: str, offset: int) RegexMatch {
+    tlen = len(text)
+    if (offset < 0) or (offset > tlen) {
+        return RegexMatch(matched: false, start: -1, end: -1, text: "")
+    }
+    ns = re.nstates
+    if ns <= 0 {
+        return RegexMatch(matched: false, start: -1, end: -1, text: "")
+    }
+    found = false
+    bs = -1
+    be = -1
+    ar_sz = (ns * 64) + 4096
+    arena ar_sz {
+        cur_list = ints_new(ns)
+        nxt_list = ints_new(ns)
+        cur_vis = ints_new(ns)
+        nxt_vis = ints_new(ns)
+        cur_start = ints_new(ns)
+        nxt_start = ints_new(ns)
+        stk_s = ints_new(ns)
+        meta = ints_new(3)
+        if _re_find_from_scratch(
+            re, text, offset,
+            cur_list, nxt_list, cur_vis, nxt_vis, cur_start, nxt_start,
+            stk_s, meta
+        ) {
+            found = true
+            bs = meta[1]
+            be = meta[2]
+        }
+    }
+    if not found {
+        return RegexMatch(matched: false, start: -1, end: -1, text: "")
+    }
+    return RegexMatch(
+        matched: true,
+        start: bs,
+        end: be,
+        text: str_slice(text, bs, be)
+    )
+}
+
+fn regex_find(re: Regex, text: str) RegexMatch {
+    return regex_find_from(re, text, 0)
+}
+
+fn regex_is_match(re: Regex, text: str) bool {
+    ns = re.nstates
+    if ns <= 0 {
+        return false
+    }
+    ar_sz = (ns * 64) + 4096
+    arena ar_sz {
+        cur_list = ints_new(ns)
+        nxt_list = ints_new(ns)
+        cur_vis = ints_new(ns)
+        nxt_vis = ints_new(ns)
+        cur_start = ints_new(ns)
+        nxt_start = ints_new(ns)
+        stk_s = ints_new(ns)
+        meta = ints_new(3)
+        return _re_find_from_scratch(
+            re, text, 0,
+            cur_list, nxt_list, cur_vis, nxt_vis, cur_start, nxt_start,
+            stk_s, meta
+        )
+    }
+}
+
+fn regex_match_at(ml: RegexMatchList, idx: int) RegexMatch {
+    if (idx < 0) or (idx >= ml.count) {
+        return RegexMatch(matched: false, start: -1, end: -1, text: "")
+    }
+    return RegexMatch(
+        matched: true,
+        start: ml.starts[idx],
+        end: ml.ends[idx],
+        text: ml.texts[idx]
+    )
+}
+
+fn regex_find_all(re: Regex, text: str) RegexMatchList {
+    tlen = len(text)
+    starts: [int] = seq_new(8)
+    ends: [int] = seq_new(8)
+    texts: [str] = seq_new(8)
+    ns = re.nstates
+    if ns <= 0 {
+        return RegexMatchList(count: 0, starts: starts, ends: ends, texts: texts)
+    }
+    # Pre-allocate NFA lockstep scratch buffers ONCE across all matches (prevents O(matches * M) arena amplification).
+    cur_list = ints_new(ns)
+    nxt_list = ints_new(ns)
+    cur_vis = ints_new(ns)
+    nxt_vis = ints_new(ns)
+    cur_start = ints_new(ns)
+    nxt_start = ints_new(ns)
+    stk_s = ints_new(ns)
+    meta = ints_new(3)
+    pos = 0
+    for pos <= tlen {
+        if not _re_find_from_scratch(
+            re, text, pos,
+            cur_list, nxt_list, cur_vis, nxt_vis, cur_start, nxt_start,
+            stk_s, meta
+        ) {
+            break
+        }
+        ms = meta[1]
+        me = meta[2]
+        push(starts, ms)
+        push(ends, me)
+        push(texts, str_slice(text, ms, me))
+        if me == ms {
+            # Advance past zero-length match to guarantee termination.
+            pos = me + 1
+        } else {
+            pos = me
+        }
+    }
+    return RegexMatchList(count: len(starts), starts: starts, ends: ends, texts: texts)
+}
+
+fn _re_buf_append_slice(buf: bytes, s: str, lo: int, hi: int) {
+    for i in lo..hi {
+        bytes_push(buf, str_byte(s, i))
+    }
+}
+
+fn regex_replace_all(re: Regex, text: str, repl: str) str {
+    ml = regex_find_all(re, text)
+    if ml.count == 0 { return text }
+    tlen = len(text)
+    rlen = len(repl)
+    # Compute exact output size up front so bytes_new never overflows.
+    matched_bytes = 0
+    for i in 0..ml.count {
+        matched_bytes += ml.ends[i] - ml.starts[i]
+    }
+    out_cap = ((tlen - matched_bytes) + (ml.count * rlen)) + 16
+    buf = bytes_new(out_cap)
+    emit_pos = 0
+    for i in 0..ml.count {
+        ms = ml.starts[i]
+        me = ml.ends[i]
+        if ms > emit_pos {
+            _re_buf_append_slice(buf, text, emit_pos, ms)
+        }
+        _re_buf_append_slice(buf, repl, 0, rlen)
+        emit_pos = me
+    }
+    if emit_pos < tlen {
+        _re_buf_append_slice(buf, text, emit_pos, tlen)
+    }
+    return str_slice(buf, 0, len(buf))
+}
+
+fn regex_split(re: Regex, text: str)[str] {
+    ml = regex_find_all(re, text)
+    parts: [str] = seq_new(ml.count + 2)
+    tlen = len(text)
+    if ml.count == 0 {
+        push(parts, text)
+        return parts
+    }
+    last = 0
+    for i in 0..ml.count {
+        ms = ml.starts[i]
+        me = ml.ends[i]
+        if (ms == me) and ((ms == 0) or (ms == tlen)) {
+            # Ignore leading/trailing zero-length split boundaries to avoid bogus empties.
+            if ms == 0 {
+                last = 0
+                continue
+            }
+            if ms == tlen {
+                continue
+            }
+        }
+        push(parts, str_slice(text, last, ms))
+        last = me
+    }
+    push(parts, str_slice(text, last, tlen))
+    return parts
+}

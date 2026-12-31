@@ -1,0 +1,2024 @@
+# playground/build_playground.spar — Pure-SparLang WebAssembly Playground Builder & Verifier
+# Zero C, Zero Bash, Zero Python, Zero LLVM — 0 B compiler bloat (lives outside `bin/spar`).
+#
+# Replaces:
+#   - playground/build_demos.sh    (3 pure 0-allow Wasm demos)
+#   - playground/build_compiler.sh (self-hosted 0-import spar2_web.wasm browser compiler)
+#
+# Pure-SparLang verification performed natively (works even without Node.js):
+#   1. `spar inspect --json` structural RFC 8259 JSON check confirming `"allowed": "pure"` on all demos
+#   2. `spar check --strict stage2_proto/spar2_wasm.spar`
+#   3. WebAssembly 1.0 MVP binary validator: `\0asm` v1 magic, LEB128 section framing & ordering,
+#      custom-section UTF-8 name validation, strict 0-import enforcement, Type/Function/Code section
+#      consistency, unique export names, in-bounds function indices, and required runtime/API exports
+#   4. `playground/compiler.html` structural `<head>` CSP `<meta>` validation (strips HTML comments,
+#      rejects HTML entities, requires exact single CSP `<meta>` with `script-src 'self' 'wasm-unsafe-eval'`,
+#      forbids `'unsafe-eval'`/`'unsafe-inline'`/`*`, requires `object-src 'none'` and `base-uri 'none'`)
+#   5. CSPRNG-named `O_CREAT|O_EXCL|O_NOFOLLOW` staging + verified in-memory `0644` `fs_write_nofollow_mode`
+#      + transactional pre-flighted atomic `fs_rename` only after ALL selected targets pass verification
+#   6. Optional live browser-JS/WebAssembly/WebGPU verification via `playground/verify_browser.js` when
+#      `node` is available on `PATH` (direct `execve`, zero shell)
+#
+# Flags:
+#   --all              Build & verify both demos and spar2_web.wasm (default)
+#   --demos            Build & verify only the 3 pure 0-allow demos
+#   --compiler         Build & verify only spar2_web.wasm
+#   --check            Build into temp dir, verify, and check byte-exact match vs playground/dist/*.wasm
+#   --no-node          Skip optional live Node.js browser/Wasm runtime execution
+#   --require-node     Fail closed if `node` is not found on PATH
+#   --spar=<path>      Override compiler binary path (default: $SPAR_BIN or <root>/bin/spar)
+#   --root=<dir>       Override repository root directory (default: .)
+#   -h, --help         Show usage and exit 0
+
+allow stdout
+allow stderr
+allow alloc 256MB
+allow env
+allow fs.read
+allow fs.write
+allow proc
+allow rand
+
+use std/path_safe
+
+# =============================================================================
+# 1. Data Model
+# =============================================================================
+
+record LebVal {
+    val: int
+    next_pos: int
+}
+
+record WasmCheckResult {
+    ok: bool
+    err: str
+    size_bytes: int
+    import_count: int
+    export_count: int
+    section_count: int
+}
+
+record DemoSpec {
+    name: str
+    required_exports: [str]
+}
+
+record JsonStrVal {
+    ok: bool
+    val: str
+    next_pos: int
+}
+
+record StagedArtifact {
+    name: str
+    dst_path: str
+    tmp_path: str
+    data: bytes
+}
+
+record NodeLookup {
+    path: str
+    sigsys_blocked: bool
+    sigsys_cand: str
+}
+
+# =============================================================================
+# 2. Pure String, Byte & Path Helpers
+# =============================================================================
+
+pure fn s_eq(a: str, b: str) bool {
+    na = len(a)
+    if na != len(b) { return false }
+    for i in 0..na {
+        if str_byte(a, i) != str_byte(b, i) { return false }
+    }
+    return true
+}
+
+pure fn s_starts_with(s: str, prefix: str) bool {
+    np = len(prefix)
+    if len(s) < np { return false }
+    for i in 0..np {
+        if str_byte(s, i) != str_byte(prefix, i) { return false }
+    }
+    return true
+}
+
+pure fn s_match_at(s: str, pos: int, lit: str) bool {
+    nl = len(lit)
+    if (pos + nl) > len(s) { return false }
+    for i in 0..nl {
+        if str_byte(s, pos + i) != str_byte(lit, i) { return false }
+    }
+    return true
+}
+
+pure fn ascii_lower_byte(c: int) int {
+    if (c >= 65) and (c <= 90) { return c + 32 }
+    return c
+}
+
+fn s_to_lower_ascii(s: str) str {
+    n = len(s)
+    out = bytes_new(n + 1)
+    for i in 0..n {
+        _p = bytes_push(out, ascii_lower_byte(str_byte(s, i)))
+    }
+    return bytes_take_str(out)
+}
+
+pure fn s_find_from(hay: str, needle: str, start: int) int {
+    nh = len(hay)
+    nn = len(needle)
+    if nn == 0 { return start }
+    if (start < 0) or ((start + nn) > nh) { return -1 }
+    first = str_byte(needle, 0)
+    lim = (nh - nn) + 1
+    for i in start..lim {
+        if str_byte(hay, i) == first {
+            matched = true
+            for j in 1..nn {
+                if str_byte(hay, i + j) != str_byte(needle, j) {
+                    matched = false
+                    break
+                }
+            }
+            if matched { return i }
+        }
+    }
+    return -1
+}
+
+pure fn is_ws_byte(c: int) bool {
+    return ((c == 32) or (c == 9)) or ((c == 10) or (c == 13))
+}
+
+pure fn s_trim(s: str) str {
+    n = len(s)
+    lo = 0
+    for lo < n {
+        if not is_ws_byte(str_byte(s, lo)) { break }
+        lo += 1
+    }
+    hi = n
+    for hi > lo {
+        if not is_ws_byte(str_byte(s, hi - 1)) { break }
+        hi -= 1
+    }
+    return str_slice(s, lo, hi)
+}
+
+pure fn trim_trailing_slashes_safe(p: str) str {
+    n = len(p)
+    if n <= 1 { return p }
+    hi = n
+    for hi > 1 {
+        c = str_byte(p, hi - 1)
+        if (c == 47) or (c == 92) {
+            if (hi == 3) and (str_byte(p, 1) == 58) { break }
+            hi -= 1
+        } else {
+            break
+        }
+    }
+    return str_slice(p, 0, hi)
+}
+
+fn path_join_clean(base: str, rel: str) str {
+    b = trim_trailing_slashes_safe(base)
+    if (len(b) == 0) or s_eq(b, ".") { return rel }
+    if len(rel) == 0 { return b }
+    last = str_byte(b, len(b) - 1)
+    if (last == 47) or (last == 92) {
+        return b + rel
+    }
+    return b + "/" + rel
+}
+
+pure fn validate_cli_path(raw: str) str? {
+    p = s_trim(raw)
+    if len(p) == 0 { return none }
+    if str_byte(p, 0) == 45 { return none }
+    if not path_cli_is_safe(p) { return none }
+    return p
+}
+
+pure fn validate_cli_path_tainted(raw: Tainted<str>) str? {
+    return validate_cli_path(sanitize(raw))
+}
+
+# OS-aware absolute path check:
+#   - POSIX: strictly leading '/' (rejects '\evil' relative paths!)
+#   - Windows: strictly drive-absolute ^[A-Za-z]:[/\] (rejects drive-relative '\foo')
+pure fn is_abs_path_for_os(p: str, on_windows: bool) bool {
+    n = len(p)
+    if n == 0 { return false }
+    c0 = str_byte(p, 0)
+    if not on_windows {
+        return c0 == 47
+    }
+    if n >= 3 {
+        is_alpha = ((c0 >= 65) and (c0 <= 90)) or ((c0 >= 97) and (c0 <= 122))
+        c1 = str_byte(p, 1)
+        c2 = str_byte(p, 2)
+        if (is_alpha and (c1 == 58)) and ((c2 == 47) or (c2 == 92)) {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_abs_path(p: str) bool {
+    return is_abs_path_for_os(p, host_is_windows() != 0)
+}
+
+fn strip_win_quotes(seg: str) str {
+    n = len(seg)
+    if (n >= 2) and ((str_byte(seg, 0) == 34) and (str_byte(seg, n - 1) == 34)) {
+        return str_slice(seg, 1, n - 1)
+    }
+    return seg
+}
+
+fn sanitize_text(raw: Tainted<str>) str {
+    s = sanitize(raw)
+    n = len(s)
+    out = bytes_new(n + 1)
+    for i in 0..n {
+        c = str_byte(s, i)
+        if c == 0 { continue }
+        _p = bytes_push(out, c)
+    }
+    return bytes_take_str(out)
+}
+
+fn sanitize_bytes(raw: Tainted<bytes>) bytes {
+    return sanitize(raw)
+}
+
+fn s_normalize_crlf(s: str) str {
+    n = len(s)
+    if bytes_find_byte(s, 13, 0) < 0 { return s }
+    out = bytes_new(n + 1)
+    i = 0
+    for i < n {
+        c = str_byte(s, i)
+        if c == 13 {
+            _a = bytes_push(out, 10)
+            if ((i + 1) < n) and (str_byte(s, i + 1) == 10) {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            _b = bytes_push(out, c)
+            i += 1
+        }
+    }
+    return bytes_take_str(out)
+}
+
+pure fn bytes_eq(a: bytes, b: bytes) bool {
+    na = len(a)
+    if na != len(b) { return false }
+    for i in 0..na {
+        if bytes_get(a, i) != bytes_get(b, i) { return false }
+    }
+    return true
+}
+
+fn bytes_slice_to_str(buf: bytes, lo: int, hi: int) str {
+    n = hi - lo
+    if n <= 0 { return "" }
+    out = bytes_new(n + 1)
+    for i in 0..n {
+        _p = bytes_push(out, bytes_get(buf, lo + i))
+    }
+    return bytes_take_str(out)
+}
+
+fn rand_hex(nbytes: int) str ! str {
+    raw = bytes_new(nbytes)
+    rn = rand_bytes(raw, nbytes)
+    if (rn != nbytes) or (len(raw) != nbytes) {
+        fail "OS CSPRNG rand_bytes failed"
+    }
+    hex = "0123456789abcdef"
+    out = bytes_new((nbytes * 2) + 1)
+    for i in 0..nbytes {
+        b = bytes_get(raw, i)
+        _h1 = bytes_push(out, str_byte(hex, (b >> 4) & 15))
+        _h2 = bytes_push(out, str_byte(hex, b & 15))
+    }
+    return bytes_take_str(out)
+}
+
+# =============================================================================
+# 3. Pure-SparLang RFC 8259 JSON Checker for `spar inspect --json`
+# =============================================================================
+
+pure fn json_skip_ws(s: str, pos: int) int {
+    n = len(s)
+    i = pos
+    for i < n {
+        if not is_ws_byte(str_byte(s, i)) { break }
+        i += 1
+    }
+    return i
+}
+
+pure fn json_hex4(s: str, pos: int) int {
+    n = len(s)
+    if (pos + 4) > n { return -1 }
+    cp = 0
+    for k in 0..4 {
+        hc = str_byte(s, pos + k)
+        d = -1
+        if (hc >= 48) and (hc <= 57) {
+            d = hc - 48
+        } elif (hc >= 65) and (hc <= 70) {
+            d = (hc - 65) + 10
+        } elif (hc >= 97) and (hc <= 102) {
+            d = (hc - 97) + 10
+        }
+        if d < 0 { return -1 }
+        cp = (cp << 4) | d
+    }
+    return cp
+}
+
+fn push_utf8_cp(out: bytes, cp: int) {
+    if cp < 0x80 {
+        _p = bytes_push(out, cp)
+    } elif cp < 0x800 {
+        _p1 = bytes_push(out, 0xC0 | (cp >> 6))
+        _p2 = bytes_push(out, 0x80 | (cp & 0x3F))
+    } elif cp < 0x10000 {
+        _p1 = bytes_push(out, 0xE0 | (cp >> 12))
+        _p2 = bytes_push(out, 0x80 | ((cp >> 6) & 0x3F))
+        _p3 = bytes_push(out, 0x80 | (cp & 0x3F))
+    } else {
+        _p1 = bytes_push(out, 0xF0 | (cp >> 18))
+        _p2 = bytes_push(out, 0x80 | ((cp >> 12) & 0x3F))
+        _p3 = bytes_push(out, 0x80 | ((cp >> 6) & 0x3F))
+        _p4 = bytes_push(out, 0x80 | (cp & 0x3F))
+    }
+}
+
+fn json_parse_string(s: str, pos: int) JsonStrVal {
+    n = len(s)
+    if (pos >= n) or (str_byte(s, pos) != 34) {
+        return JsonStrVal(ok: false, val: "", next_pos: pos)
+    }
+    out = bytes_new(32)
+    i = pos + 1
+    for i < n {
+        c = str_byte(s, i)
+        if c == 34 {
+            decoded = bytes_take_str(out)
+            if not path_utf8_is_valid(decoded) {
+                return JsonStrVal(ok: false, val: "", next_pos: i)
+            }
+            return JsonStrVal(ok: true, val: decoded, next_pos: i + 1)
+        }
+        if c < 32 {
+            return JsonStrVal(ok: false, val: "", next_pos: i)
+        }
+        if c == 92 {
+            i += 1
+            if i >= n { return JsonStrVal(ok: false, val: "", next_pos: i) }
+            e = str_byte(s, i)
+            if e == 34 {
+                _p = bytes_push(out, 34)
+                i += 1
+            } elif e == 92 {
+                _p = bytes_push(out, 92)
+                i += 1
+            } elif e == 47 {
+                _p = bytes_push(out, 47)
+                i += 1
+            } elif e == 98 {
+                _p = bytes_push(out, 8)
+                i += 1
+            } elif e == 102 {
+                _p = bytes_push(out, 12)
+                i += 1
+            } elif e == 110 {
+                _p = bytes_push(out, 10)
+                i += 1
+            } elif e == 114 {
+                _p = bytes_push(out, 13)
+                i += 1
+            } elif e == 116 {
+                _p = bytes_push(out, 9)
+                i += 1
+            } elif e == 117 {
+                cp = json_hex4(s, i + 1)
+                if cp < 0 { return JsonStrVal(ok: false, val: "", next_pos: i) }
+                i += 5
+                if (cp >= 0xD800) and (cp <= 0xDBFF) {
+                    # Valid RFC 8259 high surrogate must be followed by \uXXXX low surrogate
+                    if ((i + 5) >= n) or ((str_byte(s, i) != 92) or (str_byte(s, i + 1) != 117)) {
+                        return JsonStrVal(ok: false, val: "", next_pos: i)
+                    }
+                    lo_cp = json_hex4(s, i + 2)
+                    if (lo_cp < 0xDC00) or (lo_cp > 0xDFFF) {
+                        return JsonStrVal(ok: false, val: "", next_pos: i)
+                    }
+                    full_cp = 0x10000 + (((cp - 0xD800) << 10) | (lo_cp - 0xDC00))
+                    push_utf8_cp(out, full_cp)
+                    i += 6
+                } elif (cp >= 0xDC00) and (cp <= 0xDFFF) {
+                    # Lone low surrogate is invalid
+                    return JsonStrVal(ok: false, val: "", next_pos: i)
+                } else {
+                    push_utf8_cp(out, cp)
+                }
+            } else {
+                return JsonStrVal(ok: false, val: "", next_pos: i)
+            }
+        } else {
+            _p = bytes_push(out, c)
+            i += 1
+        }
+    }
+    return JsonStrVal(ok: false, val: "", next_pos: n)
+}
+
+fn json_skip_value(s: str, pos: int, depth: int) int {
+    if depth > 64 { return -1 }
+    n = len(s)
+    i = json_skip_ws(s, pos)
+    if i >= n { return -1 }
+    c = str_byte(s, i)
+    if c == 34 {
+        sv = json_parse_string(s, i)
+        if not sv.ok { return -1 }
+        return sv.next_pos
+    }
+    if c == 123 {
+        i = json_skip_ws(s, i + 1)
+        if (i < n) and (str_byte(s, i) == 125) { return i + 1 }
+        for i < n {
+            kv = json_parse_string(s, i)
+            if not kv.ok { return -1 }
+            i = json_skip_ws(s, kv.next_pos)
+            if (i >= n) or (str_byte(s, i) != 58) { return -1 }
+            i = json_skip_value(s, i + 1, depth + 1)
+            if i < 0 { return -1 }
+            i = json_skip_ws(s, i)
+            if i >= n { return -1 }
+            sep = str_byte(s, i)
+            if sep == 125 { return i + 1 }
+            if sep != 44 { return -1 }
+            i = json_skip_ws(s, i + 1)
+        }
+        return -1
+    }
+    if c == 91 {
+        i = json_skip_ws(s, i + 1)
+        if (i < n) and (str_byte(s, i) == 93) { return i + 1 }
+        for i < n {
+            i = json_skip_value(s, i, depth + 1)
+            if i < 0 { return -1 }
+            i = json_skip_ws(s, i)
+            if i >= n { return -1 }
+            sep = str_byte(s, i)
+            if sep == 93 { return i + 1 }
+            if sep != 44 { return -1 }
+            i = json_skip_ws(s, i + 1)
+        }
+        return -1
+    }
+    if s_match_at(s, i, "true") { return i + 4 }
+    if s_match_at(s, i, "false") { return i + 5 }
+    if s_match_at(s, i, "null") { return i + 4 }
+    # Number
+    if c == 45 {
+        i += 1
+        if i >= n { return -1 }
+        c = str_byte(s, i)
+    }
+    if not ((c >= 48) and (c <= 57)) { return -1 }
+    if c == 48 {
+        i += 1
+    } else {
+        for i < n {
+            d = str_byte(s, i)
+            if (d >= 48) and (d <= 57) {
+                i += 1
+            } else {
+                break
+            }
+        }
+    }
+    if (i < n) and (str_byte(s, i) == 46) {
+        i += 1
+        if (i >= n) or (not ((str_byte(s, i) >= 48) and (str_byte(s, i) <= 57))) { return -1 }
+        for i < n {
+            d = str_byte(s, i)
+            if (d >= 48) and (d <= 57) {
+                i += 1
+            } else {
+                break
+            }
+        }
+    }
+    if (i < n) and ((str_byte(s, i) == 101) or (str_byte(s, i) == 69)) {
+        i += 1
+        if (i < n) and ((str_byte(s, i) == 43) or (str_byte(s, i) == 45)) { i += 1 }
+        if (i >= n) or (not ((str_byte(s, i) >= 48) and (str_byte(s, i) <= 57))) { return -1 }
+        for i < n {
+            d = str_byte(s, i)
+            if (d >= 48) and (d <= 57) {
+                i += 1
+            } else {
+                break
+            }
+        }
+    }
+    return i
+}
+
+# Structurally verifies a valid UTF-8 RFC 8259 JSON object contains top-level `"allowed": "pure"`
+# with no NUL bytes, no duplicate `"allowed"`, and no trailing garbage.
+fn json_inspect_is_pure(raw: str) bool {
+    if bytes_find_byte(raw, 0, 0) >= 0 { return false }
+    if not path_utf8_is_valid(raw) { return false }
+    n = len(raw)
+    i = json_skip_ws(raw, 0)
+    if (i >= n) or (str_byte(raw, i) != 123) { return false }
+    i = json_skip_ws(raw, i + 1)
+    if (i < n) and (str_byte(raw, i) == 125) { return false }
+    saw_allowed = false
+    allowed_is_pure = false
+    for i < n {
+        kv = json_parse_string(raw, i)
+        if not kv.ok { return false }
+        i = json_skip_ws(raw, kv.next_pos)
+        if (i >= n) or (str_byte(raw, i) != 58) { return false }
+        val_pos = json_skip_ws(raw, i + 1)
+        if s_eq(kv.val, "allowed") {
+            if saw_allowed { return false }
+            saw_allowed = true
+            vv = json_parse_string(raw, val_pos)
+            if not vv.ok { return false }
+            allowed_is_pure = s_eq(vv.val, "pure")
+            i = vv.next_pos
+        } else {
+            i = json_skip_value(raw, val_pos, 1)
+            if i < 0 { return false }
+        }
+        i = json_skip_ws(raw, i)
+        if i >= n { return false }
+        sep = str_byte(raw, i)
+        if sep == 125 {
+            tail = json_skip_ws(raw, i + 1)
+            return (tail == n) and (saw_allowed and allowed_is_pure)
+        }
+        if sep != 44 { return false }
+        i = json_skip_ws(raw, i + 1)
+    }
+    return false
+}
+
+# =============================================================================
+# 4. Pure-SparLang WebAssembly 1.0 MVP Binary Verifier (Zero Node Required)
+# =============================================================================
+
+pure fn wasm_read_u32_leb(buf: bytes, pos: int, limit: int) LebVal {
+    result = 0
+    shift = 0
+    i = pos
+    for step in 0..5 {
+        if i >= limit { return LebVal(val: -1, next_pos: pos) }
+        b = bytes_get(buf, i)
+        i += 1
+        if (step == 4) and ((b & 0xF0) != 0) {
+            return LebVal(val: -1, next_pos: pos)
+        }
+        result = result | ((b & 0x7F) << shift)
+        if (b & 0x80) == 0 {
+            return LebVal(val: result, next_pos: i)
+        }
+        shift += 7
+    }
+    return LebVal(val: -1, next_pos: pos)
+}
+
+pure fn wasm_sec_order(sec_id: int) int {
+    # Canonical WebAssembly section order (DataCount=12 appears between Element=9 and Code=10).
+    if (sec_id >= 1) and (sec_id <= 9) { return sec_id }
+    if sec_id == 12 { return 10 }
+    if sec_id == 10 { return 11 }
+    if sec_id == 11 { return 12 }
+    return -1
+}
+
+fn wasm_verify_module(data: bytes, required_fn_exports: [str], require_memory: bool) WasmCheckResult {
+    n = len(data)
+    if n < 8 {
+        return WasmCheckResult(ok: false, err: "wasm binary too small (< 8 B)", size_bytes: n, import_count: 0, export_count: 0, section_count: 0)
+    }
+    if (((bytes_get(data, 0) != 0x00) or (bytes_get(data, 1) != 0x61)) or
+        ((bytes_get(data, 2) != 0x73) or (bytes_get(data, 3) != 0x6D))) {
+        return WasmCheckResult(ok: false, err: "invalid wasm magic (expected \\0asm)", size_bytes: n, import_count: 0, export_count: 0, section_count: 0)
+    }
+    if (((bytes_get(data, 4) != 0x01) or (bytes_get(data, 5) != 0x00)) or
+        ((bytes_get(data, 6) != 0x00) or (bytes_get(data, 7) != 0x00))) {
+        return WasmCheckResult(ok: false, err: "unsupported wasm version (expected 1)", size_bytes: n, import_count: 0, export_count: 0, section_count: 0)
+    }
+
+    off = 8
+    last_order = 0
+    sec_count = 0
+    import_count = 0
+    export_count = 0
+    func_count = 0
+    code_count = 0
+    saw_func_sec = false
+    saw_code_sec = false
+    all_exports: [str] = []
+    fn_exports: [str] = []
+    fn_export_idxs: [int] = []
+    saw_mem_export = false
+
+    for off < n {
+        sec_id = bytes_get(data, off)
+        off += 1
+        if sec_id > 12 {
+            return WasmCheckResult(ok: false, err: "invalid wasm section id: " + int_to_str(sec_id), size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+        }
+        if sec_id > 0 {
+            ord = wasm_sec_order(sec_id)
+            if (ord <= 0) or (ord <= last_order) {
+                return WasmCheckResult(ok: false, err: "out-of-order or duplicate wasm section id: " + int_to_str(sec_id), size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+            }
+            last_order = ord
+        }
+        lv = wasm_read_u32_leb(data, off, n)
+        if lv.val < 0 {
+            return WasmCheckResult(ok: false, err: "malformed LEB128 section size", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+        }
+        off = lv.next_pos
+        sec_end = off + lv.val
+        if (sec_end < off) or (sec_end > n) {
+            return WasmCheckResult(ok: false, err: "truncated wasm section id=" + int_to_str(sec_id), size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+        }
+        sec_count += 1
+
+        if sec_id == 0 {
+            # Custom Section (Wasm 1.0 MVP §5.5.2): must start with valid LEB128-prefixed UTF-8 name
+            cnl = wasm_read_u32_leb(data, off, sec_end)
+            if cnl.val < 0 {
+                return WasmCheckResult(ok: false, err: "malformed custom section name length", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+            }
+            cname_hi = cnl.next_pos + cnl.val
+            if (cname_hi < cnl.next_pos) or (cname_hi > sec_end) {
+                return WasmCheckResult(ok: false, err: "truncated custom section name", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+            }
+            cname = bytes_slice_to_str(data, cnl.next_pos, cname_hi)
+            if not path_utf8_is_valid(cname) {
+                return WasmCheckResult(ok: false, err: "invalid UTF-8 in custom section name", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+            }
+        } elif sec_id == 2 {
+            # Import Section: must have 0 imports
+            ic = wasm_read_u32_leb(data, off, sec_end)
+            if ic.val < 0 {
+                return WasmCheckResult(ok: false, err: "malformed import section count", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+            }
+            import_count = ic.val
+            if import_count != 0 {
+                return WasmCheckResult(ok: false, err: "wasm module has " + int_to_str(import_count) + " import(s); expected 0 imports", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+            }
+            if ic.next_pos != sec_end {
+                return WasmCheckResult(ok: false, err: "trailing bytes in empty import section", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+            }
+        } elif sec_id == 3 {
+            # Function Section: count + func_count type indices filling exact sec_end
+            fc = wasm_read_u32_leb(data, off, sec_end)
+            if fc.val < 0 {
+                return WasmCheckResult(ok: false, err: "malformed function section count", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+            }
+            func_count = fc.val
+            saw_func_sec = true
+            cur_f = fc.next_pos
+            for _fi in 0..func_count {
+                ti = wasm_read_u32_leb(data, cur_f, sec_end)
+                if ti.val < 0 {
+                    return WasmCheckResult(ok: false, err: "malformed type index in function section", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+                }
+                cur_f = ti.next_pos
+            }
+            if cur_f != sec_end {
+                return WasmCheckResult(ok: false, err: "trailing bytes in function section", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+            }
+        } elif sec_id == 7 {
+            # Export Section: parse every export entry, enforce unique names and exact framing
+            ec = wasm_read_u32_leb(data, off, sec_end)
+            if ec.val < 0 {
+                return WasmCheckResult(ok: false, err: "malformed export section count", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+            }
+            export_count = ec.val
+            cur = ec.next_pos
+            for _ei in 0..export_count {
+                nlv = wasm_read_u32_leb(data, cur, sec_end)
+                if nlv.val < 0 {
+                    return WasmCheckResult(ok: false, err: "malformed export name length", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+                }
+                name_lo = nlv.next_pos
+                name_hi = name_lo + nlv.val
+                if (name_hi < name_lo) or (name_hi >= sec_end) {
+                    return WasmCheckResult(ok: false, err: "truncated export entry", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+                }
+                ename = bytes_slice_to_str(data, name_lo, name_hi)
+                if not path_utf8_is_valid(ename) {
+                    return WasmCheckResult(ok: false, err: "invalid UTF-8 in wasm export name", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+                }
+                for di in 0..len(all_exports) {
+                    if s_eq(all_exports[di], ename) {
+                        return WasmCheckResult(ok: false, err: "duplicate wasm export name: " + ename, size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+                    }
+                }
+                push(all_exports, ename)
+                kind = bytes_get(data, name_hi)
+                if kind > 3 {
+                    return WasmCheckResult(ok: false, err: "invalid export kind: " + int_to_str(kind), size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+                }
+                idx_lv = wasm_read_u32_leb(data, name_hi + 1, sec_end)
+                if idx_lv.val < 0 {
+                    return WasmCheckResult(ok: false, err: "malformed export index", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+                }
+                cur = idx_lv.next_pos
+                if kind == 0 {
+                    push(fn_exports, ename)
+                    push(fn_export_idxs, idx_lv.val)
+                } elif (kind == 2) and s_eq(ename, "memory") {
+                    saw_mem_export = true
+                }
+            }
+            if cur != sec_end {
+                return WasmCheckResult(ok: false, err: "trailing bytes in export section", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+            }
+        } elif sec_id == 10 {
+            # Code Section: count + code_count bodies framed exactly up to sec_end
+            cc = wasm_read_u32_leb(data, off, sec_end)
+            if cc.val < 0 {
+                return WasmCheckResult(ok: false, err: "malformed code section count", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+            }
+            code_count = cc.val
+            saw_code_sec = true
+            cur_c = cc.next_pos
+            for _ci in 0..code_count {
+                bsz = wasm_read_u32_leb(data, cur_c, sec_end)
+                if bsz.val <= 0 {
+                    return WasmCheckResult(ok: false, err: "malformed or empty code body size", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+                }
+                body_end = bsz.next_pos + bsz.val
+                if (body_end < bsz.next_pos) or (body_end > sec_end) {
+                    return WasmCheckResult(ok: false, err: "truncated function body in code section", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+                }
+                cur_c = body_end
+            }
+            if cur_c != sec_end {
+                return WasmCheckResult(ok: false, err: "trailing bytes in code section", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+            }
+        }
+        off = sec_end
+    }
+
+    if (saw_func_sec or saw_code_sec) and (func_count != code_count) {
+        return WasmCheckResult(ok: false, err: "wasm function/code count mismatch (" + int_to_str(func_count) + " vs " + int_to_str(code_count) + ")", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+    }
+    for eii in 0..len(fn_export_idxs) {
+        if fn_export_idxs[eii] >= func_count {
+            return WasmCheckResult(ok: false, err: "exported function index out of bounds: " + fn_exports[eii], size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+        }
+    }
+    if (len(required_fn_exports) > 0) and (func_count == 0) {
+        return WasmCheckResult(ok: false, err: "wasm module defines 0 functions", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+    }
+    if require_memory and (not saw_mem_export) {
+        return WasmCheckResult(ok: false, err: "missing required memory export: memory", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+    }
+
+    for ri in 0..len(required_fn_exports) {
+        req = required_fn_exports[ri]
+        found = false
+        for fi in 0..len(fn_exports) {
+            if s_eq(fn_exports[fi], req) {
+                found = true
+                break
+            }
+        }
+        if not found {
+            return WasmCheckResult(ok: false, err: "missing required exported function: " + req, size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+        }
+    }
+
+    return WasmCheckResult(ok: true, err: "", size_bytes: n, import_count: import_count, export_count: export_count, section_count: sec_count)
+}
+
+# =============================================================================
+# 5. Hardened Structural HTML `<head>` CSP `<meta>` Validator
+# =============================================================================
+
+fn html_strip_comments(html: str) str {
+    n = len(html)
+    out = bytes_new(n + 1)
+    i = 0
+    for i < n {
+        if s_match_at(html, i, "<!--") {
+            end_c = s_find_from(html, "-->", i + 4)
+            if end_c < 0 {
+                # Unclosed comment: drop to EOF
+                break
+            }
+            i = end_c + 3
+        } else {
+            _p = bytes_push(out, str_byte(html, i))
+            i += 1
+        }
+    }
+    return bytes_take_str(out)
+}
+
+fn split_ws_tokens(s: str)[str] {
+    out: [str] = []
+    n = len(s)
+    i = 0
+    for i < n {
+        for i < n {
+            if not is_ws_byte(str_byte(s, i)) { break }
+            i += 1
+        }
+        lo = i
+        for i < n {
+            if is_ws_byte(str_byte(s, i)) { break }
+            i += 1
+        }
+        if i > lo {
+            push(out, str_slice(s, lo, i))
+        }
+    }
+    return out
+}
+
+fn tokens_contain(toks: [str], target: str) bool {
+    for i in 0..len(toks) {
+        if s_eq(toks[i], target) { return true }
+    }
+    return false
+}
+
+# Extract an HTML tag attribute value (supports double quotes, single quotes, or unquoted value).
+# Returns "" if absent or malformed.
+fn html_tag_get_attr(tag_raw: str, attr_name_lower: str) str? {
+    low = s_to_lower_ascii(tag_raw)
+    n = len(low)
+    # Skip "<meta"
+    i = 5
+    for i < n {
+        for i < n {
+            c = str_byte(low, i)
+            if (not is_ws_byte(c)) and (c != 47) { break }
+            i += 1
+        }
+        if (i >= n) or (str_byte(low, i) == 62) { break }
+        name_lo = i
+        for i < n {
+            c = str_byte(low, i)
+            if ((is_ws_byte(c) or (c == 61)) or (c == 62)) or (c == 47) { break }
+            i += 1
+        }
+        aname = str_slice(low, name_lo, i)
+        for i < n {
+            if not is_ws_byte(str_byte(low, i)) { break }
+            i += 1
+        }
+        has_val = false
+        val_str = ""
+        if (i < n) and (str_byte(low, i) == 61) {
+            has_val = true
+            i += 1
+            for i < n {
+                if not is_ws_byte(str_byte(low, i)) { break }
+                i += 1
+            }
+            if i < n {
+                q = str_byte(tag_raw, i)
+                if (q == 34) or (q == 39) {
+                    i += 1
+                    vlo = i
+                    for i < n {
+                        if str_byte(tag_raw, i) == q { break }
+                        i += 1
+                    }
+                    if i >= n { return none }
+                    val_str = str_slice(tag_raw, vlo, i)
+                    i += 1
+                } else {
+                    vlo = i
+                    for i < n {
+                        c = str_byte(tag_raw, i)
+                        if (is_ws_byte(c) or (c == 62)) { break }
+                        i += 1
+                    }
+                    val_str = str_slice(tag_raw, vlo, i)
+                }
+            }
+        }
+        if has_val and s_eq(aname, attr_name_lower) {
+            return val_str
+        }
+    }
+    return none
+}
+
+fn verify_compiler_html_csp(html: str) str {
+    stripped = html_strip_comments(html)
+    low = s_to_lower_ascii(stripped)
+    head_open = s_find_from(low, "<head", 0)
+    if head_open < 0 {
+        return "compiler.html missing <head> element"
+    }
+    head_gt = s_find_from(low, ">", head_open)
+    if head_gt < 0 {
+        return "compiler.html malformed <head> tag"
+    }
+    head_close = s_find_from(low, "</head>", head_gt + 1)
+    if head_close < 0 {
+        return "compiler.html missing </head> closing tag"
+    }
+    head_raw = str_slice(stripped, head_gt + 1, head_close)
+    head_low = str_slice(low, head_gt + 1, head_close)
+
+    csp_count = 0
+    csp_content = ""
+    pos = 0
+    hlen = len(head_low)
+    for pos < hlen {
+        mp = s_find_from(head_low, "<meta", pos)
+        if mp < 0 { break }
+        if (mp + 5) >= hlen { break }
+        after_m = str_byte(head_low, mp + 5)
+        if (not is_ws_byte(after_m)) and (after_m != 47) {
+            pos = mp + 5
+            continue
+        }
+        # Find closing '>' respecting quoted attributes
+        j = mp + 5
+        in_q = 0
+        for j < hlen {
+            ch = str_byte(head_raw, j)
+            if in_q == 0 {
+                if (ch == 34) or (ch == 39) {
+                    in_q = ch
+                } elif ch == 62 {
+                    break
+                }
+            } elif ch == in_q {
+                in_q = 0
+            }
+            j += 1
+        }
+        if j >= hlen {
+            return "compiler.html contains unclosed <meta> tag in <head>"
+        }
+        tag = str_slice(head_raw, mp, j + 1)
+        pos = j + 1
+
+        heq = html_tag_get_attr(tag, "http-equiv") or ""
+        if s_eq(s_to_lower_ascii(s_trim(heq)), "content-security-policy") {
+            csp_count += 1
+            cval = html_tag_get_attr(tag, "content") or ""
+            csp_content = cval
+        }
+    }
+
+    if csp_count == 0 {
+        return "compiler.html <head> missing <meta http-equiv=\"Content-Security-Policy\">"
+    }
+    if csp_count > 1 {
+        return "compiler.html <head> must contain exactly 1 CSP <meta> tag (found " + int_to_str(csp_count) + ")"
+    }
+    if bytes_find_byte(csp_content, 38, 0) >= 0 {
+        return "compiler.html CSP content must not contain HTML character references ('&')"
+    }
+
+    csp_low = s_to_lower_ascii(csp_content)
+    clen = len(csp_low)
+    saw_script = false
+    saw_object = false
+    saw_base = false
+    dstart = 0
+    for dstart <= clen {
+        dend = dstart
+        for dend < clen {
+            if str_byte(csp_low, dend) == 59 { break }
+            dend += 1
+        }
+        dir_str = s_trim(str_slice(csp_low, dstart, dend))
+        dstart = dend + 1
+        if len(dir_str) == 0 { continue }
+        toks = split_ws_tokens(dir_str)
+        if len(toks) == 0 { continue }
+        dname = toks[0]
+        args: [str] = []
+        for ti in 1..len(toks) {
+            push(args, toks[ti])
+        }
+        if tokens_contain(args, "'unsafe-eval'") {
+            return "compiler.html CSP directive '" + dname + "' must NOT allow 'unsafe-eval'"
+        }
+        if s_eq(dname, "script-src") {
+            if saw_script {
+                return "compiler.html CSP has duplicate script-src directive"
+            }
+            saw_script = true
+            if not tokens_contain(args, "'self'") {
+                return "compiler.html CSP script-src missing 'self'"
+            }
+            if not tokens_contain(args, "'wasm-unsafe-eval'") {
+                return "compiler.html CSP script-src missing 'wasm-unsafe-eval'"
+            }
+            if tokens_contain(args, "'unsafe-inline'") {
+                return "compiler.html CSP script-src must NOT allow 'unsafe-inline'"
+            }
+            if tokens_contain(args, "*") {
+                return "compiler.html CSP script-src must NOT allow wildcard '*'"
+            }
+        } elif s_eq(dname, "object-src") {
+            saw_object = true
+            if (len(args) != 1) or (not s_eq(args[0], "'none'")) {
+                return "compiler.html CSP object-src must be strictly 'none'"
+            }
+        } elif s_eq(dname, "base-uri") {
+            saw_base = true
+            if (len(args) != 1) or (not s_eq(args[0], "'none'")) {
+                return "compiler.html CSP base-uri must be strictly 'none'"
+            }
+        }
+    }
+
+    if not saw_script {
+        return "compiler.html CSP missing script-src directive"
+    }
+    if not saw_object {
+        return "compiler.html CSP missing object-src 'none'"
+    }
+    if not saw_base {
+        return "compiler.html CSP missing base-uri 'none'"
+    }
+    return ""
+}
+
+# =============================================================================
+# 6. Subprocess & Filesystem Safety Helpers (Zero Shell)
+# =============================================================================
+
+fn get_bounded_env(key: str) str {
+    raw = env_get(key) or ""
+    val = sanitize_text(raw)
+    if (len(val) > 0) and (len(val) <= 4000) {
+        return key + "=" + val
+    }
+    return ""
+}
+
+# Minimal bounded child env: NEVER forwards unbounded host PATH (avoids Win32 >4095B EINVAL
+# and POSIX 15.5 KiB pool overflow; all children are invoked by explicit resolved path).
+fn build_child_env(root: str)[str] {
+    env_vars: [str] = []
+    if (len(root) > 0) and (len(root) <= 4000) {
+        push(env_vars, "SPAR_HOME=" + root)
+    }
+    if host_is_windows() {
+        e1 = get_bounded_env("SystemRoot")
+        if len(e1) > 0 { push(env_vars, e1) }
+        e2 = get_bounded_env("WINDIR")
+        if len(e2) > 0 { push(env_vars, e2) }
+        e3 = get_bounded_env("TEMP")
+        if len(e3) > 0 { push(env_vars, e3) }
+        e4 = get_bounded_env("TMP")
+        if len(e4) > 0 { push(env_vars, e4) }
+        e5 = get_bounded_env("USERPROFILE")
+        if len(e5) > 0 { push(env_vars, e5) }
+    } else {
+        e1 = get_bounded_env("TMPDIR")
+        if len(e1) > 0 { push(env_vars, e1) }
+        e2 = get_bounded_env("HOME")
+        if len(e2) > 0 { push(env_vars, e2) }
+    }
+    return env_vars
+}
+
+fn run_exec_raw(bin_path: str, args: [str], root: str, timeout_sec: int, out_rc: [int]) str {
+    argv: [str] = [bin_path]
+    for i in 0..len(args) {
+        push(argv, args[i])
+    }
+    env_vars = build_child_env(root)
+    limits = ints_new(2)
+    ints_set(limits, 0, 0)
+    ints_set(limits, 1, timeout_sec)
+    # Fail-closed init (-1, never 0)
+    ints_set(out_rc, 0, -1)
+    raw = proc_exec_env(bin_path, argv, env_vars, limits, out_rc)
+    return sanitize(raw)
+}
+
+fn run_exec(bin_path: str, args: [str], root: str, timeout_sec: int, out_rc: [int]) str {
+    raw = run_exec_raw(bin_path, args, root, timeout_sec, out_rc)
+    return s_normalize_crlf(sanitize_text(raw))
+}
+
+fn ensure_existing_real_dir(p: str) int ! str {
+    st = fs_lstat(p)
+    if (len(st) >= 1) and (st[0] == 3) {
+        fail "refused symlink directory: " + p
+    }
+    if (len(st) >= 1) and (st[0] == 2) {
+        return 0
+    }
+    fail "required directory missing or not a real directory: " + p
+}
+
+fn ensure_real_dir(p: str) int ! str {
+    st = fs_lstat(p)
+    if (len(st) >= 1) and (st[0] == 3) {
+        fail "refused symlink directory: " + p
+    }
+    if (len(st) >= 1) and (st[0] == 2) {
+        return 0
+    }
+    if (len(st) >= 1) and (st[0] != 0) {
+        fail "path exists and is not a directory: " + p
+    }
+    mrc = fs_mkdir(p)
+    if mrc < 0 {
+        st2 = fs_lstat(p)
+        if (len(st2) >= 1) and (st2[0] == 2) {
+            return 0
+        }
+        fail "failed to create directory: " + p
+    }
+    return 0
+}
+
+fn require_regular_file_nofollow(p: str, label: str) int ! str {
+    st = fs_lstat(p)
+    if len(st) < 1 {
+        fail "cannot stat " + label + ": " + p
+    }
+    if st[0] == 3 {
+        fail "refused symlink " + label + ": " + p
+    }
+    if st[0] != 1 {
+        fail "missing or non-regular " + label + ": " + p
+    }
+    return 0
+}
+
+fn same_dir_dev_ino(a: str, b: str) bool {
+    sa = fs_lstat(a)
+    sb = fs_lstat(b)
+    if (len(sa) < 4) or (len(sb) < 4) { return false }
+    if (sa[0] != 2) or (sb[0] != 2) { return false }
+    # On POSIX dev/ino uniquely identify directory; on Windows ino may be 0 on some FS, so also check path eq
+    if (sa[2] == sb[2]) and ((sa[3] == sb[3]) and (sa[3] != 0)) {
+        return true
+    }
+    return s_eq(trim_trailing_slashes_safe(a), trim_trailing_slashes_safe(b))
+}
+
+fn get_tmp_base() str ! str {
+    env_keys: [str] = ["TMPDIR", "TEMP", "TMP"]
+    for ki in 0..len(env_keys) {
+        raw = env_get(env_keys[ki]) or ""
+        t = validate_cli_path_tainted(raw) or ""
+        if len(t) == 0 { continue }
+        t = trim_trailing_slashes_safe(t)
+        if not is_abs_path(t) { continue }
+        st = fs_lstat(t)
+        if (len(st) >= 1) and (st[0] == 2) {
+            return t
+        }
+    }
+    # Platform fallback (/tmp on POSIX; macOS /tmp -> private/tmp symlink tolerated only on default fallback)
+    if not host_is_windows() {
+        if fs_is_dir("/tmp") {
+            return "/tmp"
+        }
+    }
+    fail "no valid absolute temporary directory found (set TMPDIR/TEMP)"
+}
+
+fn reserve_excl_temp_path(dir_path: str, prefix: str, suffix: str) str ! str {
+    empty = bytes_new(1)
+    for _attempt in 0..8 {
+        tok = try rand_hex(16)
+        cand = path_join_clean(dir_path, prefix + tok + suffix)
+        wrc = fs_create_excl_nofollow(cand, empty)
+        if wrc == 0 {
+            return cand
+        }
+        if wrc == -5 {
+            continue
+        }
+        if wrc > 0 {
+            _u = fs_unlink(cand)
+        }
+        fail "failed to reserve exclusive temp file (rc=" + int_to_str(wrc) + "): " + cand
+    }
+    fail "exhausted retries reserving exclusive temp file"
+}
+
+# Write verified in-memory bytes to a fresh CSPRNG temp file with mode 0644 (O_NOFOLLOW),
+# closing both the 0600-permissions bug and the verify-to-install TOCTOU gap.
+fn write_verified_install_temp(dir_path: str, prefix: str, suffix: str, data: bytes) str ! str {
+    for _attempt in 0..8 {
+        tok = try rand_hex(16)
+        cand = path_join_clean(dir_path, prefix + tok + suffix)
+        st = fs_lstat(cand)
+        if (len(st) >= 1) and (st[0] != 0) {
+            continue
+        }
+        # 420 == 0o644 (world-readable for static web servers like nginx/caddy)
+        wrc = fs_write_nofollow_mode(cand, data, 420)
+        if wrc == len(data) {
+            return cand
+        }
+        if wrc >= 0 {
+            _u = fs_unlink(cand)
+            fail "short write staging install file: " + cand
+        }
+        fail "failed to write verified install file (rc=" + int_to_str(wrc) + "): " + cand
+    }
+    fail "exhausted retries writing verified install file"
+}
+
+fn preflight_install_dst(dst_path: str) int ! str {
+    dst_st = fs_lstat(dst_path)
+    if (len(dst_st) >= 1) and (dst_st[0] == 3) {
+        fail "refused to overwrite symlink destination: " + dst_path
+    }
+    if (len(dst_st) >= 1) and (dst_st[0] == 2) {
+        fail "refused to overwrite directory destination: " + dst_path
+    }
+    return 0
+}
+
+fn atomic_install_file(tmp_path: str, dst_path: str) int ! str {
+    _pf = try preflight_install_dst(dst_path)
+    rrc = fs_rename(tmp_path, dst_path)
+    if rrc < 0 {
+        fail "atomic rename failed: " + tmp_path + " -> " + dst_path
+    }
+    return 0
+}
+
+# Locate `node` strictly on absolute PATH directories (never executes relative `./node`).
+# Explicitly reports SIGSYS (-31) if killed by Linux `--sandbox` Seccomp-BPF.
+fn find_node_on_path(root: str) NodeLookup {
+    path_raw = env_get("PATH") or ""
+    path_val = sanitize_text(path_raw)
+    if len(path_val) == 0 {
+        return NodeLookup(path: "", sigsys_blocked: false, sigsys_cand: "")
+    }
+    on_win = host_is_windows() != 0
+    sep = 58
+    exe_name = "node"
+    if on_win {
+        sep = 59
+        exe_name = "node.exe"
+    }
+    n = len(path_val)
+    start = 0
+    v_rc = ints_new(1)
+    saw_sigsys = false
+    sigsys_cand = ""
+    for start <= n {
+        end = start
+        for end < n {
+            if str_byte(path_val, end) == sep { break }
+            end += 1
+        }
+        seg = s_trim(str_slice(path_val, start, end))
+        if on_win {
+            seg = strip_win_quotes(seg)
+        }
+        if (len(seg) > 0) and is_abs_path_for_os(seg, on_win) {
+            safe_seg = validate_cli_path(seg) or ""
+            if len(safe_seg) > 0 {
+                cand = path_join_clean(safe_seg, exe_name)
+                st = fs_lstat(cand)
+                if ((len(st) >= 1) and ((st[0] == 1) or (st[0] == 3))) and (not fs_is_dir(cand)) {
+                    v_out = run_exec(cand, ["-v"], root, 10, v_rc)
+                    if (v_rc[0] == 0) and s_starts_with(s_trim(v_out), "v") {
+                        return NodeLookup(path: cand, sigsys_blocked: false, sigsys_cand: "")
+                    }
+                    if v_rc[0] == -31 {
+                        saw_sigsys = true
+                        sigsys_cand = cand
+                    }
+                }
+            }
+        }
+        start = end + 1
+    }
+    return NodeLookup(path: "", sigsys_blocked: saw_sigsys, sigsys_cand: sigsys_cand)
+}
+
+fn resolve_spar_bin(cli_spar: str, root: str) str ! str {
+    chosen = ""
+    if len(cli_spar) > 0 {
+        chosen = validate_cli_path(cli_spar) or ""
+        if len(chosen) == 0 {
+            fail "invalid --spar path (unsafe or leading '-'): " + cli_spar
+        }
+    } else {
+        env_raw = env_get("SPAR_BIN") or ""
+        env_clean = sanitize_text(env_raw)
+        if len(s_trim(env_clean)) > 0 {
+            chosen = validate_cli_path(env_clean) or ""
+            if len(chosen) == 0 {
+                fail "invalid SPAR_BIN path (unsafe or leading '-'): " + env_clean
+            }
+        } else {
+            default_rel = "bin/spar"
+            if host_is_windows() { default_rel = "bin/spar.exe" }
+            chosen = path_join_clean(root, default_rel)
+        }
+    }
+    st = fs_lstat(chosen)
+    if (len(st) < 1) or ((st[0] != 1) and (st[0] != 3)) {
+        fail "spar compiler not found at: " + chosen
+    }
+    if fs_is_dir(chosen) {
+        fail "spar compiler path is a directory: " + chosen
+    }
+    # Early probe catches broken symlinks and non-executable files cleanly
+    ver_rc = ints_new(1)
+    ver_out = run_exec(chosen, ["--version"], root, 15, ver_rc)
+    if ver_rc[0] != 0 {
+        fail "spar compiler not executable at " + chosen + " (rc=" + int_to_str(ver_rc[0]) + "): " + s_trim(ver_out)
+    }
+    return chosen
+}
+
+# =============================================================================
+# 7. Staged Build & Verification Pipelines (Transactional Across --all)
+# =============================================================================
+
+fn get_demo_specs()[DemoSpec] {
+    specs: [DemoSpec] = []
+    push(specs, DemoSpec(name: "mandelbrot_wasm", required_exports: ["mandelbrot_iter", "julia_iter", "palette_rgb", "mandelbrot_checksum"]))
+    push(specs, DemoSpec(name: "petri_wasm", required_exports: ["ca_cell", "ca_step", "ca_popcount", "ca_evolve_checksum", "petri_pack", "petri_place", "petri_tokens", "petri_fire", "petri_step_n"]))
+    push(specs, DemoSpec(name: "vector_simd_wasm", required_exports: ["magic_byte", "dot_i64_rodata", "dot_f64_kernel", "corpus_len", "corpus_find_byte", "corpus_count_byte"]))
+    return specs
+}
+
+fn cleanup_paths(paths: [str]) {
+    for i in 0..len(paths) {
+        p = paths[i]
+        if len(p) > 0 {
+            _u = fs_unlink(p)
+        }
+    }
+}
+
+fn cleanup_staged(items: [StagedArtifact]) {
+    for i in 0..len(items) {
+        it: StagedArtifact = items[i]
+        if len(it.tmp_path) > 0 {
+            _u = fs_unlink(it.tmp_path)
+        }
+    }
+}
+
+fn stage_and_verify_demos(spar_bin: str, root: str, stage_dir: str, node_path: str, use_node: bool)[StagedArtifact] ! str {
+    pg_dir = path_join_clean(root, "playground")
+    demos_dir = path_join_clean(pg_dir, "demos")
+    dist_dir = path_join_clean(pg_dir, "dist")
+    verify_js = path_join_clean(pg_dir, "verify_browser.js")
+
+    _pg = try ensure_existing_real_dir(pg_dir)
+    _dm = try ensure_existing_real_dir(demos_dir)
+
+    specs = get_demo_specs()
+    tmp_paths: [str] = []
+    local_staged: [StagedArtifact] = []
+    rc_box = ints_new(1)
+
+    print("Building pure 0-allow WebAssembly demos with: " + spar_bin)
+    for i in 0..len(specs) {
+        spec: DemoSpec = specs[i]
+        src = path_join_clean(demos_dir, spec.name + ".spar")
+        _sr = require_regular_file_nofollow(src, "demo source") catch err {
+            cleanup_paths(tmp_paths)
+            fail err
+        }
+
+        # 1. Confirm 0-allow pure authority via structural RFC 8259 JSON parse of `spar inspect --json`
+        insp_raw = run_exec_raw(spar_bin, ["inspect", "--json", src], root, 60, rc_box)
+        if (rc_box[0] == -13) or (len(insp_raw) >= 65536) {
+            cleanup_paths(tmp_paths)
+            fail "spar inspect --json output exceeded 64 KiB pipe limit / SIGPIPE for " + src
+        }
+        if rc_box[0] != 0 {
+            cleanup_paths(tmp_paths)
+            fail "spar inspect --json failed for " + src + " (rc=" + int_to_str(rc_box[0]) + "): " + s_trim(sanitize_text(insp_raw))
+        }
+        if not json_inspect_is_pure(insp_raw) {
+            cleanup_paths(tmp_paths)
+            fail spec.name + ".spar is not pure (0 allow) per spar inspect --json"
+        }
+
+        # 2. Build to CSPRNG exclusive temp file
+        tmp_wasm = reserve_excl_temp_path(stage_dir, "." + spec.name + ".tmp.", ".wasm") catch err {
+            cleanup_paths(tmp_paths)
+            fail "failed to create temp output for " + spec.name + ": " + err
+        }
+        push(tmp_paths, tmp_wasm)
+
+        build_out = run_exec(spar_bin, ["build", "--target=wasm32", src, "-o", tmp_wasm], root, 120, rc_box)
+        if (rc_box[0] == -13) or (len(build_out) >= 65536) {
+            cleanup_paths(tmp_paths)
+            fail "spar build output exceeded 64 KiB pipe limit / SIGPIPE for " + src
+        }
+        if rc_box[0] != 0 {
+            cleanup_paths(tmp_paths)
+            fail "spar build --target=wasm32 failed for " + src + " (rc=" + int_to_str(rc_box[0]) + "): " + build_out
+        }
+
+        # 3. Pure-SparLang Wasm binary structure, 0-import, func/code & export verification
+        wasm_raw = fs_read_nofollow(tmp_wasm, 16777216)
+        wasm_data = sanitize_bytes(wasm_raw)
+        if len(wasm_data) < 0 {
+            cleanup_paths(tmp_paths)
+            fail "failed to read built wasm (nofollow): " + tmp_wasm
+        }
+        wres = wasm_verify_module(wasm_data, spec.required_exports, false)
+        if not wres.ok {
+            cleanup_paths(tmp_paths)
+            fail "pure-Spar Wasm verification failed for " + spec.name + ": " + wres.err
+        }
+        dst = path_join_clean(dist_dir, spec.name + ".wasm")
+        push(local_staged, StagedArtifact(name: spec.name + ".wasm", dst_path: dst, tmp_path: tmp_wasm, data: wasm_data))
+        print("  [SPAR-VERIFY] " + spec.name + ".wasm (" + int_to_str(wres.size_bytes) + " B, 0 imports, " + int_to_str(wres.export_count) + " exports, " + int_to_str(wres.section_count) + " sections)")
+    }
+
+    # 4. Optional live Node.js WebAssembly execution check (on staged temp files BEFORE install!)
+    if use_node and (len(node_path) > 0) {
+        _vj = require_regular_file_nofollow(verify_js, "browser verifier script") catch err {
+            cleanup_paths(tmp_paths)
+            fail err
+        }
+        print("Verifying 0-import modules & live execution in Node.js...")
+        node_out = run_exec(node_path, [verify_js, "demos", tmp_paths[0], tmp_paths[1], tmp_paths[2]], root, 120, rc_box)
+        if len(s_trim(node_out)) > 0 {
+            print(s_trim(node_out))
+        }
+        if (rc_box[0] == -13) or (len(node_out) >= 65536) {
+            cleanup_paths(tmp_paths)
+            fail "Node.js demo verifier output exceeded 64 KiB pipe limit / SIGPIPE"
+        }
+        if rc_box[0] != 0 {
+            cleanup_paths(tmp_paths)
+            fail "Node.js live demo verification failed (rc=" + int_to_str(rc_box[0]) + ")"
+        }
+    } elif use_node {
+        print("note: node not found; skipped live Node.js demo execution (pure-Spar Wasm verification passed).")
+    }
+
+    return local_staged
+}
+
+fn stage_and_verify_compiler(spar_bin: str, root: str, stage_dir: str, node_path: str, use_node: bool) StagedArtifact ! str {
+    # Fail closed if CWD != --root because stage1/lower.spar resolves `use stage2_proto/*`
+    # from CWD before $SPAR_HOME, which would otherwise allow cross-branch or /tmp hijacking.
+    if not same_dir_dev_ino(".", root) {
+        fail "--compiler requires CWD == --root (spar resolves use-paths from CWD before SPAR_HOME); cd into " + root + " first"
+    }
+
+    pg_dir = path_join_clean(root, "playground")
+    dist_dir = path_join_clean(pg_dir, "dist")
+    out_wasm = path_join_clean(dist_dir, "spar2_web.wasm")
+    s2_dir = path_join_clean(root, "stage2_proto")
+    src = path_join_clean(s2_dir, "spar2_wasm.spar")
+    compiler_js = path_join_clean(pg_dir, "compiler.js")
+    compiler_html = path_join_clean(pg_dir, "compiler.html")
+    verify_js = path_join_clean(pg_dir, "verify_browser.js")
+
+    _pg = try ensure_existing_real_dir(pg_dir)
+    _s2 = try ensure_existing_real_dir(s2_dir)
+    _rs = try require_regular_file_nofollow(src, "compiler source")
+    _rh = try require_regular_file_nofollow(compiler_html, "compiler HTML")
+
+    # 1. Pure-SparLang structural <head> CSP <meta> validation on playground/compiler.html
+    html_raw = fs_read_nofollow(compiler_html, 4194304)
+    html_bytes = sanitize_bytes(html_raw)
+    if len(html_bytes) < 0 {
+        fail "failed to read compiler.html (nofollow): " + compiler_html
+    }
+    csp_err = verify_compiler_html_csp(bytes_slice_to_str(html_bytes, 0, len(html_bytes)))
+    if len(csp_err) > 0 {
+        fail csp_err
+    }
+
+    rc_box = ints_new(1)
+    print("Building self-hosted 0-import browser compiler (spar2_web.wasm) with: " + spar_bin)
+
+    # Run `spar check --strict` BEFORE allocating any temp file (avoids leak on SIGINT / check failure)
+    chk_out = run_exec(spar_bin, ["check", "--strict", src], root, 120, rc_box)
+    if (rc_box[0] == -13) or (len(chk_out) >= 65536) {
+        fail "spar check --strict output exceeded 64 KiB pipe limit / SIGPIPE for " + src
+    }
+    if rc_box[0] != 0 {
+        fail "spar check --strict failed for " + src + " (rc=" + int_to_str(rc_box[0]) + "): " + chk_out
+    }
+
+    tmp_wasm = try reserve_excl_temp_path(stage_dir, ".spar2_web.tmp.", ".wasm")
+    bld_out = run_exec(spar_bin, ["build", "--target=wasm32", src, "-o", tmp_wasm], root, 180, rc_box)
+    if (rc_box[0] == -13) or (len(bld_out) >= 65536) {
+        _u = fs_unlink(tmp_wasm)
+        fail "spar build output exceeded 64 KiB pipe limit / SIGPIPE for " + src
+    }
+    if rc_box[0] != 0 {
+        _u = fs_unlink(tmp_wasm)
+        fail "spar build --target=wasm32 failed for " + src + " (rc=" + int_to_str(rc_box[0]) + "): " + bld_out
+    }
+
+    # 2. Pure-SparLang Wasm binary structure, 0-import, memory & full runtime/API export verification
+    wasm_raw = fs_read_nofollow(tmp_wasm, 16777216)
+    wasm_data = sanitize_bytes(wasm_raw)
+    if len(wasm_data) < 0 {
+        _u = fs_unlink(tmp_wasm)
+        fail "failed to read built spar2_web.wasm (nofollow): " + tmp_wasm
+    }
+    req_exports: [str] = [
+        "spar_alloc", "spar_bytes_wrap", "spar_bytes_ptr", "spar_bytes_len",
+        "spar_heap_mark", "spar_heap_reset",
+        "spar2_abi_version", "spar2_compile", "spar2_emit_proof", "spar2_compile_pce"
+    ]
+    wres = wasm_verify_module(wasm_data, req_exports, true)
+    if not wres.ok {
+        _u = fs_unlink(tmp_wasm)
+        fail "pure-Spar Wasm verification failed for spar2_web.wasm: " + wres.err
+    }
+    print("  [SPAR-VERIFY] spar2_web.wasm (" + int_to_str(wres.size_bytes) + " B, 0 imports, " + int_to_str(wres.export_count) + " exports, " + int_to_str(wres.section_count) + " sections, memory+runtime+CSP OK)")
+
+    # 3. Optional live Node.js end-to-end verification (compiler.js + 9 targets + WebGPU + 7/7 PCE + Red-Team)
+    if use_node and (len(node_path) > 0) {
+        _vj = require_regular_file_nofollow(verify_js, "browser verifier script") catch err {
+            _u = fs_unlink(tmp_wasm)
+            fail err
+        }
+        _cj = require_regular_file_nofollow(compiler_js, "compiler.js") catch err {
+            _u = fs_unlink(tmp_wasm)
+            fail err
+        }
+        print("Verifying Zero-Backend Compiler Playground end-to-end in Node.js...")
+        node_out = run_exec(node_path, [verify_js, "compiler", tmp_wasm, compiler_js, compiler_html], root, 180, rc_box)
+        if len(s_trim(node_out)) > 0 {
+            print(s_trim(node_out))
+        }
+        if (rc_box[0] == -13) or (len(node_out) >= 65536) {
+            _u = fs_unlink(tmp_wasm)
+            fail "Node.js compiler verifier output exceeded 64 KiB pipe limit / SIGPIPE"
+        }
+        if rc_box[0] != 0 {
+            _u = fs_unlink(tmp_wasm)
+            fail "Node.js live compiler verification failed (rc=" + int_to_str(rc_box[0]) + ")"
+        }
+    } elif use_node {
+        print("note: node not found; skipped live Node.js compiler verification (pure-Spar Wasm + CSP verification passed).")
+    }
+
+    return StagedArtifact(name: "spar2_web.wasm", dst_path: out_wasm, tmp_path: tmp_wasm, data: wasm_data)
+}
+
+fn commit_or_check_staged(dist_dir: str, check_mode: bool, staged: [StagedArtifact], verified_node: bool) int ! str {
+    if check_mode {
+        drifted = 0
+        for i in 0..len(staged) {
+            it: StagedArtifact = staged[i]
+            existing_raw = fs_read_nofollow(it.dst_path, 16777216)
+            existing = sanitize_bytes(existing_raw)
+            if len(existing) < 0 {
+                eprint("drift: missing or unreadable " + it.dst_path)
+                drifted += 1
+            } elif not bytes_eq(existing, it.data) {
+                eprint("drift: " + it.dst_path + " differs from freshly built output")
+                drifted += 1
+            }
+        }
+        cleanup_staged(staged)
+        if drifted > 0 {
+            fail int_to_str(drifted) + " playground artifact(s) drifted or missing"
+        }
+        print("[OK] All " + int_to_str(len(staged)) + " playground .wasm artifact(s) match byte-for-byte.")
+        return 0
+    }
+
+    # Pre-flight EVERY destination BEFORE installing any file (prevents torn/partial installs!)
+    for i in 0..len(staged) {
+        it: StagedArtifact = staged[i]
+        _pf = preflight_install_dst(it.dst_path) catch err {
+            cleanup_staged(staged)
+            fail err
+        }
+    }
+
+    # Write verified in-memory bytes with mode 0644 (O_NOFOLLOW) into dist_dir, then commit atomically
+    install_tmps: [str] = []
+    for i in 0..len(staged) {
+        it: StagedArtifact = staged[i]
+        itmp = write_verified_install_temp(dist_dir, ".install_" + it.name + ".", ".tmp", it.data) catch err {
+            for k in 0..len(install_tmps) { _u = fs_unlink(install_tmps[k]) }
+            cleanup_staged(staged)
+            fail err
+        }
+        push(install_tmps, itmp)
+    }
+
+    # Remove 0600 build temps now that verified 0644 install temps exist
+    cleanup_staged(staged)
+
+    for i in 0..len(staged) {
+        it: StagedArtifact = staged[i]
+        _inst = atomic_install_file(install_tmps[i], it.dst_path) catch err {
+            for k in i..len(install_tmps) { _u = fs_unlink(install_tmps[k]) }
+            fail "failed to install " + it.dst_path + ": " + err
+        }
+    }
+
+    if verified_node {
+        print("Installed " + int_to_str(len(staged)) + " verified playground module(s) into: " + dist_dir)
+    } else {
+        print("Installed " + int_to_str(len(staged)) + " playground module(s) into: " + dist_dir + " (Node.js verification skipped)")
+    }
+    return 0
+}
+
+fn print_usage() {
+    print("Usage: build_playground [--all | --demos | --compiler] [--check] [--no-node | --require-node] [--spar=<path>] [--root=<dir>]")
+    print("")
+    print("Pure-SparLang builder & verifier for the WebAssembly Playground (0 Bash, 0 Python, 0 C).")
+    print("  --all           Build & verify both the 3 pure demos and spar2_web.wasm (default)")
+    print("  --demos         Build & verify only the 3 pure 0-allow playground demos")
+    print("  --compiler      Build & verify only the 0-import browser compiler (spar2_web.wasm)")
+    print("  --check         Verify freshly built .wasm modules match playground/dist/*.wasm byte-for-byte")
+    print("  --no-node       Skip optional live Node.js browser/Wasm runtime execution")
+    print("  --require-node  Fail closed if node is not available on PATH")
+    print("  --spar=<path>   Override SparLang compiler binary path (default: $SPAR_BIN or <root>/bin/spar)")
+    print("  --root=<dir>    Override repository root directory (default: .)")
+    print("  -h, --help      Show this help text")
+}
+
+# =============================================================================
+# 8. Unit Tests (`spar test --sandbox playground/build_playground.spar`)
+# =============================================================================
+
+fn build_valid_min_wasm() bytes {
+    # Valid WebAssembly 1.0 MVP module (0 imports, 1 func ()->(), exported as "ok"):
+    # Header(8): 00 61 73 6D 01 00 00 00
+    # TypeSec(1): len=4, count=1, func(0x60) 0 params 0 results
+    # FuncSec(3): len=2, count=1, type_idx=0
+    # ExportSec(7): len=6, count=1, name_len=2 "ok" kind=0 idx=0
+    # CodeSec(10): len=4, count=1, body_len=2, local_cnt=0, end(0x0B)
+    b = bytes_new(32)
+    _0 = bytes_push(b, 0x00)
+    _1 = bytes_push(b, 0x61)
+    _2 = bytes_push(b, 0x73)
+    _3 = bytes_push(b, 0x6D)
+    _4 = bytes_push(b, 0x01)
+    _5 = bytes_push(b, 0x00)
+    _6 = bytes_push(b, 0x00)
+    _7 = bytes_push(b, 0x00)
+    _8 = bytes_push(b, 0x01)
+    _9 = bytes_push(b, 0x04)
+    _10 = bytes_push(b, 0x01)
+    _11 = bytes_push(b, 0x60)
+    _12 = bytes_push(b, 0x00)
+    _13 = bytes_push(b, 0x00)
+    _14 = bytes_push(b, 0x03)
+    _15 = bytes_push(b, 0x02)
+    _16 = bytes_push(b, 0x01)
+    _17 = bytes_push(b, 0x00)
+    _18 = bytes_push(b, 0x07)
+    _19 = bytes_push(b, 0x06)
+    _20 = bytes_push(b, 0x01)
+    _21 = bytes_push(b, 0x02)
+    _22 = bytes_push(b, 0x6F)
+    _23 = bytes_push(b, 0x6B)
+    _24 = bytes_push(b, 0x00)
+    _25 = bytes_push(b, 0x00)
+    _26 = bytes_push(b, 0x0A)
+    _27 = bytes_push(b, 0x04)
+    _28 = bytes_push(b, 0x01)
+    _29 = bytes_push(b, 0x02)
+    _30 = bytes_push(b, 0x00)
+    _31 = bytes_push(b, 0x0B)
+    return b
+}
+
+fn test_wasm_validator_suite() bool {
+    good = build_valid_min_wasm()
+    r_ok = wasm_verify_module(good, ["ok"], false)
+    if ((not r_ok.ok) or (r_ok.import_count != 0)) or (r_ok.export_count != 1) {
+        return false
+    }
+    # Require missing memory export -> must fail
+    if wasm_verify_module(good, ["ok"], true).ok { return false }
+    # Missing required fn export -> must fail
+    if wasm_verify_module(good, ["missing_fn"], false).ok { return false }
+
+    # Export with no Func/Code sections (out-of-bounds idx 0) must fail
+    no_code = bytes_new(16)
+    _n0 = bytes_push(no_code, 0x00)
+    _n1 = bytes_push(no_code, 0x61)
+    _n2 = bytes_push(no_code, 0x73)
+    _n3 = bytes_push(no_code, 0x6D)
+    _n4 = bytes_push(no_code, 0x01)
+    _n5 = bytes_push(no_code, 0x00)
+    _n6 = bytes_push(no_code, 0x00)
+    _n7 = bytes_push(no_code, 0x00)
+    _n8 = bytes_push(no_code, 0x07)
+    _n9 = bytes_push(no_code, 0x06)
+    _n10 = bytes_push(no_code, 0x01)
+    _n11 = bytes_push(no_code, 0x02)
+    _n12 = bytes_push(no_code, 0x6F)
+    _n13 = bytes_push(no_code, 0x6B)
+    _n14 = bytes_push(no_code, 0x00)
+    _n15 = bytes_push(no_code, 0x00)
+    if wasm_verify_module(no_code, ["ok"], false).ok { return false }
+
+    # Duplicate export names ("a", "a") must fail
+    dup = bytes_new(24)
+    _d0 = bytes_push(dup, 0x00)
+    _d1 = bytes_push(dup, 0x61)
+    _d2 = bytes_push(dup, 0x73)
+    _d3 = bytes_push(dup, 0x6D)
+    _d4 = bytes_push(dup, 0x01)
+    _d5 = bytes_push(dup, 0x00)
+    _d6 = bytes_push(dup, 0x00)
+    _d7 = bytes_push(dup, 0x00)
+    _d8 = bytes_push(dup, 0x07)
+    _d9 = bytes_push(dup, 0x09)
+    _d10 = bytes_push(dup, 0x02)
+    _d11 = bytes_push(dup, 0x01)
+    _d12 = bytes_push(dup, 0x61)
+    _d13 = bytes_push(dup, 0x00)
+    _d14 = bytes_push(dup, 0x00)
+    _d15 = bytes_push(dup, 0x01)
+    _d16 = bytes_push(dup, 0x61)
+    _d17 = bytes_push(dup, 0x00)
+    _d18 = bytes_push(dup, 0x00)
+    if wasm_verify_module(dup, [], false).ok { return false }
+
+    # Empty custom section (sec_id=0, len=0 -> missing name vector) must fail
+    bad_cust = bytes_new(10)
+    _c0 = bytes_push(bad_cust, 0x00)
+    _c1 = bytes_push(bad_cust, 0x61)
+    _c2 = bytes_push(bad_cust, 0x73)
+    _c3 = bytes_push(bad_cust, 0x6D)
+    _c4 = bytes_push(bad_cust, 0x01)
+    _c5 = bytes_push(bad_cust, 0x00)
+    _c6 = bytes_push(bad_cust, 0x00)
+    _c7 = bytes_push(bad_cust, 0x00)
+    _c8 = bytes_push(bad_cust, 0x00)
+    _c9 = bytes_push(bad_cust, 0x00)
+    if wasm_verify_module(bad_cust, [], false).ok { return false }
+
+    # Module with 1 import (ImportSec id=2, len=1, count=1) must fail closed
+    bad_imp = bytes_new(12)
+    _i0 = bytes_push(bad_imp, 0x00)
+    _i1 = bytes_push(bad_imp, 0x61)
+    _i2 = bytes_push(bad_imp, 0x73)
+    _i3 = bytes_push(bad_imp, 0x6D)
+    _i4 = bytes_push(bad_imp, 0x01)
+    _i5 = bytes_push(bad_imp, 0x00)
+    _i6 = bytes_push(bad_imp, 0x00)
+    _i7 = bytes_push(bad_imp, 0x00)
+    _i8 = bytes_push(bad_imp, 0x02)
+    _i9 = bytes_push(bad_imp, 0x01)
+    _i10 = bytes_push(bad_imp, 0x01)
+    if wasm_verify_module(bad_imp, [], false).ok { return false }
+
+    # Bad magic must fail closed
+    bad_mag = bytes_new(8)
+    _m0 = bytes_push(bad_mag, 0x7F)
+    _m1 = bytes_push(bad_mag, 0x45)
+    _m2 = bytes_push(bad_mag, 0x4C)
+    _m3 = bytes_push(bad_mag, 0x46)
+    _m4 = bytes_push(bad_mag, 0x01)
+    _m5 = bytes_push(bad_mag, 0x00)
+    _m6 = bytes_push(bad_mag, 0x00)
+    _m7 = bytes_push(bad_mag, 0x00)
+    if wasm_verify_module(bad_mag, [], false).ok { return false }
+    return true
+}
+
+example "json inspect pure authority, surrogate pairs, and path guards" {
+    json_inspect_is_pure("\{\"file\":\"a.spar\",\"allowed\":\"pure\",\"reads_argv\":false\}")
+    json_inspect_is_pure("\{\"file\":\"\\uD83D\\uDE00.spar\",\"allowed\":\"pure\"\}")
+    not json_inspect_is_pure("\{\"file\":\"\\uD83D.spar\",\"allowed\":\"pure\"\}")
+    not json_inspect_is_pure("\{\"file\":\"\\uDE00.spar\",\"allowed\":\"pure\"\}")
+    not json_inspect_is_pure("\{\"allowed\":\"stdout, alloc\"\}")
+    not json_inspect_is_pure("\{\"nested\":\{\"allowed\":\"pure\"\},\"allowed\":\"stdout\"\}")
+    not json_inspect_is_pure("\{\"allowed\":\"pure\"\} trailing")
+    not json_inspect_is_pure("\{\"allowed\":\"pure\",\"allowed\":\"pure\"\}")
+    not json_inspect_is_pure("not json")
+    (validate_cli_path("-bad") or "") == ""
+    (validate_cli_path("../escape") or "") == ""
+    (validate_cli_path("./bin/spar") or "") == "./bin/spar"
+    is_abs_path_for_os("/usr/bin", false)
+    not is_abs_path_for_os("\\evil", false)
+    is_abs_path_for_os("C:\\Program Files\\nodejs", true)
+    not is_abs_path_for_os("\\drive_rel", true)
+}
+
+example "hardened HTML head CSP validator redteam checks" {
+    len(verify_compiler_html_csp("<head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none'\"></head>")) == 0
+    len(verify_compiler_html_csp("<head><!-- 'wasm-unsafe-eval' --></head>")) > 0
+    len(verify_compiler_html_csp("<head><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self' 'wasm-unsafe-eval' 'UNSAFE-EVAL'; object-src 'none'; base-uri 'none'\"></head>")) > 0
+    len(verify_compiler_html_csp("<head><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self' 'wasm-unsafe-eval' &#39;unsafe-eval&#39;; object-src 'none'; base-uri 'none'\"></head>")) > 0
+    len(verify_compiler_html_csp("<head><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'; object-src 'none'; base-uri 'none'\"></head>")) > 0
+    len(verify_compiler_html_csp("<head><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none'\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'\"></head>")) > 0
+    len(verify_compiler_html_csp("<head></head><body><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none'\"></body>")) > 0
+}
+
+example "pure-Spar Wasm binary 0-import, custom-sec, and export validator" {
+    test_wasm_validator_suite()
+}
+
+# =============================================================================
+# 9. CLI Entrypoint
+# =============================================================================
+
+run {
+    want_demos = false
+    want_compiler = false
+    want_all = false
+    check_mode = false
+    no_node = false
+    require_node = false
+    cli_spar = ""
+    cli_root = "."
+    argc = arg_count()
+    i = 1
+    for i < argc {
+        a = sanitize(arg_at(i))
+        if s_eq(a, "-h") or s_eq(a, "--help") {
+            print_usage()
+            exit(0)
+        } elif s_eq(a, "--all") {
+            want_all = true
+        } elif s_eq(a, "--demos") {
+            want_demos = true
+        } elif s_eq(a, "--compiler") {
+            want_compiler = true
+        } elif s_eq(a, "--check") {
+            check_mode = true
+        } elif s_eq(a, "--no-node") {
+            no_node = true
+        } elif s_eq(a, "--require-node") {
+            require_node = true
+        } elif s_starts_with(a, "--spar=") {
+            cli_spar = str_slice(a, 7, len(a))
+            if len(s_trim(cli_spar)) == 0 {
+                eprint("error: --spar= requires a non-empty path")
+                exit(2)
+            }
+        } elif s_eq(a, "--spar") {
+            if (i + 1) >= argc {
+                eprint("error: --spar requires a path argument")
+                exit(2)
+            }
+            i += 1
+            cli_spar = sanitize(arg_at(i))
+            if len(s_trim(cli_spar)) == 0 {
+                eprint("error: --spar requires a non-empty path")
+                exit(2)
+            }
+        } elif s_starts_with(a, "--root=") {
+            cli_root = str_slice(a, 7, len(a))
+            if len(s_trim(cli_root)) == 0 {
+                eprint("error: --root= requires a non-empty directory")
+                exit(2)
+            }
+        } elif s_eq(a, "--root") {
+            if (i + 1) >= argc {
+                eprint("error: --root requires a directory argument")
+                exit(2)
+            }
+            i += 1
+            cli_root = sanitize(arg_at(i))
+            if len(s_trim(cli_root)) == 0 {
+                eprint("error: --root requires a non-empty directory")
+                exit(2)
+            }
+        } else {
+            eprint("error: unknown argument: " + a)
+            exit(2)
+        }
+        i += 1
+    }
+
+    if no_node and require_node {
+        eprint("error: --no-node and --require-node are mutually exclusive")
+        exit(2)
+    }
+
+    if (not want_demos) and (not want_compiler) {
+        want_all = true
+    }
+    if want_all {
+        want_demos = true
+        want_compiler = true
+    }
+
+    safe_root = validate_cli_path(cli_root) or ""
+    if len(safe_root) == 0 {
+        eprint("error: invalid --root path (unsafe or leading '-'): " + cli_root)
+        exit(2)
+    }
+    root = trim_trailing_slashes_safe(safe_root)
+    if (not same_dir_dev_ino(".", root)) and (len(root) > 440) {
+        eprint("error: --root path too long (> 440 B) when CWD != --root")
+        exit(2)
+    }
+    _rd = ensure_existing_real_dir(root) catch err {
+        eprint("error: " + err)
+        exit(2)
+    }
+
+    spar_bin = resolve_spar_bin(cli_spar, root) catch err {
+        eprint("error: " + err)
+        exit(2)
+    }
+
+    use_node = not no_node
+    node_path = ""
+    if use_node {
+        nl = find_node_on_path(root)
+        node_path = nl.path
+        if nl.sigsys_blocked and (len(node_path) == 0) {
+            eprint("warning: node at " + nl.sigsys_cand + " was killed by SIGSYS (likely Linux --sandbox Seccomp-BPF; build build_playground without --sandbox to enable live Node.js verification)")
+        }
+        if require_node and (len(node_path) == 0) {
+            eprint("error: --require-node set but a runnable node binary was not found on absolute PATH")
+            exit(1)
+        }
+    }
+
+    pg_dir = path_join_clean(root, "playground")
+    dist_dir = path_join_clean(pg_dir, "dist")
+    _pg = ensure_existing_real_dir(pg_dir) catch err {
+        eprint("error: " + err)
+        exit(1)
+    }
+
+    stage_dir = ""
+    if check_mode {
+        stage_dir = get_tmp_base() catch err {
+            eprint("error: " + err)
+            exit(1)
+        }
+    } else {
+        _dd = ensure_real_dir(dist_dir) catch err {
+            eprint("error: " + err)
+            exit(1)
+        }
+        stage_dir = dist_dir
+    }
+
+    staged: [StagedArtifact] = []
+    if want_demos {
+        demo_items = stage_and_verify_demos(spar_bin, root, stage_dir, node_path, use_node) catch err {
+            cleanup_staged(staged)
+            eprint("error: " + err)
+            exit(1)
+        }
+        for di in 0..len(demo_items) {
+            push(staged, demo_items[di])
+        }
+    }
+    if want_compiler {
+        comp_item = stage_and_verify_compiler(spar_bin, root, stage_dir, node_path, use_node) catch err {
+            cleanup_staged(staged)
+            eprint("error: " + err)
+            exit(1)
+        }
+        push(staged, comp_item)
+    }
+
+    verified_node = use_node and (len(node_path) > 0)
+    _cm = commit_or_check_staged(dist_dir, check_mode, staged, verified_node) catch err {
+        eprint("error: " + err)
+        exit(1)
+    }
+}

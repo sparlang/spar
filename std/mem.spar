@@ -1,0 +1,708 @@
+# std/mem.spar — Pure Binary Endianness, IEEE-754 Float Bit Codecs, Range Ops & Ring Cursor
+# Zero C, Zero heap allocations, Zero ambient authority — import with: `use std/mem` (ZERO `allow`)
+
+# -----------------------------------------------------------------------------
+# 1. Bit, Alignment & Bounds Helpers
+# -----------------------------------------------------------------------------
+
+pure fn mem_lsr64(x: int, n: int) int {
+    if n <= 0 { return x }
+    if n >= 64 { return 0 }
+    mask = 0x7FFFFFFFFFFFFFFF >> (n - 1)
+    return (x >> n) & mask
+}
+
+pure fn mem_align_up(val: int, align: int) int {
+    if (val < 0) or (align <= 0) { return -1 }
+    if align == 1 { return val }
+    rem = val % align
+    if rem == 0 { return val }
+    add = align - rem
+    if val > (9223372036854775807 - add) { return -1 }
+    return val + add
+}
+
+pure fn mem_align_down(val: int, align: int) int {
+    if (val < 0) or (align <= 0) { return -1 }
+    if align == 1 { return val }
+    return val - (val % align)
+}
+
+pure fn mem_is_aligned(val: int, align: int) bool {
+    if (val < 0) or (align <= 0) { return false }
+    return (val % align) == 0
+}
+
+pure fn mem_is_pow2(n: int) bool {
+    return (n > 0) and ((n & (n - 1)) == 0)
+}
+
+pure fn mem_ranges_overlap(a0: int, a1: int, b0: int, b1: int) bool {
+    if (a0 >= a1) or (b0 >= b1) { return false }
+    return (a0 < b1) and (b0 < a1)
+}
+
+pure fn mem_has_range(b: bytes, off: int, n: int) bool {
+    if (off < 0) or (n < 0) { return false }
+    bl = len(b)
+    if off > bl { return false }
+    return n <= (bl - off)
+}
+
+# -----------------------------------------------------------------------------
+# 2. Integer Endianness Readers (Bounds-Checked via `bytes_get`)
+# -----------------------------------------------------------------------------
+
+pure fn mem_read_u8(b: bytes, off: int) int {
+    return bytes_get(b, off)
+}
+
+pure fn mem_read_i8(b: bytes, off: int) int {
+    v = bytes_get(b, off)
+    if v >= 128 { return v - 256 }
+    return v
+}
+
+pure fn mem_read_u16_le(b: bytes, off: int) int {
+    return bytes_get(b, off) | (bytes_get(b, off + 1) << 8)
+}
+
+pure fn mem_read_u16_be(b: bytes, off: int) int {
+    return (bytes_get(b, off) << 8) | bytes_get(b, off + 1)
+}
+
+pure fn mem_read_i16_le(b: bytes, off: int) int {
+    v = mem_read_u16_le(b, off)
+    if v >= 32768 { return v - 65536 }
+    return v
+}
+
+pure fn mem_read_i16_be(b: bytes, off: int) int {
+    v = mem_read_u16_be(b, off)
+    if v >= 32768 { return v - 65536 }
+    return v
+}
+
+pure fn mem_read_u32_le(b: bytes, off: int) int {
+    lo = bytes_get(b, off) | (bytes_get(b, off + 1) << 8)
+    hi = (bytes_get(b, off + 2) << 16) | (bytes_get(b, off + 3) << 24)
+    return lo | hi
+}
+
+pure fn mem_read_u32_be(b: bytes, off: int) int {
+    hi = (bytes_get(b, off) << 24) | (bytes_get(b, off + 1) << 16)
+    lo = (bytes_get(b, off + 2) << 8) | bytes_get(b, off + 3)
+    return hi | lo
+}
+
+pure fn mem_read_i32_le(b: bytes, off: int) int {
+    v = mem_read_u32_le(b, off)
+    if v >= 2147483648 { return v - 4294967296 }
+    return v
+}
+
+pure fn mem_read_i32_be(b: bytes, off: int) int {
+    v = mem_read_u32_be(b, off)
+    if v >= 2147483648 { return v - 4294967296 }
+    return v
+}
+
+pure fn mem_read_u64_le(b: bytes, off: int) int {
+    lo = mem_read_u32_le(b, off) & 0xFFFFFFFF
+    hi = mem_read_u32_le(b, off + 4) & 0xFFFFFFFF
+    return (hi << 32) | lo
+}
+
+pure fn mem_read_u64_be(b: bytes, off: int) int {
+    hi = mem_read_u32_be(b, off) & 0xFFFFFFFF
+    lo = mem_read_u32_be(b, off + 4) & 0xFFFFFFFF
+    return (hi << 32) | lo
+}
+
+# -----------------------------------------------------------------------------
+# 3. In-Place Integer Endianness Writers (Zero-Alloc, Fail-Closed bool)
+# -----------------------------------------------------------------------------
+
+pure fn mem_write_u8(b: bytes, off: int, v: int) bool {
+    if not mem_has_range(b, off, 1) { return false }
+    bytes_set(b, off, v & 255)
+    return true
+}
+
+pure fn mem_write_u16_le(b: bytes, off: int, v: int) bool {
+    if not mem_has_range(b, off, 2) { return false }
+    bytes_set(b, off, v & 255)
+    bytes_set(b, off + 1, mem_lsr64(v, 8) & 255)
+    return true
+}
+
+pure fn mem_write_u16_be(b: bytes, off: int, v: int) bool {
+    if not mem_has_range(b, off, 2) { return false }
+    bytes_set(b, off, mem_lsr64(v, 8) & 255)
+    bytes_set(b, off + 1, v & 255)
+    return true
+}
+
+pure fn mem_write_u32_le(b: bytes, off: int, v: int) bool {
+    if not mem_has_range(b, off, 4) { return false }
+    bytes_set(b, off, v & 255)
+    bytes_set(b, off + 1, mem_lsr64(v, 8) & 255)
+    bytes_set(b, off + 2, mem_lsr64(v, 16) & 255)
+    bytes_set(b, off + 3, mem_lsr64(v, 24) & 255)
+    return true
+}
+
+pure fn mem_write_u32_be(b: bytes, off: int, v: int) bool {
+    if not mem_has_range(b, off, 4) { return false }
+    bytes_set(b, off, mem_lsr64(v, 24) & 255)
+    bytes_set(b, off + 1, mem_lsr64(v, 16) & 255)
+    bytes_set(b, off + 2, mem_lsr64(v, 8) & 255)
+    bytes_set(b, off + 3, v & 255)
+    return true
+}
+
+pure fn mem_write_u64_le(b: bytes, off: int, v: int) bool {
+    if not mem_has_range(b, off, 8) { return false }
+    bytes_set(b, off, v & 255)
+    bytes_set(b, off + 1, mem_lsr64(v, 8) & 255)
+    bytes_set(b, off + 2, mem_lsr64(v, 16) & 255)
+    bytes_set(b, off + 3, mem_lsr64(v, 24) & 255)
+    bytes_set(b, off + 4, mem_lsr64(v, 32) & 255)
+    bytes_set(b, off + 5, mem_lsr64(v, 40) & 255)
+    bytes_set(b, off + 6, mem_lsr64(v, 48) & 255)
+    bytes_set(b, off + 7, mem_lsr64(v, 56) & 255)
+    return true
+}
+
+pure fn mem_write_u64_be(b: bytes, off: int, v: int) bool {
+    if not mem_has_range(b, off, 8) { return false }
+    bytes_set(b, off, mem_lsr64(v, 56) & 255)
+    bytes_set(b, off + 1, mem_lsr64(v, 48) & 255)
+    bytes_set(b, off + 2, mem_lsr64(v, 40) & 255)
+    bytes_set(b, off + 3, mem_lsr64(v, 32) & 255)
+    bytes_set(b, off + 4, mem_lsr64(v, 24) & 255)
+    bytes_set(b, off + 5, mem_lsr64(v, 16) & 255)
+    bytes_set(b, off + 6, mem_lsr64(v, 8) & 255)
+    bytes_set(b, off + 7, v & 255)
+    return true
+}
+
+# -----------------------------------------------------------------------------
+# 4. Pure IEEE-754 Float Bit Codecs (F16, BF16, F32, F64)
+#    Deterministic cross-ISA IEEE-754 half/bfloat16/single/double bit codecs.
+#    Note: `mem_f16_to_bits` and `mem_f32_to_bits` use round-half-away-from-zero
+#    (`+ 0.5` truncation) for deterministic bit-exact parity across targets.
+# -----------------------------------------------------------------------------
+
+pure fn mem_f16_to_bits(x: float) int {
+    if x != x { return 0x7E00 }
+    if x == 0.0 {
+        if (1.0 / x) < 0.0 { return 0x8000 }
+        return 0
+    }
+    sign = 0
+    v = x
+    if v < 0.0 {
+        sign = 1
+        v = 0.0 - v
+    }
+    if v >= 65520.0 {
+        return (sign << 15) | 0x7C00
+    }
+    exp = 0
+    m = v
+    for m >= 2.0 {
+        m = m * 0.5
+        exp += 1
+        if exp > 20 { break }
+    }
+    for (m < 1.0) and (exp > -14) {
+        m = m * 2.0
+        exp -= 1
+    }
+    if exp > 15 {
+        return (sign << 15) | 0x7C00
+    }
+    if (exp < -14) or (m < 1.0) {
+        for (exp < -14) and (exp > -32) {
+            m = m * 0.5
+            exp += 1
+        }
+        sfrac = ((m * 1024.0) + 0.5) as int
+        if sfrac < 0 { sfrac = 0 }
+        if sfrac >= 1024 {
+            return (sign << 15) | (1 << 10)
+        }
+        return (sign << 15) | sfrac
+    }
+    biased = exp + 15
+    frac = (((m - 1.0) * 1024.0) + 0.5) as int
+    if frac >= 1024 {
+        frac = 0
+        biased += 1
+    }
+    if biased >= 31 {
+        return (sign << 15) | 0x7C00
+    }
+    return ((sign << 15) | (biased << 10)) | (frac & 0x3FF)
+}
+
+pure fn mem_bits_to_f16(bits16: int) float {
+    h = bits16 & 0xFFFF
+    sign = (h >> 15) & 1
+    exp = (h >> 10) & 31
+    mant = h & 0x3FF
+    if exp == 0 {
+        if mant == 0 {
+            if sign == 1 { return (0.0 - 1.0) * 0.0 }
+            return 0.0
+        }
+        v = (mant as float) * 0.000000059604644775390625
+        if sign == 1 { return 0.0 - v }
+        return v
+    }
+    if exp == 31 {
+        if mant != 0 { return 0.0 / 0.0 }
+        if sign == 1 { return 0.0 - (1.0 / 0.0) }
+        return 1.0 / 0.0
+    }
+    sig = 1.0 + ((mant as float) * 0.0009765625)
+    e = exp - 15
+    scale = 1.0
+    if e > 0 {
+        for _ in 0..e { scale = scale * 2.0 }
+    } elif e < 0 {
+        ne = 0 - e
+        for _ in 0..ne { scale = scale * 0.5 }
+    }
+    res = sig * scale
+    if sign == 1 { return 0.0 - res }
+    return res
+}
+
+pure fn mem_f32_to_bits(x: float) int {
+    if x != x { return 0x7FC00000 }
+    if x == 0.0 {
+        if (1.0 / x) < 0.0 { return 0x80000000 }
+        return 0
+    }
+    sign = 0
+    v = x
+    if v < 0.0 {
+        sign = 1
+        v = 0.0 - v
+    }
+    exp = 0
+    m = v
+    for m >= 256.0 {
+        m = m * 0.00390625
+        exp += 8
+        if exp > 140 { break }
+    }
+    for m >= 2.0 {
+        m = m * 0.5
+        exp += 1
+        if exp > 140 { break }
+    }
+    for (m < 0.00390625) and (exp > -126) {
+        m = m * 256.0
+        exp -= 8
+    }
+    for (m < 1.0) and (exp > -126) {
+        m = m * 2.0
+        exp -= 1
+    }
+    if exp > 127 {
+        return (sign << 31) | (255 << 23)
+    }
+    if (exp < -126) or (m < 1.0) {
+        for exp < -126 {
+            m = m * 0.5
+            exp += 1
+        }
+        sfrac = ((m * 8388608.0) + 0.5) as int
+        if sfrac < 0 { sfrac = 0 }
+        if sfrac >= 8388608 {
+            return (sign << 31) | (1 << 23)
+        }
+        return (sign << 31) | sfrac
+    }
+    biased = exp + 127
+    frac = (((m - 1.0) * 8388608.0) + 0.5) as int
+    if frac >= 8388608 {
+        frac = 0
+        biased += 1
+    }
+    if biased >= 255 {
+        return (sign << 31) | (255 << 23)
+    }
+    return ((sign << 31) | (biased << 23)) | (frac & 0x7FFFFF)
+}
+
+pure fn mem_bits_to_f32(bits: int) float {
+    sign = (bits >> 31) & 1
+    biased = (bits >> 23) & 255
+    frac = bits & 0x7FFFFF
+    if biased == 255 {
+        if frac != 0 { return 0.0 / 0.0 }
+        if sign == 1 { return 0.0 - (1.0 / 0.0) }
+        return 1.0 / 0.0
+    }
+    if (biased == 0) and (frac == 0) {
+        if sign == 1 { return (0.0 - 1.0) * 0.0 }
+        return 0.0
+    }
+    m = 0.0
+    exp = 0
+    if biased == 0 {
+        m = (frac as float) / 8388608.0
+        exp = -126
+    } else {
+        m = 1.0 + ((frac as float) / 8388608.0)
+        exp = biased - 127
+    }
+    for exp >= 8 {
+        m = m * 256.0
+        exp -= 8
+    }
+    for exp > 0 {
+        m = m * 2.0
+        exp -= 1
+    }
+    for exp <= -8 {
+        m = m * 0.00390625
+        exp += 8
+    }
+    for exp < 0 {
+        m = m * 0.5
+        exp += 1
+    }
+    if sign == 1 { return 0.0 - m }
+    return m
+}
+
+pure fn mem_bf16_to_bits(x: float) int {
+    if x != x { return 0x7FC0 }
+    b32 = mem_f32_to_bits(x) & 0xFFFFFFFF
+    if (b32 & 0x7F800000) == 0x7F800000 {
+        return (b32 >> 16) & 0xFFFF
+    }
+    rbias = 0x7FFF + ((b32 >> 16) & 1)
+    return ((b32 + rbias) >> 16) & 0xFFFF
+}
+
+pure fn mem_bits_to_bf16(bits16: int) float {
+    return mem_bits_to_f32((bits16 & 0xFFFF) << 16)
+}
+
+pure fn mem_f64_to_bits(x: float) int {
+    if x != x { return 0x7FF80000 << 32 }
+    if x == 0.0 {
+        if (1.0 / x) < 0.0 { return 0x80000000 << 32 }
+        return 0
+    }
+    sign = 0
+    v = x
+    if v < 0.0 {
+        sign = 1
+        v = 0.0 - v
+    }
+    exp = 0
+    m = v
+    inv2p32 = 1.0 / 4294967296.0
+    for m >= 4294967296.0 {
+        m = m * inv2p32
+        exp += 32
+        if exp > 1030 { break }
+    }
+    for m >= 256.0 {
+        m = m * 0.00390625
+        exp += 8
+        if exp > 1030 { break }
+    }
+    for m >= 2.0 {
+        m = m * 0.5
+        exp += 1
+        if exp > 1030 { break }
+    }
+    for (m < inv2p32) and (exp > -1022) {
+        m = m * 4294967296.0
+        exp -= 32
+    }
+    for (m < 0.00390625) and (exp > -1022) {
+        m = m * 256.0
+        exp -= 8
+    }
+    for (m < 1.0) and (exp > -1022) {
+        m = m * 2.0
+        exp -= 1
+    }
+    if exp > 1023 {
+        return (sign << 63) | (0x7FF << 52)
+    }
+    if (exp < -1022) or (m < 1.0) {
+        for exp < -1022 {
+            m = m * 0.5
+            exp += 1
+        }
+        shi_f = m * 67108864.0
+        shi = shi_f as int
+        srem = shi_f - (shi as float)
+        slo = ((srem * 67108864.0) + 0.5) as int
+        if slo >= 67108864 {
+            slo = 0
+            shi += 1
+        }
+        if shi < 0 {
+            shi = 0
+            slo = 0
+        }
+        if shi >= 67108864 {
+            return (sign << 63) | (1 << 52)
+        }
+        smant = ((shi & 0x3FFFFFF) << 26) | (slo & 0x3FFFFFF)
+        return (sign << 63) | smant
+    }
+    biased = exp + 1023
+    f = m - 1.0
+    hi_f = f * 67108864.0
+    hi = hi_f as int
+    rem = hi_f - (hi as float)
+    lo = ((rem * 67108864.0) + 0.5) as int
+    if lo >= 67108864 {
+        lo = 0
+        hi += 1
+    }
+    if hi >= 67108864 {
+        hi = 0
+        biased += 1
+    }
+    if biased >= 2047 {
+        return (sign << 63) | (0x7FF << 52)
+    }
+    mant = ((hi & 0x3FFFFFF) << 26) | (lo & 0x3FFFFFF)
+    return ((sign << 63) | (biased << 52)) | mant
+}
+
+pure fn mem_bits_to_f64(bits: int) float {
+    sign = mem_lsr64(bits, 63) & 1
+    biased = mem_lsr64(bits, 52) & 0x7FF
+    hi = mem_lsr64(bits, 26) & 0x3FFFFFF
+    lo = bits & 0x3FFFFFF
+    if biased == 2047 {
+        if (hi != 0) or (lo != 0) { return 0.0 / 0.0 }
+        if sign == 1 { return 0.0 - (1.0 / 0.0) }
+        return 1.0 / 0.0
+    }
+    if (biased == 0) and ((hi == 0) and (lo == 0)) {
+        if sign == 1 { return (0.0 - 1.0) * 0.0 }
+        return 0.0
+    }
+    frac = ((hi as float) + ((lo as float) / 67108864.0)) / 67108864.0
+    m = 0.0
+    exp = 0
+    if biased == 0 {
+        m = frac
+        exp = -1022
+    } else {
+        m = 1.0 + frac
+        exp = biased - 1023
+    }
+    for exp >= 32 {
+        m = m * 4294967296.0
+        exp -= 32
+    }
+    for exp >= 8 {
+        m = m * 256.0
+        exp -= 8
+    }
+    for exp > 0 {
+        m = m * 2.0
+        exp -= 1
+    }
+    inv2p32 = 1.0 / 4294967296.0
+    for exp <= -32 {
+        m = m * inv2p32
+        exp += 32
+    }
+    for exp <= -8 {
+        m = m * 0.00390625
+        exp += 8
+    }
+    for exp < 0 {
+        m = m * 0.5
+        exp += 1
+    }
+    if sign == 1 { return 0.0 - m }
+    return m
+}
+
+pure fn mem_read_f32_le(b: bytes, off: int) float {
+    return mem_bits_to_f32(mem_read_u32_le(b, off))
+}
+
+pure fn mem_read_f32_be(b: bytes, off: int) float {
+    return mem_bits_to_f32(mem_read_u32_be(b, off))
+}
+
+pure fn mem_read_f64_le(b: bytes, off: int) float {
+    return mem_bits_to_f64(mem_read_u64_le(b, off))
+}
+
+pure fn mem_read_f64_be(b: bytes, off: int) float {
+    return mem_bits_to_f64(mem_read_u64_be(b, off))
+}
+
+pure fn mem_write_f32_le(b: bytes, off: int, v: float) bool {
+    return mem_write_u32_le(b, off, mem_f32_to_bits(v))
+}
+
+pure fn mem_write_f32_be(b: bytes, off: int, v: float) bool {
+    return mem_write_u32_be(b, off, mem_f32_to_bits(v))
+}
+
+pure fn mem_write_f64_le(b: bytes, off: int, v: float) bool {
+    return mem_write_u64_le(b, off, mem_f64_to_bits(v))
+}
+
+pure fn mem_write_f64_be(b: bytes, off: int, v: float) bool {
+    return mem_write_u64_be(b, off, mem_f64_to_bits(v))
+}
+
+# -----------------------------------------------------------------------------
+# 5. Range Operations (Equality, Constant-Time Compare, Overlap-Safe Copy)
+# -----------------------------------------------------------------------------
+
+pure fn mem_eq_range(a: bytes, a_off: int, b: bytes, b_off: int, n: int) bool {
+    if (not mem_has_range(a, a_off, n)) or (not mem_has_range(b, b_off, n)) {
+        return false
+    }
+    for i in 0..n {
+        if bytes_get(a, a_off + i) != bytes_get(b, b_off + i) {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn mem_ct_eq_range(a: bytes, a_off: int, b: bytes, b_off: int, n: int) bool {
+    if (not mem_has_range(a, a_off, n)) or (not mem_has_range(b, b_off, n)) {
+        return false
+    }
+    diff = 0
+    for i in 0..n {
+        diff = diff | (bytes_get(a, a_off + i) ^ bytes_get(b, b_off + i))
+    }
+    return diff == 0
+}
+
+# Overlap-safe range copy when `dst` and `src` share the same base buffer.
+# Note: direction selection compares `dst_off` vs `src_off` in buffer-relative
+# coordinates; do not alias `dst` with an offset `bytes_view` of `dst`.
+pure fn mem_copy_range(dst: bytes, dst_off: int, src: bytes, src_off: int, n: int) bool {
+    if (not mem_has_range(dst, dst_off, n)) or (not mem_has_range(src, src_off, n)) {
+        return false
+    }
+    if n == 0 { return true }
+    if dst_off > src_off {
+        i = n - 1
+        for i >= 0 {
+            bytes_set(dst, dst_off + i, bytes_get(src, src_off + i))
+            i -= 1
+        }
+    } else {
+        for i in 0..n {
+            bytes_set(dst, dst_off + i, bytes_get(src, src_off + i))
+        }
+    }
+    return true
+}
+
+pure fn mem_fill_range(dst: bytes, off: int, n: int, val: int) bool {
+    if not mem_has_range(dst, off, n) { return false }
+    b = val & 255
+    for i in 0..n {
+        bytes_set(dst, off + i, b)
+    }
+    return true
+}
+
+pure fn mem_is_zero_range(b: bytes, off: int, n: int) bool {
+    if not mem_has_range(b, off, n) { return false }
+    for i in 0..n {
+        if bytes_get(b, off + i) != 0 { return false }
+    }
+    return true
+}
+
+# -----------------------------------------------------------------------------
+# 6. Zero-Allocation Fixed-Capacity Ring Buffer Cursor
+# -----------------------------------------------------------------------------
+
+record RingCursor {
+    cap: int
+    head: int
+    tail: int
+    count: int
+    check cap >= 1
+    check head >= 0
+    check tail >= 0
+    check count >= 0
+    check count <= cap
+
+    pure fn is_empty() bool {
+        return count == 0
+    }
+
+    pure fn is_full() bool {
+        return count >= cap
+    }
+
+    pure fn size() int {
+        return count
+    }
+
+    pure fn free() int {
+        return cap - count
+    }
+
+    pure fn peek_index() int {
+        if count == 0 { return -1 }
+        return head
+    }
+
+    pure fn push_index() int {
+        if count >= cap { return -1 }
+        return tail
+    }
+
+    pure fn advance_push() int {
+        if count >= cap { return -1 }
+        idx = tail
+        tail = tail + 1
+        if tail >= cap { tail = 0 }
+        count += 1
+        return idx
+    }
+
+    pure fn advance_pop() int {
+        if count == 0 { return -1 }
+        idx = head
+        head = head + 1
+        if head >= cap { head = 0 }
+        count -= 1
+        return idx
+    }
+
+    pure fn reset() {
+        head = 0
+        tail = 0
+        count = 0
+    }
+}
+
+pure fn ring_cursor_new(cap_in: int) RingCursor {
+    c = cap_in
+    if c < 1 { c = 1 }
+    return RingCursor(cap: c, head: 0, tail: 0, count: 0)
+}

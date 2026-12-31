@@ -1,0 +1,1857 @@
+# stage1/enc_x64.spar — Pure x86_64 instruction encoders & prologue/epilogue helpers (0 allow)
+# Copyright (c) 2026 Kirtan Desai (@kirtandesai) | SPDX-License-Identifier: Apache-2.0 OR MIT
+
+use common
+
+# =============================================================================
+# 10. Direct Native x86_64 Machine-Code + Standalone Linux ELF64 Backend (M7)
+#     Zero external assembler (as), zero linker (ld), zero libc!
+#     Full Milestone 7 feature parity with AArch64:
+#       - Linux x86_64 --sandbox seccomp-bpf (AUDIT_ARCH_X86_64, SYS_prctl=157)
+#       - Hardware SSE2 float (f64) arithmetic, comparisons, casts, print_float
+#       - Records (auto-packed 1/2/4/8B fields, .field, .method(), check trap 104)
+#       - Ranged ints (lo..hi, trap 105) + given/ensure contracts (trap 104)
+#       - choice / match (E0701) & zero-alloc T ! E (rax/rdx pair, fail/or/catch/
+#         try/defer, E0703)
+#       - Multi-file `use` modules (find_fn_scoped, mod.fn(), E0406 isolation)
+#       - Tree-shaken runtimes: minimal hello world < 2 KB (~640 B), strict W^X
+# =============================================================================
+
+pure fn x64_b1(code: bytes, a: int) {
+    bytes_push(code, a & 255)
+}
+
+pure fn x64_b2(code: bytes, a: int, b: int) {
+    bytes_push(code, a & 255)
+    bytes_push(code, b & 255)
+}
+
+pure fn x64_b3(code: bytes, a: int, b: int, c: int) {
+    bytes_push(code, a & 255)
+    bytes_push(code, b & 255)
+    bytes_push(code, c & 255)
+}
+
+pure fn x64_b4(code: bytes, a: int, b: int, c: int, d: int) {
+    bytes_push(code, a & 255)
+    bytes_push(code, b & 255)
+    bytes_push(code, c & 255)
+    bytes_push(code, d & 255)
+}
+
+pure fn x64_b5(code: bytes, a: int, b: int, c: int, d: int, e: int) {
+    bytes_push(code, a & 255)
+    bytes_push(code, b & 255)
+    bytes_push(code, c & 255)
+    bytes_push(code, d & 255)
+    bytes_push(code, e & 255)
+}
+
+pure fn x64_b6(code: bytes, a: int, b: int, c: int, d: int, e: int, f: int) {
+    bytes_push(code, a & 255)
+    bytes_push(code, b & 255)
+    bytes_push(code, c & 255)
+    bytes_push(code, d & 255)
+    bytes_push(code, e & 255)
+    bytes_push(code, f & 255)
+}
+
+pure fn x64_jmp(code: bytes) int {
+    bytes_push(code, 0xE9)
+    pos = len(code)
+    push_u32(code, 0)
+    return pos
+}
+
+pure fn x64_patch64(code: bytes, off: int, val: int) {
+    patch32(code, off, val & 0xFFFFFFFF)
+    patch32(code, off + 4, (val >> 32) & 0xFFFFFFFF)
+}
+
+pure fn x64_patch_rel32(code: bytes, off: int, target: int) {
+    rel = target - (off + 4)
+    patch32(code, off, rel)
+}
+
+pure fn x64_emit_call_rel(code: bytes, target: int) {
+    bytes_push(code, 0xE8)
+    rel = target - (len(code) + 4)
+    push_u32(code, rel)
+}
+
+pure fn x64_emit_jmp_rel(code: bytes, target: int) {
+    bytes_push(code, 0xE9)
+    rel = target - (len(code) + 4)
+    push_u32(code, rel)
+}
+
+pure fn x64_emit_jcc_rel(code: bytes, cc: int, target: int) {
+    x64_b2(code, 0x0F, cc)
+    rel = target - (len(code) + 4)
+    push_u32(code, rel)
+}
+
+# System V AMD64 ABI argument registers: rdi(7), rsi(6), rdx(2), rcx(1), r8(8), r9(9)
+pure fn x64_arg_reg(idx: int) int {
+    if idx == 0 { return 7 }
+    if idx == 1 { return 6 }
+    if idx == 2 { return 2 }
+    if idx == 3 { return 1 }
+    if idx == 4 { return 8 }
+    return 9
+}
+
+pure fn x64_emit_call_pop_args(code: bytes, argc: int) {
+    if argc <= 6 {
+        ai = argc - 1
+        for ai >= 0 {
+            x64_pop(code, x64_arg_reg(ai))
+            ai -= 1
+        }
+        return
+    }
+    for pi in 0..6 {
+        x64_load_rsp(code, x64_arg_reg(pi), ((argc - 1) - pi) * 8)
+    }
+    extra = argc - 6
+    half = extra / 2
+    for j in 0..half {
+        off_lo = j * 8
+        off_hi = ((extra - 1) - j) * 8
+        x64_load_rsp(code, 0, off_lo)
+        x64_load_rsp(code, 11, off_hi)
+        x64_store_rsp(code, 11, off_lo)
+        x64_store_rsp(code, 0, off_hi)
+    }
+    # SysV AMD64 ABI: ensure rsp % 16 == 0 before `call` when odd argc > 6!
+    # Shift arg[6..argc-1] up by 8B into the dead arg[5] slot and add rsp, 8.
+    if (argc & 1) == 1 {
+        si = extra - 1
+        for si >= 0 {
+            x64_load_rsp(code, 0, si * 8)
+            x64_store_rsp(code, 0, (si + 1) * 8)
+            si -= 1
+        }
+        x64_b4(code, 0x48, 0x83, 0xC4, 0x08)
+    }
+}
+
+pure fn x64_emit_call_cleanup_args(code: bytes, argc: int) {
+    if argc > 6 {
+        rem = argc
+        if (argc & 1) == 1 { rem = argc - 1 }
+        x64_b3(code, 0x48, 0x81, 0xC4)
+        push_u32(code, rem * 8)
+    }
+}
+
+pure fn x64_mov_imm64(code: bytes, reg: int, val: int) {
+    if val >= 0 and val <= 2147483647 {
+        if reg >= 8 { bytes_push(code, 0x41) }
+        bytes_push(code, 0xB8 + (reg & 7))
+        push_u32(code, val)
+        return
+    }
+    rex = 0x48
+    if reg >= 8 { rex = 0x49 }
+    x64_b2(code, rex, 0xB8 + (reg & 7))
+    push_u64(code, val)
+}
+
+pure fn x64_mov_rr(code: bytes, dst: int, src: int) {
+    rex = 0x48
+    if src >= 8 { rex = rex | 4 }
+    if dst >= 8 { rex = rex | 1 }
+    modrm = (0xC0 | ((src & 7) << 3)) | (dst & 7)
+    x64_b3(code, rex, 0x89, modrm)
+}
+
+pure fn x64_cmp_rr(code: bytes, lhs: int, rhs: int) {
+    rex = 0x48
+    if rhs >= 8 { rex = rex | 4 }
+    if lhs >= 8 { rex = rex | 1 }
+    modrm = (0xC0 | ((rhs & 7) << 3)) | (lhs & 7)
+    x64_b3(code, rex, 0x39, modrm)
+}
+
+pure fn x64_push(code: bytes, reg: int) {
+    if reg >= 8 { bytes_push(code, 0x41) }
+    bytes_push(code, 0x50 + (reg & 7))
+}
+
+pure fn x64_pop(code: bytes, reg: int) {
+    if reg >= 8 { bytes_push(code, 0x41) }
+    bytes_push(code, 0x58 + (reg & 7))
+}
+
+pure fn x64_store_rsp(code: bytes, reg: int, off: int) {
+    rex = 0x48
+    if reg >= 8 { rex = 0x4C }
+    if off >= -128 and off <= 127 {
+        modrm = 0x44 | ((reg & 7) << 3)
+        x64_b5(code, rex, 0x89, modrm, 0x24, off & 255)
+        return
+    }
+    modrm = 0x84 | ((reg & 7) << 3)
+    x64_b4(code, rex, 0x89, modrm, 0x24)
+    push_u32(code, off)
+}
+
+pure fn x64_load_rsp(code: bytes, reg: int, off: int) {
+    rex = 0x48
+    if reg >= 8 { rex = 0x4C }
+    if off >= -128 and off <= 127 {
+        modrm = 0x44 | ((reg & 7) << 3)
+        x64_b5(code, rex, 0x8B, modrm, 0x24, off & 255)
+        return
+    }
+    modrm = 0x84 | ((reg & 7) << 3)
+    x64_b4(code, rex, 0x8B, modrm, 0x24)
+    push_u32(code, off)
+}
+
+pure fn x64_lea_rsp(code: bytes, reg: int, off: int) {
+    rex = 0x48
+    if reg >= 8 { rex = 0x4C }
+    if off >= -128 and off <= 127 {
+        modrm = 0x44 | ((reg & 7) << 3)
+        x64_b5(code, rex, 0x8D, modrm, 0x24, off & 255)
+        return
+    }
+    modrm = 0x84 | ((reg & 7) << 3)
+    x64_b4(code, rex, 0x8D, modrm, 0x24)
+    push_u32(code, off)
+}
+
+pure fn x64_add_rr(code: bytes, dst: int, src: int) {
+    rex = 0x48
+    if src >= 8 { rex = rex | 4 }
+    if dst >= 8 { rex = rex | 1 }
+    modrm = (0xC0 | ((src & 7) << 3)) | (dst & 7)
+    x64_b3(code, rex, 0x01, modrm)
+}
+
+pure fn x64_sub_rr(code: bytes, dst: int, src: int) {
+    rex = 0x48
+    if src >= 8 { rex = rex | 4 }
+    if dst >= 8 { rex = rex | 1 }
+    modrm = (0xC0 | ((src & 7) << 3)) | (dst & 7)
+    x64_b3(code, rex, 0x29, modrm)
+}
+
+pure fn x64_lea_rdx_rip(code: bytes, disp32: int) {
+    x64_b3(code, 0x48, 0x8D, 0x15)
+    push_u32(code, disp32)
+}
+
+pure fn x64_lea_rdx_rdx_rax8(code: bytes) {
+    x64_b4(code, 0x48, 0x8D, 0x14, 0xC2)
+}
+
+pure fn x64_jmp_rdx(code: bytes) {
+    x64_b2(code, 0xFF, 0xE2)
+}
+
+pure fn x64_cmovcc_rr(code: bytes, cc: int, dst: int, src: int) {
+    rex = 0x48
+    if dst >= 8 { rex = rex | 4 }
+    if src >= 8 { rex = rex | 1 }
+    modrm = (0xC0 | ((dst & 7) << 3)) | (src & 7)
+    x64_b4(code, rex, 0x0F, cc & 255, modrm)
+}
+
+pure fn x64_emit_mmap(code: bytes) {
+    # mmap(0, rsi, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANON=34, -1, 0) -> rax
+    x64_b2(code, 0x31, 0xFF)
+    x64_mov_imm64(code, 2, 3)
+    x64_mov_imm64(code, 10, 34)
+    x64_mov_imm64(code, 8, -1)
+    x64_b3(code, 0x45, 0x31, 0xC9)
+    x64_mov_imm64(code, 0, 9)
+    x64_b2(code, 0x0F, 0x05)
+}
+
+pure fn x64_emit_bss_addr(st: [int], code: bytes, tbl: [int], reg: int, bss_off: int) {
+    if st[453] == 1 or st[720] == 1 {
+        cnt = st[456]
+        if cnt >= 10069 {
+            ints_set(st, 458, 1)
+        } else {
+            base = 1018368 + (cnt * 3)
+            ints_set(tbl, base, len(code))
+            ints_set(tbl, base + 1, reg)
+            ints_set(tbl, base + 2, bss_off)
+            ints_set(st, 456, cnt + 1)
+        }
+        rex = 0x48
+        if reg >= 8 { rex = 0x4C }
+        modrm = 0x05 | ((reg & 7) << 3)
+        x64_b3(code, rex, 0x8D, modrm)
+        push_u32(code, 0)
+        return
+    }
+    x64_mov_imm64(code, reg, 0x4000000 + bss_off)
+}
+
+pure fn x64_emit_mmap_anon_target(st: [int], code: bytes) {
+    if st[478] > 0 {
+        x64_emit_call_rel(code, st[478])
+        return
+    }
+    x64_emit_mmap(code)
+}
+
+pure fn x64_emit_munmap_target(st: [int], code: bytes) {
+    if st[453] == 1 {
+        x64_emit_call_rel(code, st[462])
+        return
+    }
+    # Safely skip NULL or non-4KiB-aligned pointers (1 MiB bump-slab interior allocations from st[478])!
+    x64_test_rr(code, 7)
+    j_mun_z = x64_jcc(code, 0x84)
+    x64_b3(code, 0x48, 0xF7, 0xC7)
+    push_u32(code, 0xFFF)
+    j_mun_sl = x64_jcc(code, 0x85)
+    x64_mov_imm64(code, 0, 11)
+    x64_b2(code, 0x0F, 0x05)
+    l_mun_sk = len(code)
+    x64_patch_rel32(code, j_mun_z, l_mun_sk)
+    x64_patch_rel32(code, j_mun_sl, l_mun_sk)
+}
+
+pure fn x64_emit_sub_rsp_win_guard(code: bytes, sz: int) {
+    rem = sz
+    for rem > 4096 {
+        x64_b3(code, 0x48, 0x81, 0xEC)
+        push_u32(code, 4096)
+        x64_b3(code, 0x85, 0x04, 0x24)
+        rem -= 4096
+    }
+    if rem > 0 {
+        if rem <= 127 {
+            x64_b4(code, 0x48, 0x83, 0xEC, rem)
+        } else {
+            x64_b3(code, 0x48, 0x81, 0xEC)
+            push_u32(code, rem)
+        }
+        if sz >= 4096 {
+            x64_b3(code, 0x85, 0x04, 0x24)
+        }
+    }
+}
+
+pure fn x64_load_local(code: bytes, reg: int, slot: int) {
+    disp = 0 - ((slot + 1) * 8)
+    rex = 0x48
+    if reg >= 8 { rex = 0x4C }
+    if disp >= -128 {
+        modrm = 0x45 | ((reg & 7) << 3)
+        x64_b4(code, rex, 0x8B, modrm, disp & 255)
+        return
+    }
+    modrm = 0x85 | ((reg & 7) << 3)
+    x64_b3(code, rex, 0x8B, modrm)
+    push_u32(code, disp)
+}
+
+pure fn x64_store_local(code: bytes, reg: int, slot: int) {
+    disp = 0 - ((slot + 1) * 8)
+    rex = 0x48
+    if reg >= 8 { rex = 0x4C }
+    if disp >= -128 {
+        modrm = 0x45 | ((reg & 7) << 3)
+        x64_b4(code, rex, 0x89, modrm, disp & 255)
+        return
+    }
+    modrm = 0x85 | ((reg & 7) << 3)
+    x64_b3(code, rex, 0x89, modrm)
+    push_u32(code, disp)
+}
+
+pure fn x64_local_reg(st: [int], slot: int) int {
+    fm = st[170]
+    if fm == 0 { return -1 }
+    if fm == 7 {
+        if slot == 0 { return 8 }
+        if slot == 1 { return 9 }
+        if slot == 2 { return 10 }
+        if slot == 3 { return 6 }
+        return -1
+    }
+    if fm == 8 {
+        if slot < 0 or slot >= 255 { return -1 }
+        gp0 = st[539]
+        if (gp0 & 255) == slot { return 3 }
+        if ((gp0 >> 8) & 255) == slot { return 14 }
+        if ((gp0 >> 16) & 255) == slot { return 15 }
+        if ((gp0 >> 24) & 255) == slot { return 13 }
+        if ((gp0 >> 32) & 255) == slot { return 12 }
+        gp1 = st[540]
+        if ((gp1 >> 16) & 255) == slot { return 6 }
+        if ((gp1 >> 24) & 255) == slot { return 7 }
+        return -1
+    }
+    if slot == 0 { return 3 }
+    if slot == 1 { return 14 }
+    if fm == 4 { return -1 }
+    if slot == 2 { return 15 }
+    if slot == 3 { return 13 }
+    if fm == 5 { return -1 }
+    if slot == 4 { return 12 }
+    return -1
+}
+
+pure fn x64_fp_local_reg(st: [int], slot: int) int {
+    if st[170] != 8 or (slot < 0 or slot >= 255) { return -1 }
+    fp_p = st[538]
+    if (fp_p & 255) == slot { return 6 }
+    if ((fp_p >> 8) & 255) == slot { return 7 }
+    if ((fp_p >> 16) & 255) == slot { return 8 }
+    if ((fp_p >> 24) & 255) == slot { return 9 }
+    if ((fp_p >> 32) & 255) == slot { return 10 }
+    if ((fp_p >> 40) & 255) == slot { return 11 }
+    if ((fp_p >> 48) & 255) == slot { return 12 }
+    if ((fp_p >> 56) & 255) == slot { return 13 }
+    fp_hi = st[637]
+    if (fp_hi & 255) == slot { return 14 }
+    if ((fp_hi >> 8) & 255) == slot { return 15 }
+    return -1
+}
+
+pure fn x64_emit_load_local(st: [int], code: bytes, reg: int, slot: int) {
+    rg = x64_local_reg(st, slot)
+    if rg >= 0 {
+        if reg != rg { x64_mov_rr(code, reg, rg) }
+        return
+    }
+    fg = x64_fp_local_reg(st, slot)
+    if fg >= 0 {
+        x64_movq_gpr_xmm(code, reg, fg)
+        return
+    }
+    if st[170] == 8 {
+        ps = get_spill_slot(st, slot)
+        if ps < 255 { x64_load_local(code, reg, ps + 5) } else { x64_load_local(code, reg, slot + 5) }
+        return
+    }
+    x64_load_local(code, reg, slot)
+}
+
+pure fn x64_emit_store_local(st: [int], code: bytes, reg: int, slot: int) {
+    rg = x64_local_reg(st, slot)
+    if rg >= 0 {
+        if rg != reg { x64_mov_rr(code, rg, reg) }
+        return
+    }
+    fg = x64_fp_local_reg(st, slot)
+    if fg >= 0 {
+        x64_movq_xmm_gpr(code, fg, reg)
+        return
+    }
+    if st[170] == 8 {
+        ps = get_spill_slot(st, slot)
+        if ps < 255 { x64_store_local(code, reg, ps + 5) } else { x64_store_local(code, reg, slot + 5) }
+        return
+    }
+    x64_store_local(code, reg, slot)
+}
+
+pure fn x64_lea_rbp_disp8(code: bytes, dst: int, disp8: int) {
+    rex = 0x48
+    if dst >= 8 { rex = 0x4C }
+    modrm = 0x45 | ((dst & 7) << 3)
+    x64_b4(code, rex, 0x8D, modrm, disp8 & 255)
+}
+
+pure fn x64_emit_prologue(code: bytes) {
+    # push rbp; mov rbp, rsp; sub rsp, 8192 (2048B locals [256 slots] + 6144B records/choices/seqs)
+    bytes_push(code, 0x55)
+    x64_b3(code, 0x48, 0x89, 0xE5)
+    x64_b3(code, 0x48, 0x81, 0xEC)
+    push_u32(code, 8192)
+}
+
+pure fn x64_emit_prologue_target(st: [int], code: bytes) {
+    if st[453] == 1 {
+        bytes_push(code, 0x55)
+        x64_b3(code, 0x48, 0x89, 0xE5)
+        x64_emit_sub_rsp_win_guard(code, 8192)
+        return
+    }
+    x64_emit_prologue(code)
+}
+
+pure fn x64_emit_epilogue(code: bytes) {
+    # mov rsp, rbp; pop rbp; ret
+    x64_b3(code, 0x48, 0x89, 0xEC)
+    x64_b2(code, 0x5D, 0xC3)
+}
+
+pure fn x64_emit_win_guard_loop(code: bytes, sz: int) int {
+    # mov eax, sz (5 B, patchable u32 at imm_off); .lp: sub rsp, 4096 (7 B); test [rsp], eax (3 B); sub eax, 4096 (5 B); jg .lp (2 B)
+    bytes_push(code, 0xB8)
+    imm_off = len(code)
+    push_u32(code, sz)
+    x64_b3(code, 0x48, 0x81, 0xEC)
+    push_u32(code, 4096)
+    x64_b3(code, 0x85, 0x04, 0x24)
+    bytes_push(code, 0x2D)
+    push_u32(code, 4096)
+    x64_b2(code, 0x7F, 0xEF)
+    return imm_off
+}
+
+pure fn x64_emit_fn_prologue_patchable(st: [int], code: bytes, fmode: int) int {
+    if fmode == 0 {
+        if st[453] == 1 {
+            bytes_push(code, 0x55)
+            x64_b3(code, 0x48, 0x89, 0xE5)
+            return x64_emit_win_guard_loop(code, 8192)
+        }
+        x64_emit_prologue(code)
+        return len(code) - 4
+    }
+    if fmode == 7 {
+        return -1
+    }
+    # fmode in {4, 5, 6, 8}: push rbp; mov rbp, rsp; push callee-saved regs (SysV 16B aligned!)
+    bytes_push(code, 0x55)
+    x64_b3(code, 0x48, 0x89, 0xE5)
+    x64_push(code, 3)
+    x64_push(code, 14)
+    if fmode == 4 { return -1 }
+    x64_push(code, 15)
+    x64_push(code, 13)
+    if fmode == 5 { return -1 }
+    x64_push(code, 12)
+    if fmode == 6 {
+        x64_b4(code, 0x48, 0x83, 0xEC, 0x08)
+        return -1
+    }
+    # fmode == 8: 40B callee-saved + dynamic stack (default 8152B = 8192B total, 16B aligned)
+    if st[453] == 1 {
+        x64_b3(code, 0x48, 0x81, 0xEC)
+        push_u32(code, 4056)
+        x64_b3(code, 0x85, 0x04, 0x24)
+        return x64_emit_win_guard_loop(code, 4096)
+    }
+    x64_b3(code, 0x48, 0x81, 0xEC)
+    imm_off = len(code)
+    push_u32(code, 8152)
+    return imm_off
+}
+
+pure fn x64_patch_fn_frame(st: [int], code: bytes, imm_off: int, fmode: int) {
+    if imm_off < 0 or (fmode != 0 and fmode != 8) { return }
+    need = 2096 + st[72]
+    if need <= 8192 { return }
+    frame_sz = ((need + 4095) / 4096) * 4096
+    if frame_sz > 65536 { frame_sz = 65536 }
+    val = frame_sz
+    if fmode == 8 {
+        if st[453] == 1 { val = frame_sz - 4096 }
+        else { val = frame_sz - 40 }
+    }
+    bytes_set(code, imm_off, val & 255)
+    bytes_set(code, imm_off + 1, (val >> 8) & 255)
+    bytes_set(code, imm_off + 2, (val >> 16) & 255)
+    bytes_set(code, imm_off + 3, (val >> 24) & 255)
+}
+
+pure fn x64_emit_fn_prologue(st: [int], code: bytes, fmode: int) {
+    _ = x64_emit_fn_prologue_patchable(st, code, fmode)
+}
+
+pure fn x64_emit_fn_epilogue(code: bytes, fmode: int) {
+    if fmode == 0 {
+        x64_emit_epilogue(code)
+        return
+    }
+    if fmode == 7 {
+        bytes_push(code, 0xC3)
+        return
+    }
+    if fmode == 4 {
+        x64_lea_rbp_disp8(code, 4, -16)
+        x64_pop(code, 14)
+        x64_pop(code, 3)
+        x64_b2(code, 0x5D, 0xC3)
+        return
+    }
+    if fmode == 5 {
+        x64_lea_rbp_disp8(code, 4, -32)
+        x64_pop(code, 13)
+        x64_pop(code, 15)
+        x64_pop(code, 14)
+        x64_pop(code, 3)
+        x64_b2(code, 0x5D, 0xC3)
+        return
+    }
+    # fmode == 6 or fmode == 8: lea rsp, [rbp-40]; pop r12, r13, r15, r14, rbx, rbp; ret
+    x64_lea_rbp_disp8(code, 4, -40)
+    x64_pop(code, 12)
+    x64_pop(code, 13)
+    x64_pop(code, 15)
+    x64_pop(code, 14)
+    x64_pop(code, 3)
+    x64_b2(code, 0x5D, 0xC3)
+}
+
+# Hardware SSE2 scalar f64 helpers
+pure fn x64_movq_xmm0_rax(code: bytes) {
+    x64_b5(code, 0x66, 0x48, 0x0F, 0x6E, 0xC0)
+}
+
+pure fn x64_movq_xmm1_rcx(code: bytes) {
+    x64_b5(code, 0x66, 0x48, 0x0F, 0x6E, 0xC9)
+}
+
+pure fn x64_movq_rax_xmm0(code: bytes) {
+    x64_b5(code, 0x66, 0x48, 0x0F, 0x7E, 0xC0)
+}
+
+pure fn x64_cvtsi2sd_xmm0_rax(code: bytes) {
+    x64_b5(code, 0xF2, 0x48, 0x0F, 0x2A, 0xC0)
+}
+
+pure fn x64_cvtsi2sd_xmm1_rcx(code: bytes) {
+    x64_b5(code, 0xF2, 0x48, 0x0F, 0x2A, 0xC9)
+}
+
+pure fn x64_cvttsd2si_rax_xmm0(code: bytes) {
+    x64_b5(code, 0xF2, 0x48, 0x0F, 0x2C, 0xC0)
+}
+
+pure fn x64_movq_xmm0_rdi(code: bytes) {
+    x64_b5(code, 0x66, 0x48, 0x0F, 0x6E, 0xC7)
+}
+
+pure fn x64_movq_xmm2_rdx(code: bytes) {
+    x64_b5(code, 0x66, 0x48, 0x0F, 0x6E, 0xD2)
+}
+
+pure fn x64_movq_rax_xmm1(code: bytes) {
+    x64_b5(code, 0x66, 0x48, 0x0F, 0x7E, 0xC8)
+}
+
+pure fn x64_sqrtsd_xmm0_xmm0(code: bytes) {
+    x64_b4(code, 0xF2, 0x0F, 0x51, 0xC0)
+}
+
+# ISSUE-070a / v0.7.1 P1: Pure SSE2 register-targeted f64 encoders (xmm0..xmm15 w/ REX.R/REX.B — Win64 + SysV ABI safe!)
+pure fn x64_movq_xmm_gpr(code: bytes, xd: int, gpr: int) {
+    rex = 0x48
+    if xd >= 8 { rex = rex | 4 }
+    if gpr >= 8 { rex = rex | 1 }
+    x64_b5(code, 0x66, rex, 0x0F, 0x6E, (0xC0 | ((xd & 7) << 3)) | (gpr & 7))
+}
+
+pure fn x64_movq_gpr_xmm(code: bytes, gpr: int, xs: int) {
+    rex = 0x48
+    if xs >= 8 { rex = rex | 4 }
+    if gpr >= 8 { rex = rex | 1 }
+    x64_b5(code, 0x66, rex, 0x0F, 0x7E, (0xC0 | ((xs & 7) << 3)) | (gpr & 7))
+}
+
+pure fn x64_movsd_xmm_rbp(code: bytes, xd: int, disp: int) {
+    bytes_push(code, 0xF2)
+    if xd >= 8 { bytes_push(code, 0x44) }
+    if disp >= -128 and disp <= 127 {
+        x64_b4(code, 0x0F, 0x10, 0x45 | ((xd & 7) << 3), disp & 255)
+        return
+    }
+    x64_b3(code, 0x0F, 0x10, 0x85 | ((xd & 7) << 3))
+    push_u32(code, disp)
+}
+
+pure fn x64_movsd_rbp_xmm(code: bytes, disp: int, xs: int) {
+    bytes_push(code, 0xF2)
+    if xs >= 8 { bytes_push(code, 0x44) }
+    if disp >= -128 and disp <= 127 {
+        x64_b4(code, 0x0F, 0x11, 0x45 | ((xs & 7) << 3), disp & 255)
+        return
+    }
+    x64_b3(code, 0x0F, 0x11, 0x85 | ((xs & 7) << 3))
+    push_u32(code, disp)
+}
+
+pure fn x64_movsd_xmm_off(code: bytes, xd: int, base: int, off: int) {
+    bytes_push(code, 0xF2)
+    rex = 0x40
+    if xd >= 8 { rex = rex | 4 }
+    if base >= 8 { rex = rex | 1 }
+    if rex != 0x40 { bytes_push(code, rex) }
+    if off >= -128 and off <= 127 {
+        x64_b3(code, 0x0F, 0x10, (0x40 | ((xd & 7) << 3)) | (base & 7))
+        if (base & 7) == 4 { bytes_push(code, 0x24) }
+        bytes_push(code, off & 255)
+        return
+    }
+    x64_b3(code, 0x0F, 0x10, (0x80 | ((xd & 7) << 3)) | (base & 7))
+    if (base & 7) == 4 { bytes_push(code, 0x24) }
+    push_u32(code, off)
+}
+
+pure fn x64_movsd_off_xmm(code: bytes, base: int, off: int, xs: int) {
+    bytes_push(code, 0xF2)
+    rex = 0x40
+    if xs >= 8 { rex = rex | 4 }
+    if base >= 8 { rex = rex | 1 }
+    if rex != 0x40 { bytes_push(code, rex) }
+    if off >= -128 and off <= 127 {
+        x64_b3(code, 0x0F, 0x11, (0x40 | ((xs & 7) << 3)) | (base & 7))
+        if (base & 7) == 4 { bytes_push(code, 0x24) }
+        bytes_push(code, off & 255)
+        return
+    }
+    x64_b3(code, 0x0F, 0x11, (0x80 | ((xs & 7) << 3)) | (base & 7))
+    if (base & 7) == 4 { bytes_push(code, 0x24) }
+    push_u32(code, off)
+}
+
+pure fn x64_movsd_xmm_sib8(code: bytes, xd: int, base: int, idx: int, disp8: int) {
+    bytes_push(code, 0xF2)
+    rex = 0x40
+    if xd >= 8 { rex = rex | 4 }
+    if idx >= 8 { rex = rex | 2 }
+    if base >= 8 { rex = rex | 1 }
+    if rex != 0x40 { bytes_push(code, rex) }
+    x64_b2(code, 0x0F, 0x10)
+    x64_emit_sib8(code, xd, base, idx, disp8)
+}
+
+pure fn x64_movsd_sib8_xmm(code: bytes, base: int, idx: int, disp8: int, xs: int) {
+    bytes_push(code, 0xF2)
+    rex = 0x40
+    if xs >= 8 { rex = rex | 4 }
+    if idx >= 8 { rex = rex | 2 }
+    if base >= 8 { rex = rex | 1 }
+    if rex != 0x40 { bytes_push(code, rex) }
+    x64_b2(code, 0x0F, 0x11)
+    x64_emit_sib8(code, xs, base, idx, disp8)
+}
+
+pure fn x64_sse_rr(code: bytes, pfx: int, op: int, xd: int, xs: int) {
+    bytes_push(code, pfx)
+    rex = 0x40
+    if xd >= 8 { rex = rex | 4 }
+    if xs >= 8 { rex = rex | 1 }
+    if rex != 0x40 { bytes_push(code, rex) }
+    x64_b3(code, 0x0F, op, (0xC0 | ((xd & 7) << 3)) | (xs & 7))
+}
+
+pure fn x64_addsd(code: bytes, xd: int, xs: int) {
+    x64_sse_rr(code, 0xF2, 0x58, xd, xs)
+}
+
+pure fn x64_subsd(code: bytes, xd: int, xs: int) {
+    x64_sse_rr(code, 0xF2, 0x5C, xd, xs)
+}
+
+pure fn x64_mulsd(code: bytes, xd: int, xs: int) {
+    x64_sse_rr(code, 0xF2, 0x59, xd, xs)
+}
+
+pure fn x64_divsd(code: bytes, xd: int, xs: int) {
+    x64_sse_rr(code, 0xF2, 0x5E, xd, xs)
+}
+
+pure fn x64_sqrtsd(code: bytes, xd: int, xs: int) {
+    x64_sse_rr(code, 0xF2, 0x51, xd, xs)
+}
+
+pure fn x64_ucomisd(code: bytes, xd: int, xs: int) {
+    x64_sse_rr(code, 0x66, 0x2E, xd, xs)
+}
+
+pure fn x64_xorpd_rr(code: bytes, xd: int, xs: int) {
+    x64_sse_rr(code, 0x66, 0x57, xd, xs)
+}
+
+pure fn x64_movapd_rr(code: bytes, xd: int, xs: int) {
+    x64_sse_rr(code, 0x66, 0x28, xd, xs)
+}
+
+pure fn x64_cvtsi2sd_xmm_gpr(code: bytes, xd: int, gpr: int) {
+    rex = 0x48
+    if xd >= 8 { rex = rex | 4 }
+    if gpr >= 8 { rex = rex | 1 }
+    x64_b5(code, 0xF2, rex, 0x0F, 0x2A, (0xC0 | ((xd & 7) << 3)) | (gpr & 7))
+}
+
+pure fn x64_emit_load_local_f64(st: [int], code: bytes, xd: int, slot: int) {
+    fg = x64_fp_local_reg(st, slot)
+    if fg >= 0 {
+        if xd != fg { x64_movapd_rr(code, xd, fg) }
+        return
+    }
+    rg = x64_local_reg(st, slot)
+    if rg >= 0 {
+        x64_movq_xmm_gpr(code, xd, rg)
+        return
+    }
+    eff_slot = slot
+    if st[170] == 8 {
+        ps = get_spill_slot(st, slot)
+        if ps < 255 { eff_slot = ps + 5 } else { eff_slot = slot + 5 }
+    }
+    x64_movsd_xmm_rbp(code, xd, 0 - ((eff_slot + 1) * 8))
+}
+
+pure fn x64_emit_store_local_f64(st: [int], code: bytes, xs: int, slot: int) {
+    fg = x64_fp_local_reg(st, slot)
+    if fg >= 0 {
+        if fg != xs { x64_movapd_rr(code, fg, xs) }
+        return
+    }
+    rg = x64_local_reg(st, slot)
+    if rg >= 0 {
+        x64_movq_gpr_xmm(code, rg, xs)
+        return
+    }
+    eff_slot = slot
+    if st[170] == 8 {
+        ps = get_spill_slot(st, slot)
+        if ps < 255 { eff_slot = ps + 5 } else { eff_slot = slot + 5 }
+    }
+    x64_movsd_rbp_xmm(code, 0 - ((eff_slot + 1) * 8), xs)
+}
+
+# Packed record field load/store (base != rsp/r12; width in {0,1,2,4,8})
+pure fn x64_emit_field_load(code: bytes, dst: int, base: int, off: int, width: int, is_signed: int) {
+    if width == 0 {
+        x64_mov_imm64(code, dst, 0)
+        return
+    }
+    rbit = 0
+    if dst >= 8 { rbit = 4 }
+    bbit = 0
+    if base >= 8 { bbit = 1 }
+    modrm = (0x80 | ((dst & 7) << 3)) | (base & 7)
+    if width == 8 {
+        x64_b3(code, (0x48 | rbit) | bbit, 0x8B, modrm)
+        if (base & 7) == 4 { bytes_push(code, 0x24) }
+        push_u32(code, off)
+    } elif width == 4 {
+        if is_signed == 1 {
+            x64_b3(code, (0x48 | rbit) | bbit, 0x63, modrm)
+        } else {
+            x64_b3(code, (0x40 | rbit) | bbit, 0x8B, modrm)
+        }
+        if (base & 7) == 4 { bytes_push(code, 0x24) }
+        push_u32(code, off)
+    } elif width == 2 {
+        if is_signed == 1 {
+            x64_b4(code, (0x48 | rbit) | bbit, 0x0F, 0xBF, modrm)
+        } else {
+            x64_b4(code, (0x48 | rbit) | bbit, 0x0F, 0xB7, modrm)
+        }
+        if (base & 7) == 4 { bytes_push(code, 0x24) }
+        push_u32(code, off)
+    } else {
+        if is_signed == 1 {
+            x64_b4(code, (0x48 | rbit) | bbit, 0x0F, 0xBE, modrm)
+        } else {
+            x64_b4(code, (0x48 | rbit) | bbit, 0x0F, 0xB6, modrm)
+        }
+        if (base & 7) == 4 { bytes_push(code, 0x24) }
+        push_u32(code, off)
+    }
+}
+
+pure fn x64_emit_field_store(code: bytes, src: int, base: int, off: int, width: int) {
+    if width == 0 { return }
+    rbit = 0
+    if src >= 8 { rbit = 4 }
+    bbit = 0
+    if base >= 8 { bbit = 1 }
+    modrm = (0x80 | ((src & 7) << 3)) | (base & 7)
+    if width == 8 {
+        x64_b3(code, (0x48 | rbit) | bbit, 0x89, modrm)
+        if (base & 7) == 4 { bytes_push(code, 0x24) }
+        push_u32(code, off)
+    } elif width == 4 {
+        x64_b3(code, (0x40 | rbit) | bbit, 0x89, modrm)
+        if (base & 7) == 4 { bytes_push(code, 0x24) }
+        push_u32(code, off)
+    } elif width == 2 {
+        x64_b4(code, 0x66, (0x40 | rbit) | bbit, 0x89, modrm)
+        if (base & 7) == 4 { bytes_push(code, 0x24) }
+        push_u32(code, off)
+    } else {
+        x64_b3(code, (0x40 | rbit) | bbit, 0x88, modrm)
+        if (base & 7) == 4 { bytes_push(code, 0x24) }
+        push_u32(code, off)
+    }
+}
+
+pure fn x64_emit_trap_direct(st: [int], code: bytes) {
+    if st[799] == 1 and st[805] > 0 {
+        x64_mov_imm64(code, 6, st[800])
+        x64_emit_call_rel(code, st[805])
+    } else {
+        x64_emit_call_rel(code, st[16])
+    }
+}
+
+pure fn x64_emit_trap_call(st: [int], code: bytes) {
+    ints_set(st, 771, st[771] + 1)
+    x64_emit_trap_direct(st, code)
+}
+
+pure fn x64_emit_cond_trap(st: [int], code: bytes, trap_code: int) {
+    x64_b3(code, 0x48, 0x85, 0xC0)
+    x64_b2(code, 0x0F, 0x85)
+    j_ok = len(code)
+    push_u32(code, 0)
+    x64_mov_imm64(code, 7, trap_code)
+    x64_emit_trap_direct(st, code)
+    x64_patch_rel32(code, j_ok, len(code))
+}
+
+pure fn x64_emit_range_check_trap(st: [int], code: bytes, reg: int, lo: int, hi: int) {
+    x64_mov_imm64(code, 11, lo)
+    x64_cmp_rr(code, reg, 11)
+    x64_b2(code, 0x0F, 0x8C)
+    j_lo = len(code)
+    push_u32(code, 0)
+    x64_mov_imm64(code, 11, hi)
+    x64_cmp_rr(code, reg, 11)
+    x64_b2(code, 0x0F, 0x8E)
+    j_ok = len(code)
+    push_u32(code, 0)
+    x64_patch_rel32(code, j_lo, len(code))
+    x64_mov_imm64(code, 7, 105)
+    x64_emit_trap_call(st, code)
+    x64_patch_rel32(code, j_ok, len(code))
+}
+
+pure fn x64_emit_type_range_trap(st: [int], code: bytes, tbl: [int], ty: int, reg: int) {
+    if ty >= 1000 and ty < 2000 {
+        rbase = 88064 + ((ty - 1000) * 8)
+        x64_emit_range_check_trap(st, code, reg, tbl[rbase], tbl[rbase + 1])
+    }
+}
+
+pure fn x64_emit_load_record_field(code: bytes, tbl: [int], fi: int, dst: int, base: int) {
+    fb = 1572864 + (fi * 16)
+    x64_emit_field_load(code, dst, base, tbl[fb + 9], tbl[fb + 6], tbl[fb + 8])
+}
+
+pure fn x64_emit_store_record_field(st: [int], code: bytes, tbl: [int], fi: int, src: int, base: int) {
+    fb = 1572864 + (fi * 16)
+    if tbl[fb + 3] == 1 {
+        x64_emit_range_check_trap(st, code, src, tbl[fb + 4], tbl[fb + 5])
+    }
+    x64_emit_field_store(code, src, base, tbl[fb + 9], tbl[fb + 6])
+}
+
+pure fn x64_emit_stack_alloca(st: [int], code: bytes, sz8: int) {
+    cur = st[72]
+    next_cur = cur + sz8
+    ints_set(st, 72, next_cur)
+    disp = 0 - (2096 + next_cur)
+    # lea rax, [rbp + disp]
+    x64_b3(code, 0x48, 0x8D, 0x85)
+    push_u32(code, disp)
+}
+
+pure fn x64_emit_record_alloca(st: [int], code: bytes, tbl: [int], rid: int) {
+    rbase = 680000 + (rid * 16)
+    sz8 = align_up(tbl[rbase + 5], 8)
+    x64_emit_stack_alloca(st, code, sz8)
+}
+
+pure fn x64_emit_choice_alloca(st: [int], code: bytes, nfields: int) {
+    x64_emit_stack_alloca(st, code, (nfields + 1) * 8)
+}
+
+pure fn x64_ldr64_off(code: bytes, dst: int, base: int, off: int) {
+    # mov dst, [base + disp8/disp32] (SIB-safe for all 16 GPRs including rsp=4 and r12=12!)
+    rex = 0x48
+    if dst >= 8 { rex = rex | 4 }
+    if base >= 8 { rex = rex | 1 }
+    if off >= -128 and off <= 127 {
+        modrm = (0x40 | ((dst & 7) << 3)) | (base & 7)
+        x64_b3(code, rex, 0x8B, modrm)
+        if (base & 7) == 4 { bytes_push(code, 0x24) }
+        bytes_push(code, off & 0xFF)
+        return
+    }
+    modrm = (0x80 | ((dst & 7) << 3)) | (base & 7)
+    x64_b3(code, rex, 0x8B, modrm)
+    if (base & 7) == 4 { bytes_push(code, 0x24) }
+    push_u32(code, off)
+}
+
+pure fn x64_str64_off(code: bytes, src: int, base: int, off: int) {
+    # mov [base + disp8/disp32], src (SIB-safe for all 16 GPRs including rsp=4 and r12=12!)
+    rex = 0x48
+    if src >= 8 { rex = rex | 4 }
+    if base >= 8 { rex = rex | 1 }
+    if off >= -128 and off <= 127 {
+        modrm = (0x40 | ((src & 7) << 3)) | (base & 7)
+        x64_b3(code, rex, 0x89, modrm)
+        if (base & 7) == 4 { bytes_push(code, 0x24) }
+        bytes_push(code, off & 0xFF)
+        return
+    }
+    modrm = (0x80 | ((src & 7) << 3)) | (base & 7)
+    x64_b3(code, rex, 0x89, modrm)
+    if (base & 7) == 4 { bytes_push(code, 0x24) }
+    push_u32(code, off)
+}
+
+pure fn x64_test_rr(code: bytes, reg: int) {
+    rex = 0x48
+    if reg >= 8 { rex = 0x4D }
+    modrm = (0xC0 | ((reg & 7) << 3)) | (reg & 7)
+    x64_b3(code, rex, 0x85, modrm)
+}
+
+# Tree-shaken x86_64 error inspection runtime (st[132] == 1; 0 B on minimal hello!)
+pure fn x64_emit_put_lit(code: bytes, s: str) {
+    n = len(s)
+    for i in 0..n {
+        x64_b3(code, 0xC6, 0x07, str_byte(s, i))
+        x64_b3(code, 0x48, 0xFF, 0xC7)
+    }
+}
+
+pure fn x64_emit_bool_to_str(st: [int], code: bytes, strb: bytes, tbl: [int]) {
+    sid_t = add_const_str_lit(st, strb, tbl, "true")
+    sid_f = add_const_str_lit(st, strb, tbl, "false")
+    x64_b3(code, 0x48, 0x85, 0xC0)
+    x64_b2(code, 0x0F, 0x84)
+    j_fls = len(code)
+    push_u32(code, 0)
+    x64_b2(code, 0x48, 0xB8)
+    add_str_patch(st, tbl, len(code), 0, sid_t)
+    push_u64(code, 0)
+    bytes_push(code, 0xE9)
+    j_dn = len(code)
+    push_u32(code, 0)
+    x64_patch_rel32(code, j_fls, len(code))
+    x64_b2(code, 0x48, 0xB8)
+    add_str_patch(st, tbl, len(code), 0, sid_f)
+    push_u64(code, 0)
+    x64_patch_rel32(code, j_dn, len(code))
+}
+
+# =============================================================================
+# Wave 4A: Track 3 Scalar Optimizer + VEX3 / AVX2 / FMA3 / CPUID Encoders
+# =============================================================================
+
+pure fn x64_add_ri8(code: bytes, reg: int, imm8: int) {
+    rex = 0x48
+    if reg >= 8 { rex = 0x49 }
+    x64_b4(code, rex, 0x83, 0xC0 + (reg & 7), imm8 & 255)
+}
+
+pure fn x64_sub_ri8(code: bytes, reg: int, imm8: int) {
+    rex = 0x48
+    if reg >= 8 { rex = 0x49 }
+    x64_b4(code, rex, 0x83, 0xE8 + (reg & 7), imm8 & 255)
+}
+
+pure fn x64_cmp_ri8(code: bytes, reg: int, imm8: int) {
+    rex = 0x48
+    if reg >= 8 { rex = 0x49 }
+    x64_b4(code, rex, 0x83, 0xF8 + (reg & 7), imm8 & 255)
+}
+
+pure fn x64_add_ri32(code: bytes, reg: int, imm32: int) {
+    rex = 0x48
+    if reg >= 8 { rex = 0x49 }
+    x64_b3(code, rex, 0x81, 0xC0 + (reg & 7))
+    push_u32(code, imm32)
+}
+
+pure fn x64_sub_ri32(code: bytes, reg: int, imm32: int) {
+    rex = 0x48
+    if reg >= 8 { rex = 0x49 }
+    x64_b3(code, rex, 0x81, 0xE8 + (reg & 7))
+    push_u32(code, imm32)
+}
+
+pure fn x64_cmp_ri32(code: bytes, reg: int, imm32: int) {
+    rex = 0x48
+    if reg >= 8 { rex = 0x49 }
+    x64_b3(code, rex, 0x81, 0xF8 + (reg & 7))
+    push_u32(code, imm32)
+}
+
+pure fn x64_cmp_r_imm32(code: bytes, reg: int, imm: int) {
+    if imm >= -128 and imm <= 127 {
+        x64_cmp_ri8(code, reg, imm)
+    } else {
+        x64_cmp_ri32(code, reg, imm)
+    }
+}
+
+pure fn x64_cmp_ri(code: bytes, reg: int, imm: int) {
+    x64_cmp_r_imm32(code, reg, imm)
+}
+
+pure fn x64_inc_r(code: bytes, reg: int) {
+    rex = 0x48
+    if reg >= 8 { rex = 0x49 }
+    x64_b3(code, rex, 0xFF, 0xC0 + (reg & 7))
+}
+
+pure fn x64_dec_r(code: bytes, reg: int) {
+    rex = 0x48
+    if reg >= 8 { rex = 0x49 }
+    x64_b3(code, rex, 0xFF, 0xC8 + (reg & 7))
+}
+
+pure fn x64_neg_r(code: bytes, reg: int) {
+    rex = 0x48
+    if reg >= 8 { rex = 0x49 }
+    x64_b3(code, rex, 0xF7, 0xD8 + (reg & 7))
+}
+
+pure fn x64_imul_rr(code: bytes, dst: int, src: int) {
+    rex = 0x48
+    if dst >= 8 { rex = rex | 4 }
+    if src >= 8 { rex = rex | 1 }
+    modrm = (0xC0 | ((dst & 7) << 3)) | (src & 7)
+    x64_b4(code, rex, 0x0F, 0xAF, modrm)
+}
+
+pure fn x64_imul_rri8(code: bytes, dst: int, src: int, imm8: int) {
+    rex = 0x48
+    if dst >= 8 { rex = rex | 4 }
+    if src >= 8 { rex = rex | 1 }
+    modrm = (0xC0 | ((dst & 7) << 3)) | (src & 7)
+    x64_b4(code, rex, 0x6B, modrm, imm8 & 255)
+}
+
+pure fn x64_imul_rri32(code: bytes, dst: int, src: int, imm32: int) {
+    rex = 0x48
+    if dst >= 8 { rex = rex | 4 }
+    if src >= 8 { rex = rex | 1 }
+    modrm = (0xC0 | ((dst & 7) << 3)) | (src & 7)
+    x64_b3(code, rex, 0x69, modrm)
+    push_u32(code, imm32)
+}
+
+pure fn x64_imul1_r(code: bytes, src: int) {
+    # Signed 128-bit multiply: rdx:rax = rax * src
+    rex = 0x48
+    if src >= 8 { rex = 0x49 }
+    x64_b3(code, rex, 0xF7, 0xE8 + (src & 7))
+}
+
+pure fn x64_idiv_r(code: bytes, src: int) {
+    # Signed 128-bit divide: rax = rdx:rax / src, rdx = rdx:rax % src
+    rex = 0x48
+    if src >= 8 { rex = 0x49 }
+    x64_b3(code, rex, 0xF7, 0xF8 + (src & 7))
+}
+
+pure fn x64_shl_ri8(code: bytes, reg: int, imm8: int) {
+    rex = 0x48
+    if reg >= 8 { rex = 0x49 }
+    x64_b4(code, rex, 0xC1, 0xE0 + (reg & 7), imm8 & 63)
+}
+
+pure fn x64_shr_ri8(code: bytes, reg: int, imm8: int) {
+    rex = 0x48
+    if reg >= 8 { rex = 0x49 }
+    x64_b4(code, rex, 0xC1, 0xE8 + (reg & 7), imm8 & 63)
+}
+
+pure fn x64_sar_ri8(code: bytes, reg: int, imm8: int) {
+    rex = 0x48
+    if reg >= 8 { rex = 0x49 }
+    x64_b4(code, rex, 0xC1, 0xF8 + (reg & 7), imm8 & 63)
+}
+
+pure fn x64_and_rr(code: bytes, dst: int, src: int) {
+    rex = 0x48
+    if src >= 8 { rex = rex | 4 }
+    if dst >= 8 { rex = rex | 1 }
+    modrm = (0xC0 | ((src & 7) << 3)) | (dst & 7)
+    x64_b3(code, rex, 0x21, modrm)
+}
+
+pure fn x64_or_rr(code: bytes, dst: int, src: int) {
+    rex = 0x48
+    if src >= 8 { rex = rex | 4 }
+    if dst >= 8 { rex = rex | 1 }
+    modrm = (0xC0 | ((src & 7) << 3)) | (dst & 7)
+    x64_b3(code, rex, 0x09, modrm)
+}
+
+pure fn x64_xor_rr(code: bytes, dst: int, src: int) {
+    rex = 0x48
+    if src >= 8 { rex = rex | 4 }
+    if dst >= 8 { rex = rex | 1 }
+    modrm = (0xC0 | ((src & 7) << 3)) | (dst & 7)
+    x64_b3(code, rex, 0x31, modrm)
+}
+
+pure fn x64_and_ri8(code: bytes, reg: int, imm8: int) {
+    rex = 0x48
+    if reg >= 8 { rex = 0x49 }
+    x64_b4(code, rex, 0x83, 0xE0 + (reg & 7), imm8 & 255)
+}
+
+pure fn x64_or_ri8(code: bytes, reg: int, imm8: int) {
+    rex = 0x48
+    if reg >= 8 { rex = 0x49 }
+    x64_b4(code, rex, 0x83, 0xC8 + (reg & 7), imm8 & 255)
+}
+
+pure fn x64_xor_ri8(code: bytes, reg: int, imm8: int) {
+    rex = 0x48
+    if reg >= 8 { rex = 0x49 }
+    x64_b4(code, rex, 0x83, 0xF0 + (reg & 7), imm8 & 255)
+}
+
+pure fn x64_and_rax_i32(code: bytes, imm32: int) {
+    x64_b2(code, 0x48, 0x25)
+    push_u32(code, imm32)
+}
+
+pure fn x64_or_rax_i32(code: bytes, imm32: int) {
+    x64_b2(code, 0x48, 0x0D)
+    push_u32(code, imm32)
+}
+
+pure fn x64_xor_rax_i32(code: bytes, imm32: int) {
+    x64_b2(code, 0x48, 0x35)
+    push_u32(code, imm32)
+}
+
+pure fn x64_pxor_xmm0(code: bytes) {
+    x64_b4(code, 0x66, 0x0F, 0xEF, 0xC0)
+}
+
+pure fn x64_movups_st_off(code: bytes, base: int, disp8: int) {
+    # movups [base + disp8], xmm0 (16B SSE2 unaligned store)
+    if base >= 8 { bytes_push(code, 0x41) }
+    modrm = 0x40 | (base & 7)
+    x64_b3(code, 0x0F, 0x11, modrm)
+    if (base & 7) == 4 { bytes_push(code, 0x24) }
+    bytes_push(code, disp8 & 255)
+}
+
+# CPUID / XGETBV / VEX3 / AVX2 / FMA3 Encoders
+pure fn x64_cpuid(code: bytes) {
+    x64_b2(code, 0x0F, 0xA2)
+}
+
+pure fn x64_xgetbv(code: bytes) {
+    x64_b3(code, 0x0F, 0x01, 0xD0)
+}
+
+pure fn x64_vzeroupper(code: bytes) {
+    x64_b3(code, 0xC5, 0xF8, 0x77)
+}
+
+pure fn x64_vex3(code: bytes, reg: int, idx: int, rm: int, map: int, w: int, vvvv: int, l: int, pp: int) {
+    b1 = map & 31
+    if reg < 8 { b1 = b1 | 0x80 }
+    if idx < 8 { b1 = b1 | 0x40 }
+    if rm < 8 { b1 = b1 | 0x20 }
+    b2 = (((w & 1) << 7) | (((15 - (vvvv & 15)) & 15) << 3)) | (((l & 1) << 2) | (pp & 3))
+    x64_b3(code, 0xC4, b1, b2)
+}
+
+pure fn x64_emit_sib8(code: bytes, reg: int, base: int, idx: int, disp8: int) {
+    sib = (0xC0 | ((idx & 7) << 3)) | (base & 7)
+    if disp8 == 0 and (base & 7) != 5 {
+        modrm = 0x04 | ((reg & 7) << 3)
+        x64_b2(code, modrm, sib)
+    } else {
+        modrm = 0x44 | ((reg & 7) << 3)
+        x64_b3(code, modrm, sib, disp8 & 255)
+    }
+}
+
+pure fn x64_ldr64_sib8(code: bytes, dst: int, base: int, idx: int, disp8: int) {
+    rex = 0x48
+    if dst >= 8 { rex = rex | 4 }
+    if idx >= 8 { rex = rex | 2 }
+    if base >= 8 { rex = rex | 1 }
+    x64_b2(code, rex, 0x8B)
+    x64_emit_sib8(code, dst, base, idx, disp8)
+}
+
+pure fn x64_str64_sib8(code: bytes, src: int, base: int, idx: int, disp8: int) {
+    rex = 0x48
+    if src >= 8 { rex = rex | 4 }
+    if idx >= 8 { rex = rex | 2 }
+    if base >= 8 { rex = rex | 1 }
+    x64_b2(code, rex, 0x89)
+    x64_emit_sib8(code, src, base, idx, disp8)
+}
+
+pure fn x64_ldrb_sib(code: bytes, dst: int, base: int, idx: int) {
+    rex = 0x40
+    if dst >= 8 { rex = rex | 4 }
+    if idx >= 8 { rex = rex | 2 }
+    if base >= 8 { rex = rex | 1 }
+    if rex != 0x40 { bytes_push(code, rex) }
+    x64_b2(code, 0x0F, 0xB6)
+    sib = ((idx & 7) << 3) | (base & 7)
+    if (base & 7) == 5 {
+        x64_b3(code, 0x44 | ((dst & 7) << 3), sib, 0)
+    } else {
+        x64_b2(code, 0x04 | ((dst & 7) << 3), sib)
+    }
+}
+
+pure fn x64_strb_sib(code: bytes, src: int, base: int, idx: int) {
+    rex = 0x40
+    if src >= 8 { rex = rex | 4 }
+    if idx >= 8 { rex = rex | 2 }
+    if base >= 8 { rex = rex | 1 }
+    if rex != 0x40 or src >= 4 { bytes_push(code, rex) }
+    bytes_push(code, 0x88)
+    sib = ((idx & 7) << 3) | (base & 7)
+    if (base & 7) == 5 {
+        x64_b3(code, 0x44 | ((src & 7) << 3), sib, 0)
+    } else {
+        x64_b2(code, 0x04 | ((src & 7) << 3), sib)
+    }
+}
+
+pure fn x64_vmovupd_ld_sib(code: bytes, dst_y: int, base: int, idx: int, disp8: int) {
+    x64_vex3(code, dst_y, idx, base, 1, 0, 0, 1, 1)
+    bytes_push(code, 0x10)
+    x64_emit_sib8(code, dst_y, base, idx, disp8)
+}
+
+pure fn x64_vmovupd_st_sib(code: bytes, src_y: int, base: int, idx: int, disp8: int) {
+    x64_vex3(code, src_y, idx, base, 1, 0, 0, 1, 1)
+    bytes_push(code, 0x11)
+    x64_emit_sib8(code, src_y, base, idx, disp8)
+}
+
+pure fn x64_vbroadcastsd_r(code: bytes, dst_y: int, src_x: int) {
+    x64_vex3(code, dst_y, 0, src_x, 2, 0, 0, 1, 1)
+    modrm = (0xC0 | ((dst_y & 7) << 3)) | (src_x & 7)
+    x64_b2(code, 0x19, modrm)
+}
+
+pure fn x64_vbroadcastsd_sib(code: bytes, dst_y: int, base: int, idx: int, disp8: int) {
+    x64_vex3(code, dst_y, idx, base, 2, 0, 0, 1, 1)
+    bytes_push(code, 0x19)
+    x64_emit_sib8(code, dst_y, base, idx, disp8)
+}
+
+pure fn x64_vaddpd_rr(code: bytes, dst_y: int, s1_y: int, s2_y: int) {
+    x64_vex3(code, dst_y, 0, s2_y, 1, 0, s1_y, 1, 1)
+    modrm = (0xC0 | ((dst_y & 7) << 3)) | (s2_y & 7)
+    x64_b2(code, 0x58, modrm)
+}
+
+pure fn x64_vaddpd_sib(code: bytes, dst_y: int, s1_y: int, base: int, idx: int, disp8: int) {
+    x64_vex3(code, dst_y, idx, base, 1, 0, s1_y, 1, 1)
+    bytes_push(code, 0x58)
+    x64_emit_sib8(code, dst_y, base, idx, disp8)
+}
+
+pure fn x64_vsubpd_sib(code: bytes, dst_y: int, s1_y: int, base: int, idx: int, disp8: int) {
+    x64_vex3(code, dst_y, idx, base, 1, 0, s1_y, 1, 1)
+    bytes_push(code, 0x5C)
+    x64_emit_sib8(code, dst_y, base, idx, disp8)
+}
+
+pure fn x64_vmulpd_sib(code: bytes, dst_y: int, s1_y: int, base: int, idx: int, disp8: int) {
+    x64_vex3(code, dst_y, idx, base, 1, 0, s1_y, 1, 1)
+    bytes_push(code, 0x59)
+    x64_emit_sib8(code, dst_y, base, idx, disp8)
+}
+
+pure fn x64_vfmadd231pd_sib(code: bytes, dst_y: int, s1_y: int, base: int, idx: int, disp8: int) {
+    x64_vex3(code, dst_y, idx, base, 2, 1, s1_y, 1, 1)
+    bytes_push(code, 0xB8)
+    x64_emit_sib8(code, dst_y, base, idx, disp8)
+}
+
+pure fn x64_vfmadd213pd_rr(code: bytes, dst_y: int, s1_y: int, s2_y: int) {
+    x64_vex3(code, dst_y, 0, s2_y, 2, 1, s1_y, 1, 1)
+    modrm = (0xC0 | ((dst_y & 7) << 3)) | (s2_y & 7)
+    x64_b2(code, 0xA8, modrm)
+}
+
+pure fn x64_vmovsd_ld_sib(code: bytes, dst_x: int, base: int, idx: int, disp8: int) {
+    x64_vex3(code, dst_x, idx, base, 1, 0, 0, 0, 3)
+    bytes_push(code, 0x10)
+    x64_emit_sib8(code, dst_x, base, idx, disp8)
+}
+
+pure fn x64_vmovsd_st_sib(code: bytes, src_x: int, base: int, idx: int, disp8: int) {
+    x64_vex3(code, src_x, idx, base, 1, 0, 0, 0, 3)
+    bytes_push(code, 0x11)
+    x64_emit_sib8(code, src_x, base, idx, disp8)
+}
+
+pure fn x64_vfmadd231sd_sib(code: bytes, dst_x: int, s1_x: int, base: int, idx: int, disp8: int) {
+    x64_vex3(code, dst_x, idx, base, 2, 1, s1_x, 0, 1)
+    bytes_push(code, 0xB9)
+    x64_emit_sib8(code, dst_x, base, idx, disp8)
+}
+
+pure fn x64_vxorpd_rr(code: bytes, dst_y: int, s1_y: int, s2_y: int) {
+    x64_vex3(code, dst_y, 0, s2_y, 1, 0, s1_y, 1, 1)
+    modrm = (0xC0 | ((dst_y & 7) << 3)) | (s2_y & 7)
+    x64_b2(code, 0x57, modrm)
+}
+
+pure fn x64_vmaxpd_rr(code: bytes, dst_y: int, s1_y: int, s2_y: int) {
+    x64_vex3(code, dst_y, 0, s2_y, 1, 0, s1_y, 1, 1)
+    modrm = (0xC0 | ((dst_y & 7) << 3)) | (s2_y & 7)
+    x64_b2(code, 0x5F, modrm)
+}
+
+pure fn x64_vhaddpd_128_rr(code: bytes, dst_x: int, s1_x: int, s2_x: int) {
+    x64_vex3(code, dst_x, 0, s2_x, 1, 0, s1_x, 0, 1)
+    modrm = (0xC0 | ((dst_x & 7) << 3)) | (s2_x & 7)
+    x64_b2(code, 0x7C, modrm)
+}
+
+pure fn x64_vextractf128(code: bytes, dst_x: int, src_y: int, imm8: int) {
+    x64_vex3(code, src_y, 0, dst_x, 3, 0, 0, 1, 1)
+    modrm = (0xC0 | ((src_y & 7) << 3)) | (dst_x & 7)
+    x64_b3(code, 0x19, modrm, imm8 & 1)
+}
+
+pure fn x64_vaddpd_128_rr(code: bytes, dst_x: int, s1_x: int, s2_x: int) {
+    x64_vex3(code, dst_x, 0, s2_x, 1, 0, s1_x, 0, 1)
+    modrm = (0xC0 | ((dst_x & 7) << 3)) | (s2_x & 7)
+    x64_b2(code, 0x58, modrm)
+}
+
+pure fn x64_vfmadd213sd_xmm0_xmm1_xmm2(code: bytes) {
+    x64_vex3(code, 0, 0, 2, 2, 1, 1, 0, 1)
+    x64_b2(code, 0xA9, 0xC2)
+}
+
+pure fn x64_jcc(code: bytes, cc: int) int {
+    bytes_push(code, 0x0F)
+    bytes_push(code, cc)
+    pos = len(code)
+    push_u32(code, 0)
+    return pos
+}
+
+pure fn x64_rex_opt(code: bytes, reg: int, rm: int) {
+    r = (reg >> 3) & 1
+    b = (rm >> 3) & 1
+    if r != 0 or b != 0 {
+        bytes_push(code, (0x40 | (r << 2)) | b)
+    }
+}
+
+pure fn x64_emit_modrm_disp(code: bytes, reg: int, base: int, disp: int) {
+    r = reg & 7
+    b = base & 7
+    if disp == 0 and b != 5 {
+        bytes_push(code, (r << 3) | b)
+        if b == 4 { bytes_push(code, 0x24) }
+    } elif disp >= -128 and disp <= 127 {
+        bytes_push(code, (0x40 | (r << 3)) | b)
+        if b == 4 { bytes_push(code, 0x24) }
+        bytes_push(code, disp & 255)
+    } else {
+        bytes_push(code, (0x80 | (r << 3)) | b)
+        if b == 4 { bytes_push(code, 0x24) }
+        push_u32(code, disp)
+    }
+}
+
+pure fn x64_movdqu_ld(code: bytes, dst_x: int, base: int, disp: int) {
+    bytes_push(code, 0xF3)
+    x64_rex_opt(code, dst_x, base)
+    x64_b2(code, 0x0F, 0x6F)
+    x64_emit_modrm_disp(code, dst_x, base, disp)
+}
+
+pure fn x64_movdqu_st(code: bytes, src_x: int, base: int, disp: int) {
+    bytes_push(code, 0xF3)
+    x64_rex_opt(code, src_x, base)
+    x64_b2(code, 0x0F, 0x7F)
+    x64_emit_modrm_disp(code, src_x, base, disp)
+}
+
+pure fn x64_movdqa_rr(code: bytes, dst_x: int, src_x: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0x6F, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_por_rr(code: bytes, dst_x: int, src_x: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0xEB, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_paddd_rr(code: bytes, dst_x: int, src_x: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0xFE, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_paddd_mem(code: bytes, dst_x: int, base: int, disp: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, dst_x, base)
+    x64_b2(code, 0x0F, 0xFE)
+    x64_emit_modrm_disp(code, dst_x, base, disp)
+}
+
+pure fn x64_pshufb_rr(code: bytes, dst_x: int, src_x: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b4(code, 0x0F, 0x38, 0x00, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_pshufd_ri(code: bytes, dst_x: int, src_x: int, imm8: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b4(code, 0x0F, 0x70, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7), imm8 & 255)
+}
+
+pure fn x64_palignr_rri(code: bytes, dst_x: int, src_x: int, imm8: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b5(code, 0x0F, 0x3A, 0x0F, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7), imm8 & 255)
+}
+
+pure fn x64_movd_xr(code: bytes, dst_x: int, src_r: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, dst_x, src_r)
+    x64_b3(code, 0x0F, 0x6E, (0xC0 | ((dst_x & 7) << 3)) | (src_r & 7))
+}
+
+pure fn x64_movd_rx(code: bytes, dst_r: int, src_x: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, src_x, dst_r)
+    x64_b3(code, 0x0F, 0x7E, (0xC0 | ((src_x & 7) << 3)) | (dst_r & 7))
+}
+
+pure fn x64_pslldq_ri(code: bytes, dst_x: int, imm8: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, 0, dst_x)
+    x64_b4(code, 0x0F, 0x73, 0xF8 | (dst_x & 7), imm8 & 255)
+}
+
+pure fn x64_psrldq_ri(code: bytes, dst_x: int, imm8: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, 0, dst_x)
+    x64_b4(code, 0x0F, 0x73, 0xD8 | (dst_x & 7), imm8 & 255)
+}
+
+pure fn x64_sha256rnds2_rr(code: bytes, dst_x: int, src_x: int) {
+    # SHA256RNDS2 xmm1, xmm2, <XMM0>: NP 0F 38 CB /r
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b4(code, 0x0F, 0x38, 0xCB, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_sha256msg1_rr(code: bytes, dst_x: int, src_x: int) {
+    # SHA256MSG1 xmm1, xmm2: NP 0F 38 CC /r
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b4(code, 0x0F, 0x38, 0xCC, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_sha256msg2_rr(code: bytes, dst_x: int, src_x: int) {
+    # SHA256MSG2 xmm1, xmm2: NP 0F 38 CD /r
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b4(code, 0x0F, 0x38, 0xCD, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_pmovmskb_rx(code: bytes, dst_r: int, src_x: int) {
+    # PMOVMSKB r32, xmm: 66 [REX] 0F D7 /r
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, dst_r, src_x)
+    x64_b3(code, 0x0F, 0xD7, (0xC0 | ((dst_r & 7) << 3)) | (src_x & 7))
+}
+
+# Baseline SSE2 widening signed i8 -> i16 -> i32 -> i64 dot-product encoders (100% pure, 0 allow):
+pure fn x64_pxor_rr(code: bytes, dst_x: int, src_x: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0xEF, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_punpcklbw_rr(code: bytes, dst_x: int, src_x: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0x60, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_punpckhbw_rr(code: bytes, dst_x: int, src_x: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0x68, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_psraw_ri(code: bytes, dst_x: int, imm8: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, 0, dst_x)
+    x64_b4(code, 0x0F, 0x71, 0xE0 | (dst_x & 7), imm8 & 255)
+}
+
+pure fn x64_pmaddwd_rr(code: bytes, dst_x: int, src_x: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0xF5, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_psrad_ri(code: bytes, dst_x: int, imm8: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, 0, dst_x)
+    x64_b4(code, 0x0F, 0x72, 0xE0 | (dst_x & 7), imm8 & 255)
+}
+
+pure fn x64_punpckldq_rr(code: bytes, dst_x: int, src_x: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0x62, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_punpckhdq_rr(code: bytes, dst_x: int, src_x: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0x6A, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_paddq_rr(code: bytes, dst_x: int, src_x: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0xD4, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_movq_rx(code: bytes, dst_r: int, src_x: int) {
+    bytes_push(code, 0x66)
+    rex = (0x48 | (((src_x >> 3) & 1) << 2)) | ((dst_r >> 3) & 1)
+    x64_b4(code, rex, 0x0F, 0x7E, (0xC0 | ((src_x & 7) << 3)) | (dst_r & 7))
+}
+
+pure fn x64_movq_xr(code: bytes, dst_x: int, src_r: int) {
+    bytes_push(code, 0x66)
+    rex = (0x48 | (((dst_x >> 3) & 1) << 2)) | ((src_r >> 3) & 1)
+    x64_b4(code, rex, 0x0F, 0x6E, (0xC0 | ((dst_x & 7) << 3)) | (src_r & 7))
+}
+
+pure fn x64_cvtdq2pd_rr(code: bytes, dst_x: int, src_x: int) {
+    bytes_push(code, 0xF3)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0xE6, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_movupd_ld(code: bytes, dst_x: int, base: int, disp: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, dst_x, base)
+    x64_b2(code, 0x0F, 0x10)
+    x64_emit_modrm_disp(code, dst_x, base, disp)
+}
+
+pure fn x64_mulpd_rr(code: bytes, dst_x: int, src_x: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0x59, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_addpd_rr(code: bytes, dst_x: int, src_x: int) {
+    bytes_push(code, 0x66)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0x58, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_movhlps_rr(code: bytes, dst_x: int, src_x: int) {
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0x12, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+# Pure SSE2 32/16/8/1-byte bulk memcpy emitter (clobbers ONLY rax, r9, r10, r11, xmm0, xmm1; Win64-safe!)
+# Caller must pass dst_r, src_r, len_r outside {0, 9, 10, 11} (e.g. rdi=7, rsi=6, rcx=1).
+pure fn x64_emit_simd_memcpy(code: bytes, dst_r: int, src_r: int, len_r: int) {
+    x64_mov_rr(code, 10, dst_r)
+    x64_mov_rr(code, 11, src_r)
+    x64_mov_rr(code, 9, len_r)
+    # 32-byte SSE2 loop (xmm0, xmm1 ONLY — Win64 volatile!)
+    l_xmc32 = len(code)
+    x64_cmp_ri8(code, 9, 32)
+    j_xmc16 = x64_jcc(code, 0x8C)
+    x64_movdqu_ld(code, 0, 11, 0)
+    x64_movdqu_ld(code, 1, 11, 16)
+    x64_movdqu_st(code, 0, 10, 0)
+    x64_movdqu_st(code, 1, 10, 16)
+    x64_add_ri8(code, 11, 32)
+    x64_add_ri8(code, 10, 32)
+    x64_sub_ri8(code, 9, 32)
+    x64_emit_jmp_rel(code, l_xmc32)
+    x64_patch_rel32(code, j_xmc16, len(code))
+    # 16-byte SSE2 tail
+    x64_cmp_ri8(code, 9, 16)
+    j_xmc8 = x64_jcc(code, 0x8C)
+    x64_movdqu_ld(code, 0, 11, 0)
+    x64_movdqu_st(code, 0, 10, 0)
+    x64_add_ri8(code, 11, 16)
+    x64_add_ri8(code, 10, 16)
+    x64_sub_ri8(code, 9, 16)
+    x64_patch_rel32(code, j_xmc8, len(code))
+    # 8-byte scalar tail
+    x64_cmp_ri8(code, 9, 8)
+    j_xmc1 = x64_jcc(code, 0x8C)
+    x64_ldr64_off(code, 0, 11, 0)
+    x64_str64_off(code, 0, 10, 0)
+    x64_add_ri8(code, 11, 8)
+    x64_add_ri8(code, 10, 8)
+    x64_sub_ri8(code, 9, 8)
+    x64_patch_rel32(code, j_xmc1, len(code))
+    # 0..7-byte tail
+    l_xmct = len(code)
+    x64_test_rr(code, 9)
+    j_xmcdone = x64_jcc(code, 0x8E)
+    # movzx eax, byte ptr [r11]; mov byte ptr [r10], al
+    x64_b4(code, 0x41, 0x0F, 0xB6, 0x03)
+    x64_b3(code, 0x41, 0x88, 0x02)
+    x64_add_ri8(code, 11, 1)
+    x64_add_ri8(code, 10, 1)
+    x64_sub_ri8(code, 9, 1)
+    x64_emit_jmp_rel(code, l_xmct)
+    x64_patch_rel32(code, j_xmcdone, len(code))
+}
+
+# =============================================================================
+# v0.8.0 M1: Pure SSE2 + AVX2/FMA f32 SIMD Encoders (0 allow; Win64 + SysV ABI safe)
+# =============================================================================
+
+pure fn x64_vmovups_ld(code: bytes, dst_y: int, base: int, disp: int) {
+    # VEX.256.0F.WIG 10 /r: vmovups ymm, [base + disp]
+    x64_vex3(code, dst_y, 0, base, 1, 0, 0, 1, 0)
+    bytes_push(code, 0x10)
+    x64_emit_modrm_disp(code, dst_y, base, disp)
+}
+
+pure fn x64_vmovups_st(code: bytes, src_y: int, base: int, disp: int) {
+    # VEX.256.0F.WIG 11 /r: vmovups [base + disp], ymm
+    x64_vex3(code, src_y, 0, base, 1, 0, 0, 1, 0)
+    bytes_push(code, 0x11)
+    x64_emit_modrm_disp(code, src_y, base, disp)
+}
+
+pure fn x64_vfmadd231ps_rr(code: bytes, dst_y: int, s1_y: int, s2_y: int) {
+    # VEX.256.66.0F38.W0 B8 /r: vfmadd231ps ymm_d, ymm_n, ymm_m
+    x64_vex3(code, dst_y, 0, s2_y, 2, 0, s1_y, 1, 1)
+    x64_b2(code, 0xB8, (0xC0 | ((dst_y & 7) << 3)) | (s2_y & 7))
+}
+
+pure fn x64_vfmadd231ps_mem(code: bytes, dst_y: int, s1_y: int, base: int, disp: int) {
+    # VEX.256.66.0F38.W0 B8 /r: vfmadd231ps ymm_d, ymm_n, [base + disp]
+    x64_vex3(code, dst_y, 0, base, 2, 0, s1_y, 1, 1)
+    bytes_push(code, 0xB8)
+    x64_emit_modrm_disp(code, dst_y, base, disp)
+}
+
+pure fn x64_vaddps_rr(code: bytes, dst_y: int, s1_y: int, s2_y: int) {
+    # VEX.256.0F.WIG 58 /r: vaddps ymm_d, ymm_n, ymm_m
+    x64_vex3(code, dst_y, 0, s2_y, 1, 0, s1_y, 1, 0)
+    x64_b2(code, 0x58, (0xC0 | ((dst_y & 7) << 3)) | (s2_y & 7))
+}
+
+pure fn x64_vaddps_128_rr(code: bytes, dst_x: int, s1_x: int, s2_x: int) {
+    # VEX.128.0F.WIG 58 /r: vaddps xmm_d, xmm_n, xmm_m
+    x64_vex3(code, dst_x, 0, s2_x, 1, 0, s1_x, 0, 0)
+    x64_b2(code, 0x58, (0xC0 | ((dst_x & 7) << 3)) | (s2_x & 7))
+}
+
+pure fn x64_vxorps_rr(code: bytes, dst_y: int, s1_y: int, s2_y: int) {
+    # VEX.256.0F.WIG 57 /r: vxorps ymm_d, ymm_n, ymm_m
+    x64_vex3(code, dst_y, 0, s2_y, 1, 0, s1_y, 1, 0)
+    x64_b2(code, 0x57, (0xC0 | ((dst_y & 7) << 3)) | (s2_y & 7))
+}
+
+pure fn x64_vbroadcastss_r(code: bytes, dst_y: int, src_x: int) {
+    # VEX.256.66.0F38.W0 18 /r: vbroadcastss ymm_d, xmm_m (AVX2)
+    x64_vex3(code, dst_y, 0, src_x, 2, 0, 0, 1, 1)
+    x64_b2(code, 0x18, (0xC0 | ((dst_y & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_movups_ld(code: bytes, dst_x: int, base: int, disp: int) {
+    # NP [REX] 0F 10 /r: movups xmm, [base + disp]
+    x64_rex_opt(code, dst_x, base)
+    x64_b2(code, 0x0F, 0x10)
+    x64_emit_modrm_disp(code, dst_x, base, disp)
+}
+
+pure fn x64_movups_st(code: bytes, src_x: int, base: int, disp: int) {
+    # NP [REX] 0F 11 /r: movups [base + disp], xmm
+    x64_rex_opt(code, src_x, base)
+    x64_b2(code, 0x0F, 0x11)
+    x64_emit_modrm_disp(code, src_x, base, disp)
+}
+
+pure fn x64_mulps_rr(code: bytes, dst_x: int, src_x: int) {
+    # NP [REX] 0F 59 /r: mulps xmm_d, xmm_s
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0x59, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_addps_rr(code: bytes, dst_x: int, src_x: int) {
+    # NP [REX] 0F 58 /r: addps xmm_d, xmm_s
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0x58, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_xorps_rr(code: bytes, dst_x: int, src_x: int) {
+    # NP [REX] 0F 57 /r: xorps xmm_d, xmm_s
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0x57, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_shufps_rri(code: bytes, dst_x: int, src_x: int, imm8: int) {
+    # NP [REX] 0F C6 /r ib: shufps xmm_d, xmm_s, imm8
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b4(code, 0x0F, 0xC6, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7), imm8 & 255)
+}
+
+pure fn x64_movss_ld(code: bytes, dst_x: int, base: int, disp: int) {
+    # F3 [REX] 0F 10 /r: movss xmm, [base + disp]
+    bytes_push(code, 0xF3)
+    x64_rex_opt(code, dst_x, base)
+    x64_b2(code, 0x0F, 0x10)
+    x64_emit_modrm_disp(code, dst_x, base, disp)
+}
+
+pure fn x64_movss_st(code: bytes, src_x: int, base: int, disp: int) {
+    # F3 [REX] 0F 11 /r: movss [base + disp], xmm
+    bytes_push(code, 0xF3)
+    x64_rex_opt(code, src_x, base)
+    x64_b2(code, 0x0F, 0x11)
+    x64_emit_modrm_disp(code, src_x, base, disp)
+}
+
+pure fn x64_mulss_rr(code: bytes, dst_x: int, src_x: int) {
+    # F3 [REX] 0F 59 /r: mulss xmm_d, xmm_s
+    bytes_push(code, 0xF3)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0x59, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_addss_rr(code: bytes, dst_x: int, src_x: int) {
+    # F3 [REX] 0F 58 /r: addss xmm_d, xmm_s
+    bytes_push(code, 0xF3)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0x58, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_cvtss2sd_rr(code: bytes, dst_x: int, src_x: int) {
+    # F3 [REX] 0F 5A /r: cvtss2sd xmm_d, xmm_s
+    bytes_push(code, 0xF3)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0x5A, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}
+
+pure fn x64_cvtsd2ss_rr(code: bytes, dst_x: int, src_x: int) {
+    # F2 [REX] 0F 5A /r: cvtsd2ss xmm_d, xmm_s
+    bytes_push(code, 0xF2)
+    x64_rex_opt(code, dst_x, src_x)
+    x64_b3(code, 0x0F, 0x5A, (0xC0 | ((dst_x & 7) << 3)) | (src_x & 7))
+}

@@ -1,0 +1,911 @@
+# std/dns.spar — Pure zero-C RFC 1035 DNS resolver in Spar
+# Transport: zero-libc udp_exchange_ipv4 + RFC 1035 TCP fallback (tcp_connect_ipv4 / tcp_read_into)
+# Import with: `use std/dns allow net.connect, fs.read, alloc`
+
+allow net.connect
+allow fs.read
+allow alloc
+
+# -----------------------------------------------------------------------------
+# 1. Pure Strict IPv4 Helpers
+# -----------------------------------------------------------------------------
+
+pure fn dns_ipv4_parse(host: str) int ! str {
+    # Strict dotted IPv4 "a.b.c.d" -> Linux network-byte-order u32 (a | b<<8 | c<<16 | d<<24).
+    # Rejects empty/short/long inputs, leading/trailing dots, empty octets, >3 digits,
+    # octal-ambiguous leading zeros ("01.2.3.4", "00.0.0.0"), non-digits, and values > 255.
+    n = len(host)
+    if (n < 7) or (n > 15) {
+        fail "dns: invalid IPv4 address: " + host
+    }
+    oct = 0
+    val = 0
+    digits = 0
+    res = 0
+    for i in 0..n {
+        c = str_byte(host, i)
+        if c == 46 {
+            if (digits == 0) or (oct >= 3) {
+                fail "dns: invalid IPv4 address: " + host
+            }
+            res = res | (val << (oct * 8))
+            oct += 1
+            val = 0
+            digits = 0
+        } elif (c >= 48) and (c <= 57) {
+            if (digits == 1) and (val == 0) {
+                fail "dns: IPv4 octet has leading zero: " + host
+            }
+            digits += 1
+            if digits > 3 {
+                fail "dns: IPv4 octet exceeds 3 digits: " + host
+            }
+            val = (val * 10) + (c - 48)
+            if val > 255 {
+                fail "dns: IPv4 octet out of range: " + host
+            }
+        } else {
+            fail "dns: invalid character in IPv4 address: " + host
+        }
+    }
+    if (digits == 0) or (oct != 3) {
+        fail "dns: incomplete IPv4 address: " + host
+    }
+    return res | (val << 24)
+}
+
+pure fn dns_is_ipv4(host: str) bool {
+    n = len(host)
+    if (n < 7) or (n > 15) {
+        return false
+    }
+    oct = 0
+    val = 0
+    digits = 0
+    for i in 0..n {
+        c = str_byte(host, i)
+        if c == 46 {
+            if (digits == 0) or (oct >= 3) {
+                return false
+            }
+            oct += 1
+            val = 0
+            digits = 0
+        } elif (c >= 48) and (c <= 57) {
+            if (digits == 1) and (val == 0) {
+                return false
+            }
+            digits += 1
+            if digits > 3 {
+                return false
+            }
+            val = (val * 10) + (c - 48)
+            if val > 255 {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    if (digits == 0) or (oct != 3) {
+        return false
+    }
+    return true
+}
+
+pure fn dns_ipv4_to_str(a: int, b: int, c: int, d: int) str {
+    return int_to_str(a & 255) + "." + int_to_str(b & 255) + "." + int_to_str(c & 255) + "." + int_to_str(d & 255)
+}
+
+# -----------------------------------------------------------------------------
+# 2. Internal ASCII, Wire & Hostname Validation Helpers
+# -----------------------------------------------------------------------------
+
+pure fn _dns_ascii_lower(c: int) int {
+    if (c >= 65) and (c <= 90) {
+        return c + 32
+    }
+    return c
+}
+
+pure fn _dns_is_label_char(c: int) bool {
+    if (c >= 65) and (c <= 90) { return true }
+    if (c >= 97) and (c <= 122) { return true }
+    if (c >= 48) and (c <= 57) { return true }
+    if (c == 45) or (c == 95) { return true }
+    return false
+}
+
+pure fn _dns_u16(b: bytes, off: int) int {
+    return (bytes_get(b, off) << 8) | bytes_get(b, off + 1)
+}
+
+fn _dns_push_u16(b: bytes, v: int) {
+    bytes_push(b, (v >> 8) & 255)
+    bytes_push(b, v & 255)
+}
+
+pure fn _dns_validate_host_len(hostname: str) int ! str {
+    n = len(hostname)
+    if n == 0 {
+        fail "dns: empty hostname"
+    }
+    if str_byte(hostname, n - 1) == 46 {
+        n = n - 1
+    }
+    if n == 0 {
+        fail "dns: empty hostname"
+    }
+    if n > 253 {
+        fail "dns: hostname exceeds 253 bytes"
+    }
+    label_len = 0
+    last_c = 0
+    for i in 0..n {
+        c = str_byte(hostname, i)
+        if c == 46 {
+            if label_len == 0 {
+                fail "dns: empty label in hostname"
+            }
+            if last_c == 45 {
+                fail "dns: label cannot end with hyphen"
+            }
+            label_len = 0
+            last_c = 0
+        } else {
+            if not _dns_is_label_char(c) {
+                fail "dns: invalid character in hostname"
+            }
+            if (label_len == 0) and (c == 45) {
+                fail "dns: label cannot start with hyphen"
+            }
+            label_len += 1
+            if label_len > 63 {
+                fail "dns: label exceeds 63 bytes"
+            }
+            last_c = c
+        }
+    }
+    if label_len == 0 {
+        fail "dns: empty trailing label in hostname"
+    }
+    if last_c == 45 {
+        fail "dns: label cannot end with hyphen"
+    }
+    return n
+}
+
+fn _dns_normalize_host(hostname: str) str ! str {
+    eff_len = try _dns_validate_host_len(hostname) with "validating DNS hostname"
+    buf = bytes_new(eff_len + 4)
+    for i in 0..eff_len {
+        bytes_push(buf, _dns_ascii_lower(str_byte(hostname, i)))
+    }
+    return str_slice(buf, 0, eff_len)
+}
+
+pure fn _dns_slice_eq_host_ci(s: str, start: int, end: int, norm_target: str) bool {
+    e = end
+    if (e > start) and (str_byte(s, e - 1) == 46) {
+        e = e - 1
+    }
+    tlen = len(norm_target)
+    if (e - start) != tlen {
+        return false
+    }
+    for i in 0..tlen {
+        if _dns_ascii_lower(str_byte(s, start + i)) != str_byte(norm_target, i) {
+            return false
+        }
+    }
+    return true
+}
+
+# -----------------------------------------------------------------------------
+# 3. RFC 1035 Query Wire Encoding
+# -----------------------------------------------------------------------------
+
+fn dns_build_query(txid: int, hostname: str) bytes ! str {
+    eff_len = try _dns_validate_host_len(hostname) with "building DNS query"
+    pkt = bytes_new(eff_len + 32)
+    # Header (12 bytes): TXID, FLAGS=0x0100 (standard query, RD=1), QDCOUNT=1, AN/NS/AR=0
+    _dns_push_u16(pkt, txid & 65535)
+    _dns_push_u16(pkt, 0x0100)
+    _dns_push_u16(pkt, 1)
+    _dns_push_u16(pkt, 0)
+    _dns_push_u16(pkt, 0)
+    _dns_push_u16(pkt, 0)
+    # Question QNAME: length-prefixed labels terminated by 0x00
+    pos = 0
+    for pos < eff_len {
+        end = pos
+        for (end < eff_len) and (str_byte(hostname, end) != 46) {
+            end += 1
+        }
+        llen = end - pos
+        bytes_push(pkt, llen & 255)
+        for k in pos..end {
+            bytes_push(pkt, str_byte(hostname, k))
+        }
+        pos = end + 1
+    }
+    bytes_push(pkt, 0)
+    # QTYPE=1 (A), QCLASS=1 (IN)
+    _dns_push_u16(pkt, 1)
+    _dns_push_u16(pkt, 1)
+    return pkt
+}
+
+# -----------------------------------------------------------------------------
+# 4. Hardened RFC 1035 Name Decompression & Response Parser
+# -----------------------------------------------------------------------------
+
+pure fn _dns_visited_has(visited: [int], vlen: int, off: int) bool {
+    for i in 0..vlen {
+        if visited[i] == off {
+            return true
+        }
+    }
+    return false
+}
+
+pure fn _dns_buf_eq_str(buf: bytes, lo: int, hi: int, s: str) bool {
+    n = hi - lo
+    if n != len(s) {
+        return false
+    }
+    for i in 0..n {
+        if bytes_get(buf, lo + i) != str_byte(s, i) {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn _dns_buf_eq_buf(buf: bytes, lo1: int, hi1: int, lo2: int, hi2: int) bool {
+    n = hi1 - lo1
+    if n != (hi2 - lo2) {
+        return false
+    }
+    for i in 0..n {
+        if bytes_get(buf, lo1 + i) != bytes_get(buf, lo2 + i) {
+            return false
+        }
+    }
+    return true
+}
+
+fn _dns_read_name(pkt: bytes, start_off: int, next_out: [int], visited: [int], name_buf: bytes) int ! str {
+    plen = len(pkt)
+    if (start_off < 12) or (start_off >= plen) {
+        fail "dns: name offset out of bounds"
+    }
+    off = start_off
+    next_off = -1
+    jumped = false
+    jumps = 0
+    wire_len = 0
+    steps = 0
+    vlen = 0
+    name_lo = len(name_buf)
+    for true {
+        if off >= plen {
+            fail "dns: truncated domain name"
+        }
+        steps += 1
+        if steps > 165 {
+            fail "dns: domain name parsing exceeded step limit"
+        }
+        if _dns_visited_has(visited, vlen, off) {
+            fail "dns: compression pointer loop detected"
+        }
+        ints_set(visited, vlen, off)
+        vlen += 1
+        b = bytes_get(pkt, off)
+        if b == 0 {
+            if not jumped {
+                next_off = off + 1
+            }
+            break
+        }
+        tag = b & 0xC0
+        if tag == 0xC0 {
+            if (off + 1) >= plen {
+                fail "dns: truncated compression pointer"
+            }
+            ptr = ((b & 0x3F) << 8) | bytes_get(pkt, off + 1)
+            if ptr < 12 {
+                fail "dns: compression pointer into header"
+            }
+            if ptr >= plen {
+                fail "dns: compression pointer out of bounds"
+            }
+            if ptr >= off {
+                fail "dns: forward compression pointer"
+            }
+            if _dns_visited_has(visited, vlen, ptr) {
+                fail "dns: compression pointer loop detected"
+            }
+            jumps += 1
+            if jumps > 32 {
+                fail "dns: compression pointer hop limit exceeded"
+            }
+            if not jumped {
+                next_off = off + 2
+                jumped = true
+            }
+            off = ptr
+        } elif tag != 0 {
+            fail "dns: invalid reserved label type in name"
+        } else {
+            llen = b
+            if (off + 1 + llen) > plen {
+                fail "dns: truncated label in name"
+            }
+            if (wire_len + 1 + llen) > 254 {
+                fail "dns: decompressed domain name exceeds 255 bytes"
+            }
+            wire_len = wire_len + 1 + llen
+            if len(name_buf) > name_lo {
+                bytes_push(name_buf, 46)
+            }
+            for k in 0..llen {
+                c = bytes_get(pkt, off + 1 + k)
+                if not _dns_is_label_char(c) {
+                    fail "dns: invalid character in response label"
+                }
+                bytes_push(name_buf, _dns_ascii_lower(c))
+            }
+            off = off + 1 + llen
+        }
+    }
+    if next_off < 0 {
+        fail "dns: unterminated domain name"
+    }
+    name_hi = len(name_buf)
+    ints_set(next_out, 0, next_off)
+    ints_set(next_out, 1, name_lo)
+    ints_set(next_out, 2, name_hi)
+    return name_hi - name_lo
+}
+
+fn dns_parse_response(pkt: bytes, expected_txid: int, expected_host: str) str ! str {
+    norm_expected = try _dns_normalize_host(expected_host) with "normalizing expected DNS host"
+    plen = len(pkt)
+    if plen < 12 {
+        fail "dns: response shorter than 12-byte header"
+    }
+    txid = _dns_u16(pkt, 0)
+    if txid != (expected_txid & 65535) {
+        fail "dns: transaction ID mismatch"
+    }
+    flags = _dns_u16(pkt, 2)
+    qr = (flags >> 15) & 1
+    if qr != 1 {
+        fail "dns: packet is not a response (QR=0)"
+    }
+    opcode = (flags >> 11) & 15
+    if opcode != 0 {
+        fail "dns: unexpected response OPCODE"
+    }
+    tc = (flags >> 9) & 1
+    if tc != 0 {
+        fail "dns: response truncated (TC=1)"
+    }
+    rcode = flags & 15
+    if rcode == 1 {
+        fail "dns: server returned FORMERR (1)"
+    }
+    if rcode == 2 {
+        fail "dns: server returned SERVFAIL (2)"
+    }
+    if rcode == 3 {
+        fail "dns: server returned NXDOMAIN (3) for " + expected_host
+    }
+    if rcode == 4 {
+        fail "dns: server returned NOTIMP (4)"
+    }
+    if rcode == 5 {
+        fail "dns: server returned REFUSED (5)"
+    }
+    if rcode != 0 {
+        fail "dns: server returned error RCODE " + int_to_str(rcode)
+    }
+    qdcount = _dns_u16(pkt, 4)
+    if qdcount != 1 {
+        fail "dns: unexpected QDCOUNT in response (expected 1)"
+    }
+    ancount = _dns_u16(pkt, 6)
+    nscount = _dns_u16(pkt, 8)
+    arcount = _dns_u16(pkt, 10)
+    if ancount == 0 {
+        fail "dns: no A record found for " + expected_host
+    }
+    if ancount > 128 {
+        fail "dns: excessive ANCOUNT in response (max 128)"
+    }
+    # Reusable buffers allocated once per response parse (zero per-RR/per-hop mmap)
+    next_out = ints_new(4)
+    visited = ints_new(200)
+    name_buf = bytes_new((ancount * 512) + 512)
+    # Question section echo verification
+    _qlen = try _dns_read_name(pkt, 12, next_out, visited, name_buf) with "decoding DNS question name"
+    off = next_out[0]
+    qname_lo = next_out[1]
+    qname_hi = next_out[2]
+    if (off + 4) > plen {
+        fail "dns: truncated question section"
+    }
+    qtype = _dns_u16(pkt, off)
+    qclass = _dns_u16(pkt, off + 2)
+    off = off + 4
+    if not _dns_buf_eq_str(name_buf, qname_lo, qname_hi, norm_expected) {
+        fail "dns: response question name mismatch"
+    }
+    if (qtype != 1) or (qclass != 1) {
+        fail "dns: response question type/class mismatch"
+    }
+    # Pass 1: validate every RR's bounds & decode/cache owner + CNAME target names once
+    rr_meta = ints_new((ancount * 5) + 5)
+    n_rr = 0
+    for _i in 0..ancount {
+        _olen = try _dns_read_name(pkt, off, next_out, visited, name_buf) with "decoding DNS answer owner name"
+        off = next_out[0]
+        owner_lo = next_out[1]
+        owner_hi = next_out[2]
+        if (off + 10) > plen {
+            fail "dns: truncated answer RR header"
+        }
+        rtype = _dns_u16(pkt, off)
+        rclass = _dns_u16(pkt, off + 2)
+        rdlen = _dns_u16(pkt, off + 8)
+        rdata_off = off + 10
+        if (rdata_off + rdlen) > plen {
+            fail "dns: answer RDATA exceeds packet length"
+        }
+        off = rdata_off + rdlen
+        if rclass == 1 {
+            if rtype == 1 {
+                if rdlen != 4 {
+                    fail "dns: invalid A record RDLENGTH"
+                }
+                base = n_rr * 5
+                ints_set(rr_meta, base, 1)
+                ints_set(rr_meta, base + 1, owner_lo)
+                ints_set(rr_meta, base + 2, owner_hi)
+                ints_set(rr_meta, base + 3, rdata_off)
+                ints_set(rr_meta, base + 4, 4)
+                n_rr += 1
+            } elif rtype == 5 {
+                if rdlen == 0 {
+                    fail "dns: empty CNAME RDATA"
+                }
+                cname_len = try _dns_read_name(pkt, rdata_off, next_out, visited, name_buf) with "decoding CNAME RDATA"
+                if next_out[0] != (rdata_off + rdlen) {
+                    fail "dns: invalid CNAME RDATA length"
+                }
+                if cname_len == 0 {
+                    fail "dns: empty CNAME target"
+                }
+                base = n_rr * 5
+                ints_set(rr_meta, base, 5)
+                ints_set(rr_meta, base + 1, owner_lo)
+                ints_set(rr_meta, base + 2, owner_hi)
+                ints_set(rr_meta, base + 3, next_out[1])
+                ints_set(rr_meta, base + 4, next_out[2])
+                n_rr += 1
+            }
+        }
+    }
+    if ((nscount == 0) and (arcount == 0)) and (off != plen) {
+        fail "dns: unexpected trailing bytes in response"
+    }
+    # Pass 2: match A records and chase cached CNAME chain (max 8 hops, cycle-checked, zero re-decoding)
+    target_lo = qname_lo
+    target_hi = qname_hi
+    seen_targets = "\n" + norm_expected + "\n"
+    for hop in 0..9 {
+        # Prefer direct A record matching current target
+        for r in 0..n_rr {
+            base = r * 5
+            if rr_meta[base] == 1 {
+                if _dns_buf_eq_buf(name_buf, rr_meta[base + 1], rr_meta[base + 2], target_lo, target_hi) {
+                    doff = rr_meta[base + 3]
+                    return dns_ipv4_to_str(bytes_get(pkt, doff), bytes_get(pkt, doff + 1), bytes_get(pkt, doff + 2), bytes_get(pkt, doff + 3))
+                }
+            }
+        }
+        # Otherwise follow a CNAME record matching current target
+        found_cname = false
+        next_lo = 0
+        next_hi = 0
+        for r in 0..n_rr {
+            base = r * 5
+            if rr_meta[base] == 5 {
+                if _dns_buf_eq_buf(name_buf, rr_meta[base + 1], rr_meta[base + 2], target_lo, target_hi) {
+                    next_lo = rr_meta[base + 3]
+                    next_hi = rr_meta[base + 4]
+                    found_cname = true
+                    break
+                }
+            }
+        }
+        if not found_cname {
+            break
+        }
+        next_target = str_slice(name_buf, next_lo, next_hi)
+        if str_index_of(seen_targets, "\n" + next_target + "\n") >= 0 {
+            fail "dns: CNAME cycle detected"
+        }
+        if hop >= 8 {
+            fail "dns: CNAME chain exceeded maximum depth of 8"
+        }
+        seen_targets = seen_targets + next_target + "\n"
+        target_lo = next_lo
+        target_hi = next_hi
+    }
+    fail "dns: no A record found for " + expected_host
+}
+
+# -----------------------------------------------------------------------------
+# 5. Local /etc/hosts & /etc/resolv.conf Parsers
+# -----------------------------------------------------------------------------
+
+pure fn _dns_is_ws(c: int) bool {
+    return (c == 32) or (c == 9)
+}
+
+pure fn _dns_skip_ws(s: str, pos: int, end: int) int {
+    p = pos
+    for (p < end) and _dns_is_ws(str_byte(s, p)) {
+        p += 1
+    }
+    return p
+}
+
+pure fn _dns_scan_tok(s: str, pos: int, end: int) int {
+    p = pos
+    for (p < end) and (not _dns_is_ws(str_byte(s, p))) {
+        p += 1
+    }
+    return p
+}
+
+fn _dns_lookup_hosts_in(content: str, hostname: str) str {
+    norm_err = ""
+    norm = _dns_normalize_host(hostname) catch e {
+        norm_err = e
+        ""
+    }
+    if (len(norm_err) > 0) or (len(norm) == 0) {
+        return ""
+    }
+    n = len(content)
+    pos = 0
+    for pos < n {
+        le = pos
+        for (le < n) and (str_byte(content, le) != 10) {
+            le += 1
+        }
+        end = le
+        if (end > pos) and (str_byte(content, end - 1) == 13) {
+            end = end - 1
+        }
+        # Strip '#' comment
+        cm = pos
+        for (cm < end) and (str_byte(content, cm) != 35) {
+            cm += 1
+        }
+        end = cm
+        t0s = _dns_skip_ws(content, pos, end)
+        t0e = _dns_scan_tok(content, t0s, end)
+        if t0e > t0s {
+            ip_tok = str_slice(content, t0s, t0e)
+            if dns_is_ipv4(ip_tok) {
+                cur = t0e
+                for cur < end {
+                    ts = _dns_skip_ws(content, cur, end)
+                    te = _dns_scan_tok(content, ts, end)
+                    if te <= ts {
+                        break
+                    }
+                    if _dns_slice_eq_host_ci(content, ts, te, norm) {
+                        return ip_tok
+                    }
+                    cur = te
+                }
+            }
+        }
+        pos = le + 1
+    }
+    return ""
+}
+
+fn dns_lookup_hosts(hostname: str) str {
+    hpath = "/etc/hosts"
+    if host_is_windows() == 1 {
+        wh = sys_hosts_path()
+        if len(wh) > 0 { hpath = wh }
+        else { hpath = "C:\\Windows\\System32\\drivers\\etc\\hosts" }
+    }
+    raw = fs_read(hpath)
+    n = len(raw)
+    if (n <= 0) or (n > 16777216) {
+        return ""
+    }
+    return _dns_lookup_hosts_in(sanitize(str_slice(raw, 0, n)), hostname)
+}
+
+pure fn _dns_csv_has(csv: str, item: str) bool {
+    n = len(csv)
+    m = len(item)
+    pos = 0
+    for pos < n {
+        end = pos
+        for (end < n) and (str_byte(csv, end) != 44) {
+            end += 1
+        }
+        if (end - pos) == m {
+            eq = true
+            for i in 0..m {
+                if str_byte(csv, pos + i) != str_byte(item, i) {
+                    eq = false
+                    break
+                }
+            }
+            if eq {
+                return true
+            }
+        }
+        pos = end + 1
+    }
+    return false
+}
+
+pure fn dns_parse_resolv_conf(content: str) str {
+    n = len(content)
+    pos = 0
+    out = ""
+    count = 0
+    for pos < n {
+        if count >= 8 {
+            break
+        }
+        le = pos
+        for (le < n) and (str_byte(content, le) != 10) {
+            le += 1
+        }
+        end = le
+        if (end > pos) and (str_byte(content, end - 1) == 13) {
+            end = end - 1
+        }
+        # Strip '#' or ';' comment per resolv.conf(5)
+        cm = pos
+        for cm < end {
+            cc = str_byte(content, cm)
+            if (cc == 35) or (cc == 59) {
+                break
+            }
+            cm += 1
+        }
+        end = cm
+        t0s = _dns_skip_ws(content, pos, end)
+        t0e = _dns_scan_tok(content, t0s, end)
+        if (t0e - t0s) == 10 {
+            if str_slice(content, t0s, t0e) == "nameserver" {
+                t1s = _dns_skip_ws(content, t0e, end)
+                t1e = _dns_scan_tok(content, t1s, end)
+                if t1e > t1s {
+                    ns_ip = str_slice(content, t1s, t1e)
+                    if dns_is_ipv4(ns_ip) {
+                        if not _dns_csv_has(out, ns_ip) {
+                            if count > 0 {
+                                out = out + ","
+                            }
+                            out = out + ns_ip
+                            count += 1
+                        }
+                    }
+                }
+            }
+        }
+        pos = le + 1
+    }
+    return out
+}
+
+fn dns_system_nameservers() str {
+    if host_is_windows() == 1 {
+        wraw = sys_dns_servers()
+        wn = len(wraw)
+        if wn <= 0 { return "" }
+        wout = ""
+        wcnt = 0
+        wpos = 0
+        for (wpos < wn) and (wcnt < 8) {
+            wend = wpos
+            for (wend < wn) and (str_byte(wraw, wend) != 44) {
+                wend += 1
+            }
+            if wend > wpos {
+                wip = str_slice(wraw, wpos, wend)
+                if dns_is_ipv4(wip) {
+                    if not _dns_csv_has(wout, wip) {
+                        if wcnt > 0 { wout = wout + "," }
+                        wout = wout + wip
+                        wcnt += 1
+                    }
+                }
+            }
+            wpos = wend + 1
+        }
+        return wout
+    }
+    raw = fs_read("/etc/resolv.conf")
+    n = len(raw)
+    if (n <= 0) or (n > 65536) {
+        return ""
+    }
+    return dns_parse_resolv_conf(sanitize(str_slice(raw, 0, n)))
+}
+
+# -----------------------------------------------------------------------------
+# 6. Live UDP + Automatic RFC 1035 TCP Fallback Resolver
+# -----------------------------------------------------------------------------
+
+fn _dns_tcp_read_exact(fd: int, want: int) bytes ! str {
+    if want < 0 {
+        fail "dns: negative TCP read length"
+    }
+    out = taint(bytes_new(want + 16))
+    reads = 0
+    for len(out) < want {
+        reads += 1
+        if reads > 256 {
+            fail "dns: TCP fallback exceeded maximum read iterations"
+        }
+        rem = want - len(out)
+        rc = tcp_read_into(fd, out, rem)
+        if rc == -11 {
+            fail "dns: TCP fallback read timed out"
+        }
+        if rc == 0 {
+            fail "dns: TCP fallback unexpected EOF"
+        }
+        if rc < 0 {
+            fail "dns: TCP fallback read failed (errno " + int_to_str(rc) + ")"
+        }
+    }
+    if len(out) != want {
+        fail "dns: TCP fallback length mismatch"
+    }
+    return sanitize(out)
+}
+
+fn _dns_exchange_tcp(ns_nbo: int, port: int, query: bytes, timeout_ms: int) bytes ! str {
+    qlen = len(query)
+    if (qlen <= 0) or (qlen > 65535) {
+        fail "dns: invalid TCP query length"
+    }
+    fd = tcp_connect_ipv4(ns_nbo, port)
+    if fd < 0 {
+        fail "dns: TCP fallback connect failed (errno " + int_to_str(fd) + ")"
+    }
+    defer { tcp_close(fd) }
+    trc = tcp_set_timeout(fd, timeout_ms)
+    if trc < 0 {
+        fail "dns: TCP fallback failed to set socket timeout"
+    }
+    framed = bytes_new(qlen + 4)
+    _dns_push_u16(framed, qlen)
+    for i in 0..qlen {
+        bytes_push(framed, bytes_get(query, i))
+    }
+    nw = tcp_write_bytes(fd, framed)
+    if nw == -11 {
+        fail "dns: TCP fallback write timed out"
+    }
+    if nw != len(framed) {
+        fail "dns: TCP fallback short write"
+    }
+    hdr = try _dns_tcp_read_exact(fd, 2) with "reading DNS TCP length prefix"
+    rlen = _dns_u16(hdr, 0)
+    if rlen < 12 {
+        fail "dns: TCP response shorter than 12-byte header"
+    }
+    return try _dns_tcp_read_exact(fd, rlen) with "reading DNS TCP response body"
+}
+
+fn dns_resolve_via_port(hostname: str, nameserver_ip: str, port: int, timeout_ms: int) str ! str {
+    if timeout_ms <= 0 {
+        fail "dns: timeout_ms must be > 0"
+    }
+    if (port < 1) or (port > 65535) {
+        fail "dns: invalid DNS port"
+    }
+    ns_nbo = try dns_ipv4_parse(nameserver_ip) with "parsing DNS nameserver IPv4"
+    if dns_is_ipv4(hostname) {
+        return hostname
+    }
+    rb = bytes_new(4)
+    got = rand_bytes(rb, 2)
+    if got != 2 {
+        fail "dns: failed to generate random transaction ID"
+    }
+    txid = (bytes_get(rb, 0) << 8) | bytes_get(rb, 1)
+    query = try dns_build_query(txid, hostname) with "building DNS query"
+    resp_raw = taint(bytes_new(4096))
+    rc = udp_exchange_ipv4(ns_nbo, port, query, resp_raw, timeout_ms)
+    if rc == -11 {
+        fail "dns: UDP query timed out for " + hostname
+    }
+    if rc <= 0 {
+        fail "dns: UDP query failed (errno " + int_to_str(rc) + ") for " + hostname
+    }
+    if rc < 12 {
+        fail "dns: UDP response shorter than 12-byte header for " + hostname
+    }
+    resp = sanitize(resp_raw)
+    parse_err = ""
+    ip = dns_parse_response(resp, txid, hostname) catch e {
+        parse_err = e
+        ""
+    }
+    if len(parse_err) == 0 {
+        return ip
+    }
+    if str_index_of(parse_err, "truncated (TC=1)") < 0 {
+        fail parse_err
+    }
+    tcp_resp = try _dns_exchange_tcp(ns_nbo, port, query, timeout_ms) with "DNS TCP fallback exchange"
+    return try dns_parse_response(tcp_resp, txid, hostname) with "parsing DNS TCP response"
+}
+
+fn dns_resolve_via(hostname: str, nameserver_ip: str, timeout_ms: int) str ! str {
+    return try dns_resolve_via_port(hostname, nameserver_ip, 53, timeout_ms) with "resolving DNS via nameserver"
+}
+
+fn dns_resolve_timeout(hostname: str, timeout_ms: int) str ! str {
+    if timeout_ms <= 0 {
+        fail "dns: timeout_ms must be > 0"
+    }
+    if dns_is_ipv4(hostname) {
+        return hostname
+    }
+    _v = try _dns_validate_host_len(hostname) with "validating DNS hostname"
+    host_ip = dns_lookup_hosts(hostname)
+    if len(host_ip) > 0 {
+        return host_ip
+    }
+    ns_csv = dns_system_nameservers()
+    if len(ns_csv) == 0 {
+        fail "dns: no IPv4 nameservers configured in /etc/resolv.conf"
+    }
+    n = len(ns_csv)
+    pos = 0
+    last_err = "dns: resolution failed for " + hostname
+    for pos < n {
+        comma = pos
+        for (comma < n) and (str_byte(ns_csv, comma) != 44) {
+            comma += 1
+        }
+        ns_ip = str_slice(ns_csv, pos, comma)
+        if len(ns_ip) > 0 {
+            res_err = ""
+            ip = dns_resolve_via(hostname, ns_ip, timeout_ms) catch e {
+                res_err = e
+                ""
+            }
+            if (len(res_err) == 0) and (len(ip) > 0) {
+                return ip
+            }
+            last_err = res_err
+        }
+        pos = comma + 1
+    }
+    fail last_err
+}
+
+fn dns_resolve(hostname: str) str ! str {
+    return try dns_resolve_timeout(hostname, 5000) with "resolving DNS hostname"
+}

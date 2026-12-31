@@ -1,0 +1,523 @@
+# stage2_proto/spar2.spar — Experiment 1A Standalone Typed SSA Compiler Driver (AArch64 Linux)
+# Zero C, Zero LLVM, 100% Pure SparLang!
+#
+# Usage:
+#   spar2 build [--no-opt] [--dump-ssa] <in.spar> -o <out_bin>
+
+allow stdout
+allow fs.read
+allow fs.write
+allow env
+allow alloc
+
+use stage2_proto/ir
+use stage2_proto/loader allow fs.read, env, alloc
+use stage2_proto/frontend
+use stage2_proto/opt
+use stage2_proto/emit_a64
+use stage2_proto/emit_macho
+use stage2_proto/emit_x64
+use stage2_proto/emit_pe64
+use stage2_proto/emit_pe64_a64
+use stage2_proto/emit_riscv64
+use stage2_proto/emit_wasm32
+use stage2_proto/emit_spirv
+use stage2_proto/emit_wgsl
+use stage2_proto/pce
+use stage2_proto/cic_emit
+
+fn str_eq_s2(a: str, b: str) int {
+    if len(a) != len(b) { return 0 }
+    for i in 0..len(a) {
+        if str_byte(a, i) != str_byte(b, i) { return 0 }
+    }
+    return 1
+}
+
+fn s2_valid_cli_path(p: str) int {
+    n = len(p)
+    if n <= 0 or n > 1024 { return 0 }
+    for i in 0..n {
+        c = str_byte(p, i)
+        if c == 0 or c == 10 or c == 13 { return 0 }
+    }
+    return 1
+}
+
+fn dump_ssa(ir: SSA, label: str) {
+    print("=== SSA DUMP: " + label + " ===")
+    nfns = ir.meta[2]
+    nblks = ir.meta[1]
+    for fid in 0..nfns {
+        print("fn #" + int_to_str(fid) + " entry=B" + int_to_str(ir.fn_entry_blk[fid]) + " ret_ty=" + int_to_str(ir.fn_ret_ty[fid]))
+        for b in 0..nblks {
+            if ir.blk_fn[b] != fid { continue }
+            print("  B" + int_to_str(b) + " (depth=" + int_to_str(ir.blk_loop_depth[b]) + ", idom=B" + int_to_str(ir.blk_idom[b]) + "):")
+            v = ir.blk_head[b]
+            for v >= 0 {
+                print("    v" + int_to_str(v) + " = op(" + int_to_str(ir.ins_op[v]) + ") ty=" + int_to_str(ir.ins_ty[v]) + " a=" + int_to_str(ir.ins_a[v]) + " b=" + int_to_str(ir.ins_b[v]) + " c=" + int_to_str(ir.ins_c[v]) + " imm=" + int_to_str(ir.ins_imm[v]))
+                v = ir.ins_next[v]
+            }
+            print("    TERM op=" + int_to_str(ir.blk_term_op[b]) + " cond=" + int_to_str(ir.blk_term_cond[b]) + " t=B" + int_to_str(ir.blk_term_t[b]) + " f=B" + int_to_str(ir.blk_term_f[b]))
+        }
+    }
+}
+
+run {
+    ac = arg_count()
+    if ac < 4 {
+        print("usage: spar2 build [--target=aarch64|android-arm64|x86_64|riscv64|macos-arm64|windows-x86_64|windows-arm64|wasm32|spirv|wgsl] [--spirv-axpy|--spirv-gemm|--wgsl-axpy|--wgsl-gemm] [--no-opt] [--dump-ssa] [--debug-traps] [--emit-proof=<out.export>] [--embed-proof] <in.spar> -o <out>")
+        exit(2)
+    }
+    no_opt = 0
+    dump_ir = 0
+    debug_traps = 0
+    embed_proof = 0
+    target_arch = 0
+    target_set = 0
+    spirv_builtin = 0
+    wgsl_builtin = 0
+    in_path = ""
+    out_path = ""
+    proof_path = ""
+    i = 1
+    for i < ac {
+        a = sanitize(arg_at(i))
+        if str_eq_s2(a, "build") == 1 {
+            i += 1
+            continue
+        }
+        if str_eq_s2(a, "--no-opt") == 1 {
+            no_opt = 1
+            i += 1
+            continue
+        }
+        if str_eq_s2(a, "--dump-ssa") == 1 {
+            dump_ir = 1
+            i += 1
+            continue
+        }
+        if str_eq_s2(a, "--debug-traps") == 1 {
+            if debug_traps == 1 { print("spar2: duplicate --debug-traps option"); exit(2) }
+            debug_traps = 1
+            i += 1
+            continue
+        }
+        if str_eq_s2(a, "--embed-proof") == 1 {
+            embed_proof = 1
+            i += 1
+            continue
+        }
+        if str_eq_s2(a, "--target=x86_64") == 1 {
+            if target_set == 1 { print("spar2: duplicate --target= option"); exit(2) }
+            target_arch = 1
+            target_set = 1
+            i += 1
+            continue
+        }
+        if str_eq_s2(a, "--target=aarch64") == 1 or str_eq_s2(a, "--target=android-arm64") == 1 {
+            if target_set == 1 { print("spar2: duplicate --target= option"); exit(2) }
+            target_arch = 0
+            target_set = 1
+            i += 1
+            continue
+        }
+        if str_eq_s2(a, "--target=wasm32") == 1 {
+            if target_set == 1 { print("spar2: duplicate --target= option"); exit(2) }
+            target_arch = 2
+            target_set = 1
+            i += 1
+            continue
+        }
+        if str_eq_s2(a, "--target=spirv") == 1 {
+            if target_set == 1 { print("spar2: duplicate --target= option"); exit(2) }
+            target_arch = 3
+            target_set = 1
+            i += 1
+            continue
+        }
+        if str_eq_s2(a, "--target=riscv64") == 1 {
+            if target_set == 1 { print("spar2: duplicate --target= option"); exit(2) }
+            target_arch = 4
+            target_set = 1
+            i += 1
+            continue
+        }
+        if str_eq_s2(a, "--target=wgsl") == 1 {
+            if target_set == 1 { print("spar2: duplicate --target= option"); exit(2) }
+            target_arch = 5
+            target_set = 1
+            i += 1
+            continue
+        }
+        if str_eq_s2(a, "--target=macos-arm64") == 1 {
+            if target_set == 1 { print("spar2: duplicate --target= option"); exit(2) }
+            target_arch = 6
+            target_set = 1
+            i += 1
+            continue
+        }
+        if str_eq_s2(a, "--target=windows-x86_64") == 1 {
+            if target_set == 1 { print("spar2: duplicate --target= option"); exit(2) }
+            target_arch = 7
+            target_set = 1
+            i += 1
+            continue
+        }
+        if str_eq_s2(a, "--target=windows-arm64") == 1 {
+            if target_set == 1 { print("spar2: duplicate --target= option"); exit(2) }
+            target_arch = 8
+            target_set = 1
+            i += 1
+            continue
+        }
+        if str_eq_s2(a, "--spirv-axpy") == 1 {
+            if spirv_builtin != 0 { print("spar2: conflicting --spirv-* built-in flags"); exit(2) }
+            spirv_builtin = 1
+            i += 1
+            continue
+        }
+        if str_eq_s2(a, "--spirv-gemm") == 1 {
+            if spirv_builtin != 0 { print("spar2: conflicting --spirv-* built-in flags"); exit(2) }
+            spirv_builtin = 2
+            i += 1
+            continue
+        }
+        if str_eq_s2(a, "--wgsl-axpy") == 1 {
+            if wgsl_builtin != 0 { print("spar2: conflicting --wgsl-* built-in flags"); exit(2) }
+            wgsl_builtin = 1
+            i += 1
+            continue
+        }
+        if str_eq_s2(a, "--wgsl-gemm") == 1 {
+            if wgsl_builtin != 0 { print("spar2: conflicting --wgsl-* built-in flags"); exit(2) }
+            wgsl_builtin = 2
+            i += 1
+            continue
+        }
+        if len(a) >= 13 and str_eq_s2(str_slice(a, 0, 13), "--emit-proof=") == 1 {
+            if len(proof_path) > 0 {
+                print("spar2: duplicate --emit-proof= option")
+                exit(2)
+            }
+            proof_path = str_slice(a, 13, len(a))
+            if len(proof_path) == 0 {
+                print("spar2: empty --emit-proof= path")
+                exit(2)
+            }
+            i += 1
+            continue
+        }
+        if str_eq_s2(a, "-o") == 1 and (i + 1) < ac {
+            out_path = sanitize(arg_at(i + 1))
+            if s2_valid_cli_path(out_path) == 0 { print("spar2: invalid -o output path"); exit(2) }
+            i += 2
+            continue
+        }
+        if len(a) >= 2 and str_byte(a, 0) == 45 and str_byte(a, 1) == 45 {
+            print("spar2: unknown option " + a)
+            exit(2)
+        }
+        if len(in_path) == 0 {
+            in_path = a
+        }
+        i += 1
+    }
+    if spirv_builtin != 0 and wgsl_builtin != 0 {
+        print("spar2: cannot combine --spirv-* and --wgsl-* built-in flags")
+        exit(2)
+    }
+    if spirv_builtin != 0 and ((target_set == 1 and target_arch != 3) or len(in_path) > 0) {
+        print("spar2: --spirv-axpy/--spirv-gemm cannot be combined with an input file or non-spirv --target")
+        exit(2)
+    }
+    if wgsl_builtin != 0 and ((target_set == 1 and target_arch != 5) or len(in_path) > 0) {
+        print("spar2: --wgsl-axpy/--wgsl-gemm cannot be combined with an input file or non-wgsl --target")
+        exit(2)
+    }
+    if ((len(in_path) == 0 and spirv_builtin == 0) and wgsl_builtin == 0) or len(out_path) == 0 {
+        print("spar2: missing input or -o output path")
+        exit(2)
+    }
+    if len(in_path) > 0 and str_eq_s2(out_path, in_path) == 1 {
+        print("spar2: output path collides with input path")
+        exit(2)
+    }
+    if len(proof_path) > 0 and (str_eq_s2(proof_path, out_path) == 1 or (len(in_path) > 0 and str_eq_s2(proof_path, in_path) == 1)) {
+        print("spar2: --emit-proof path collides with input or output path")
+        exit(2)
+    }
+    if embed_proof == 1 and ((target_arch == 3 or target_arch == 5) or (spirv_builtin != 0 or wgsl_builtin != 0)) {
+        print("spar2: --embed-proof requires a supported PCE target (aarch64, x86_64, riscv64, wasm32, macos-arm64, windows-x86_64, or windows-arm64)")
+        exit(2)
+    }
+    if len(proof_path) > 0 and ((target_arch == 3 or target_arch == 5) or (spirv_builtin != 0 or wgsl_builtin != 0)) {
+        print("spar2: --emit-proof is not supported with --target=spirv or --target=wgsl")
+        exit(2)
+    }
+    if debug_traps == 1 and ((target_arch == 3 or target_arch == 5) or (spirv_builtin != 0 or wgsl_builtin != 0)) {
+        print("spar2: --debug-traps is not supported with --target=spirv or --target=wgsl")
+        exit(2)
+    }
+
+    if wgsl_builtin != 0 {
+        wg_out = bytes_new(4096)
+        wg_rc = 0
+        if wgsl_builtin == 1 {
+            wg_rc = s2_emit_wgsl_axpy_f32(wg_out, 64)
+        } else {
+            wg_rc = s2_emit_wgsl_gemm_f32(wg_out, 16, 16)
+        }
+        if wg_rc != 0 {
+            print("spar2: wgsl emit error " + int_to_str(wg_rc))
+            exit(1)
+        }
+        wrc_wg = fs_write_nofollow_mode(out_path, wg_out, 420)
+        if wrc_wg < 0 {
+            print("spar2: failed to write " + out_path + " rc=" + int_to_str(wrc_wg))
+            exit(1)
+        }
+        exit(0)
+    }
+
+    if spirv_builtin != 0 {
+        spv_out = bytes_new(4096)
+        src_rc = 0
+        if spirv_builtin == 1 { src_rc = s2_emit_spirv_axpy_f32(spv_out, 64) }
+        else { src_rc = s2_emit_spirv_gemm_f32(spv_out, 16, 16) }
+        if src_rc != 0 {
+            print("spar2: spirv emit error " + int_to_str(src_rc))
+            exit(1)
+        }
+        id_seen = ints_new(2048)
+        vrc = s2_validate_spirv(spv_out, id_seen)
+        if vrc != 0 {
+            print("spar2: spirv self-validation error " + int_to_str(vrc))
+            exit(1)
+        }
+        wrc0 = fs_write_nofollow_mode(out_path, spv_out, 420)
+        if wrc0 < 0 {
+            print("spar2: failed to write " + out_path + " rc=" + int_to_str(wrc0))
+            exit(1)
+        }
+        exit(0)
+    }
+
+    src = bytes_new(65536)
+    load_err = bytes_new(256)
+    mod_spans = ints_new(66 * 3)
+    mod_cnt_box = ints_new(1)
+    if s2_load_program(in_path, src, mod_spans, mod_cnt_box, load_err) != 0 or len(src) <= 0 {
+        if len(load_err) > 0 { print(bytes_take_str(load_err)) }
+        else { print("spar2: failed to read " + in_path) }
+        exit(1)
+    }
+
+    # Allocate flat SSA arena once (zero per-pass allocations!)
+    ir = SSA(
+        meta: ints_new(64),
+        ins_op: ints_new(MAX_INS()),
+        ins_ty: ints_new(MAX_INS()),
+        ins_a: ints_new(MAX_INS()),
+        ins_b: ints_new(MAX_INS()),
+        ins_c: ints_new(MAX_INS()),
+        ins_imm: ints_new(MAX_INS()),
+        ins_blk: ints_new(MAX_INS()),
+        ins_next: ints_new(MAX_INS()),
+        ins_prev: ints_new(MAX_INS()),
+        ins_flags: ints_new(MAX_INS()),
+        blk_head: ints_new(MAX_BLKS()),
+        blk_tail: ints_new(MAX_BLKS()),
+        blk_term_op: ints_new(MAX_BLKS()),
+        blk_term_cond: ints_new(MAX_BLKS()),
+        blk_term_t: ints_new(MAX_BLKS()),
+        blk_term_f: ints_new(MAX_BLKS()),
+        blk_fn: ints_new(MAX_BLKS()),
+        blk_idom: ints_new(MAX_BLKS()),
+        blk_loop_depth: ints_new(MAX_BLKS()),
+        blk_rpo: ints_new(MAX_BLKS()),
+        blk_pred_base: ints_new(MAX_BLKS()),
+        blk_pred_cnt: ints_new(MAX_BLKS()),
+        fn_name_pos: ints_new(MAX_FNS()),
+        fn_name_len: ints_new(MAX_FNS()),
+        fn_ret_ty: ints_new(MAX_FNS()),
+        fn_nparams: ints_new(MAX_FNS()),
+        fn_param_base: ints_new(MAX_FNS()),
+        fn_entry_blk: ints_new(MAX_FNS()),
+        fn_is_pure: ints_new(MAX_FNS()),
+        fn_ins_cnt: ints_new(MAX_FNS()),
+        fn_code_off: ints_new(MAX_FNS()),
+        param_ty: ints_new(MAX_PARAMS()),
+        param_pos: ints_new(MAX_PARAMS()),
+        param_len: ints_new(MAX_PARAMS()),
+        rec_name_pos: ints_new(MAX_RECS()),
+        rec_name_len: ints_new(MAX_RECS()),
+        rec_nfields: ints_new(MAX_RECS()),
+        rec_field_base: ints_new(MAX_RECS()),
+        fld_name_pos: ints_new(MAX_FIELDS()),
+        fld_name_len: ints_new(MAX_FIELDS()),
+        fld_ty: ints_new(MAX_FIELDS()),
+        arg_pool: ints_new(MAX_ARGS()),
+        str_off: ints_new(MAX_STRS()),
+        str_len: ints_new(MAX_STRS()),
+        str_buf: bytes_new(16384),
+        cint_off: ints_new(MAX_CINTS()),
+        cint_len: ints_new(MAX_CINTS()),
+        cint_buf: ints_new(MAX_CINT_ELEMS()),
+        val_reg: ints_new(MAX_INS()),
+        val_spill: ints_new(MAX_INS()),
+        work1: ints_new(MAX_INS()),
+        work2: ints_new(MAX_INS()),
+        work3: ints_new(MAX_INS()),
+        work4: ints_new(MAX_INS()),
+        bwork1: ints_new(MAX_BLKS()),
+        bwork2: ints_new(MAX_BLKS())
+    )
+
+    p = ParseCtx(
+        pst: ints_new(64),
+        toks: ints_new(MAX_TOKS() * 4),
+        var_tbl: ints_new(MAX_VARS() * 4),
+        snap_stk: ints_new(MAX_SNAP()),
+        brk_stk: ints_new(32 * BRK_STRIDE())
+    )
+
+    # Wave 26D (C1): Pass per-module [start_byte, end_byte, eff_caps] spans into frontend via ir.work3 & ir.meta[19]
+    nmods_cap = mod_cnt_box[0]
+    ints_set(ir.meta, 19, nmods_cap)
+    for mi in 0..(nmods_cap * 3) {
+        ints_set(ir.work3, mi, mod_spans[mi])
+    }
+
+    ints_set(ir.meta, 25, debug_traps)
+    rc = s2_parse_to_ssa(ir, src, p)
+    if rc != 0 {
+        print("spar2: parse error code " + int_to_str(rc) + " at byte " + int_to_str(ir.meta[10]))
+        exit(1)
+    }
+
+    if dump_ir == 1 {
+        dump_ssa(ir, "BEFORE OPT")
+    }
+
+    if target_arch != 2 and target_arch != 3 and target_arch != 5 and len(proof_path) == 0 and embed_proof == 0 and dump_ir == 0 {
+        ints_set(ir.meta, 22, 1)
+    }
+    if no_opt == 0 {
+        ints_set(ir.meta, 16, 1)
+        s2_optimize_all(ir)
+    } else {
+        # Mandatory sound lowering even under --no-opt: inline record-typed helpers, SROA, and split critical edges!
+        s2_lower_mandatory(ir)
+    }
+    if ir.meta[9] != 0 {
+        print("spar2: opt error code " + int_to_str(ir.meta[9]))
+        exit(1)
+    }
+
+    if dump_ir == 1 {
+        dump_ssa(ir, "AFTER OPT")
+    }
+
+    ec = EmitCtx(
+        ec_st: ints_new(32),
+        blk_off: ints_new(MAX_BLKS()),
+        br_patch: ints_new(MAX_BR_PATCH() * 4),
+        call_patch: ints_new(MAX_CALL_PATCH() * 2),
+        str_patch: ints_new(MAX_STR_PATCH() * 3),
+        pcopy_buf: ints_new(MAX_VARS() * 2)
+    )
+    code = bytes_new(65536)
+    elf = bytes_new(65536)
+
+    erc = 0
+    if target_arch == 5 {
+        val_seen = ints_new(MAX_INS())
+        erc = s2_emit_wgsl_from_ssa(ir, elf, 64, val_seen)
+    } elif target_arch == 3 {
+        val_spv = ints_new(MAX_INS())
+        c_vals = ints_new(256)
+        c_ids = ints_new(256)
+        erc = s2_emit_spirv_from_ssa(ir, elf, 64, val_spv, c_vals, c_ids)
+        if erc == 0 {
+            spv_bnd = 0
+            if len(elf) >= 20 { spv_bnd = spv_read_u32(elf, 12) }
+            if spv_bnd < 2 or spv_bnd > 65536 { erc = 9413 }
+            else {
+                id_seen2 = ints_new(spv_bnd)
+                erc = s2_validate_spirv(elf, id_seen2)
+            }
+        }
+    } elif target_arch == 2 {
+        w_st = ints_new(24)
+        fn_widx = ints_new(MAX_FNS())
+        str_woff = ints_new(MAX_STRS() + MAX_CINTS())
+        erc = s2_emit_wasm32(ir, src, elf, w_st, fn_widx, str_woff)
+    } elif target_arch == 8 {
+        pe_a64_ws = ints_new(16)
+        erc = s2_emit_pe64_a64(ir, ec, code, elf, pe_a64_ws)
+    } elif target_arch == 7 {
+        pe_ws = ints_new(16)
+        erc = s2_emit_pe64_x64(ir, ec, code, elf, pe_ws)
+    } elif target_arch == 6 {
+        m64_ws = ints_new(192)
+        erc = s2_emit_macho64_a64(ir, ec, code, elf, m64_ws)
+    } elif target_arch == 4 {
+        erc = s2_emit_elf64_rv64(ir, ec, code, elf)
+    } elif target_arch == 1 {
+        erc = s2_emit_elf64_x64(ir, ec, code, elf)
+    } else {
+        erc = s2_emit_elf64_a64(ir, ec, code, elf)
+    }
+    if erc != 0 {
+        print("spar2: emit error " + int_to_str(erc))
+        exit(1)
+    }
+
+    out_elf = elf
+    if len(proof_path) > 0 or embed_proof == 1 {
+        proof_buf = bytes_new(32768)
+        cc = ints_new(256)
+        fn_st = ints_new(MAX_FNS() * 12)
+        prc = s2_emit_cic_proof(ir, src, elf, target_arch, proof_buf, cc, fn_st)
+        if prc != 0 {
+            print("spar2: proof emit error " + int_to_str(prc))
+            exit(1)
+        }
+        if len(proof_path) > 0 {
+            pwrc = fs_write_nofollow_mode(proof_path, proof_buf, 420)
+            if pwrc < 0 {
+                print("spar2: failed to write proof " + proof_path + " rc=" + int_to_str(pwrc))
+                exit(1)
+            }
+        }
+        if embed_proof == 1 {
+            pce_elf = bytes_new(len(elf) + len(proof_buf) + 4096)
+            emb_rc = 0
+            if target_arch == 2 {
+                emb_rc = pce_embed_wasm_proof(elf, proof_buf, pce_elf)
+            } elif target_arch == 6 {
+                m64_pce_ws = ints_new(168)
+                emb_rc = pce_embed_macho64_proof(elf, proof_buf, pce_elf, m64_pce_ws)
+            } elif target_arch == 7 or target_arch == 8 {
+                emb_rc = pce_embed_pe64_proof(elf, proof_buf, pce_elf)
+            } else {
+                emb_rc = pce_embed_elf64_proof(elf, proof_buf, pce_elf)
+            }
+            if emb_rc != 0 {
+                print("spar2: pce embed error " + int_to_str(emb_rc))
+                exit(1)
+            }
+            out_elf = pce_elf
+        }
+    }
+
+    # Write output: 0644 for .wasm/.spv/.wgsl data modules, 0755 for native ELF64/Mach-O 64/PE32+ executables!
+    out_mode = 493
+    if (target_arch == 2 or target_arch == 3) or target_arch == 5 { out_mode = 420 }
+    wrc = fs_write_nofollow_mode(out_path, out_elf, out_mode)
+    if wrc < 0 {
+        print("spar2: failed to write " + out_path + " rc=" + int_to_str(wrc))
+        exit(1)
+    }
+}

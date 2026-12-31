@@ -1,0 +1,1240 @@
+# std/bigint.spar — Arbitrary-Precision Integers, Zero-Alloc U128, Montgomery Modular Arithmetic & Miller-Rabin
+# Zero C, Zero I/O — import with: `use std/bigint allow alloc`
+
+allow alloc
+
+# =============================================================================
+# 1. Zero-Alloc Pure Unsigned 64-Bit & 128-Bit Arithmetic (100% `pure fn`)
+# =============================================================================
+
+record U128 {
+    hi: int = 0
+    lo: int = 0
+}
+
+pure fn u64_lt(a: int, b: int) bool {
+    sign = 1 << 63
+    return (a ^ sign) < (b ^ sign)
+}
+
+pure fn u64_shr(x: int, k: int) int {
+    if k <= 0 {
+        return x
+    }
+    if k >= 64 {
+        return 0
+    }
+    mask = (1 << (64 - k)) -% 1
+    return (x >> k) & mask
+}
+
+pure fn u128_from_int(v: int) U128 {
+    return U128(hi: 0, lo: v)
+}
+
+pure fn u128_eq(a: U128, b: U128) bool {
+    return a.hi == b.hi and a.lo == b.lo
+}
+
+pure fn u128_cmp(a: U128, b: U128) int {
+    if a.hi != b.hi {
+        if u64_lt(a.hi, b.hi) {
+            return -1
+        }
+        return 1
+    }
+    if a.lo == b.lo {
+        return 0
+    }
+    if u64_lt(a.lo, b.lo) {
+        return -1
+    }
+    return 1
+}
+
+pure fn u128_add(a: U128, b: U128) U128 {
+    lo = a.lo +% b.lo
+    carry = 0
+    if u64_lt(lo, a.lo) {
+        carry = 1
+    }
+    hi = (a.hi +% b.hi) +% carry
+    return U128(hi: hi, lo: lo)
+}
+
+pure fn u128_sub(a: U128, b: U128) U128 {
+    borrow = 0
+    if u64_lt(a.lo, b.lo) {
+        borrow = 1
+    }
+    lo = a.lo -% b.lo
+    hi = (a.hi -% b.hi) -% borrow
+    return U128(hi: hi, lo: lo)
+}
+
+pure fn u128_mul64(a: int, b: int) U128 {
+    return U128(hi: bit_umul128_hi(a, b), lo: a *% b)
+}
+
+# Exact unsigned (u + v) mod m where 0 <= u < m and 0 <= v < m (full 0..2^64-1, zero overflow)
+pure fn _u64_mod_add(u: int, v: int, m: int) int {
+    gap = m -% u
+    if u64_lt(v, gap) {
+        return u +% v
+    }
+    return v -% gap
+}
+
+# Exact unsigned a mod m for all 64-bit unsigned a and m != 0 (O(1), zero loops)
+pure fn u64_rem(a: int, m: int) int {
+    if m == 0 or m == 1 {
+        return 0
+    }
+    if a >= 0 and m > 0 {
+        return a % m
+    }
+    if u64_lt(a, m) {
+        return a
+    }
+    if m < 0 {
+        # m >= 2^63 and a >= m, so a - m < 2^63 <= m
+        return a -% m
+    }
+    # a >= 2^63 and 1 < m < 2^63: split a = 2 * floor(a/2) + (a & 1)
+    half_r = u64_shr(a, 1) % m
+    r = _u64_mod_add(half_r, half_r, m)
+    if (a & 1) == 1 {
+        r = _u64_mod_add(r, 1, m)
+    }
+    return r
+}
+
+# Exact unsigned (a * b) mod m for ALL 64-bit unsigned a, b and m != 0 (zero overflow)
+pure fn u64_mod_mul(a: int, b: int, m: int) int {
+    if m == 0 or m == 1 {
+        return 0
+    }
+    x = u64_rem(a, m)
+    y = u64_rem(b, m)
+    # Fast path when x * y cannot overflow signed 64-bit
+    if m > 0 and (u64_lt(x, 3037000500) and u64_lt(y, 3037000500)) {
+        return (x * y) % m
+    }
+    res = 0
+    cur = x
+    yy = y
+    for yy != 0 {
+        if (yy & 1) == 1 {
+            res = _u64_mod_add(res, cur, m)
+        }
+        cur = _u64_mod_add(cur, cur, m)
+        yy = u64_shr(yy, 1)
+    }
+    return res
+}
+
+# Exact unsigned (base ^ exp) mod m for ALL 64-bit unsigned base, exp and m != 0
+pure fn u64_mod_pow(base: int, exp: int, m: int) int {
+    if m == 0 or m == 1 {
+        return 0
+    }
+    if exp == 0 {
+        return 1
+    }
+    res = 1
+    b = u64_rem(base, m)
+    e = exp
+    for e != 0 {
+        if (e & 1) == 1 {
+            res = u64_mod_mul(res, b, m)
+        }
+        b = u64_mod_mul(b, b, m)
+        e = u64_shr(e, 1)
+    }
+    return res
+}
+
+pure fn _u64_mr_witness(a: int, d: int, s: int, n: int) bool {
+    if u64_rem(a, n) == 0 {
+        return true
+    }
+    nm1 = n -% 1
+    x = u64_mod_pow(a, d, n)
+    if x == 1 or x == nm1 {
+        return true
+    }
+    for _r in 1..s {
+        x = u64_mod_mul(x, x, n)
+        if x == nm1 {
+            return true
+        }
+    }
+    return false
+}
+
+# 100% deterministic Miller-Rabin primality test for ALL 64-bit unsigned integers (0..2^64-1)
+# Uses Jim Sinclair's proven 7-base set: [2, 325, 9375, 28178, 450775, 9780504, 1795265022]
+pure fn u64_is_prime(n: int) bool {
+    if u64_lt(n, 2) {
+        return false
+    }
+    if (n == 2 or n == 3) or (n == 5 or n == 7) {
+        return true
+    }
+    if ((n & 1) == 0 or u64_rem(n, 3) == 0) or (u64_rem(n, 5) == 0 or u64_rem(n, 7) == 0) {
+        return false
+    }
+    if (u64_rem(n, 11) == 0 or u64_rem(n, 13) == 0) or (u64_rem(n, 17) == 0 or u64_rem(n, 19) == 0) {
+        return (n == 11 or n == 13) or (n == 17 or n == 19)
+    }
+    if (u64_rem(n, 23) == 0 or u64_rem(n, 29) == 0) or (u64_rem(n, 31) == 0 or u64_rem(n, 37) == 0) {
+        return (n == 23 or n == 29) or (n == 31 or n == 37)
+    }
+    d = n -% 1
+    s = bit_ctz(d)
+    d = u64_shr(d, s)
+    if not _u64_mr_witness(2, d, s, n) { return false }
+    if not _u64_mr_witness(325, d, s, n) { return false }
+    if not _u64_mr_witness(9375, d, s, n) { return false }
+    if not _u64_mr_witness(28178, d, s, n) { return false }
+    if not _u64_mr_witness(450775, d, s, n) { return false }
+    if not _u64_mr_witness(9780504, d, s, n) { return false }
+    if not _u64_mr_witness(1795265022, d, s, n) { return false }
+    return true
+}
+
+# =============================================================================
+# 2. Arbitrary-Precision Signed BigInt (Base 2^30 = 1,073,741,824 Limbs)
+#    Every limb is in [0, 2^30 - 1]. Limb products < 2^60 never overflow i64.
+#    Canonical zero: neg = 0, len(limbs) = 0.
+# =============================================================================
+
+record BigInt {
+    neg: int = 0
+    limbs: [int]
+}
+
+fn _bi_norm(neg: int, raw: [int]) BigInt {
+    n = len(raw)
+    for n > 0 and raw[n - 1] == 0 {
+        n -= 1
+    }
+    if n == 0 {
+        empty: [int] = seq_new(0)
+        return BigInt(neg: 0, limbs: empty)
+    }
+    if n == len(raw) {
+        sn = 0
+        if neg != 0 {
+            sn = 1
+        }
+        return BigInt(neg: sn, limbs: raw)
+    }
+    out: [int] = seq_new(n)
+    for i in 0..n {
+        push(out, raw[i])
+    }
+    sn = 0
+    if neg != 0 {
+        sn = 1
+    }
+    return BigInt(neg: sn, limbs: out)
+}
+
+fn bigint_zero() BigInt {
+    empty: [int] = seq_new(0)
+    return BigInt(neg: 0, limbs: empty)
+}
+
+fn bigint_one() BigInt {
+    ls: [int] = seq_new(1)
+    push(ls, 1)
+    return BigInt(neg: 0, limbs: ls)
+}
+
+fn bigint_from_int(v: int) BigInt {
+    if v == 0 {
+        return bigint_zero()
+    }
+    sign = 0
+    lo_val = v
+    # Handle INT64_MIN (-2^63) safely without signed negation overflow
+    if v == (1 << 63) {
+        ls: [int] = seq_new(3)
+        push(ls, 0)
+        push(ls, 0)
+        push(ls, 8)
+        return BigInt(neg: 1, limbs: ls)
+    }
+    if lo_val < 0 {
+        sign = 1
+        lo_val = 0 - lo_val
+    }
+    ls: [int] = seq_new(3)
+    for lo_val > 0 {
+        push(ls, lo_val & 0x3FFFFFFF)
+        lo_val = lo_val >> 30
+    }
+    return BigInt(neg: sign, limbs: ls)
+}
+
+pure fn bigint_is_zero(a: BigInt) bool {
+    return len(a.limbs) == 0
+}
+
+pure fn bigint_is_even(a: BigInt) bool {
+    if len(a.limbs) == 0 {
+        return true
+    }
+    return (a.limbs[0] & 1) == 0
+}
+
+pure fn bigint_bit_len(a: BigInt) int {
+    n = len(a.limbs)
+    if n == 0 {
+        return 0
+    }
+    top = a.limbs[n - 1]
+    return ((n - 1) * 30) + (64 - bit_clz(top))
+}
+
+pure fn _bi_cmp_abs(a: BigInt, b: BigInt) int {
+    na = len(a.limbs)
+    nb = len(b.limbs)
+    if na != nb {
+        if na < nb {
+            return -1
+        }
+        return 1
+    }
+    i = na - 1
+    for i >= 0 {
+        la = a.limbs[i]
+        lb = b.limbs[i]
+        if la != lb {
+            if la < lb {
+                return -1
+            }
+            return 1
+        }
+        i -= 1
+    }
+    return 0
+}
+
+pure fn bigint_cmp(a: BigInt, b: BigInt) int {
+    if len(a.limbs) == 0 and len(b.limbs) == 0 {
+        return 0
+    }
+    if a.neg != b.neg {
+        if a.neg == 1 {
+            return -1
+        }
+        return 1
+    }
+    c = _bi_cmp_abs(a, b)
+    if a.neg == 1 {
+        return 0 - c
+    }
+    return c
+}
+
+pure fn bigint_eq(a: BigInt, b: BigInt) bool {
+    return bigint_cmp(a, b) == 0
+}
+
+fn bigint_abs(a: BigInt) BigInt {
+    n = len(a.limbs)
+    out: [int] = seq_new(n)
+    for i in 0..n {
+        push(out, a.limbs[i])
+    }
+    return BigInt(neg: 0, limbs: out)
+}
+
+fn bigint_neg(a: BigInt) BigInt {
+    n = len(a.limbs)
+    if n == 0 {
+        return bigint_zero()
+    }
+    out: [int] = seq_new(n)
+    for i in 0..n {
+        push(out, a.limbs[i])
+    }
+    sn = 1
+    if a.neg == 1 {
+        sn = 0
+    }
+    return BigInt(neg: sn, limbs: out)
+}
+
+fn _bi_add_abs(a: BigInt, b: BigInt)[int] {
+    na = len(a.limbs)
+    nb = len(b.limbs)
+    n = na
+    if nb > n {
+        n = nb
+    }
+    out: [int] = seq_new(n + 1)
+    carry = 0
+    for i in 0..n {
+        s = carry
+        if i < na {
+            s += a.limbs[i]
+        }
+        if i < nb {
+            s += b.limbs[i]
+        }
+        push(out, s & 0x3FFFFFFF)
+        carry = s >> 30
+    }
+    if carry > 0 {
+        push(out, carry)
+    }
+    return out
+}
+
+# Precondition: |a| >= |b|
+fn _bi_sub_abs(a: BigInt, b: BigInt)[int] {
+    na = len(a.limbs)
+    nb = len(b.limbs)
+    out: [int] = seq_new(na)
+    borrow = 0
+    for i in 0..na {
+        d = a.limbs[i] - borrow
+        if i < nb {
+            d -= b.limbs[i]
+        }
+        if d < 0 {
+            d += 1073741824
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        push(out, d)
+    }
+    return out
+}
+
+fn bigint_add(a: BigInt, b: BigInt) BigInt {
+    if len(a.limbs) == 0 {
+        return _bi_norm(b.neg, _bi_add_abs(b, bigint_zero()))
+    }
+    if len(b.limbs) == 0 {
+        return _bi_norm(a.neg, _bi_add_abs(a, bigint_zero()))
+    }
+    if a.neg == b.neg {
+        return _bi_norm(a.neg, _bi_add_abs(a, b))
+    }
+    c = _bi_cmp_abs(a, b)
+    if c == 0 {
+        return bigint_zero()
+    }
+    if c > 0 {
+        return _bi_norm(a.neg, _bi_sub_abs(a, b))
+    }
+    return _bi_norm(b.neg, _bi_sub_abs(b, a))
+}
+
+fn bigint_sub(a: BigInt, b: BigInt) BigInt {
+    return bigint_add(a, bigint_neg(b))
+}
+
+fn bigint_mul(a: BigInt, b: BigInt) BigInt {
+    na = len(a.limbs)
+    nb = len(b.limbs)
+    if na == 0 or nb == 0 {
+        return bigint_zero()
+    }
+    n = na + nb
+    acc = ints_new(n)
+    for i in 0..na {
+        ai = a.limbs[i]
+        carry = 0
+        for j in 0..nb {
+            idx = i + j
+            v = (acc[idx] + (ai * b.limbs[j])) + carry
+            ints_set(acc, idx, v & 0x3FFFFFFF)
+            carry = v >> 30
+        }
+        k = i + nb
+        for carry > 0 and k < n {
+            v = acc[k] + carry
+            ints_set(acc, k, v & 0x3FFFFFFF)
+            carry = v >> 30
+            k += 1
+        }
+    }
+    sn = 0
+    if a.neg != b.neg {
+        sn = 1
+    }
+    return _bi_norm(sn, acc)
+}
+
+fn _bi_mul_small_add(a: BigInt, mul_k: int, add_k: int) BigInt {
+    na = len(a.limbs)
+    out: [int] = seq_new(na + 2)
+    carry = add_k
+    for i in 0..na {
+        v = (a.limbs[i] * mul_k) + carry
+        push(out, v & 0x3FFFFFFF)
+        carry = v >> 30
+    }
+    for carry > 0 {
+        push(out, carry & 0x3FFFFFFF)
+        carry = carry >> 30
+    }
+    return _bi_norm(a.neg, out)
+}
+
+fn bigint_shl(a: BigInt, bits: int) BigInt {
+    if len(a.limbs) == 0 or bits <= 0 {
+        return _bi_norm(a.neg, _bi_add_abs(a, bigint_zero()))
+    }
+    word_sh = bits / 30
+    bit_sh = bits % 30
+    na = len(a.limbs)
+    out: [int] = seq_new((na + word_sh) + 1)
+    for _z in 0..word_sh {
+        push(out, 0)
+    }
+    carry = 0
+    for i in 0..na {
+        v = (a.limbs[i] << bit_sh) | carry
+        push(out, v & 0x3FFFFFFF)
+        carry = v >> 30
+    }
+    if carry > 0 {
+        push(out, carry)
+    }
+    return _bi_norm(a.neg, out)
+}
+
+fn bigint_shr(a: BigInt, bits: int) BigInt {
+    if len(a.limbs) == 0 or bits <= 0 {
+        return _bi_norm(a.neg, _bi_add_abs(a, bigint_zero()))
+    }
+    word_sh = bits / 30
+    bit_sh = bits % 30
+    na = len(a.limbs)
+    if word_sh >= na {
+        return bigint_zero()
+    }
+    out_n = na - word_sh
+    out: [int] = seq_new(out_n)
+    rem_sh = 30 - bit_sh
+    for i in 0..out_n {
+        lo = a.limbs[i + word_sh] >> bit_sh
+        hi = 0
+        if bit_sh > 0 and ((i + word_sh) + 1) < na {
+            hi = (a.limbs[(i + word_sh) + 1] << rem_sh) & 0x3FFFFFFF
+        }
+        push(out, lo | hi)
+    }
+    return _bi_norm(a.neg, out)
+}
+
+pure fn _bi_get_bit(a: BigInt, bit_idx: int) int {
+    wi = bit_idx / 30
+    if wi < 0 or wi >= len(a.limbs) {
+        return 0
+    }
+    bi = bit_idx % 30
+    return (a.limbs[wi] >> bi) & 1
+}
+
+# Exact unsigned division returning quotient or remainder (want_rem: 0=q, 1=r)
+# Uses bit-by-bit shift-subtract on limb arrays (100% overflow-free and exact for arbitrary size)
+fn _bi_divmod_abs(a: BigInt, b: BigInt, want_rem: int) BigInt {
+    c = _bi_cmp_abs(a, b)
+    if c < 0 {
+        if want_rem == 1 {
+            return bigint_abs(a)
+        }
+        return bigint_zero()
+    }
+    if c == 0 {
+        if want_rem == 1 {
+            return bigint_zero()
+        }
+        return bigint_one()
+    }
+    # Fast path: single-limb divisor (0 < b < 2^30)
+    if len(b.limbs) == 1 {
+        d = b.limbs[0]
+        na = len(a.limbs)
+        q_limbs = ints_new(na)
+        rem = 0
+        i = na - 1
+        for i >= 0 {
+            cur = (rem << 30) + a.limbs[i]
+            ints_set(q_limbs, i, cur / d)
+            rem = cur % d
+            i -= 1
+        }
+        if want_rem == 1 {
+            return bigint_from_int(rem)
+        }
+        return _bi_norm(0, q_limbs)
+    }
+    # General multi-limb in-place shift-subtract (zero per-bit heap allocations!)
+    ba = bigint_bit_len(a)
+    bb = bigint_bit_len(b)
+    shift = ba - bb
+    na = len(a.limbs)
+    rem_buf = ints_new(na)
+    for ri in 0..na {
+        ints_set(rem_buf, ri, a.limbs[ri])
+    }
+    rlen = na
+    div_init = bigint_shl(bigint_abs(b), shift)
+    dlen = len(div_init.limbs)
+    div_buf = ints_new(dlen)
+    for di in 0..dlen {
+        ints_set(div_buf, di, div_init.limbs[di])
+    }
+    q_words = (shift / 30) + 1
+    q_limbs = ints_new(q_words)
+    k = shift
+    for k >= 0 {
+        # Compare rem_buf[0..rlen] >= div_buf[0..dlen] in-place
+        ge = 0
+        if rlen > dlen {
+            ge = 1
+        } elif rlen == dlen {
+            ge = 1
+            ci = rlen - 1
+            for ci >= 0 {
+                if rem_buf[ci] < div_buf[ci] {
+                    ge = 0
+                    break
+                }
+                if rem_buf[ci] > div_buf[ci] {
+                    break
+                }
+                ci -= 1
+            }
+        }
+        if ge == 1 {
+            # rem_buf -= div_buf in-place
+            borrow = 0
+            for si in 0..rlen {
+                dv = 0
+                if si < dlen {
+                    dv = div_buf[si]
+                }
+                diff = (rem_buf[si] - dv) - borrow
+                if diff < 0 {
+                    diff += 1073741824
+                    borrow = 1
+                } else {
+                    borrow = 0
+                }
+                ints_set(rem_buf, si, diff)
+            }
+            for rlen > 0 and rem_buf[rlen - 1] == 0 {
+                rlen -= 1
+            }
+            wi = k / 30
+            bi = k % 30
+            ints_set(q_limbs, wi, q_limbs[wi] | (1 << bi))
+        }
+        if k > 0 {
+            # div_buf >>= 1 in-place
+            carry_bit = 0
+            di2 = dlen - 1
+            for di2 >= 0 {
+                cur_w = div_buf[di2]
+                ints_set(div_buf, di2, (cur_w >> 1) | (carry_bit << 29))
+                carry_bit = cur_w & 1
+                di2 -= 1
+            }
+            for dlen > 0 and div_buf[dlen - 1] == 0 {
+                dlen -= 1
+            }
+        }
+        k -= 1
+    }
+    if want_rem == 1 {
+        return _bi_norm(0, rem_buf)
+    }
+    return _bi_norm(0, q_limbs)
+}
+
+fn bigint_div(a: BigInt, b: BigInt) BigInt ! str {
+    if len(b.limbs) == 0 {
+        fail "bigint_div: division by zero"
+    }
+    q = _bi_divmod_abs(a, b, 0)
+    if len(q.limbs) == 0 {
+        return bigint_zero()
+    }
+    sn = 0
+    if a.neg != b.neg {
+        sn = 1
+    }
+    return _bi_norm(sn, q.limbs)
+}
+
+fn bigint_mod(a: BigInt, b: BigInt) BigInt ! str {
+    if len(b.limbs) == 0 {
+        fail "bigint_mod: division by zero"
+    }
+    r = _bi_divmod_abs(a, b, 1)
+    if len(r.limbs) == 0 {
+        return bigint_zero()
+    }
+    return _bi_norm(a.neg, r.limbs)
+}
+
+fn bigint_from_str(s: str) BigInt ! str {
+    n = len(s)
+    if n == 0 {
+        fail "bigint_from_str: empty string"
+    }
+    idx = 0
+    sign = 0
+    c0 = str_byte(s, 0)
+    if c0 == 45 {
+        sign = 1
+        idx = 1
+    } elif c0 == 43 {
+        idx = 1
+    }
+    if idx >= n {
+        fail "bigint_from_str: missing digits"
+    }
+    # Optional 0x / 0X hexadecimal prefix — direct 30-bit limb packing in ONE allocation (#59)
+    if (idx + 2) <= n and (str_byte(s, idx) == 48 and (str_byte(s, idx + 1) == 120 or str_byte(s, idx + 1) == 88)) {
+        idx += 2
+        if idx >= n {
+            fail "bigint_from_str: missing hex digits"
+        }
+        hex_digits = 0
+        for i in idx..n {
+            ch = str_byte(s, i)
+            if ch == 95 { continue }
+            if not (((ch >= 48 and ch <= 57) or (ch >= 97 and ch <= 102)) or (ch >= 65 and ch <= 70)) {
+                fail "bigint_from_str: invalid hex character"
+            }
+            hex_digits += 1
+        }
+        if hex_digits == 0 {
+            fail "bigint_from_str: missing hex digits"
+        }
+        n_limbs = ((hex_digits * 4) + 29) / 30
+        if n_limbs < 1 { n_limbs = 1 }
+        limbs = ints_new(n_limbs)
+        li = 0
+        bit_buf = 0
+        bit_cnt = 0
+        j = n - 1
+        for j >= idx {
+            ch = str_byte(s, j)
+            j -= 1
+            if ch == 95 { continue }
+            dv = 0
+            if ch >= 48 and ch <= 57 {
+                dv = ch - 48
+            } elif ch >= 97 and ch <= 102 {
+                dv = (ch - 97) + 10
+            } else {
+                dv = (ch - 65) + 10
+            }
+            bit_buf = bit_buf | (dv << bit_cnt)
+            bit_cnt += 4
+            if bit_cnt >= 30 {
+                ints_set(limbs, li, bit_buf & 0x3FFFFFFF)
+                li += 1
+                bit_buf = bit_buf >> 30
+                bit_cnt -= 30
+            }
+        }
+        if bit_cnt > 0 and li < n_limbs {
+            ints_set(limbs, li, bit_buf & 0x3FFFFFFF)
+        }
+        return _bi_norm(sign, limbs)
+    }
+    # Decimal parsing in 9-digit chunks (10^9 < 2^30)
+    acc = bigint_zero()
+    chunk = 0
+    cmul = 1
+    digits = 0
+    for i in idx..n {
+        ch = str_byte(s, i)
+        if ch == 95 {
+            continue
+        }
+        if ch < 48 or ch > 57 {
+            fail "bigint_from_str: invalid decimal character"
+        }
+        chunk = (chunk * 10) + (ch - 48)
+        cmul = cmul * 10
+        digits += 1
+        if cmul == 1000000000 {
+            acc = _bi_mul_small_add(acc, cmul, chunk)
+            chunk = 0
+            cmul = 1
+        }
+    }
+    if digits == 0 {
+        fail "bigint_from_str: missing digits"
+    }
+    if cmul > 1 {
+        acc = _bi_mul_small_add(acc, cmul, chunk)
+    }
+    if len(acc.limbs) == 0 {
+        return bigint_zero()
+    }
+    return _bi_norm(sign, acc.limbs)
+}
+
+fn bigint_to_str(a: BigInt) str {
+    if len(a.limbs) == 0 {
+        return "0"
+    }
+    # Repeatedly divide in-place by 10^9 (fits in 1 limb < 2^30) to collect 9-digit decimal groups
+    nlen = len(a.limbs)
+    work = ints_new(nlen)
+    for wi in 0..nlen {
+        ints_set(work, wi, a.limbs[wi])
+    }
+    groups: [int] = seq_new(nlen + 4)
+    for nlen > 0 {
+        rem = 0
+        i = nlen - 1
+        for i >= 0 {
+            v = (rem << 30) + work[i]
+            ints_set(work, i, v / 1000000000)
+            rem = v % 1000000000
+            i -= 1
+        }
+        push(groups, rem)
+        for nlen > 0 and work[nlen - 1] == 0 {
+            nlen -= 1
+        }
+    }
+    ng = len(groups)
+    buf = bytes_new((ng * 9) + 2)
+    if a.neg == 1 {
+        bytes_push(buf, 45)
+    }
+    # Top group without leading zeros
+    top_g = groups[ng - 1]
+    tmp_d = ints_new(10)
+    td_n = 0
+    if top_g == 0 {
+        bytes_push(buf, 48)
+    } else {
+        for top_g > 0 {
+            ints_set(tmp_d, td_n, top_g % 10)
+            td_n += 1
+            top_g = top_g / 10
+        }
+        ti = td_n - 1
+        for ti >= 0 {
+            bytes_push(buf, 48 + tmp_d[ti])
+            ti -= 1
+        }
+    }
+    # Remaining groups zero-padded to exactly 9 digits
+    gi = ng - 2
+    for gi >= 0 {
+        g = groups[gi]
+        p10 = 100000000
+        for _k in 0..9 {
+            dig = g / p10
+            bytes_push(buf, 48 + dig)
+            g = g % p10
+            if p10 > 1 {
+                p10 = p10 / 10
+            }
+        }
+        gi -= 1
+    }
+    return str_slice(buf, 0, len(buf))
+}
+
+fn bigint_to_hex(a: BigInt) str {
+    if len(a.limbs) == 0 {
+        return "0x0"
+    }
+    bl = bigint_bit_len(a)
+    nibbles = (bl + 3) / 4
+    buf = bytes_new(nibbles + 4)
+    if a.neg == 1 {
+        bytes_push(buf, 45)
+    }
+    bytes_push(buf, 48)
+    bytes_push(buf, 120)
+    ni = nibbles - 1
+    for ni >= 0 {
+        base_b = ni * 4
+        v = ((_bi_get_bit(a, base_b) | (_bi_get_bit(a, base_b + 1) << 1)) |
+            (_bi_get_bit(a, base_b + 2) << 2)) | (_bi_get_bit(a, base_b + 3) << 3)
+        if v < 10 {
+            bytes_push(buf, 48 + v)
+        } else {
+            bytes_push(buf, 87 + v)
+        }
+        ni -= 1
+    }
+    return str_slice(buf, 0, len(buf))
+}
+
+pure fn _bi_ctz(a: BigInt) int {
+    na = len(a.limbs)
+    for i in 0..na {
+        w = a.limbs[i]
+        if w != 0 {
+            return (i * 30) + bit_ctz(w)
+        }
+    }
+    return 0
+}
+
+# Stein's Binary GCD using hardware bit_ctz (zero multi-limb division, #59)
+fn bigint_gcd(a: BigInt, b: BigInt) BigInt {
+    x = bigint_abs(a)
+    y = bigint_abs(b)
+    if len(x.limbs) == 0 { return y }
+    if len(y.limbs) == 0 { return x }
+    tx = _bi_ctz(x)
+    ty = _bi_ctz(y)
+    shift = tx
+    if ty < shift { shift = ty }
+    if tx > 0 { x = bigint_shr(x, tx) }
+    if ty > 0 { y = bigint_shr(y, ty) }
+    for {
+        c = _bi_cmp_abs(x, y)
+        if c == 0 { break }
+        if c > 0 {
+            x = _bi_norm(0, _bi_sub_abs(x, y))
+            tz = _bi_ctz(x)
+            if tz > 0 { x = bigint_shr(x, tz) }
+        } else {
+            y = _bi_norm(0, _bi_sub_abs(y, x))
+            tz = _bi_ctz(y)
+            if tz > 0 { y = bigint_shr(y, tz) }
+        }
+    }
+    if shift > 0 { return bigint_shl(x, shift) }
+    return x
+}
+
+fn bigint_pow(base: BigInt, exp: int) BigInt ! str {
+    if exp < 0 {
+        fail "bigint_pow: negative exponent"
+    }
+    res = bigint_one()
+    b = base
+    e = exp
+    for e > 0 {
+        if (e & 1) == 1 {
+            res = bigint_mul(res, b)
+        }
+        e = e >> 1
+        if e > 0 {
+            b = bigint_mul(b, b)
+        }
+    }
+    return res
+}
+
+# =============================================================================
+# 3. Montgomery CIOS Modular Arithmetic (Base 2^30, Division-Free Inner Loop)
+# =============================================================================
+
+record MontCtx {
+    mod_n: BigInt
+    k: int = 0
+    n0_inv: int = 0
+    r2: BigInt
+}
+
+# Compute -n0^(-1) mod 2^30 using 5 Newton-Hensel steps (n0 must be odd)
+pure fn _mont_neg_inv30(n0: int) int {
+    inv = 1
+    for _i in 0..5 {
+        inv = (inv *% (2 -% (n0 *% inv))) & 0x3FFFFFFF
+    }
+    return (0 -% inv) & 0x3FFFFFFF
+}
+
+fn mont_ctx(m: BigInt) MontCtx ! str {
+    if m.neg == 1 or len(m.limbs) == 0 {
+        fail "mont_ctx: modulus must be positive"
+    }
+    if bigint_cmp(m, bigint_one()) <= 0 {
+        fail "mont_ctx: modulus must be > 1"
+    }
+    if (m.limbs[0] & 1) == 0 {
+        fail "mont_ctx: modulus must be odd"
+    }
+    k = len(m.limbs)
+    n0_inv = _mont_neg_inv30(m.limbs[0])
+    # r2 = (2^(30*k))^2 mod m = 2^(60*k) mod m
+    r2_raw = bigint_shl(bigint_one(), 60 * k)
+    r2 = _bi_divmod_abs(r2_raw, m, 1)
+    return MontCtx(mod_n: bigint_abs(m), k: k, n0_inv: n0_inv, r2: r2)
+}
+
+# Montgomery CIOS multiply-reduce: returns (a * b * R^-1) mod n where R = (2^30)^k.
+# Precondition: a, b are non-negative Montgomery residues in [0, ctx.mod_n - 1] (use `mont_to` to convert).
+fn mont_mul(ctx: MontCtx, a: BigInt, b: BigInt) BigInt {
+    k = ctx.k
+    n0_inv = ctx.n0_inv
+    t = ints_new(k + 2)
+    na = len(a.limbs)
+    nb = len(b.limbs)
+
+    for i in 0..k {
+        ai = 0
+        if i < na {
+            ai = a.limbs[i]
+        }
+        # 1. t += ai * b
+        carry = 0
+        for j in 0..k {
+            bj = 0
+            if j < nb {
+                bj = b.limbs[j]
+            }
+            v = (t[j] + (ai * bj)) + carry
+            ints_set(t, j, v & 0x3FFFFFFF)
+            carry = v >> 30
+        }
+        v_hi = t[k] + carry
+        ints_set(t, k, v_hi & 0x3FFFFFFF)
+        ints_set(t, k + 1, t[k + 1] + (v_hi >> 30))
+
+        # 2. m = (t[0] * n0_inv) mod 2^30; t = (t + m * mod_n) >> 30
+        m_val = (t[0] * n0_inv) & 0x3FFFFFFF
+        c2 = (t[0] + (m_val * ctx.mod_n.limbs[0])) >> 30
+        for j in 1..k {
+            v2 = (t[j] + (m_val * ctx.mod_n.limbs[j])) + c2
+            ints_set(t, j - 1, v2 & 0x3FFFFFFF)
+            c2 = v2 >> 30
+        }
+        vk = t[k] + c2
+        ints_set(t, k - 1, vk & 0x3FFFFFFF)
+        ints_set(t, k, t[k + 1] + (vk >> 30))
+        ints_set(t, k + 1, 0)
+    }
+
+    res = _bi_norm(0, t)
+    if _bi_cmp_abs(res, ctx.mod_n) >= 0 {
+        res = _bi_norm(0, _bi_sub_abs(res, ctx.mod_n))
+    }
+    return res
+}
+
+fn mont_to(ctx: MontCtx, a: BigInt) BigInt ! str {
+    r = try bigint_mod(a, ctx.mod_n)
+    if r.neg == 1 {
+        r = bigint_add(r, ctx.mod_n)
+    }
+    return mont_mul(ctx, r, ctx.r2)
+}
+
+fn mont_from(ctx: MontCtx, a_mont: BigInt) BigInt {
+    return mont_mul(ctx, a_mont, bigint_one())
+}
+
+fn _mont_pow_raw(ctx: MontCtx, one_m: BigInt, base_m: BigInt, exp: BigInt) BigInt {
+    res_m = one_m
+    b_m = base_m
+    bl = bigint_bit_len(exp)
+    for bi in 0..bl {
+        if _bi_get_bit(exp, bi) == 1 {
+            res_m = mont_mul(ctx, res_m, b_m)
+        }
+        if (bi + 1) < bl {
+            b_m = mont_mul(ctx, b_m, b_m)
+        }
+    }
+    return res_m
+}
+
+fn mont_pow(ctx: MontCtx, base: BigInt, exp: BigInt) BigInt ! str {
+    if exp.neg == 1 {
+        fail "mont_pow: negative exponent"
+    }
+    one_m = try mont_to(ctx, bigint_one())
+    b_m = try mont_to(ctx, base)
+    res_m = _mont_pow_raw(ctx, one_m, b_m, exp)
+    return mont_from(ctx, res_m)
+}
+
+fn bigint_mod_pow(base: BigInt, exp: BigInt, m: BigInt) BigInt ! str {
+    if m.neg == 1 or len(m.limbs) == 0 {
+        fail "bigint_mod_pow: modulus must be positive"
+    }
+    if exp.neg == 1 {
+        fail "bigint_mod_pow: negative exponent"
+    }
+    if bigint_cmp(m, bigint_one()) == 0 {
+        return bigint_zero()
+    }
+    # Fast path: Montgomery CIOS exponentiation for odd moduli > 1
+    if not bigint_is_even(m) {
+        ctx = try mont_ctx(m)
+        return try mont_pow(ctx, base, exp)
+    }
+    # Binary square-and-multiply fallback for even moduli
+    res = bigint_one()
+    b = try bigint_mod(base, m)
+    if b.neg == 1 {
+        b = bigint_add(b, m)
+    }
+    bl = bigint_bit_len(exp)
+    for bi in 0..bl {
+        if _bi_get_bit(exp, bi) == 1 {
+            res = _bi_divmod_abs(bigint_mul(res, b), m, 1)
+        }
+        if (bi + 1) < bl {
+            b = _bi_divmod_abs(bigint_mul(b, b), m, 1)
+        }
+    }
+    return res
+}
+
+# Modular multiplicative inverse via Extended Euclidean Algorithm
+fn bigint_mod_inv(a: BigInt, m: BigInt) BigInt ! str {
+    if m.neg == 1 or bigint_cmp(m, bigint_one()) <= 0 {
+        fail "bigint_mod_inv: modulus must be > 1"
+    }
+    r0 = bigint_abs(m)
+    r1 = try bigint_mod(a, r0)
+    if r1.neg == 1 {
+        r1 = bigint_add(r1, r0)
+    }
+    t0 = bigint_zero()
+    t1 = bigint_one()
+    for len(r1.limbs) > 0 {
+        q = _bi_divmod_abs(r0, r1, 0)
+        r2 = _bi_divmod_abs(r0, r1, 1)
+        t2 = bigint_sub(t0, bigint_mul(q, t1))
+        r0 = r1
+        r1 = r2
+        t0 = t1
+        t1 = t2
+    }
+    if bigint_cmp(r0, bigint_one()) != 0 {
+        fail "bigint_mod_inv: modular inverse does not exist"
+    }
+    if t0.neg == 1 {
+        t0 = bigint_add(t0, bigint_abs(m))
+    }
+    return t0
+}
+
+# =============================================================================
+# 4. Strong Miller-Rabin Primality Testing for Arbitrary-Precision BigInt
+# =============================================================================
+
+fn _bi_small_prime_at(idx: int) int {
+    if idx == 0 { return 2 }
+    if idx == 1 { return 3 }
+    if idx == 2 { return 5 }
+    if idx == 3 { return 7 }
+    if idx == 4 { return 11 }
+    if idx == 5 { return 13 }
+    if idx == 6 { return 17 }
+    if idx == 7 { return 19 }
+    if idx == 8 { return 23 }
+    if idx == 9 { return 29 }
+    if idx == 10 { return 31 }
+    if idx == 11 { return 37 }
+    if idx == 12 { return 41 }
+    if idx == 13 { return 43 }
+    if idx == 14 { return 47 }
+    if idx == 15 { return 53 }
+    if idx == 16 { return 59 }
+    if idx == 17 { return 61 }
+    if idx == 18 { return 67 }
+    if idx == 19 { return 71 }
+    if idx == 20 { return 73 }
+    if idx == 21 { return 79 }
+    if idx == 22 { return 83 }
+    if idx == 23 { return 89 }
+    return 97
+}
+
+fn bigint_is_probable_prime(n: BigInt, rounds: int) bool {
+    if n.neg == 1 or len(n.limbs) == 0 {
+        return false
+    }
+    two = bigint_from_int(2)
+    c2 = bigint_cmp(n, two)
+    if c2 < 0 {
+        return false
+    }
+    if c2 == 0 {
+        return true
+    }
+    if bigint_is_even(n) {
+        return false
+    }
+    # Fast zero-alloc single-limb trial division by first 25 primes (2..97, #59)
+    n_limbs_p = len(n.limbs)
+    for pi in 1..25 {
+        p = _bi_small_prime_at(pi)
+        if n_limbs_p == 1 and n.limbs[0] == p {
+            return true
+        }
+        rem_p = 0
+        li_p = n_limbs_p - 1
+        for li_p >= 0 {
+            rem_p = ((rem_p << 30) | n.limbs[li_p]) % p
+            li_p -= 1
+        }
+        if rem_p == 0 {
+            return false
+        }
+    }
+    # Factor n - 1 = d * 2^s using hardware bit_ctz
+    nm1 = bigint_sub(n, bigint_one())
+    s = _bi_ctz(nm1)
+    d = bigint_shr(nm1, s)
+
+    ctx = mont_ctx(n) catch _e { return false }
+    one_m = mont_mul(ctx, bigint_one(), ctx.r2)
+    nm1_m = mont_mul(ctx, nm1, ctx.r2)
+
+    nr = rounds
+    if nr < 1 {
+        nr = 1
+    }
+    if nr > 25 {
+        nr = 25
+    }
+    for ri in 0..nr {
+        a = bigint_from_int(_bi_small_prime_at(ri))
+        if bigint_cmp(a, nm1) >= 0 {
+            break
+        }
+        # Stay in Montgomery form throughout witness check (eliminates mont_from + mont_to round-trip, #59)
+        a_m = mont_mul(ctx, a, ctx.r2)
+        cur_m = _mont_pow_raw(ctx, one_m, a_m, d)
+        if bigint_eq(cur_m, one_m) or bigint_eq(cur_m, nm1_m) {
+            continue
+        }
+        composite = true
+        for _step in 1..s {
+            cur_m = mont_mul(ctx, cur_m, cur_m)
+            if bigint_eq(cur_m, nm1_m) {
+                composite = false
+                break
+            }
+            if bigint_eq(cur_m, one_m) {
+                return false
+            }
+        }
+        if composite {
+            return false
+        }
+    }
+    return true
+}

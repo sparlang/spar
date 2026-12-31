@@ -1,0 +1,516 @@
+# std/fixed.spar — Pure Deterministic Cross-ISA Signed Fixed-Point Math (Q32.32 & Q48.16)
+# Exact 128-bit intermediate multiply/divide/sqrt, zero heap allocations, zero ambient authority.
+# Import with: `use std/fixed` (ZERO `allow`)
+
+# -----------------------------------------------------------------------------
+# 1. Pure Fallible Result Record (Zero-Alloc, 0-Import Wasm32 Compatible)
+# -----------------------------------------------------------------------------
+
+record FixedResult {
+    ok: bool
+    val: int
+}
+
+# -----------------------------------------------------------------------------
+# 2. Format Constants
+# -----------------------------------------------------------------------------
+
+pure fn FIXED_Q32_SHIFT() int { return 32 }
+
+pure fn FIXED_Q32_ONE() int { return 4294967296 }
+
+pure fn FIXED_Q32_HALF() int { return 2147483648 }
+
+pure fn FIXED_Q16_SHIFT() int { return 16 }
+
+pure fn FIXED_Q16_ONE() int { return 65536 }
+
+pure fn FIXED_Q16_HALF() int { return 32768 }
+
+# -----------------------------------------------------------------------------
+# 3. Internal Pure 64/128-Bit Unsigned Arithmetic Primitives
+# -----------------------------------------------------------------------------
+
+pure fn _fx_i64_max() int { return 9223372036854775807 }
+
+pure fn _fx_i64_min() int { return (-9223372036854775807) - 1 }
+
+pure fn _fx_trap_ovf(one: int) int {
+    return 9223372036854775807 + one
+}
+
+pure fn _fx_trap_div0(zero: int) int {
+    return 1 / zero
+}
+
+pure fn _fx_lsr64(x: int, n: int) int {
+    if n <= 0 { return x }
+    if n >= 64 { return 0 }
+    mask = 0x7FFFFFFFFFFFFFFF >> (n - 1)
+    return (x >> n) & mask
+}
+
+pure fn _fx_u64_lt(a: int, b: int) bool {
+    sign = (-9223372036854775807) - 1
+    return (a ^ sign) < (b ^ sign)
+}
+
+pure fn _fx_u64_ge(a: int, b: int) bool {
+    return not _fx_u64_lt(a, b)
+}
+
+pure fn _fx_abs_u64(x: int) int {
+    if x >= 0 { return x }
+    return 0 -% x
+}
+
+# High 64 bits of unsigned 64x64 -> 128-bit product (portable across ARM64/x86_64/wasm32)
+pure fn _fx_umul128_hi(a: int, b: int) int {
+    a0 = a & 0xFFFFFFFF
+    a1 = _fx_lsr64(a, 32)
+    b0 = b & 0xFFFFFFFF
+    b1 = _fx_lsr64(b, 32)
+    p00 = a0 *% b0
+    p01 = a0 *% b1
+    p10 = a1 *% b0
+    p11 = a1 *% b1
+    mid = (_fx_lsr64(p00, 32) +% (p01 & 0xFFFFFFFF)) +% (p10 & 0xFFFFFFFF)
+    return ((p11 +% _fx_lsr64(p01, 32)) +% _fx_lsr64(p10, 32)) +% _fx_lsr64(mid, 32)
+}
+
+pure fn _fx_mul_shift(a: int, b: int, shift: int, saturate: bool) int {
+    if (a == 0) or (b == 0) { return 0 }
+    neg = (a < 0) != (b < 0)
+    ua = _fx_abs_u64(a)
+    ub = _fx_abs_u64(b)
+    hi = _fx_umul128_hi(ua, ub)
+    lo = ua *% ub
+    if _fx_lsr64(hi, shift) != 0 {
+        if saturate {
+            if neg { return _fx_i64_min() }
+            return _fx_i64_max()
+        }
+        return _fx_trap_ovf(1)
+    }
+    mag = (hi << (64 - shift)) | _fx_lsr64(lo, shift)
+    if neg {
+        if _fx_u64_lt(_fx_i64_min(), mag) {
+            if saturate { return _fx_i64_min() }
+            return _fx_trap_ovf(1)
+        }
+        return 0 -% mag
+    }
+    if _fx_u64_lt(_fx_i64_max(), mag) {
+        if saturate { return _fx_i64_max() }
+        return _fx_trap_ovf(1)
+    }
+    return mag
+}
+
+pure fn _fx_div_shift(a: int, b: int, shift: int) int {
+    if b == 0 { return _fx_trap_div0(b) }
+    if a == 0 { return 0 }
+    neg = (a < 0) != (b < 0)
+    ua = _fx_abs_u64(a)
+    ub = _fx_abs_u64(b)
+    num_hi = _fx_lsr64(ua, 64 - shift)
+    num_lo = ua << shift
+    if _fx_u64_ge(num_hi, ub) {
+        return _fx_trap_ovf(1)
+    }
+    rem = num_hi
+    q = 0
+    for _ in 0..64 {
+        top_rem = _fx_lsr64(rem, 63)
+        top_lo = _fx_lsr64(num_lo, 63)
+        rem = (rem << 1) | top_lo
+        num_lo = num_lo << 1
+        q = q << 1
+        if (top_rem != 0) or _fx_u64_ge(rem, ub) {
+            rem = rem -% ub
+            q = q | 1
+        }
+    }
+    if neg {
+        if _fx_u64_lt(_fx_i64_min(), q) {
+            return _fx_trap_ovf(1)
+        }
+        return 0 -% q
+    }
+    if _fx_u64_lt(_fx_i64_max(), q) {
+        return _fx_trap_ovf(1)
+    }
+    return q
+}
+
+# Exact digit-by-digit binary integer sqrt of unsigned 128-bit (hi_in, lo_in) < 2^96
+pure fn _fx_isqrt_u128(hi_in: int, lo_in: int) int {
+    hi = hi_in
+    lo = lo_in
+    rem = 0
+    root = 0
+    for _ in 0..64 {
+        top2 = _fx_lsr64(hi, 62) & 3
+        hi = (hi << 2) | (_fx_lsr64(lo, 62) & 3)
+        lo = lo << 2
+        rem = (rem << 2) | top2
+        cand = (root << 2) | 1
+        root = root << 1
+        if rem >= cand {
+            rem = rem - cand
+            root = root | 1
+        }
+    }
+    return root
+}
+
+pure fn _fx_add_sat(a: int, b: int) int {
+    imax = _fx_i64_max()
+    imin = _fx_i64_min()
+    if (b > 0) and (a > (imax - b)) { return imax }
+    if (b < 0) and (a < (imin - b)) { return imin }
+    return a + b
+}
+
+pure fn _fx_sub_sat(a: int, b: int) int {
+    imax = _fx_i64_max()
+    imin = _fx_i64_min()
+    if (b < 0) and (a > (imax + b)) { return imax }
+    if (b > 0) and (a < (imin + b)) { return imin }
+    return a - b
+}
+
+# -----------------------------------------------------------------------------
+# 4. Signed Q32.32 Fixed-Point Arithmetic
+# -----------------------------------------------------------------------------
+
+pure fn q32_from_int(n: int) int {
+    if (n < -2147483648) or (n > 2147483647) {
+        return _fx_trap_ovf(1)
+    }
+    return n << 32
+}
+
+pure fn q32_to_int(x: int) int {
+    if x >= 0 { return x >> 32 }
+    q = x >> 32
+    if (x & 0xFFFFFFFF) != 0 { return q + 1 }
+    return q
+}
+
+pure fn q32_to_int_floor(x: int) int {
+    return x >> 32
+}
+
+pure fn q32_to_int_round(x: int) int {
+    q = x >> 32
+    frac = x & 0xFFFFFFFF
+    if x >= 0 {
+        if frac >= 2147483648 { return q + 1 }
+        return q
+    }
+    if frac == 0 { return q }
+    if frac > 2147483648 { return q + 1 }
+    return q
+}
+
+pure fn q32_from_ratio(num: int, den: int) int {
+    return _fx_div_shift(num, den, 32)
+}
+
+pure fn q32_from_milli(m: int) int {
+    return _fx_div_shift(m, 1000, 32)
+}
+
+pure fn q32_from_micro(u: int) int {
+    return _fx_div_shift(u, 1000000, 32)
+}
+
+pure fn q32_try_from_float(x: float) FixedResult {
+    if (x - x) != 0.0 {
+        return FixedResult(ok: false, val: 0)
+    }
+    if (x < -2147483648.0) or (x >= 2147483648.0) {
+        return FixedResult(ok: false, val: 0)
+    }
+    if x == -2147483648.0 {
+        return FixedResult(ok: true, val: _fx_i64_min())
+    }
+    if x == 0.0 {
+        return FixedResult(ok: true, val: 0)
+    }
+    scaled = x * 4294967296.0
+    if scaled >= 0.0 {
+        return FixedResult(ok: true, val: (scaled + 0.5) as int)
+    }
+    s2 = scaled - 0.5
+    if s2 <= -9223372036854775808.0 {
+        return FixedResult(ok: true, val: _fx_i64_min())
+    }
+    return FixedResult(ok: true, val: s2 as int)
+}
+
+pure fn q32_from_float(x: float) int {
+    r = q32_try_from_float(x)
+    given r.ok
+    return r.val
+}
+
+pure fn q32_to_float(x: int) float {
+    return (x as float) / 4294967296.0
+}
+
+pure fn q32_add(a: int, b: int) int {
+    return a + b
+}
+
+pure fn q32_sub(a: int, b: int) int {
+    return a - b
+}
+
+pure fn q32_neg(x: int) int {
+    return 0 - x
+}
+
+pure fn q32_abs(x: int) int {
+    if x < 0 { return 0 - x }
+    return x
+}
+
+pure fn q32_mul(a: int, b: int) int {
+    return _fx_mul_shift(a, b, 32, false)
+}
+
+pure fn q32_div(a: int, b: int) int {
+    return _fx_div_shift(a, b, 32)
+}
+
+pure fn q32_add_sat(a: int, b: int) int {
+    return _fx_add_sat(a, b)
+}
+
+pure fn q32_sub_sat(a: int, b: int) int {
+    return _fx_sub_sat(a, b)
+}
+
+pure fn q32_mul_sat(a: int, b: int) int {
+    return _fx_mul_shift(a, b, 32, true)
+}
+
+pure fn q32_min(a: int, b: int) int {
+    if a < b { return a }
+    return b
+}
+
+pure fn q32_max(a: int, b: int) int {
+    if a > b { return a }
+    return b
+}
+
+pure fn q32_clamp(x: int, lo: int, hi: int) int {
+    given lo <= hi
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+pure fn q32_lerp(a: int, b: int, t: int) int {
+    if t == 0 { return a }
+    if t == 4294967296 { return b }
+    if (a >= 0) == (b >= 0) {
+        return a + q32_mul(b - a, t)
+    }
+    if (t >= 0) and (t <= 4294967296) {
+        return q32_mul(a, 4294967296 - t) + q32_mul(b, t)
+    }
+    return a + q32_mul(b - a, t)
+}
+
+pure fn q32_sqrt(x: int) int {
+    given x >= 0
+    if x == 0 { return 0 }
+    return _fx_isqrt_u128(_fx_lsr64(x, 32), x << 32)
+}
+
+pure fn q32_try_sqrt(x: int) FixedResult {
+    if x < 0 { return FixedResult(ok: false, val: 0) }
+    if x == 0 { return FixedResult(ok: true, val: 0) }
+    return FixedResult(ok: true, val: _fx_isqrt_u128(_fx_lsr64(x, 32), x << 32))
+}
+
+# -----------------------------------------------------------------------------
+# 5. Signed Q48.16 Fixed-Point Arithmetic
+# -----------------------------------------------------------------------------
+
+pure fn q16_from_int(n: int) int {
+    if (n < -140737488355328) or (n > 140737488355327) {
+        return _fx_trap_ovf(1)
+    }
+    return n << 16
+}
+
+pure fn q16_to_int(x: int) int {
+    if x >= 0 { return x >> 16 }
+    q = x >> 16
+    if (x & 0xFFFF) != 0 { return q + 1 }
+    return q
+}
+
+pure fn q16_to_int_floor(x: int) int {
+    return x >> 16
+}
+
+pure fn q16_to_int_round(x: int) int {
+    q = x >> 16
+    frac = x & 0xFFFF
+    if x >= 0 {
+        if frac >= 32768 { return q + 1 }
+        return q
+    }
+    if frac == 0 { return q }
+    if frac > 32768 { return q + 1 }
+    return q
+}
+
+pure fn q16_from_ratio(num: int, den: int) int {
+    return _fx_div_shift(num, den, 16)
+}
+
+pure fn q16_from_milli(m: int) int {
+    return _fx_div_shift(m, 1000, 16)
+}
+
+pure fn q16_try_from_float(x: float) FixedResult {
+    if (x - x) != 0.0 {
+        return FixedResult(ok: false, val: 0)
+    }
+    if (x < -140737488355328.0) or (x >= 140737488355328.0) {
+        return FixedResult(ok: false, val: 0)
+    }
+    if x == -140737488355328.0 {
+        return FixedResult(ok: true, val: _fx_i64_min())
+    }
+    if x == 0.0 {
+        return FixedResult(ok: true, val: 0)
+    }
+    scaled = x * 65536.0
+    if scaled >= 0.0 {
+        return FixedResult(ok: true, val: (scaled + 0.5) as int)
+    }
+    s2 = scaled - 0.5
+    if s2 <= -9223372036854775808.0 {
+        return FixedResult(ok: true, val: _fx_i64_min())
+    }
+    return FixedResult(ok: true, val: s2 as int)
+}
+
+pure fn q16_from_float(x: float) int {
+    r = q16_try_from_float(x)
+    given r.ok
+    return r.val
+}
+
+pure fn q16_to_float(x: int) float {
+    return (x as float) / 65536.0
+}
+
+pure fn q16_add(a: int, b: int) int {
+    return a + b
+}
+
+pure fn q16_sub(a: int, b: int) int {
+    return a - b
+}
+
+pure fn q16_neg(x: int) int {
+    return 0 - x
+}
+
+pure fn q16_abs(x: int) int {
+    if x < 0 { return 0 - x }
+    return x
+}
+
+pure fn q16_mul(a: int, b: int) int {
+    return _fx_mul_shift(a, b, 16, false)
+}
+
+pure fn q16_div(a: int, b: int) int {
+    return _fx_div_shift(a, b, 16)
+}
+
+pure fn q16_add_sat(a: int, b: int) int {
+    return _fx_add_sat(a, b)
+}
+
+pure fn q16_sub_sat(a: int, b: int) int {
+    return _fx_sub_sat(a, b)
+}
+
+pure fn q16_mul_sat(a: int, b: int) int {
+    return _fx_mul_shift(a, b, 16, true)
+}
+
+pure fn q16_min(a: int, b: int) int {
+    if a < b { return a }
+    return b
+}
+
+pure fn q16_max(a: int, b: int) int {
+    if a > b { return a }
+    return b
+}
+
+pure fn q16_clamp(x: int, lo: int, hi: int) int {
+    given lo <= hi
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+pure fn q16_lerp(a: int, b: int, t: int) int {
+    if t == 0 { return a }
+    if t == 65536 { return b }
+    if (a >= 0) == (b >= 0) {
+        return a + q16_mul(b - a, t)
+    }
+    if (t >= 0) and (t <= 65536) {
+        return q16_mul(a, 65536 - t) + q16_mul(b, t)
+    }
+    return a + q16_mul(b - a, t)
+}
+
+pure fn q16_sqrt(x: int) int {
+    given x >= 0
+    if x == 0 { return 0 }
+    return _fx_isqrt_u128(_fx_lsr64(x, 48), x << 16)
+}
+
+pure fn q16_try_sqrt(x: int) FixedResult {
+    if x < 0 { return FixedResult(ok: false, val: 0) }
+    if x == 0 { return FixedResult(ok: true, val: 0) }
+    return FixedResult(ok: true, val: _fx_isqrt_u128(_fx_lsr64(x, 48), x << 16))
+}
+
+# -----------------------------------------------------------------------------
+# 6. Cross-Format Conversions (Q32.32 <-> Q48.16)
+# -----------------------------------------------------------------------------
+
+pure fn q32_to_q16(x: int) int {
+    q = x >> 16
+    frac = x & 0xFFFF
+    if x >= 0 {
+        if frac >= 32768 { return q + 1 }
+        return q
+    }
+    if frac == 0 { return q }
+    if frac > 32768 { return q + 1 }
+    return q
+}
+
+pure fn q16_to_q32(x: int) int {
+    if (x < -140737488355328) or (x > 140737488355327) {
+        return _fx_trap_ovf(1)
+    }
+    return x << 16
+}

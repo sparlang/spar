@@ -1,0 +1,33 @@
+# Step 4: Lists, maps, and optionals (`T?` + `or`)
+allow stdout
+allow alloc
+
+pure fn first_over(nums: [int], limit: int) int? {
+    for n in nums {
+        if n > limit { return n }
+    }
+    return none
+}
+
+run {
+    # Lists: create, push items, and iterate with `for x in xs`
+    scores: [int] = [72, 85, 91]
+    push(scores, 96)
+    total = 0
+    for s in scores {
+        total += s
+    }
+    print("Scores: count={len(scores)} total={total} avg={total / len(scores)}")
+
+    # Optionals: safely handle missing values with `or`
+    high = first_over(scores, 90) or 0
+    perfect = first_over(scores, 99) or -1
+    print("First > 90: {high}, first > 99: {perfect} (fallback)")
+
+    # Maps: string keys to integer values
+    stock: {str: int} = {"apples": 12, "pears": 5}
+    stock["oranges"] = 8
+    apples = stock["apples"] or 0
+    bananas = stock["bananas"] or 0
+    print("Inventory: {len(stock)} items | apples={apples} bananas={bananas} has_pears={has(stock, "pears")}")
+}

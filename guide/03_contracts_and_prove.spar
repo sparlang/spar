@@ -1,0 +1,50 @@
+# @guide id: contracts_and_prove
+# @title: Ranged Integers, Inline Contracts & Bounded Proof Verification
+# @tags: contracts, given, ensure, check, prove, range, safety
+# @allows: stdout
+# @antipattern: Never validate invariants only in ad-hoc caller comments; encode ranges (1..65535) and given/ensure contracts so `spar check --prove` catches bugs with E0605 counterexamples
+
+allow stdout
+
+record NetPolicy {
+    listen_port: 1..65535 = 8080
+    max_conns: 1..4096 = 128
+    timeout_ms: 100..60000 = 5000
+    check max_conns >= 1
+}
+
+# Intentional E0605 counterexample: `spar test` passes the concrete examples below,
+# while `spar check --prove` catches `1 + INT64_MAX` integer overflow (`E0605`)
+# because `a` and `b` lack an upper bound.
+pure fn bounded_add(a: int, b: int) int {
+    given a >= 0 and b >= 0
+    ensure it >= a
+    return a + b
+}
+
+pure fn apply_cap(val: int, cap: int) int {
+    given val >= 0 and cap > 0
+    ensure it >= 0 and it <= cap
+    if val > cap {
+        return cap
+    }
+    return val
+}
+
+example bounded_add {
+    bounded_add(10, 5) == 15
+    bounded_add(0, 42) == 42
+}
+
+example apply_cap {
+    apply_cap(250, 100) == 100
+    apply_cap(40, 100) == 40
+    apply_cap(0, 10) == 0
+}
+
+run {
+    pol = NetPolicy(listen_port: 8443, max_conns: 256, timeout_ms: 3000)
+    total = bounded_add(pol.max_conns, 64)
+    capped = apply_cap(total, 300)
+    print("policy port={pol.listen_port} total={total} capped={capped}")
+}

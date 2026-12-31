@@ -1,0 +1,346 @@
+# std/llm.spar — Zero-C structured LLM inference & tool-calling client
+# Import with: `use std/llm allow net.connect, alloc`
+# Importing without explicit `allow net.connect, alloc` is rejected with E0406.
+
+allow net.connect
+allow alloc
+
+use std/json
+use std/tls allow net.connect, alloc
+use std/http allow net.connect, alloc
+
+record LlmEndpoint {
+    port: 1..65535 = 11434
+    path: str = "/v1/chat/completions"
+    model: str = "spar-local"
+    api_key: str = ""
+    max_resp_bytes: 256..65536 = 16384
+    cert_pin: str = ""
+}
+
+pure fn _llm_is_ws(c: int) bool {
+    return ((c == 32) or (c == 9)) or ((c == 10) or (c == 13))
+}
+
+pure fn _llm_is_delim(c: int) bool {
+    return (_llm_is_ws(c) or (c == 44)) or ((c == 125) or (c == 93))
+}
+
+pure fn _llm_skip_ws(doc: str, pos: int) int {
+    n = len(doc)
+    p = pos
+    for (p < n) and _llm_is_ws(str_byte(doc, p)) {
+        p += 1
+    }
+    return p
+}
+
+pure fn _llm_skip_str(doc: str, pos: int) int {
+    n = len(doc)
+    if (pos >= n) or (str_byte(doc, pos) != 34) {
+        return -1
+    }
+    p = pos + 1
+    for p < n {
+        c = str_byte(doc, p)
+        if c == 34 {
+            return p + 1
+        }
+        if c == 92 {
+            p += 2
+            continue
+        }
+        p += 1
+    }
+    return -1
+}
+
+pure fn _llm_skip_balanced(doc: str, pos: int, open_ch: int, close_ch: int) int {
+    n = len(doc)
+    if (pos >= n) or (str_byte(doc, pos) != open_ch) {
+        return -1
+    }
+    depth = 0
+    p = pos
+    for p < n {
+        c = str_byte(doc, p)
+        if c == 34 {
+            ns = _llm_skip_str(doc, p)
+            if ns < 0 { return -1 }
+            p = ns
+            continue
+        }
+        if c == open_ch {
+            depth += 1
+            if depth > 64 { return -1 }
+        } elif c == close_ch {
+            depth -= 1
+            if depth == 0 {
+                return p + 1
+            }
+        }
+        p += 1
+    }
+    return -1
+}
+
+pure fn _llm_skip_value(doc: str, pos: int) int {
+    n = len(doc)
+    p = _llm_skip_ws(doc, pos)
+    if p >= n { return -1 }
+    c = str_byte(doc, p)
+    if c == 34 { return _llm_skip_str(doc, p) }
+    if c == 123 { return _llm_skip_balanced(doc, p, 123, 125) }
+    if c == 91 { return _llm_skip_balanced(doc, p, 91, 93) }
+    for (p < n) and (not _llm_is_delim(str_byte(doc, p))) {
+        p += 1
+    }
+    return p
+}
+
+pure fn _llm_get_raw_field(obj_doc: str, key: str) str ! str {
+    n = len(obj_doc)
+    p = _llm_skip_ws(obj_doc, 0)
+    if (p >= n) or (str_byte(obj_doc, p) != 123) {
+        fail "expected JSON object"
+    }
+    p = _llm_skip_ws(obj_doc, p + 1)
+    if (p < n) and (str_byte(obj_doc, p) == 125) {
+        fail "JSON key not found: " + key
+    }
+    for p < n {
+        p = _llm_skip_ws(obj_doc, p)
+        ke = _llm_skip_str(obj_doc, p)
+        if ke < 0 {
+            fail "invalid JSON object key"
+        }
+        kname = str_slice(obj_doc, p + 1, ke - 1)
+        p = _llm_skip_ws(obj_doc, ke)
+        if (p >= n) or (str_byte(obj_doc, p) != 58) {
+            fail "expected ':' after JSON key"
+        }
+        vpos = _llm_skip_ws(obj_doc, p + 1)
+        ve = _llm_skip_value(obj_doc, vpos)
+        if ve < 0 {
+            fail "malformed JSON value for key: " + kname
+        }
+        if kname == key {
+            return str_slice(obj_doc, vpos, ve)
+        }
+        p = _llm_skip_ws(obj_doc, ve)
+        if p >= n {
+            fail "unterminated JSON object"
+        }
+        c = str_byte(obj_doc, p)
+        if c == 125 {
+            fail "JSON key not found: " + key
+        }
+        if c != 44 {
+            fail "expected ',' or '\}' in JSON object"
+        }
+        p += 1
+    }
+    fail "unterminated JSON object"
+}
+
+pure fn _llm_array_elem0(arr_doc: str) str ! str {
+    n = len(arr_doc)
+    p = _llm_skip_ws(arr_doc, 0)
+    if (p >= n) or (str_byte(arr_doc, p) != 91) {
+        fail "expected JSON array"
+    }
+    p = _llm_skip_ws(arr_doc, p + 1)
+    if (p >= n) or (str_byte(arr_doc, p) == 93) {
+        fail "JSON array is empty"
+    }
+    ve = _llm_skip_value(arr_doc, p)
+    if ve < 0 {
+        fail "malformed first element in JSON array"
+    }
+    return str_slice(arr_doc, p, ve)
+}
+
+pure fn _llm_build_messages(sys_prompt: str, user_prompt: str) str {
+    usr_msg = "\{" + json_kv_str("role", "user") + "," + json_kv_str("content", user_prompt) + "\}"
+    if len(sys_prompt) > 0 {
+        sys_msg = "\{" + json_kv_str("role", "system") + "," + json_kv_str("content", sys_prompt) + "\}"
+        return "\"messages\":[" + sys_msg + "," + usr_msg + "]"
+    }
+    return "\"messages\":[" + usr_msg + "]"
+}
+
+pure fn llm_build_chat_body(model: str, sys_prompt: str, user_prompt: str, schema_json: str) str {
+    body = "\{" + json_kv_str("model", model) + "," + _llm_build_messages(sys_prompt, user_prompt) + ",\"stream\":false"
+    if len(schema_json) > 0 {
+        body = body + ",\"response_format\":\{\"type\":\"json_schema\",\"json_schema\":\{\"name\":\"spar_output\",\"strict\":true,\"schema\":" + schema_json + "\}\}"
+    }
+    return body + "\}"
+}
+
+pure fn llm_build_tool_body(model: str, sys_prompt: str, user_prompt: str, tools_json_arr: str) str {
+    body = "\{" + json_kv_str("model", model) + "," + _llm_build_messages(sys_prompt, user_prompt) + ",\"stream\":false"
+    if len(tools_json_arr) > 0 {
+        body = body + ",\"tools\":" + tools_json_arr + ",\"tool_choice\":\"auto\""
+    }
+    return body + "\}"
+}
+
+pure fn llm_extract_content(resp_json: str) str ! str {
+    _ok = try json_validate_obj(resp_json) with "validating LLM response JSON"
+    choices_raw = _llm_get_raw_field(resp_json, "choices") catch _e { "" }
+    if len(choices_raw) > 0 {
+        choice0 = try _llm_array_elem0(choices_raw) with "reading choices[0]"
+        msg = try _llm_get_raw_field(choice0, "message") with "reading choices[0].message"
+        return try json_get_str(msg, "content") with "reading choices[0].message.content"
+    }
+    msg_raw = _llm_get_raw_field(resp_json, "message") catch _e { "" }
+    if len(msg_raw) > 0 {
+        return try json_get_str(msg_raw, "content") with "reading message.content"
+    }
+    return try json_get_str(resp_json, "content") with "extracting LLM assistant content"
+}
+
+pure fn _llm_extract_tool_fn_obj(resp_json: str) str ! str {
+    _ok = try json_validate_obj(resp_json) with "validating LLM tool response JSON"
+    msg = resp_json
+    choices_raw = _llm_get_raw_field(resp_json, "choices") catch _e { "" }
+    if len(choices_raw) > 0 {
+        choice0 = try _llm_array_elem0(choices_raw) with "reading choices[0]"
+        msg = try _llm_get_raw_field(choice0, "message") with "reading choices[0].message"
+    } else {
+        msg_raw = _llm_get_raw_field(resp_json, "message") catch _e { "" }
+        if len(msg_raw) > 0 {
+            msg = msg_raw
+        }
+    }
+    tc_raw = _llm_get_raw_field(msg, "tool_calls") catch _e { "" }
+    if len(tc_raw) > 0 {
+        tc0 = try _llm_array_elem0(tc_raw) with "reading tool_calls[0]"
+        fn_raw = _llm_get_raw_field(tc0, "function") catch _e { "" }
+        if len(fn_raw) > 0 {
+            return fn_raw
+        }
+        return tc0
+    }
+    return try _llm_get_raw_field(msg, "function") with "locating tool_calls in LLM response"
+}
+
+pure fn llm_extract_tool_name(resp_json: str) str ! str {
+    fn_obj = try _llm_extract_tool_fn_obj(resp_json) with "locating tool call object"
+    return try json_get_str(fn_obj, "name") with "reading tool call name"
+}
+
+pure fn llm_extract_tool_args(resp_json: str) str ! str {
+    fn_obj = try _llm_extract_tool_fn_obj(resp_json) with "locating tool call object"
+    raw_args = try _llm_get_raw_field(fn_obj, "arguments") with "reading tool call arguments"
+    if (len(raw_args) > 0) and (str_byte(raw_args, 0) == 34) {
+        return try json_get_str(fn_obj, "arguments") with "unescaping tool call arguments"
+    }
+    return raw_args
+}
+
+fn llm_infer(ep: LlmEndpoint, sys_prompt: str, user_prompt: str, schema_json: str) str ! str {
+    auth = ""
+    if len(ep.api_key) > 0 {
+        auth = "Bearer " + ep.api_key
+    }
+    req_body = llm_build_chat_body(ep.model, sys_prompt, user_prompt, schema_json)
+    resp_body = try http_post_json_local(ep.port, ep.path, auth, req_body) with "calling LLM chat endpoint"
+    if len(resp_body) > ep.max_resp_bytes {
+        fail "LLM response exceeded max_resp_bytes budget"
+    }
+    return try llm_extract_content(resp_body) with "extracting assistant content"
+}
+
+fn llm_infer_tools(ep: LlmEndpoint, sys_prompt: str, user_prompt: str, tools_json_arr: str) str ! str {
+    auth = ""
+    if len(ep.api_key) > 0 {
+        auth = "Bearer " + ep.api_key
+    }
+    req_body = llm_build_tool_body(ep.model, sys_prompt, user_prompt, tools_json_arr)
+    resp_body = try http_post_json_local(ep.port, ep.path, auth, req_body) with "calling LLM tool endpoint"
+    if len(resp_body) > ep.max_resp_bytes {
+        fail "LLM tool response exceeded max_resp_bytes budget"
+    }
+    _ok = try json_validate_obj(resp_body) with "validating LLM tool response"
+    return resp_body
+}
+
+fn llm_infer_https(ep: LlmEndpoint, host_ip: str, sni: str, sys_prompt: str, user_prompt: str, schema_json: str) str ! str {
+    auth = ""
+    if len(ep.api_key) > 0 {
+        auth = "Bearer " + ep.api_key
+    }
+    if _http_has_bad_req_token(sni) or _http_is_bad_path(ep.path) {
+        fail "http: invalid host or path in HTTPS LLM request"
+    }
+    if _http_has_bad_header_val(auth) {
+        fail "http: invalid control character in HTTPS LLM request header"
+    }
+    req_body = llm_build_chat_body(ep.model, sys_prompt, user_prompt, schema_json)
+    resp_body = ""
+    if len(ep.cert_pin) > 0 {
+        req = http_build_request("POST", sni, ep.path, auth, req_body)
+        raw = try https_request(host_ip, ep.port, sni, ep.cert_pin, req) with "calling pinned HTTPS LLM chat endpoint"
+        status = try http_parse_status(raw) with "parsing HTTPS LLM status"
+        resp_body = try http_extract_decoded_body(raw) with "decoding HTTPS LLM body"
+        if (status < 200) or (status >= 300) {
+            safe_p = _http_safe_path_for_err(ep.path)
+            fail "HTTPS POST {safe_p} failed with status {status}"
+        }
+    } else {
+        resp_body = try https_post_json_auth(host_ip, ep.port, sni, ep.path, auth, req_body) with "calling HTTPS LLM chat endpoint"
+    }
+    if len(resp_body) > ep.max_resp_bytes {
+        fail "HTTPS LLM response exceeded max_resp_bytes budget"
+    }
+    return try llm_extract_content(resp_body) with "extracting HTTPS assistant content"
+}
+
+fn llm_infer_https_verified(ep: LlmEndpoint, host_ip: str, cfg: TlsConfig, sys_prompt: str, user_prompt: str, schema_json: str) str ! str {
+    auth = ""
+    if len(ep.api_key) > 0 {
+        auth = "Bearer " + ep.api_key
+    }
+    if (not _http_is_valid_sni(cfg.sni)) or _http_is_bad_path(ep.path) {
+        fail "http: invalid host or path in verified HTTPS LLM request"
+    }
+    if _http_has_bad_header_val(auth) {
+        fail "http: invalid control character in verified HTTPS LLM request header"
+    }
+    if (ep.port != 11434) and (ep.port != cfg.port) {
+        fail "llm: conflicting ports between LlmEndpoint and TlsConfig"
+    }
+    eff_pin = ""
+    if len(cfg.cert_pin_sha256) > 0 {
+        eff_pin = try _tls_normalize_hex_pin(cfg.cert_pin_sha256) with "validating TlsConfig cert_pin_sha256"
+    }
+    if len(ep.cert_pin) > 0 {
+        norm_ep_pin = try _tls_normalize_hex_pin(ep.cert_pin) with "validating LlmEndpoint cert_pin"
+        if len(eff_pin) == 0 {
+            eff_pin = norm_ep_pin
+        } elif eff_pin != norm_ep_pin {
+            fail "llm: conflicting cert_pin between LlmEndpoint and TlsConfig"
+        }
+    }
+    if (len(cfg.ca_pem) == 0) and (len(eff_pin) == 0) {
+        fail "llm: verified HTTPS requires non-empty ca_pem or cert_pin"
+    }
+    eff_cfg = TlsConfig(
+        port: cfg.port,
+        sni: cfg.sni,
+        ca_pem: cfg.ca_pem,
+        cert_pin_sha256: eff_pin,
+        now_unix_s: cfg.now_unix_s,
+        timeout_ms: cfg.timeout_ms,
+        hybrid_pqc: cfg.hybrid_pqc,
+        require_pqc: cfg.require_pqc,
+        insecure_skip_verify: false
+    )
+    req_body = llm_build_chat_body(ep.model, sys_prompt, user_prompt, schema_json)
+    resp_body = try https_post_json_config(host_ip, eff_cfg, ep.path, auth, req_body) with "calling verified HTTPS LLM chat endpoint"
+    if len(resp_body) > ep.max_resp_bytes {
+        fail "HTTPS LLM response exceeded max_resp_bytes budget"
+    }
+    return try llm_extract_content(resp_body) with "extracting verified HTTPS assistant content"
+}

@@ -1,0 +1,1094 @@
+# std/deflate.spar — Zero-C RFC 1950/1951/1952 DEFLATE, Zlib, Gzip + CRC32 + Adler32
+# Copyright (c) 2026 Kirtan Desai (@kirtandesai) | SPDX-License-Identifier: Apache-2.0 OR MIT
+#
+# Authority: `allow alloc` ONLY (zero FS, zero net, zero env, zero proc, zero FFI).
+# Checksums (`crc32`, `crc32_update`, `adler32`, `adler32_update`) are 100% `pure fn` (`0 allow`).
+# All decompression APIs enforce a mandatory fail-closed `max_out` cap against decompression bombs.
+
+allow alloc
+
+# -----------------------------------------------------------------------------
+# 1. Pure Checksums: IEEE 802.3 CRC-32 & RFC 1950 Adler-32 (`0 allow`, parallel-safe)
+# -----------------------------------------------------------------------------
+
+# Update running IEEE 802.3 CRC-32 over `data[start..end_pos)`.
+# Pass `crc = 0` for the first chunk. Delegates to hardware-accelerated `bytes_crc32_update`
+# (ARMv8 HW `CRC32X`/`CRC32B` on AArch64; 4x unrolled 256-entry table on x86_64; 0 allow).
+pure fn crc32_update(crc: int, data: bytes, start: int, end_pos: int) int {
+    return bytes_crc32_update(crc, data, start, end_pos)
+}
+
+# Compute IEEE 802.3 CRC-32 over all of `data`.
+pure fn crc32(data: bytes) int {
+    return crc32_update(0, data, 0, len(data))
+}
+
+# Update running RFC 1950 Adler-32 over `data[start..end_pos)`.
+# Pass `adler = 1` for the first chunk. Chunks 5552 bytes between modulo ops.
+pure fn adler32_update(adler: int, data: bytes, start: int, end_pos: int) int {
+    n = len(data)
+    lo = start
+    if lo < 0 { lo = 0 }
+    hi = end_pos
+    if hi > n { hi = n }
+    a = adler & 0xFFFF
+    b = (adler >> 16) & 0xFFFF
+    pos = lo
+    for pos < hi {
+        chunk_end = pos + 5552
+        if chunk_end > hi { chunk_end = hi }
+        for i in pos..chunk_end {
+            a = a + bytes_get(data, i)
+            b = b + a
+        }
+        a = a % 65521
+        b = b % 65521
+        pos = chunk_end
+    }
+    return ((b & 0xFFFF) << 16) | (a & 0xFFFF)
+}
+
+# Compute RFC 1950 Adler-32 over all of `data`.
+pure fn adler32(data: bytes) int {
+    return adler32_update(1, data, 0, len(data))
+}
+
+# -----------------------------------------------------------------------------
+# 2. Internal Bit-Stream Reader & Canonical Huffman Decoder (RFC 1951)
+#    Bit reader state `bs` = [pos, end_pos, bbuf, bbits]
+# -----------------------------------------------------------------------------
+
+pure fn _df_ensure_bits(src: bytes, bs: [int], need: int) bool {
+    pos = bs[0]
+    end_p = bs[1]
+    bbuf = bs[2]
+    bbits = bs[3]
+    for bbits < need {
+        if pos >= end_p {
+            ints_set(bs, 0, pos)
+            ints_set(bs, 2, bbuf)
+            ints_set(bs, 3, bbits)
+            return false
+        }
+        bbuf = bbuf | (bytes_get(src, pos) << bbits)
+        pos += 1
+        bbits += 8
+    }
+    ints_set(bs, 0, pos)
+    ints_set(bs, 2, bbuf)
+    ints_set(bs, 3, bbits)
+    return true
+}
+
+pure fn _df_read_bits(src: bytes, bs: [int], n: int) int {
+    if n == 0 { return 0 }
+    if not _df_ensure_bits(src, bs, n) { return -1 }
+    bbuf = bs[2]
+    bbits = bs[3]
+    val = bbuf & ((1 << n) - 1)
+    ints_set(bs, 2, bbuf >> n)
+    ints_set(bs, 3, bbits - n)
+    return val
+}
+
+# Align bit reader to the next byte boundary, rewinding any whole unread bytes into `pos`.
+pure fn _df_align_byte(bs: [int]) {
+    bbits = bs[3]
+    drop = bbits & 7
+    rem_bits = bbits - drop
+    whole = rem_bits >> 3
+    ints_set(bs, 0, bs[0] - whole)
+    ints_set(bs, 2, 0)
+    ints_set(bs, 3, 0)
+}
+
+# Reverse the lowest `nbits` bits of `code` (for LSB-first DEFLATE lookup table).
+pure fn _df_rev_bits(code: int, nbits: int) int {
+    r = 0
+    c = code
+    for _i in 0..nbits {
+        r = (r << 1) | (c & 1)
+        c = c >> 1
+    }
+    return r
+}
+
+# Build canonical Huffman decode tables from `lens[off .. off + n_syms)`:
+#   counts[0..15]: number of codes of each bit length
+#   syms[0..n_syms-1]: symbols ordered by (bit_len, symbol)
+#   fast[0..(1<<fast_bits)-1]: fast primary lookup table -> `(sym << 4) | bit_len`, or `0` if > fast_bits / unused
+#   offs[0..16]: reusable scratch array (0 heap allocs per block)
+# `tree_mode`:
+#   0 = code-length tree (must be complete, left == 0)
+#   1 = literal/length tree (complete OR single-symbol length-1, e.g. empty dynamic block `{256: 1}`)
+#   2 = distance tree (empty `nz == 0` -> returns 1, OR complete, OR single-symbol length-1)
+# Returns: 0 = ok, 1 = empty tree (only when tree_mode==2), -1 = invalid/oversubscribed/incomplete.
+pure fn _df_build_huff(lens: [int], off: int, n_syms: int, counts: [int], syms: [int], fast: [int], offs: [int], tree_mode: int, fast_bits: int) int {
+    fast_sz = 1 << fast_bits
+    for b in 0..16 {
+        ints_set(counts, b, 0)
+    }
+    for i in 0..fast_sz {
+        ints_set(fast, i, 0)
+    }
+    nz = 0
+    for s in 0..n_syms {
+        bl = lens[off + s]
+        if bl < 0 or bl > 15 { return -1 }
+        if bl > 0 {
+            ints_set(counts, bl, counts[bl] + 1)
+            nz += 1
+        }
+    }
+    if nz == 0 {
+        if tree_mode == 2 { return 1 }
+        return -1
+    }
+    # Validate Kraft inequality: left == 0 for complete tree (or single-symbol length-1 for lit/dist)
+    left = 1
+    for b in 1..16 {
+        left = (left << 1) - counts[b]
+        if left < 0 { return -1 }
+    }
+    if left > 0 {
+        if not (tree_mode >= 1 and (nz == 1 and counts[1] == 1)) {
+            return -1
+        }
+    }
+    # Compute starting offsets per length
+    acc = 0
+    for b in 1..16 {
+        ints_set(offs, b, acc)
+        acc = acc + counts[b]
+    }
+    # Fill sorted symbol table
+    for s in 0..n_syms {
+        bl = lens[off + s]
+        if bl > 0 {
+            idx = offs[bl]
+            ints_set(syms, idx, s)
+            ints_set(offs, bl, idx + 1)
+        }
+    }
+    # Populate fast primary LUT for bit lengths 1..fast_bits
+    code = 0
+    si = 0
+    for b in 1..(fast_bits + 1) {
+        cnt = counts[b]
+        step = 1 << b
+        for _k in 0..cnt {
+            sym = syms[si]
+            rev = _df_rev_bits(code, b)
+            entry = (sym << 4) | b
+            slot = rev
+            for slot < fast_sz {
+                ints_set(fast, slot, entry)
+                slot = slot + step
+            }
+            code += 1
+            si += 1
+        }
+        code = code << 1
+    }
+    return 0
+}
+
+# Decode one symbol using fast 9-bit primary LUT + exact canonical 10..15 bit fallback.
+# Returns symbol >= 0, or -1 on truncated/invalid bit stream.
+pure fn _df_decode_sym(src: bytes, bs: [int], counts: [int], syms: [int], fast: [int]) int {
+    pos = bs[0]
+    end_p = bs[1]
+    bbuf = bs[2]
+    bbits = bs[3]
+    # Refill up to >= 15 bits when bytes remain
+    for bbits < 15 and pos < end_p {
+        bbuf = bbuf | (bytes_get(src, pos) << bbits)
+        pos += 1
+        bbits += 8
+    }
+    if bbits == 0 {
+        ints_set(bs, 0, pos)
+        ints_set(bs, 2, bbuf)
+        ints_set(bs, 3, bbits)
+        return -1
+    }
+    # Fast 9-bit lookup
+    ent = fast[bbuf & 511]
+    if ent != 0 {
+        bl = ent & 15
+        if bl <= bbits {
+            ints_set(bs, 0, pos)
+            ints_set(bs, 2, bbuf >> bl)
+            ints_set(bs, 3, bbits - bl)
+            return ent >> 4
+        }
+        ints_set(bs, 0, pos)
+        ints_set(bs, 2, bbuf)
+        ints_set(bs, 3, bbits)
+        return -1
+    }
+    # Canonical fallback for 1..15 bits (codes of length 10..15)
+    code = 0
+    first = 0
+    index = 0
+    for b in 1..16 {
+        if b > bbits {
+            ints_set(bs, 0, pos)
+            ints_set(bs, 2, bbuf)
+            ints_set(bs, 3, bbits)
+            return -1
+        }
+        bit = (bbuf >> (b - 1)) & 1
+        code = (code << 1) | bit
+        cnt = counts[b]
+        if (code - cnt) < first {
+            ints_set(bs, 0, pos)
+            ints_set(bs, 2, bbuf >> b)
+            ints_set(bs, 3, bbits - b)
+            return syms[index + (code - first)]
+        }
+        index = index + cnt
+        first = (first + cnt) << 1
+    }
+    ints_set(bs, 0, pos)
+    ints_set(bs, 2, bbuf)
+    ints_set(bs, 3, bbits)
+    return -1
+}
+
+# Reusable inflate scratch tables (allocated once per decompress call -> O(1) heap even on multi-member gzip).
+record _DfScratch {
+    bs: [int],
+        offs: [int],
+        lit_lens: [int],
+        lit_cnt: [int],
+        lit_sym: [int],
+        lit_fast: [int],
+        dist_cnt: [int],
+        dist_sym: [int],
+        dist_fast: [int],
+        cl_lens: [int],
+        cl_cnt: [int],
+        cl_sym: [int],
+        cl_fast: [int],
+        len_base: [int],
+        len_extra: [int],
+        dist_base: [int],
+        dist_extra: [int],
+        cl_order: [int]
+}
+
+fn _df_new_scratch() _DfScratch {
+    return _DfScratch(
+        bs: ints_new(4),
+        offs: ints_new(17),
+        lit_lens: ints_new(320),
+        lit_cnt: ints_new(16),
+        lit_sym: ints_new(288),
+        lit_fast: ints_new(1024),
+        dist_cnt: ints_new(16),
+        dist_sym: ints_new(32),
+        dist_fast: ints_new(512),
+        cl_lens: ints_new(19),
+        cl_cnt: ints_new(16),
+        cl_sym: ints_new(19),
+        cl_fast: ints_new(512),
+        len_base: [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+    ],
+        len_extra: [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+    ],
+        dist_base: [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+    ],
+        dist_extra: [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+    ],
+        cl_order: [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    )
+}
+
+# Core RFC 1951 raw DEFLATE decoder appending into `out` up to cumulative `max_out`.
+# Back-references are strictly isolated to `[out_base .. len(out))` (RFC 1952 §2.2 member isolation).
+# Stores the byte-aligned end offset in `end_out[0]`. Returns `""` on success, or error string.
+fn _df_inflate_into(src: bytes, start: int, end_pos: int, max_out: int, out: bytes, end_out: [int], sc: _DfScratch) str {
+    if max_out < 0 { return "deflate: negative max_out" }
+    n = len(src)
+    if (start < 0 or end_pos < start) or end_pos > n {
+        return "deflate: invalid input range"
+    }
+    out_base = len(out)
+    bs = sc.bs
+    ints_set(bs, 0, start)
+    ints_set(bs, 1, end_pos)
+    ints_set(bs, 2, 0)
+    ints_set(bs, 3, 0)
+
+    offs = sc.offs
+    lit_lens = sc.lit_lens
+    lit_cnt = sc.lit_cnt
+    lit_sym = sc.lit_sym
+    lit_fast = sc.lit_fast
+    dist_cnt = sc.dist_cnt
+    dist_sym = sc.dist_sym
+    dist_fast = sc.dist_fast
+    cl_lens = sc.cl_lens
+    cl_cnt = sc.cl_cnt
+    cl_sym = sc.cl_sym
+    cl_fast = sc.cl_fast
+    len_base = sc.len_base
+    len_extra = sc.len_extra
+    dist_base = sc.dist_base
+    dist_extra = sc.dist_extra
+    cl_order = sc.cl_order
+
+    for {
+        bfinal = _df_read_bits(src, bs, 1)
+        if bfinal < 0 { return "deflate: unexpected EOF in block header" }
+        btype = _df_read_bits(src, bs, 2)
+        if btype < 0 { return "deflate: unexpected EOF in block type" }
+
+        if btype == 0 {
+            # Stored (uncompressed) block
+            _df_align_byte(bs)
+            p = bs[0]
+            if (p + 4) > end_pos { return "deflate: truncated stored block header" }
+            blen = bytes_get(src, p) | (bytes_get(src, p + 1) << 8)
+            nlen = bytes_get(src, p + 2) | (bytes_get(src, p + 3) << 8)
+            if ((blen ^ nlen) & 0xFFFF) != 0xFFFF {
+                return "deflate: stored block length mismatch"
+            }
+            p += 4
+            if (p + blen) > end_pos { return "deflate: truncated stored block data" }
+            if blen > (max_out - len(out)) { return "deflate: output exceeds max_out" }
+            if blen > 0 {
+                _ = bytes_copy_slice(out, src, p, p + blen)
+            }
+            ints_set(bs, 0, p + blen)
+        } elif btype == 1 or btype == 2 {
+            dist_empty = 0
+            if btype == 1 {
+                # Fixed Huffman code lengths (RFC 1951 §3.2.6)
+                for i in 0..144 { ints_set(lit_lens, i, 8) }
+                for i in 144..256 { ints_set(lit_lens, i, 9) }
+                for i in 256..280 { ints_set(lit_lens, i, 7) }
+                for i in 280..288 { ints_set(lit_lens, i, 8) }
+                for i in 288..320 { ints_set(lit_lens, i, 5) }
+                _ = _df_build_huff(lit_lens, 0, 288, lit_cnt, lit_sym, lit_fast, offs, 1, 10)
+                _ = _df_build_huff(lit_lens, 288, 32, dist_cnt, dist_sym, dist_fast, offs, 2, 9)
+            } else {
+                # Dynamic Huffman tables (RFC 1951 §3.2.7)
+                hlit_r = _df_read_bits(src, bs, 5)
+                hdist_r = _df_read_bits(src, bs, 5)
+                hclen_r = _df_read_bits(src, bs, 4)
+                if (hlit_r < 0 or hdist_r < 0) or hclen_r < 0 {
+                    return "deflate: truncated dynamic header"
+                }
+                hlit = hlit_r + 257
+                hdist = hdist_r + 1
+                hclen = hclen_r + 4
+                if hlit > 286 or hdist > 30 {
+                    return "deflate: invalid dynamic symbol counts"
+                }
+                for i in 0..19 { ints_set(cl_lens, i, 0) }
+                for i in 0..hclen {
+                    v = _df_read_bits(src, bs, 3)
+                    if v < 0 { return "deflate: truncated code-length table" }
+                    ints_set(cl_lens, cl_order[i], v)
+                }
+                cl_rc = _df_build_huff(cl_lens, 0, 19, cl_cnt, cl_sym, cl_fast, offs, 0, 9)
+                if cl_rc < 0 { return "deflate: invalid code-length huffman tree" }
+                total_codes = hlit + hdist
+                ci = 0
+                for ci < total_codes {
+                    csym = _df_decode_sym(src, bs, cl_cnt, cl_sym, cl_fast)
+                    if csym < 0 { return "deflate: truncated code-length stream" }
+                    if csym < 16 {
+                        ints_set(lit_lens, ci, csym)
+                        ci += 1
+                    } elif csym == 16 {
+                        if ci == 0 { return "deflate: repeat code 16 with no previous length" }
+                        ex = _df_read_bits(src, bs, 2)
+                        if ex < 0 { return "deflate: truncated code 16 extra bits" }
+                        rep = 3 + ex
+                        if (ci + rep) > total_codes { return "deflate: code-length RLE overflow" }
+                        prev_l = lit_lens[ci - 1]
+                        for _r in 0..rep {
+                            ints_set(lit_lens, ci, prev_l)
+                            ci += 1
+                        }
+                    } elif csym == 17 {
+                        ex = _df_read_bits(src, bs, 3)
+                        if ex < 0 { return "deflate: truncated code 17 extra bits" }
+                        rep = 3 + ex
+                        if (ci + rep) > total_codes { return "deflate: code-length RLE overflow" }
+                        for _r in 0..rep {
+                            ints_set(lit_lens, ci, 0)
+                            ci += 1
+                        }
+                    } elif csym == 18 {
+                        ex = _df_read_bits(src, bs, 7)
+                        if ex < 0 { return "deflate: truncated code 18 extra bits" }
+                        rep = 11 + ex
+                        if (ci + rep) > total_codes { return "deflate: code-length RLE overflow" }
+                        for _r in 0..rep {
+                            ints_set(lit_lens, ci, 0)
+                            ci += 1
+                        }
+                    } else {
+                        return "deflate: invalid code-length symbol"
+                    }
+                }
+                if lit_lens[256] == 0 { return "deflate: missing end-of-block symbol 256" }
+                lit_rc = _df_build_huff(lit_lens, 0, hlit, lit_cnt, lit_sym, lit_fast, offs, 1, 10)
+                if lit_rc < 0 { return "deflate: invalid literal/length huffman tree" }
+                dist_rc = _df_build_huff(lit_lens, hlit, hdist, dist_cnt, dist_sym, dist_fast, offs, 2, 9)
+                if dist_rc < 0 { return "deflate: invalid distance huffman tree" }
+                if dist_rc == 1 { dist_empty = 1 }
+            }
+
+            # Decode symbols until EOB (256) using register-resident 56-bit buffer + 4B bulk refill + 10-bit LUT + inline fallback
+            h_pos = bs[0]
+            h_buf = bs[2]
+            h_bits = bs[3]
+            for {
+                # Fast refill only when < 15 bits remain (4 bytes at a time when safe -> h_bits <= 46 -> max 56, bit 63 == 0)
+                if h_bits < 15 {
+                    if (h_pos + 4) <= end_pos {
+                        w4 = (bytes_get(src, h_pos) | (bytes_get(src, h_pos + 1) << 8)) | ((bytes_get(src, h_pos + 2) << 16) | (bytes_get(src, h_pos + 3) << 24))
+                        h_buf = h_buf | (w4 << h_bits)
+                        h_pos += 4
+                        h_bits += 32
+                    }
+                    for h_bits <= 48 and h_pos < end_pos {
+                        h_buf = h_buf | (bytes_get(src, h_pos) << h_bits)
+                        h_pos += 1
+                        h_bits += 8
+                    }
+                }
+                if h_bits == 0 {
+                    return "deflate: truncated or invalid huffman symbol"
+                }
+                sym = -1
+                ent = lit_fast[h_buf & 1023]
+                if ent != 0 {
+                    bl = ent & 15
+                    if bl > h_bits {
+                        return "deflate: truncated or invalid huffman symbol"
+                    }
+                    h_buf = h_buf >> bl
+                    h_bits = h_bits - bl
+                    sym = ent >> 4
+                } else {
+                    # Inline canonical 1..15-bit decode (0 function calls, 0 bs spills)
+                    hc = 0
+                    hf = 0
+                    hi = 0
+                    for hb in 1..16 {
+                        if hb > h_bits { break }
+                        hc = (hc << 1) | ((h_buf >> (hb - 1)) & 1)
+                        hcnt = lit_cnt[hb]
+                        if (hc - hcnt) < hf {
+                            h_buf = h_buf >> hb
+                            h_bits = h_bits - hb
+                            sym = lit_sym[hi + (hc - hf)]
+                            break
+                        }
+                        hi = hi + hcnt
+                        hf = (hf + hcnt) << 1
+                    }
+                    if sym < 0 { return "deflate: truncated or invalid huffman symbol" }
+                }
+                if sym < 256 {
+                    if len(out) >= max_out { return "deflate: output exceeds max_out" }
+                    bytes_push(out, sym)
+                } elif sym == 256 {
+                    ints_set(bs, 0, h_pos)
+                    ints_set(bs, 2, h_buf)
+                    ints_set(bs, 3, h_bits)
+                    break
+                } elif sym <= 285 {
+                    if dist_empty == 1 { return "deflate: back-reference with empty distance tree" }
+                    li = sym - 257
+                    mlen = len_base[li]
+                    leb = len_extra[li]
+                    if leb > 0 {
+                        if h_bits < leb {
+                            for h_bits <= 48 and h_pos < end_pos {
+                                h_buf = h_buf | (bytes_get(src, h_pos) << h_bits)
+                                h_pos += 1
+                                h_bits += 8
+                            }
+                            if h_bits < leb { return "deflate: truncated length extra bits" }
+                        }
+                        mlen = mlen + (h_buf & ((1 << leb) - 1))
+                        h_buf = h_buf >> leb
+                        h_bits = h_bits - leb
+                    }
+                    if h_bits < 15 {
+                        if (h_pos + 4) <= end_pos {
+                            w4d = (bytes_get(src, h_pos) | (bytes_get(src, h_pos + 1) << 8)) | ((bytes_get(src, h_pos + 2) << 16) | (bytes_get(src, h_pos + 3) << 24))
+                            h_buf = h_buf | (w4d << h_bits)
+                            h_pos += 4
+                            h_bits += 32
+                        }
+                        for h_bits <= 48 and h_pos < end_pos {
+                            h_buf = h_buf | (bytes_get(src, h_pos) << h_bits)
+                            h_pos += 1
+                            h_bits += 8
+                        }
+                    }
+                    if h_bits == 0 { return "deflate: invalid distance symbol" }
+                    dsym = -1
+                    dent = dist_fast[h_buf & 511]
+                    if dent != 0 {
+                        dbl = dent & 15
+                        if dbl > h_bits { return "deflate: invalid distance symbol" }
+                        h_buf = h_buf >> dbl
+                        h_bits = h_bits - dbl
+                        dsym = dent >> 4
+                    } else {
+                        dc = 0
+                        df = 0
+                        di_s = 0
+                        for db in 1..16 {
+                            if db > h_bits { break }
+                            dc = (dc << 1) | ((h_buf >> (db - 1)) & 1)
+                            dcnt = dist_cnt[db]
+                            if (dc - dcnt) < df {
+                                h_buf = h_buf >> db
+                                h_bits = h_bits - db
+                                dsym = dist_sym[di_s + (dc - df)]
+                                break
+                            }
+                            di_s = di_s + dcnt
+                            df = (df + dcnt) << 1
+                        }
+                    }
+                    if dsym < 0 or dsym >= 30 { return "deflate: invalid distance symbol" }
+                    dist = dist_base[dsym]
+                    deb = dist_extra[dsym]
+                    if deb > 0 {
+                        if h_bits < deb {
+                            for h_bits <= 48 and h_pos < end_pos {
+                                h_buf = h_buf | (bytes_get(src, h_pos) << h_bits)
+                                h_pos += 1
+                                h_bits += 8
+                            }
+                            if h_bits < deb { return "deflate: truncated distance extra bits" }
+                        }
+                        dist = dist + (h_buf & ((1 << deb) - 1))
+                        h_buf = h_buf >> deb
+                        h_bits = h_bits - deb
+                    }
+                    cur_len = len(out)
+                    if dist > (cur_len - out_base) { return "deflate: back-reference beyond output start" }
+                    if mlen > (max_out - cur_len) { return "deflate: output exceeds max_out" }
+                    copy_from = cur_len - dist
+                    if dist >= mlen {
+                        _ = bytes_copy_slice(out, out, copy_from, copy_from + mlen)
+                    } elif mlen >= 16 {
+                        # Doubling non-overlapping slice copy (O(log mlen) SIMD/memcpy calls for RLE & short-dist runs!)
+                        rem_m = mlen
+                        have_m = dist
+                        for rem_m > 0 {
+                            chk = have_m
+                            if chk > rem_m { chk = rem_m }
+                            _ = bytes_copy_slice(out, out, copy_from, copy_from + chk)
+                            have_m = have_m + chk
+                            rem_m = rem_m - chk
+                        }
+                    } else {
+                        for k in 0..mlen {
+                            bytes_push(out, bytes_get(out, copy_from + k))
+                        }
+                    }
+                } else {
+                    return "deflate: invalid literal/length symbol > 285"
+                }
+            }
+        } else {
+            return "deflate: invalid block type 3"
+        }
+
+        if bfinal == 1 { break }
+    }
+
+    _df_align_byte(bs)
+    ints_set(end_out, 0, bs[0])
+    return ""
+}
+
+# Compute bounded initial capacity that never overshoots `max_out` on doubling growth
+# and never amplifies tiny inputs when callers pass a generous `max_out`.
+pure fn _df_init_cap(span: int, max_out: int) int {
+    if max_out <= 0 { return 64 }
+    est = 16777216
+    if span < 4194304 { est = span * 4 }
+    if est < 256 { est = 256 }
+    if est >= max_out { return max_out }
+    cap = max_out
+    for {
+        half = (cap >> 1) + (cap & 1)
+        if half < est { break }
+        cap = half
+    }
+    if cap < 64 { cap = 64 }
+    return cap
+}
+
+# Decompress a raw RFC 1951 DEFLATE slice `src[start..end_pos)` (zero-copy input).
+# Fails closed if output exceeds `max_out` or stream is malformed/truncated.
+fn inflate_raw_range(src: bytes, start: int, end_pos: int, max_out: int) bytes ! str {
+    if max_out < 0 { fail "deflate: negative max_out" }
+    n = len(src)
+    if (start < 0 or end_pos < start) or end_pos > n {
+        fail "deflate: invalid input range"
+    }
+    span = end_pos - start
+    init_cap = _df_init_cap(span, max_out)
+    out = bytes_new(init_cap)
+    end_out = [0]
+    sc = _df_new_scratch()
+    err = _df_inflate_into(src, start, end_pos, max_out, out, end_out, sc)
+    if len(err) > 0 { fail err }
+    return out
+}
+
+# Decompress a full raw RFC 1951 DEFLATE buffer `src`.
+fn inflate_raw(src: bytes, max_out: int) bytes ! str {
+    return try inflate_raw_range(src, 0, len(src), max_out)
+}
+
+# -----------------------------------------------------------------------------
+# 3. RFC 1950 Zlib & RFC 1952 Gzip Decompression (Zero-Copy Range + Full)
+# -----------------------------------------------------------------------------
+
+# Decompress an RFC 1950 zlib stream in `src[start..end_pos)` with strict header & Adler-32 checks.
+fn zlib_decompress_range(src: bytes, start: int, end_pos: int, max_out: int) bytes ! str {
+    if max_out < 0 { fail "zlib: negative max_out" }
+    n = len(src)
+    if (start < 0 or end_pos < start) or end_pos > n {
+        fail "zlib: invalid input range"
+    }
+    span = end_pos - start
+    if span < 6 { fail "zlib: input too short" }
+    cmf = bytes_get(src, start)
+    flg = bytes_get(src, start + 1)
+    if (cmf & 15) != 8 { fail "zlib: unsupported compression method" }
+    if (cmf >> 4) > 7 { fail "zlib: invalid window size > 32 KiB" }
+    if (((cmf << 8) | flg) % 31) != 0 { fail "zlib: header checksum mismatch" }
+    if (flg & 32) != 0 { fail "zlib: preset dictionary (FDICT) not supported" }
+    init_cap = _df_init_cap(span, max_out)
+    out = bytes_new(init_cap)
+    end_out = [0]
+    sc = _df_new_scratch()
+    err = _df_inflate_into(src, start + 2, end_pos - 4, max_out, out, end_out, sc)
+    if len(err) > 0 { fail err }
+    tp = end_out[0]
+    if (tp + 4) != end_pos { fail "zlib: trailing garbage after stream" }
+    exp_adler = (((bytes_get(src, tp) << 24) | (bytes_get(src, tp + 1) << 16)) | (bytes_get(src, tp + 2) << 8)) | bytes_get(src, tp + 3)
+    got_adler = adler32(out)
+    if got_adler != exp_adler { fail "zlib: adler32 checksum mismatch" }
+    return out
+}
+
+# Decompress a full RFC 1950 zlib buffer `src`.
+fn zlib_decompress(src: bytes, max_out: int) bytes ! str {
+    return try zlib_decompress_range(src, 0, len(src), max_out)
+}
+
+# Decompress an RFC 1952 gzip stream (including concatenated §2.2 multi-member streams) in `src[start..end_pos)`.
+fn gzip_decompress_range(src: bytes, start: int, end_pos: int, max_out: int) bytes ! str {
+    if max_out < 0 { fail "gzip: negative max_out" }
+    n = len(src)
+    if (start < 0 or end_pos < start) or end_pos > n {
+        fail "gzip: invalid input range"
+    }
+    span = end_pos - start
+    if span < 18 { fail "gzip: input too short" }
+    init_cap = _df_init_cap(span, max_out)
+    out = bytes_new(init_cap)
+    end_out = [0]
+    sc = _df_new_scratch()
+    cur = start
+    for cur < end_pos {
+        if (end_pos - cur) < 18 { fail "gzip: truncated member" }
+        if bytes_get(src, cur) != 0x1F or bytes_get(src, cur + 1) != 0x8B {
+            fail "gzip: invalid magic bytes"
+        }
+        if bytes_get(src, cur + 2) != 8 { fail "gzip: unsupported compression method" }
+        flg = bytes_get(src, cur + 3)
+        if (flg & 0xE0) != 0 { fail "gzip: reserved header flag bits set" }
+        p = cur + 10
+        if (flg & 4) != 0 {
+            if (p + 2) > end_pos { fail "gzip: truncated FEXTRA length" }
+            xlen = bytes_get(src, p) | (bytes_get(src, p + 1) << 8)
+            p = (p + 2) + xlen
+            if p > end_pos { fail "gzip: truncated FEXTRA data" }
+        }
+        if (flg & 8) != 0 {
+            zp = bytes_find_byte_range(src, 0, p, end_pos)
+            if zp < 0 { fail "gzip: unterminated FNAME" }
+            p = zp + 1
+        }
+        if (flg & 16) != 0 {
+            zp = bytes_find_byte_range(src, 0, p, end_pos)
+            if zp < 0 { fail "gzip: unterminated FCOMMENT" }
+            p = zp + 1
+        }
+        if (flg & 2) != 0 {
+            if (p + 2) > end_pos { fail "gzip: truncated FHCRC" }
+            exp_hcrc = bytes_get(src, p) | (bytes_get(src, p + 1) << 8)
+            got_hcrc = crc32_update(0, src, cur, p) & 0xFFFF
+            if got_hcrc != exp_hcrc { fail "gzip: header CRC16 mismatch" }
+            p += 2
+        }
+        if (p + 8) > end_pos { fail "gzip: truncated payload" }
+        member_out_start = len(out)
+        err = _df_inflate_into(src, p, end_pos - 8, max_out, out, end_out, sc)
+        if len(err) > 0 { fail err }
+        tp = end_out[0]
+        if (tp + 8) > end_pos { fail "gzip: truncated trailer" }
+        exp_crc = (((bytes_get(src, tp) | (bytes_get(src, tp + 1) << 8)) | (bytes_get(src, tp + 2) << 16)) | (bytes_get(src, tp + 3) << 24)) & 0xFFFFFFFF
+        exp_isz = (((bytes_get(src, tp + 4) | (bytes_get(src, tp + 5) << 8)) | (bytes_get(src, tp + 6) << 16)) | (bytes_get(src, tp + 7) << 24)) & 0xFFFFFFFF
+        got_crc = crc32_update(0, out, member_out_start, len(out))
+        got_isz = (len(out) - member_out_start) & 0xFFFFFFFF
+        if got_crc != exp_crc { fail "gzip: crc32 checksum mismatch" }
+        if got_isz != exp_isz { fail "gzip: isize length mismatch" }
+        cur = tp + 8
+    }
+    return out
+}
+
+# Decompress a full RFC 1952 gzip buffer `src`.
+fn gzip_decompress(src: bytes, max_out: int) bytes ! str {
+    return try gzip_decompress_range(src, 0, len(src), max_out)
+}
+
+# -----------------------------------------------------------------------------
+# 4. RFC 1951 / 1950 / 1952 Compression (Stored + LZ77 Hash-Chain Fixed Huffman)
+# -----------------------------------------------------------------------------
+
+# Emit `src` as RFC 1951 stored (uncompressed) blocks (<= 65,535 B per block).
+fn _df_emit_stored_blocks(src: bytes, out: bytes) {
+    n = len(src)
+    if n == 0 {
+        bytes_push(out, 1)
+        bytes_push(out, 0)
+        bytes_push(out, 0)
+        bytes_push(out, 255)
+        bytes_push(out, 255)
+        return
+    }
+    pos = 0
+    for pos < n {
+        rem = n - pos
+        blen = rem
+        if blen > 65535 { blen = 65535 }
+        bf = 0
+        if (pos + blen) >= n { bf = 1 }
+        nlen = blen ^ 0xFFFF
+        bytes_push(out, bf)
+        bytes_push(out, blen & 255)
+        bytes_push(out, (blen >> 8) & 255)
+        bytes_push(out, nlen & 255)
+        bytes_push(out, (nlen >> 8) & 255)
+        _ = bytes_copy_slice(out, src, pos, pos + blen)
+        pos = pos + blen
+    }
+}
+
+# Bit-writer state `bw` = [bbuf, bbits]
+fn _df_write_bits(out: bytes, bw: [int], val: int, nbits: int) {
+    bbuf = bw[0] | (val << bw[1])
+    bbits = bw[1] + nbits
+    for bbits >= 8 {
+        bytes_push(out, bbuf & 255)
+        bbuf = bbuf >> 8
+        bbits -= 8
+    }
+    ints_set(bw, 0, bbuf)
+    ints_set(bw, 1, bbits)
+}
+
+fn _df_write_fixed_lit(out: bytes, bw: [int], sym: int) {
+    code = 0
+    nb = 0
+    if sym <= 143 {
+        code = 48 + sym
+        nb = 8
+    } elif sym <= 255 {
+        code = 400 + (sym - 144)
+        nb = 9
+    } elif sym <= 279 {
+        code = sym - 256
+        nb = 7
+    } else {
+        code = 192 + (sym - 280)
+        nb = 8
+    }
+    _df_write_bits(out, bw, _df_rev_bits(code, nb), nb)
+}
+
+pure fn _df_len_code_idx(mlen: int) int {
+    if mlen <= 10 { return mlen - 3 }
+    if mlen <= 18 { return 8 + ((mlen - 11) >> 1) }
+    if mlen <= 34 { return 12 + ((mlen - 19) >> 2) }
+    if mlen <= 66 { return 16 + ((mlen - 35) >> 3) }
+    if mlen <= 130 { return 20 + ((mlen - 67) >> 4) }
+    if mlen <= 257 { return 24 + ((mlen - 131) >> 5) }
+    return 28
+}
+
+pure fn _df_dist_code_idx(dist: int) int {
+    if dist <= 4 { return dist - 1 }
+    d = dist - 1
+    k = 63 - bit_clz(d)
+    # k >= 2: code = 2*k + ((d >> (k - 1)) & 1)
+    return (k * 2) + ((d >> (k - 1)) & 1)
+}
+
+pure fn _df_hash3(src: bytes, pos: int) int {
+    h = ((bytes_get(src, pos) << 10) ^ (bytes_get(src, pos + 1) << 5)) ^ bytes_get(src, pos + 2)
+    return ((h * 2654435761) >> 17) & 32767
+}
+
+# Compress `src` into a raw RFC 1951 DEFLATE stream.
+# `level == 0`: stored blocks; `level >= 1`: LZ77 hash-chain + Fixed Huffman (stored fallback if incompressible).
+fn deflate_raw(src: bytes, level: int) bytes {
+    n = len(src)
+    if level <= 0 or n < 12 {
+        out_s = bytes_new(n + 16)
+        _df_emit_stored_blocks(src, out_s)
+        return out_s
+    }
+    max_chain = 8
+    if level >= 4 { max_chain = 24 }
+    if level >= 7 { max_chain = 64 }
+
+    out = bytes_new((n / 2) + 64)
+    # Register-resident bit writer: BFINAL=1, BTYPE=01 (Fixed Huffman) -> bits LSB-first: 0b011 = 3
+    bbuf = 3
+    bbits = 3
+
+    # Precomputed bit-reversed Fixed Huffman LUT (0 per-token bit-reversal loops!)
+    f_code = ints_new(288)
+    f_nb = ints_new(288)
+    for s in 0..144 {
+        ints_set(f_code, s, _df_rev_bits(48 + s, 8))
+        ints_set(f_nb, s, 8)
+    }
+    for s in 144..256 {
+        ints_set(f_code, s, _df_rev_bits(400 + (s - 144), 9))
+        ints_set(f_nb, s, 9)
+    }
+    for s in 256..280 {
+        ints_set(f_code, s, _df_rev_bits(s - 256, 7))
+        ints_set(f_nb, s, 7)
+    }
+    for s in 280..288 {
+        ints_set(f_code, s, _df_rev_bits(192 + (s - 280), 8))
+        ints_set(f_nb, s, 8)
+    }
+    d_rev5 = ints_new(30)
+    for di_i in 0..30 {
+        ints_set(d_rev5, di_i, _df_rev_bits(di_i, 5))
+    }
+
+    len_base = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+    ]
+    len_extra = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+    ]
+    dist_base = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+    ]
+    dist_extra = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+    ]
+
+    # 32K hash head + 32K cyclic prev chain (-1 = empty)
+    head = ints_new(32768)
+    prev = ints_new(32768)
+    for i in 0..32768 {
+        ints_set(head, i, -1)
+        ints_set(prev, i, -1)
+    }
+
+    pos = 0
+    for pos < n {
+        best_len = 0
+        best_dist = 0
+        if (pos + 3) <= n {
+            b0 = bytes_get(src, pos)
+            b1 = bytes_get(src, pos + 1)
+            b2 = bytes_get(src, pos + 2)
+            h = (((((b0 << 10) ^ (b1 << 5)) ^ b2) * 2654435761) >> 17) & 32767
+            cand = head[h]
+            ints_set(prev, pos & 32767, cand)
+            ints_set(head, h, pos)
+            max_m = n - pos
+            if max_m > 258 { max_m = 258 }
+            best_end_b = b2
+            steps = 0
+            for (cand >= 0 and steps < max_chain) and ((pos - cand) <= 32768) {
+                # End-byte fast reject skips non-improving chain candidates in 1 compare
+                if (best_len < 3 or bytes_get(src, cand + best_len) == best_end_b) and
+                    ((bytes_get(src, cand) == b0 and bytes_get(src, cand + 1) == b1) and bytes_get(src, cand + 2) == b2) {
+                    ml = 3
+                    for ml < max_m and bytes_get(src, cand + ml) == bytes_get(src, pos + ml) {
+                        ml += 1
+                    }
+                    if ml > best_len {
+                        best_len = ml
+                        best_dist = pos - cand
+                        if best_len >= max_m { break }
+                        best_end_b = bytes_get(src, pos + best_len)
+                    }
+                }
+                nxt = prev[cand & 32767]
+                if nxt >= cand { break }
+                cand = nxt
+                steps += 1
+            }
+        }
+        if best_len >= 3 {
+            li = _df_len_code_idx(best_len)
+            lsym = 257 + li
+            bbuf = bbuf | (f_code[lsym] << bbits)
+            bbits = bbits + f_nb[lsym]
+            leb = len_extra[li]
+            if leb > 0 {
+                bbuf = bbuf | ((best_len - len_base[li]) << bbits)
+                bbits = bbits + leb
+            }
+            di = _df_dist_code_idx(best_dist)
+            bbuf = bbuf | (d_rev5[di] << bbits)
+            bbits = bbits + 5
+            deb = dist_extra[di]
+            if deb > 0 {
+                bbuf = bbuf | ((best_dist - dist_base[di]) << bbits)
+                bbits = bbits + deb
+            }
+            for bbits >= 8 {
+                bytes_push(out, bbuf & 255)
+                bbuf = bbuf >> 8
+                bbits -= 8
+            }
+            # Insert intermediate positions into hash chain (bounded skip on long matches at fast level <= 3)
+            ins_end = pos + best_len
+            if level <= 3 and best_len > 32 {
+                p2 = pos + 1
+                lim_f = pos + 4
+                for p2 < lim_f and (p2 + 3) <= n {
+                    h2 = (((((bytes_get(src, p2) << 10) ^ (bytes_get(src, p2 + 1) << 5)) ^ bytes_get(src, p2 + 2)) * 2654435761) >> 17) & 32767
+                    ints_set(prev, p2 & 32767, head[h2])
+                    ints_set(head, h2, p2)
+                    p2 += 1
+                }
+                p3 = ins_end - 2
+                if p3 > lim_f {
+                    for p3 < ins_end and (p3 + 3) <= n {
+                        h3 = (((((bytes_get(src, p3) << 10) ^ (bytes_get(src, p3 + 1) << 5)) ^ bytes_get(src, p3 + 2)) * 2654435761) >> 17) & 32767
+                        ints_set(prev, p3 & 32767, head[h3])
+                        ints_set(head, h3, p3)
+                        p3 += 1
+                    }
+                }
+            } else {
+                p2 = pos + 1
+                for p2 < ins_end and (p2 + 3) <= n {
+                    h2 = (((((bytes_get(src, p2) << 10) ^ (bytes_get(src, p2 + 1) << 5)) ^ bytes_get(src, p2 + 2)) * 2654435761) >> 17) & 32767
+                    ints_set(prev, p2 & 32767, head[h2])
+                    ints_set(head, h2, p2)
+                    p2 += 1
+                }
+            }
+            pos = ins_end
+        } else {
+            lit = bytes_get(src, pos)
+            bbuf = bbuf | (f_code[lit] << bbits)
+            bbits = bbits + f_nb[lit]
+            for bbits >= 8 {
+                bytes_push(out, bbuf & 255)
+                bbuf = bbuf >> 8
+                bbits -= 8
+            }
+            pos += 1
+        }
+    }
+    # End-of-block symbol 256
+    bbuf = bbuf | (f_code[256] << bbits)
+    bbits = bbits + f_nb[256]
+    for bbits >= 8 {
+        bytes_push(out, bbuf & 255)
+        bbuf = bbuf >> 8
+        bbits -= 8
+    }
+    if bbits > 0 {
+        bytes_push(out, bbuf & 255)
+    }
+    # Stored-block fallback if incompressible data expanded
+    stored_sz = n + (((n + 65534) / 65535) * 5)
+    if len(out) >= stored_sz {
+        out_fb = bytes_new(stored_sz + 8)
+        _df_emit_stored_blocks(src, out_fb)
+        return out_fb
+    }
+    return out
+}
+
+# Compress `src` into an RFC 1950 zlib stream (2-byte header + DEFLATE + big-endian Adler-32).
+fn zlib_compress(src: bytes, level: int) bytes {
+    raw = deflate_raw(src, level)
+    out = bytes_new(len(raw) + 8)
+    bytes_push(out, 0x78)
+    if level <= 0 { bytes_push(out, 0x01) }
+    else { bytes_push(out, 0x9C) }
+    _ = bytes_copy_slice(out, raw, 0, len(raw))
+    a = adler32(src)
+    bytes_push(out, (a >> 24) & 255)
+    bytes_push(out, (a >> 16) & 255)
+    bytes_push(out, (a >> 8) & 255)
+    bytes_push(out, a & 255)
+    return out
+}
+
+# Compress `src` into an RFC 1952 gzip stream (10-byte header + DEFLATE + LE CRC32 + LE ISIZE).
+fn gzip_compress(src: bytes, level: int) bytes {
+    raw = deflate_raw(src, level)
+    out = bytes_new(len(raw) + 20)
+    bytes_push(out, 0x1F)
+    bytes_push(out, 0x8B)
+    bytes_push(out, 8)
+    bytes_push(out, 0)
+    bytes_push(out, 0)
+    bytes_push(out, 0)
+    bytes_push(out, 0)
+    bytes_push(out, 0)
+    bytes_push(out, 0)
+    bytes_push(out, 255)
+    _ = bytes_copy_slice(out, raw, 0, len(raw))
+    c = crc32(src)
+    bytes_push(out, c & 255)
+    bytes_push(out, (c >> 8) & 255)
+    bytes_push(out, (c >> 16) & 255)
+    bytes_push(out, (c >> 24) & 255)
+    isz = len(src) & 0xFFFFFFFF
+    bytes_push(out, isz & 255)
+    bytes_push(out, (isz >> 8) & 255)
+    bytes_push(out, (isz >> 16) & 255)
+    bytes_push(out, (isz >> 24) & 255)
+    return out
+}

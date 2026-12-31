@@ -1,0 +1,411 @@
+# tests/test_gen_arena.spar — Pure-SparLang Sandbox Test Suite for `std/gen_arena`
+# Verifies O(1) alloc/free/reuse, stale-handle use-after-free rejection, double-free
+# rejection, forged/OOB handle rejection, capacity exhaustion, overflow-safe generation
+# exhaustion (permanent slot retirement), clear() temporal safety, 64-bit packed handle
+# roundtrips, and 10,000 alloc/free stress cycles under `--sandbox`.
+
+allow stdout
+allow alloc 16MB
+
+use std/gen_arena allow alloc
+
+fn chk(cnt: [int], label: str, cond: bool) {
+    if cond {
+        ints_set(cnt, 0, cnt[0] + 1)
+    } else {
+        ints_set(cnt, 1, cnt[1] + 1)
+        print("  [FAIL] " + label)
+    }
+}
+
+fn chk_eq(cnt: [int], label: str, got: int, want: int) {
+    if got == want {
+        ints_set(cnt, 0, cnt[0] + 1)
+    } else {
+        ints_set(cnt, 1, cnt[1] + 1)
+        print("  [FAIL] " + label + " (got=" + int_to_str(got) + ", want=" + int_to_str(want) + ")")
+    }
+}
+
+run {
+    cnt = ints_new(2)
+    ints_set(cnt, 0, 0)
+    ints_set(cnt, 1, 0)
+
+    # ---- 1. Basic Allocation, Get/Set i64 & f64, Len/Cap ----
+    a = gen_arena_new(8)
+    chk_eq(cnt, "new cap == 8", gen_arena_cap(a), 8)
+    chk_eq(cnt, "new len == 0", gen_arena_len(a), 0)
+    chk_eq(cnt, "new retired == 0", gen_arena_retired(a), 0)
+
+    h0 = gen_arena_alloc_i64(a, 42)
+    h1 = gen_arena_alloc_f64(a, 3.25)
+    chk(cnt, "h0 non-null", not gen_handle_is_null(h0))
+    chk(cnt, "h1 non-null", not gen_handle_is_null(h1))
+    chk_eq(cnt, "h0 idx == 0", h0.idx, 0)
+    chk_eq(cnt, "h0 gen == 1", h0.gen, 1)
+    chk_eq(cnt, "h1 idx == 1", h1.idx, 1)
+    chk_eq(cnt, "h1 gen == 1", h1.gen, 1)
+    chk_eq(cnt, "len after 2 allocs", gen_arena_len(a), 2)
+    chk(cnt, "h0 valid", gen_arena_is_valid(a, h0))
+    chk(cnt, "h1 valid", gen_arena_is_valid(a, h1))
+
+    v0 = gen_arena_get_i64(a, h0) catch _e { -999 }
+    chk_eq(cnt, "get_i64(h0) == 42", v0, 42)
+    chk(cnt, "set_i64(h0, -777)", gen_arena_set_i64(a, h0, -777))
+    v0b = gen_arena_get_i64(a, h0) catch _e { -999 }
+    chk_eq(cnt, "get_i64(h0) == -777", v0b, -777)
+
+    f1 = gen_arena_get_f64(a, h1) catch _e { -1.0 }
+    chk(cnt, "get_f64(h1) == 3.25", f1 == 3.25)
+    chk(cnt, "set_f64(h1, -12.5)", gen_arena_set_f64(a, h1, -12.5))
+    f1b = gen_arena_get_f64(a, h1) catch _e { 0.0 }
+    chk(cnt, "get_f64(h1) == -12.5", f1b == -12.5)
+
+    # ---- 2. Free, Reuse, Generation Bump & Stale-Handle Use-After-Free Rejection ----
+    chk(cnt, "free(h0) succeeds", gen_arena_free(a, h0))
+    chk_eq(cnt, "len after free(h0)", gen_arena_len(a), 1)
+    chk(cnt, "stale h0 invalid after free", not gen_arena_is_valid(a, h0))
+    chk(cnt, "double-free(h0) rejected", not gen_arena_free(a, h0))
+    chk_eq(cnt, "len unchanged after double-free", gen_arena_len(a), 1)
+
+    stale_i_err = false
+    _ = gen_arena_get_i64(a, h0) catch _e {
+        stale_i_err = true
+        0
+    }
+    chk(cnt, "get_i64(stale h0) fails closed", stale_i_err)
+
+    stale_f_err = false
+    _ = gen_arena_get_f64(a, h0) catch _e {
+        stale_f_err = true
+        0.0
+    }
+    chk(cnt, "get_f64(stale h0) fails closed", stale_f_err)
+    chk(cnt, "set_i64(stale h0) fails closed", not gen_arena_set_i64(a, h0, 123))
+    chk(cnt, "set_f64(stale h0) fails closed", not gen_arena_set_f64(a, h0, 9.5))
+
+    # Reallocate: O(1) free-list reuses slot 0 with generation 2 and scrubbed payload
+    h0_v2 = gen_arena_alloc(a)
+    chk_eq(cnt, "reused slot idx == 0", h0_v2.idx, 0)
+    chk_eq(cnt, "reused slot gen == 2", h0_v2.gen, 2)
+    chk(cnt, "h0 != h0_v2", not gen_handle_eq(h0, h0_v2))
+    scrub_i = gen_arena_get_i64(a, h0_v2) catch _e { -1 }
+    scrub_f = gen_arena_get_f64(a, h0_v2) catch _e { -1.0 }
+    chk_eq(cnt, "reused slot i64 scrubbed to 0", scrub_i, 0)
+    chk(cnt, "reused slot f64 scrubbed to 0.0", scrub_f == 0.0)
+
+    chk(cnt, "set_i64(h0_v2, 999)", gen_arena_set_i64(a, h0_v2, 999))
+    chk(cnt, "set_f64(h0_v2, 7.5)", gen_arena_set_f64(a, h0_v2, 7.5))
+
+    # Stale h0 (idx=0, gen=1) MUST still fail closed even though slot 0 is live again!
+    chk(cnt, "stale h0 invalid while slot 0 reoccupied", not gen_arena_is_valid(a, h0))
+    chk(cnt, "set_i64(stale h0) rejected on reoccupied slot", not gen_arena_set_i64(a, h0, 111))
+    chk(cnt, "set_f64(stale h0) rejected on reoccupied slot", not gen_arena_set_f64(a, h0, 1.1))
+    chk(cnt, "free(stale h0) rejected on reoccupied slot", not gen_arena_free(a, h0))
+    chk_eq(cnt, "live slot 0 i64 intact", gen_arena_get_i64(a, h0_v2) catch _e { -1 }, 999)
+    chk(cnt, "live slot 0 f64 intact", (gen_arena_get_f64(a, h0_v2) catch _e { -1.0 }) == 7.5)
+    chk(cnt, "h0_v2 still valid", gen_arena_is_valid(a, h0_v2))
+
+    # ---- 3. Forged / Null / OOB Handle Rejection ----
+    h_null = gen_handle_invalid()
+    h_zero_gen = GenHandle(idx: 0, gen: 0)
+    h_oob = GenHandle(idx: 99, gen: 1)
+    h_unalloc = GenHandle(idx: 5, gen: 1)
+    h_future_gen = GenHandle(idx: 0, gen: 99)
+    chk(cnt, "null handle invalid", not gen_arena_is_valid(a, h_null))
+    chk(cnt, "gen=0 handle invalid", not gen_arena_is_valid(a, h_zero_gen))
+    chk(cnt, "OOB handle invalid", not gen_arena_is_valid(a, h_oob))
+    chk(cnt, "unallocated slot handle invalid", not gen_arena_is_valid(a, h_unalloc))
+    chk(cnt, "wrong future gen invalid", not gen_arena_is_valid(a, h_future_gen))
+    chk(cnt, "free(OOB) false", not gen_arena_free(a, h_oob))
+    chk(cnt, "free(null) false", not gen_arena_free(a, h_null))
+
+    # ---- 4. Capacity Exhaustion & Zero-Capacity Arena ----
+    small = gen_arena_new(3)
+    s0 = gen_arena_alloc_i64(small, 10)
+    s1 = gen_arena_alloc_i64(small, 20)
+    s2 = gen_arena_alloc_i64(small, 30)
+    s_over = gen_arena_alloc(small)
+    chk_eq(cnt, "small full len == 3", gen_arena_len(small), 3)
+    chk(cnt, "exhausted alloc returns null handle", gen_handle_is_null(s_over))
+    chk_eq(cnt, "exhausted handle idx == -1", s_over.idx, -1)
+    chk_eq(cnt, "exhausted handle gen == 0", s_over.gen, 0)
+    chk(cnt, "free middle slot s1", gen_arena_free(small, s1))
+    s1_new = gen_arena_alloc_i64(small, 200)
+    chk_eq(cnt, "reallocated middle idx == 1", s1_new.idx, 1)
+    chk_eq(cnt, "reallocated middle gen == 2", s1_new.gen, 2)
+    chk(cnt, "exhausted again after refill", gen_handle_is_null(gen_arena_alloc(small)))
+    chk_eq(cnt, "s0 untouched", gen_arena_get_i64(small, s0) catch _e { -1 }, 10)
+    chk_eq(cnt, "s2 untouched", gen_arena_get_i64(small, s2) catch _e { -1 }, 30)
+    chk_eq(cnt, "s1_new value", gen_arena_get_i64(small, s1_new) catch _e { -1 }, 200)
+
+    empty_a = gen_arena_new(0)
+    chk_eq(cnt, "zero-cap cap == 0", gen_arena_cap(empty_a), 0)
+    chk(cnt, "zero-cap alloc returns null", gen_handle_is_null(gen_arena_alloc(empty_a)))
+    gen_arena_clear(empty_a)
+    chk_eq(cnt, "zero-cap clear safe", gen_arena_len(empty_a), 0)
+
+    neg_a = gen_arena_new(-42)
+    chk_eq(cnt, "negative cap clamped to 0", gen_arena_cap(neg_a), 0)
+
+    # ---- 5. Overflow-Safe Generation Exhaustion (Permanent Slot Retirement) ----
+    ret_a = gen_arena_new_with_max_gen(2, 3)
+    r1 = gen_arena_alloc_i64(ret_a, 1)
+    chk_eq(cnt, "ret slot0 gen1", r1.gen, 1)
+    chk(cnt, "ret free gen1", gen_arena_free(ret_a, r1))
+    r2 = gen_arena_alloc_i64(ret_a, 2)
+    chk_eq(cnt, "ret slot0 gen2", r2.idx, 0)
+    chk_eq(cnt, "ret slot0 gen2 value", r2.gen, 2)
+    chk(cnt, "ret free gen2", gen_arena_free(ret_a, r2))
+    r3 = gen_arena_alloc_i64(ret_a, 3)
+    chk_eq(cnt, "ret slot0 gen3 idx", r3.idx, 0)
+    chk_eq(cnt, "ret slot0 gen3 value", r3.gen, 3)
+    chk_eq(cnt, "retired before gen3 free == 0", gen_arena_retired(ret_a), 0)
+    chk(cnt, "ret free gen3 retires slot0", gen_arena_free(ret_a, r3))
+    chk_eq(cnt, "retired after gen3 free == 1", gen_arena_retired(ret_a), 1)
+    chk_eq(cnt, "len after retirement == 0", gen_arena_len(ret_a), 0)
+    chk(cnt, "retired slot r1 invalid", not gen_arena_is_valid(ret_a, r1))
+    chk(cnt, "retired slot r2 invalid", not gen_arena_is_valid(ret_a, r2))
+    chk(cnt, "retired slot r3 invalid", not gen_arena_is_valid(ret_a, r3))
+    chk(cnt, "double-free retired slot false", not gen_arena_free(ret_a, r3))
+
+    # Next allocation MUST skip retired slot 0 and allocate slot 1 (gen=1)
+    rb1 = gen_arena_alloc_i64(ret_a, 10)
+    chk_eq(cnt, "next alloc skips retired slot0 -> idx 1", rb1.idx, 1)
+    chk_eq(cnt, "slot1 starts at gen 1", rb1.gen, 1)
+    chk(cnt, "slot1 free gen1", gen_arena_free(ret_a, rb1))
+    rb2 = gen_arena_alloc(ret_a)
+    chk_eq(cnt, "slot1 gen2", rb2.gen, 2)
+    chk(cnt, "slot1 free gen2", gen_arena_free(ret_a, rb2))
+    rb3 = gen_arena_alloc(ret_a)
+    chk_eq(cnt, "slot1 gen3", rb3.gen, 3)
+    chk(cnt, "slot1 free gen3 retires slot1", gen_arena_free(ret_a, rb3))
+    chk_eq(cnt, "both slots retired == 2", gen_arena_retired(ret_a), 2)
+    chk(cnt, "fully retired arena returns null", gen_handle_is_null(gen_arena_alloc(ret_a)))
+
+    # ---- 6. Clear() Temporal Safety (Bumps Live Gens, Preserves Retired Slots) ----
+    clr_a = gen_arena_new_with_max_gen(4, 2)
+    c0 = gen_arena_alloc_i64(clr_a, 100)
+    c1 = gen_arena_alloc_i64(clr_a, 200)
+    # Push c0 to gen=2 so clear() must retire slot 0 rather than wrap!
+    chk(cnt, "clr free c0 gen1", gen_arena_free(clr_a, c0))
+    c0_g2 = gen_arena_alloc_i64(clr_a, 101)
+    chk_eq(cnt, "c0_g2 at gen2", c0_g2.gen, 2)
+    gen_arena_clear(clr_a)
+    chk_eq(cnt, "clear len == 0", gen_arena_len(clr_a), 0)
+    chk_eq(cnt, "clear retired slot0 at max_gen", gen_arena_retired(clr_a), 1)
+    chk(cnt, "c0_g2 stale after clear", not gen_arena_is_valid(clr_a, c0_g2))
+    chk(cnt, "c1 stale after clear", not gen_arena_is_valid(clr_a, c1))
+    c_after = gen_arena_alloc_i64(clr_a, 555)
+    chk_eq(cnt, "post-clear alloc gets slot1 gen2", c_after.idx, 1)
+    chk_eq(cnt, "post-clear slot1 gen bumped to 2", c_after.gen, 2)
+    chk(cnt, "pre-clear c1 STILL stale after reuse", not gen_arena_is_valid(clr_a, c1))
+    chk_eq(cnt, "post-clear value intact", gen_arena_get_i64(clr_a, c_after) catch _e { -1 }, 555)
+
+    # ---- 7. 64-Bit Packed Handle `(gen << 32) | idx` Roundtrips & Malformed Rejection ----
+    p_min = gen_handle_pack(GenHandle(idx: 0, gen: 1))
+    chk_eq(cnt, "pack(0,1) == 1<<32", p_min, 4294967296)
+    u_min = gen_handle_unpack(p_min)
+    chk_eq(cnt, "unpack(min).idx == 0", u_min.idx, 0)
+    chk_eq(cnt, "unpack(min).gen == 1", u_min.gen, 1)
+
+    p_mid = gen_handle_pack(GenHandle(idx: 12345, gen: 67890))
+    u_mid = gen_handle_unpack(p_mid)
+    chk_eq(cnt, "unpack(mid).idx == 12345", u_mid.idx, 12345)
+    chk_eq(cnt, "unpack(mid).gen == 67890", u_mid.gen, 67890)
+
+    p_max = gen_handle_pack(GenHandle(idx: 2147483647, gen: 2147483647))
+    chk(cnt, "pack(max,max) strictly positive", p_max > 0)
+    u_max = gen_handle_unpack(p_max)
+    chk_eq(cnt, "unpack(max).idx == 2^31-1", u_max.idx, 2147483647)
+    chk_eq(cnt, "unpack(max).gen == 2^31-1", u_max.gen, 2147483647)
+
+    chk_eq(cnt, "pack(invalid) == 0", gen_handle_pack(gen_handle_invalid()), 0)
+    chk(cnt, "unpack(0) is null", gen_handle_is_null(gen_handle_unpack(0)))
+    chk(cnt, "unpack(-1) is null", gen_handle_is_null(gen_handle_unpack(-1)))
+    chk(cnt, "unpack(gen==0) is null", gen_handle_is_null(gen_handle_unpack(42)))
+    chk(cnt, "unpack(idx>2^31-1) is null", gen_handle_is_null(gen_handle_unpack((1 << 32) | 2147483648)))
+
+    # End-to-end lookup via packed handle
+    p_live = gen_handle_pack(c_after)
+    chk_eq(cnt, "packed lookup matches live slot", gen_arena_get_i64(clr_a, gen_handle_unpack(p_live)) catch _e { -1 }, 555)
+
+    # ---- 8. Stress Test: 10,000 Alloc/Free Cycles on 64-Slot Arena ----
+    st_a = gen_arena_new(64)
+    live_packed = ints_new(64)
+    live_expect = ints_new(64)
+    for k in 0..64 {
+        ints_set(live_packed, k, 0)
+        ints_set(live_expect, k, 0)
+    }
+
+    rng = 123456789
+    total_allocs = 0
+    total_frees = 0
+    stale_rejects = 0
+    stress_ok = true
+    for step in 0..10000 {
+        # Deterministic LCG PRNG (no ambient rand needed!)
+        rng = ((rng * 1103515245) + 12345) & 0x7FFFFFFF
+        slot_pick = rng & 63
+        p_cur = live_packed[slot_pick]
+        if p_cur == 0 {
+            h_new = gen_arena_alloc_i64(st_a, step + 1)
+            if gen_handle_is_null(h_new) {
+                stress_ok = false
+                break
+            }
+            if not gen_arena_set_f64(st_a, h_new, (step as float) * 0.25) {
+                stress_ok = false
+                break
+            }
+            ints_set(live_packed, slot_pick, gen_handle_pack(h_new))
+            ints_set(live_expect, slot_pick, step + 1)
+            total_allocs += 1
+        } else {
+            h_old = gen_handle_unpack(p_cur)
+            got_v = gen_arena_get_i64(st_a, h_old) catch _e { -1 }
+            if got_v != live_expect[slot_pick] {
+                stress_ok = false
+                break
+            }
+            if not gen_arena_free(st_a, h_old) {
+                stress_ok = false
+                break
+            }
+            # Immediately verify stale handle rejection & double-free rejection
+            if gen_arena_is_valid(st_a, h_old) or gen_arena_free(st_a, h_old) {
+                stress_ok = false
+                break
+            }
+            stale_rejects += 1
+            ints_set(live_packed, slot_pick, 0)
+            ints_set(live_expect, slot_pick, 0)
+            total_frees += 1
+        }
+    }
+
+    # Verify all remaining live handles hold their exact expected values, then free them
+    rem_live = 0
+    for k in 0..64 {
+        p_cur = live_packed[k]
+        if p_cur != 0 {
+            rem_live += 1
+            h_rem = gen_handle_unpack(p_cur)
+            got_v = gen_arena_get_i64(st_a, h_rem) catch _e { -1 }
+            if got_v != live_expect[k] { stress_ok = false }
+            if not gen_arena_free(st_a, h_rem) { stress_ok = false }
+            if gen_arena_is_valid(st_a, h_rem) { stress_ok = false }
+        }
+    }
+
+    chk(cnt, "10,000 stress cycles invariant clean", stress_ok)
+    chk(cnt, "stress performed >4000 allocs and >4000 frees", (total_allocs > 4000) and (total_frees > 4000))
+    chk_eq(cnt, "stress rem_live + total_frees == total_allocs", rem_live + total_frees, total_allocs)
+    chk_eq(cnt, "stress stale_rejects == total_frees", stale_rejects, total_frees)
+    chk_eq(cnt, "stress final len == 0", gen_arena_len(st_a), 0)
+    chk_eq(cnt, "stress final retired == 0", gen_arena_retired(st_a), 0)
+
+    # ---- 9. Adversarial Boundary Tests (Clamping, Bit-63 Unpack, Pack OOB, Idempotent Clear) ----
+    # 9a. Extreme cap clamping (must never trap 104)
+    i64_min = (-9223372036854775807) - 1
+    neg_big1 = gen_arena_new(-1000000001)
+    chk_eq(cnt, "new(-1000000001) cap == 0", gen_arena_cap(neg_big1), 0)
+    chk(cnt, "new(-1000000001) alloc null", gen_handle_is_null(gen_arena_alloc(neg_big1)))
+    neg_big2 = gen_arena_new(-2147483648)
+    chk_eq(cnt, "new(-2147483648) cap == 0", gen_arena_cap(neg_big2), 0)
+    chk(cnt, "new(-2147483648) alloc null", gen_handle_is_null(gen_arena_alloc(neg_big2)))
+    chk_eq(cnt, "clamp_cap(20000000) == 16777216", gen_arena_clamp_cap(20000000), 16777216)
+    chk_eq(cnt, "clamp_cap(INT64_MIN) == 0", gen_arena_clamp_cap(i64_min), 0)
+
+    # 9b. Extreme max_gen clamping + max_gen == 1 retirement on first free & clear
+    mg_zero = gen_arena_new_with_max_gen(4, 0)
+    chk_eq(cnt, "max_gen=0 clamps to 1 (free retires immediately)", gen_arena_cap(mg_zero), 4)
+    hz0 = gen_arena_alloc_i64(mg_zero, 7)
+    chk_eq(cnt, "mg_zero slot0 gen == 1", hz0.gen, 1)
+    chk(cnt, "mg_zero first free succeeds", gen_arena_free(mg_zero, hz0))
+    chk_eq(cnt, "mg_zero first free retires slot0", gen_arena_retired(mg_zero), 1)
+    hz1 = gen_arena_alloc_i64(mg_zero, 8)
+    chk_eq(cnt, "mg_zero next alloc skips retired slot0 -> idx 1", hz1.idx, 1)
+    gen_arena_clear(mg_zero)
+    chk_eq(cnt, "mg_zero clear retires live slot1 -> retired == 2", gen_arena_retired(mg_zero), 2)
+    chk(cnt, "mg_zero hz1 stale after clear", not gen_arena_is_valid(mg_zero, hz1))
+
+    mg_neg = gen_arena_new_with_max_gen(4, -1000000001)
+    hn0 = gen_arena_alloc_i64(mg_neg, 11)
+    chk(cnt, "mg_neg free succeeds", gen_arena_free(mg_neg, hn0))
+    chk_eq(cnt, "mg_neg clamps to 1 -> retired == 1", gen_arena_retired(mg_neg), 1)
+
+    mg_over = gen_arena_new_with_max_gen(4, 2147483648)
+    ho0 = gen_arena_alloc_i64(mg_over, 12)
+    chk(cnt, "mg_over free succeeds", gen_arena_free(mg_over, ho0))
+    chk_eq(cnt, "mg_over clamps to 2^31-1 -> retired == 0", gen_arena_retired(mg_over), 0)
+    ho0_v2 = gen_arena_alloc(mg_over)
+    chk_eq(cnt, "mg_over reuses slot0 gen == 2", ho0_v2.gen, 2)
+
+    # 9c. Direct unpack_idx / unpack_gen / unpack on negative and bit-63-set packed handles
+    chk_eq(cnt, "unpack_idx(-1) == -1", gen_handle_unpack_idx(-1), -1)
+    chk_eq(cnt, "unpack_gen(-1) == 0", gen_handle_unpack_gen(-1), 0)
+    chk(cnt, "unpack(-4294967296) is null", gen_handle_is_null(gen_handle_unpack(-4294967296)))
+    chk_eq(cnt, "unpack_idx(-4294967296) == -1", gen_handle_unpack_idx(-4294967296), -1)
+    chk_eq(cnt, "unpack_gen(-4294967296) == 0", gen_handle_unpack_gen(-4294967296), 0)
+    chk(cnt, "unpack(INT64_MIN) is null", gen_handle_is_null(gen_handle_unpack(i64_min)))
+    chk_eq(cnt, "unpack_idx(INT64_MIN) == -1", gen_handle_unpack_idx(i64_min), -1)
+    chk_eq(cnt, "unpack_gen(INT64_MIN) == 0", gen_handle_unpack_gen(i64_min), 0)
+
+    # 9d. gen_handle_pack on invalid/OOB handles (must return 0 fail-closed)
+    chk_eq(cnt, "pack(idx=2^31, gen=1) == 0", gen_handle_pack(GenHandle(idx: 2147483648, gen: 1)), 0)
+    chk_eq(cnt, "pack(idx=0, gen=2^31) == 0", gen_handle_pack(GenHandle(idx: 0, gen: 2147483648)), 0)
+    chk_eq(cnt, "pack(idx=0, gen=0) == 0", gen_handle_pack(GenHandle(idx: 0, gen: 0)), 0)
+    chk_eq(cnt, "pack(idx=-1, gen=1) == 0", gen_handle_pack(GenHandle(idx: -1, gen: 1)), 0)
+
+    # 9e. Double/idempotent clear() with simultaneous live, already-free, already-retired & above-hw slots
+    mix_a = gen_arena_new_with_max_gen(5, 2)
+    m0 = gen_arena_alloc_i64(mix_a, 10) # slot 0 -> retire before clear
+    m1 = gen_arena_alloc_i64(mix_a, 20) # slot 1 -> free before clear (gen=2, already free)
+    m2 = gen_arena_alloc_i64(mix_a, 30) # slot 2 -> live at gen=1 during clear
+    # slots 3 and 4 remain above high_water (hw == 3)
+    chk(cnt, "mix free m0 gen1", gen_arena_free(mix_a, m0))
+    m0_g2 = gen_arena_alloc_i64(mix_a, 11)
+    chk_eq(cnt, "mix m0_g2 reused slot0 gen2", m0_g2.gen, 2)
+    chk(cnt, "mix free m0_g2 retires slot0", gen_arena_free(mix_a, m0_g2))
+    chk(cnt, "mix free m1 leaves slot1 already-free gen2", gen_arena_free(mix_a, m1))
+    chk_eq(cnt, "mix before clear len == 1 (m2 live)", gen_arena_len(mix_a), 1)
+    chk_eq(cnt, "mix before clear retired == 1 (slot0)", gen_arena_retired(mix_a), 1)
+
+    gen_arena_clear(mix_a)
+    chk_eq(cnt, "mix after 1st clear len == 0", gen_arena_len(mix_a), 0)
+    chk_eq(cnt, "mix after 1st clear retired == 1", gen_arena_retired(mix_a), 1)
+    chk(cnt, "mix m2 stale after 1st clear", not gen_arena_is_valid(mix_a, m2))
+
+    # Second immediate clear() MUST be strictly idempotent (no extra gen bumps, no spurious retirements)
+    gen_arena_clear(mix_a)
+    chk_eq(cnt, "mix after 2nd clear len == 0", gen_arena_len(mix_a), 0)
+    chk_eq(cnt, "mix after 2nd clear retired still == 1", gen_arena_retired(mix_a), 1)
+
+    # Reallocate all 4 remaining non-retired slots: slot1(gen2), slot2(gen2), slot3(gen1), slot4(gen1)
+    ma = gen_arena_alloc_i64(mix_a, 100)
+    mb = gen_arena_alloc_i64(mix_a, 200)
+    mc = gen_arena_alloc_i64(mix_a, 300)
+    md = gen_arena_alloc_i64(mix_a, 400)
+    me = gen_arena_alloc(mix_a)
+    chk_eq(cnt, "mix realloc 1 -> slot1 gen2", ma.idx, 1)
+    chk_eq(cnt, "mix realloc 1 gen == 2 (not bumped by 2nd clear)", ma.gen, 2)
+    chk_eq(cnt, "mix realloc 2 -> slot2 gen2", mb.idx, 2)
+    chk_eq(cnt, "mix realloc 2 gen == 2", mb.gen, 2)
+    chk_eq(cnt, "mix realloc 3 -> above-hw slot3 gen1", mc.idx, 3)
+    chk_eq(cnt, "mix realloc 3 gen == 1", mc.gen, 1)
+    chk_eq(cnt, "mix realloc 4 -> above-hw slot4 gen1", md.idx, 4)
+    chk_eq(cnt, "mix realloc 4 gen == 1", md.gen, 1)
+    chk(cnt, "mix 5th alloc returns null (slot0 still retired)", gen_handle_is_null(me))
+    chk(cnt, "mix pre-clear m1 STILL stale", not gen_arena_is_valid(mix_a, m1))
+    chk(cnt, "mix pre-clear m2 STILL stale", not gen_arena_is_valid(mix_a, m2))
+
+    passed = cnt[0]
+    failed = cnt[1]
+    print("test_gen_arena: " + int_to_str(passed) + " passed, " + int_to_str(failed) + " failed")
+    if failed != 0 {
+        exit(1)
+    }
+}

@@ -1,0 +1,2806 @@
+# SparLang — Complete Single-File LLM Context (`llms-full.txt`)
+
+> Generated deterministically from `spar 0.9.5 — SparLang (self-hosted zero-C, created by Kirtan Desai)` via `./bin/spar doc --json std/*.spar` (43 modules, 970 public functions) and `./bin/spar guide export <id> --format=llm` (10 verified recipes).
+> Compact index: [llms.txt](llms.txt) | Portable Agent Skill: [skills/sparlang/SKILL.md](skills/sparlang/SKILL.md) | Constitution: [PRINCIPLES.md](PRINCIPLES.md)
+
+---
+
+## Part 1 — Principles, Syntax Cheat Sheet, Error Repair Map & Anti-Patterns
+
+# SparLang Principles-First Coding Skill
+
+> **Compiler:** `spar 0.9.5 — SparLang (self-hosted zero-C, created by Kirtan Desai)` | **Stdlib:** 43 zero-C modules (970 public fns) | **Targets:** Linux AArch64 (`680 B`), Linux `x86_64` (`568 B`), Apple Silicon macOS (`33.3 KB` + Seatbelt `--sandbox`), Windows `x86_64` PE32+ (`2,048 B`).
+
+Apply this skill whenever writing, reviewing, or refactoring SparLang (`.spar`) code. Every rule below mirrors SparLang's live self-hosted compiler and [PRINCIPLES.md](PRINCIPLES.md) — **never invent syntax, keywords, or stdlib APIs**.
+
+---
+
+## 1. Non-Negotiable Principles, Mission & Vision (The Guardrails)
+
+**Mission & Vision:** SparLang is a compiled, memory-safe, capability-sandboxed systems and AI language built for **human + AI collaboration** — Python readability, Go simplicity, bare-metal zero-C speed, and kernel-enforced security in one self-hosted toolchain.
+
+1. **Zero-C / Zero-External-Toolchain:** Never emit C shims, `extern fn` FFI, `libc` calls, or shell commands (`sh -c`). Never suggest `gcc`, `clang`, `llvm`, Xcode, or MSVC. Use the 43 pure-SparLang `std/*` modules first; for external binaries, use argv-only `std/proc` with an exact path (`allow proc("/usr/bin/exact")`).
+2. **Least-Privilege `allow` Discipline:** Default to `pure fn` (`0 allow`). Declare ONLY minimum capabilities actually used; ALWAYS prefer path-scoped `allow fs.read("/exact/dir")`, `allow fs.write("/exact/dir")`, `allow proc("/usr/bin/exact")`, bounded `allow alloc 16MB`, and attenuated imports (`use std/log allow stdout`, `use std/fs allow fs.read, fs.write, alloc`). **NEVER** silence `E0401`/`E0406`/`E0407`/`E0408`/`E0409`/`E0410` with blanket `allow` or `@suppress` (security errors are unsuppressible).
+3. **Contracts & Semantic Types First:** Encode invariants in ranged ints (`port: 1024..65535`), `record` `check`, `given`/`ensure`, exhaustive `choice`/`match`, `T ! E` + `try expr with "ctx"`, LIFO `defer`, `arena` slabs in hot loops, `Secret` (`mlock` + `secret_zero`, `E0407`) for keys/tokens, and compile-time `json_decode<T>` for JSON.
+4. **One Canonical Way (Zero Footguns):** Parenthesize mixed arithmetic+bitwise and `and`+`or` (`E0201`), never chain comparisons (`a < b < c`), never mix `int + float` (`E0301`, use `as float`/`as int`), never mutate read-only params (`E0501`), escape literal braces in strings as `\{`/`\}`, and keep code formatted with `spar fmt`.
+5. **Mandatory Verify Loop:** Before claiming `.spar` code is done, ALWAYS run:
+   1. `spar fmt --check <file_or_dir>` (or `spar fmt -w <file_or_dir>` for recursive canonical formatting)
+   2. `spar check --strict --strict-fmt --format=agent [--max-allow=<csv>] <file.spar>` (`W1008` enforces canonical format; add `--prove` for `given`/`ensure`)
+   3. `spar test --sandbox <file.spar>` (or `spar run --sandbox <file.spar>`)
+   4. When MCP (`spar_mcp`) is connected, use its 7 live tools instead of guessing: **`spar_principles`**, **`spar_stdlib_doc`**, **`spar_guide_list`**, **`spar_guide_get`**, **`spar_explain`**, **`spar_check`**, and **`spar_verify_code`**.
+
+---
+
+## 2. Exact Syntax & Type System Cheat Sheet
+
+- **Types:** `int` (overflow-checked 64-bit; wrapping `+%`, `-%`, `*%`), `lo..hi` (auto-packed range), `float` (`f64`), `bool`, `str` (`"hi {x}"`, literal `\{` `\}`), `bytes`, `[T]`, `{K: V}`, `record`, `choice`, `T?` (`none`), `T ! E`, `Secret`, `Tensor`, `Chan`, `Chan?`.
+- **Capabilities:** `allow stdout`, `allow stderr`, `allow stdin`, `allow alloc` / `allow alloc 16MB`, `allow clock`, `allow env`, `allow fs.read("/exact/dir")`, `allow fs.write("/exact/dir")`, `allow net.connect`, `allow net.listen`, `allow proc("/usr/bin/exact")`.
+- **Imports & Flow:** `use std/json` (pure) or `use std/fs allow fs.read, fs.write, alloc`; `if`/`elif`/`else`; one loop `for i in 0..n` / `for x in xs` / `for cond` / `for`; `#` comments; no semicolons, no `let`/`var`/`mut`, `and`/`or`/`not`, explicit `return`.
+- **v0.6.2 Speed, Security & DX Built-ins:**
+  - **Growable `bytes` & zero-copy `str_slice`:** `bytes_push(buf, b)` auto-grows capacity exponentially (arena-aware, `E0407` Secret-guarded); `bytes_push_str(buf, s)` appends an entire `str`/`bytes` in one call; `bytes_clear(buf)` (`0 allow`, `pure fn` safe) resets `len(buf)` to `0` in O(1) while preserving allocated capacity; `str_slice(s, lo, hi)` on immutable `str` is an O(1) zero-copy view (copying snapshot on mutable `bytes`).
+  - **Zero-`allow` CLI arguments & 5/5 runtime read-only narrowing:** `arg_count()` and `arg_at(i)` require `0 allow` in `run {}` / impure `fn` (forbidden with `E0402` in `pure fn` and `E0503` in `parallel {}`; `env_get` remains strictly gated by `allow env`; `spar inspect --json` reports `"reads_argv": true|false`). `sandbox_restrict_read(dir: str) bool` (`allow fs.read`) stacks a monotonic runtime read-only subtree ratchet across **all 5 targets**: Linux (Landlock LSM), Windows `x86_64`/ARM64 (`GetFinalPathNameByHandleW` anti-junction guard), and Apple Silicon macOS (`.bss 0x803000` atomic spinlock + `_realpath` canonicalization with parent-only resolution on `O_NOFOLLOW`/`fs_lstat` calls).
+  - **Actionable diagnostics & dead string DCE:** `E0110` (missing `run { ... }` entry block in executable `spar build`/`spar run`), `E0111` (`use 'elif' instead of 'else if'` with zero cascading errors), `E0301` (`expected '<T>', got '<U>'`), `E0303`/`E0310`/`E0304` (offending symbol name), and `E0311` (`'<fn>': expected N, got M`) across human, JSON, compact, and agent formatters; dead string-literal pool DCE across all 5 targets + hot-first Linux Seccomp-BPF ordering.
+- **v0.6.1 Native Concurrency, Bitwise, FS & Stderr Built-ins:**
+  - **Lock-free MPMC channels (`Chan`) & 0..8-arg `parallel {}` (incl. `allow alloc` callees):** `chan_new(cap)` (`allow alloc`, power-of-two rounded), `chan_send(ch, v) bool`, `chan_recv(ch) int?`, `chan_try_send(ch, v) bool`, `chan_try_recv(ch) int?`, `chan_close(ch)`, `chan_len(ch) int`. `parallel { ... }` accepts both `pure fn` AND thread-safe `allow alloc`-only `fn` callees (e.g. `std/bigint`, `std/json`, `std/crypto`, `bytes`/`str` builders; 0..8 args per branch; `> 8` args, `Result` returns, `arena`, or any non-`alloc` effect emits `E0503`; `pure fn` remains strictly zero-alloc).
+  - **Pure hardware bit ops (`0 allow`):** `bit_popcount(x)`, `bit_clz(x)`, `bit_ctz(x)`, `bit_rotl(x, k)`, `bit_rotr(x, k)`, `bit_umul128_hi(a, b)` (single-instruction AArch64 / `x86_64` codegen).
+  - **Native FS, zero-init bytes, buffered stdout, SIMD search/dot-product, zero-copy move & HW CRC32 (`v0.6.4`–`v0.6.16`):** `fs_list_dir(path) [str]` (`allow fs.read, alloc`, `O_NOFOLLOW`), `fs_list_dir_typed(path) [str]` (`allow fs.read, alloc`, `O_NOFOLLOW`, single-syscall `"{kind}\t{size}\t{name}"` where `kind` is `0=unknown, 1=file, 2=dir, 3=symlink/reparse, 4=other`, `size` is `-1` on Linux/macOS or 64-bit file size on Windows), `fs_lstat(path) [int]` (`allow fs.read, alloc`, single-syscall 8-int `[kind, size, dev, ino, mode, errno, mtime_sec, mtime_ns]` where `kind` is `0=err, 1=file, 2=dir, 3=symlink, 4=other`; Windows clamps pre-1970 `FILETIME` to `0, 0`), `fs_read_nofollow(path, max_bytes) bytes` (`allow fs.read, alloc`, TOCTOU-free `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` / `FILE_FLAG_OPEN_REPARSE_POINT` + `fstat`/`GetFileType`+`GetFileInformationByHandle` regular-file check + bounded read with 1-byte overshoot probe; `len >= 0` ok, `-1` I/O/invalid, `-2` symlink/reparse, `-3` dir/FIFO/pipe/device, `-4` `> max_bytes`), `fs_read_range_nofollow(path, offset, max_bytes) bytes` (`allow fs.read, alloc`, atomic `O_NOFOLLOW` + regular-file check + `pread64`/`_pread`/`SetFilePointerEx`+`ReadFile` reading at most `max_bytes` from `offset >= 0` without failing on `file_size > max_bytes`; `len >= 0` actual bytes read, `-1` I/O/invalid, `-2` symlink/reparse, `-3` dir/FIFO/device), `fs_write_nofollow(path, data) int` (`allow fs.write`, atomic no-follow open without pre-check `O_TRUNC` -> regular-file verify -> `ftruncate(0)`/`SetEndOfFile` -> full write loop; `>= 0` bytes written, `-1` I/O/invalid, `-2` symlink/reparse, `-3` dir/FIFO/device), `stdin_read_max(max_bytes) bytes` (`allow stdin, alloc`, bounded streaming EOF read with 1-byte overshoot probe; `len >= 0` ok, `-1` I/O/invalid, `-4` `> max_bytes`), `fs_is_dir(path) bool` (`O_NOFOLLOW`), `fs_is_symlink(path) bool`, `fs_stat_size(path) int` (`allow fs.read`, `O_NOFOLLOW`), `bytes_zeroed(n) bytes` (`allow alloc`, O(1) OS zero-pages outside `arena`), `bytes_take_str(b) str` (`allow alloc`, O(1) zero-copy NUL-terminated ownership transfer resetting `b` to empty `{0,0,0}`, arena-domain-safe, rejects `Secret`), `bytes_crc32_update(crc, buf, start, end_pos) int` (`pure fn`, `0 allow`, exclusive-end `[start, end_pos)` IEEE 802.3 CRC-32 on `bytes` or `str`, ARMv8 HW `CRC32X`/`CRC32B` + x64 4x unrolled table), `bytes_dot_i8(a, a_off, b, b_off, n) int` (`pure fn`, `0 allow`, 100% cross-ISA bit-exact signed `int8 * int8 -> int64` dot product using NEON `smull`/`sadalp` and baseline SSE2 `pmaddwd`/`paddq` with overflow-safe `trap 103` bounds checks, zero `i16`/`i32` overflow even on `-128 * -128`), `bytes_dot_q4_k_f64(w_q4k, w_off, x, nblocks) float` (`pure fn`, `0 allow`, hardware NEON `fcvt d,h`+`fmla.2d` / SSE2 `cvtdq2pd`+`mulpd` exact IEEE-754 `f64` GGML Q4_K superblock row dot product with overflow-safe `trap 103` bounds checks), `stderr_write(s)` / `eprint(s)` (`allow stderr`), `stdout_flush()` (`allow stdout` — `print`/`stdout_write` inside loops or `fn`s automatically use a tree-shaken 8 KiB `.bss` buffer with auto-flush barriers before exit/trap/stdin/stderr/proc/tcp), pure `0 allow` NEON/SSE2 16 B/iter search intrinsics on `str` or `bytes` (all 4 `*_range` forms uniformly clamp `start < 0 -> 0` and `end` to `len(buf)`): `bytes_find_byte(buf, byte_val, start) int`, `bytes_find_byte_range(buf, byte_val, start, end) int`, `bytes_find_any3(buf, c1, c2, c3, start) int`, `bytes_find_any3_range(buf, c1, c2, c3, start, end) int`, `bytes_find_json_esc(buf, start) int`, `bytes_find_json_esc_range(buf, start, end) int` (first byte `< 32` or `'"'` or `'\'`, UTF-8 safe), `bytes_find_non_ascii(buf, start) int`, `bytes_find_non_ascii_range(buf, start, end) int` (first byte `>= 0x80`), and tree-shaken `pure fn`-safe bulk/zero-alloc append intrinsics returning `int` (`bytes_appended`): `bytes_copy_slice(dst, src, start, end_pos) int` (exclusive-end `[start, end_pos)` clamped to `[0, len(src)]`, 32/16 B/iter NEON/SSE2 bulk copy, self-append `dst == src` safe) and `bytes_push_int(dst, v) int` (zero-alloc signed 64-bit decimal incl. `INT64_MIN`).
+  - **Strict `push()` diagnostics (`v0.6.15`):** Multi-level nested record `push(a.b.c.xs, v)` automatically writes back reallocated sequence handles; `spar check --strict` emits `W1005` on bare `push(param_seq, v)` in functions that do not return `[T]`.
+  - **Zero-alloc Ed25519 batch verify & CNSA 2.0 Level 5 PQC (`std/crypto`):** `ws = ed25519_workspace_new()` + pure zero-alloc `ed25519_verify_ws(pub32, msg, sig64, ws) bool` (usable directly inside multi-core `parallel {}` workers; legacy `ed25519_verify` streams SHA-512 in a constant 32 KB arena), plus pure-SparLang FIPS 203 `ML-KEM-1024`, FIPS 204 `ML-DSA-87`, and FIPS 205 `SLH-DSA-SHA2-256f`.
+  - **TCP networking, SO_REUSEPORT, zero-copy slice write & Slowloris socket timeouts (`allow net.listen` / `allow net.connect`, `v0.7.0`):** `tcp_listen(port) int` (`TCP_NODELAY=1`, backlog `1024`), `tcp_listen_reuseport(port) int` (`SO_REUSEPORT` on Linux/macOS, `SO_REUSEADDR` on Windows for multi-worker `parallel {}` reactors), `tcp_accept(srv) int` (`TCP_NODELAY=1`), `tcp_connect(port) int`, `tcp_connect_ipv4(ip_net_u32: int, port: int) int` (packed network-order IPv4 `int`, e.g. `16777343` for `127.0.0.1`; rejects `str` with `E0301`), `tcp_set_nodelay(fd: int, enable: int) int`, `tcp_set_timeout(fd, timeout_ms) int` or `tcp_set_timeout(fd, recv_ms, send_ms) int` (`SO_RCVTIMEO`/`SO_SNDTIMEO` across all 5 targets, returns `0` or `-errno`), `tcp_read(fd, max_n) str`, `tcp_read_bytes(fd, max_n) bytes`, `tcp_read_into(fd, buf, max_n) int`, `tcp_write(fd, s) int`, `tcp_write_bytes(fd, b) int`, `tcp_write_slice(fd, buf, off, n) int` (zero-alloc bounds-checked slice write rejecting `Secret` via `E0407`), `tcp_close(fd) int`. Also pure `0 allow` `bytes_starts_with(buf, prefix) bool` (`str` or `bytes`).
+  - **Zero-C WebAssembly 1.0 MVP + WASI Preview 1 (`--target=wasm32`, `v0.7.0`):** `spar build --target=wasm32 file.spar [-o out.wasm]` emits standalone `.wasm` binaries (default `a.wasm`) directly from SparLang with zero C/LLVM/wasm-ld. Pure `0 allow` modules emit **0 imports** (`43 B` minimal compute); `allow stdout` modules tree-shake WASI `wasi_snapshot_preview1.fd_write` (`136 B` minimal hello); `allow alloc` emits bump-allocator + `memory.grow`; checked `i64` overflow and bounds violations trap via `unreachable`. Fail-closed: rejects `fs.*`, `net.*`, `proc`, `ffi`, `extern fn`, `parallel`, `Chan`, and `Secret`.
+  - **Hardware crypto & big integers:** Automatic CPUID/HWCAP SHA-256 acceleration (`sha256_hex` / `sha256_bytes`), plus reusable 0-effect `Sha256Ws` / `sha256_ws_new()` / `pure fn sha256_into(...)` for multi-core `parallel {}` hashing, and 100% pure `std/bigint` (`U128`, arbitrary-precision `BigInt`, Montgomery exponentiation, Stein GCD, Miller-Rabin).
+  - **Field-indexed assignment & formatting:** Direct `rec.field[idx] = val` for map, `bytes`, and `[T]` record fields; multi-path & CRLF-tolerant `spar fmt --check <p1> <p2> ...` / `spar fmt -w <dir>`.
+
+### Verified Patterns (All Checked by `spar check --strict`)
+
+**Records, ranges, `check`, methods, `pure fn`, `given`/`ensure`, `example`, `for i in 0..n`:**
+```spar
+allow stdout
+
+record ServerConfig {
+    port: 1024..65535 = 8080
+    retries: 0..10 = 3
+    check retries <= 10
+
+    fn bump_retries() {
+        if retries < 10 {
+            retries += 1
+        }
+    }
+}
+
+pure fn sum_prefix(n: int) int {
+    given n >= 0
+    ensure it >= 0
+    total = 0
+    for i in 0..n {
+        total += i
+    }
+    return total
+}
+
+example sum_prefix {
+    sum_prefix(0) == 0
+    sum_prefix(5) == 10
+}
+
+run {
+    cfg = ServerConfig()
+    cfg.bump_retries()
+    print("port={cfg.port} retries={cfg.retries} sum={sum_prefix(5)}")
+}
+```
+
+**Exhaustive `choice`/`match`, `T ! E` (`fail`, `try ... with`, `or`, `catch`), and LIFO `defer`:**
+```spar
+allow stdout
+
+choice Verdict {
+    Allow(int)
+    Deny(int)
+}
+
+pure fn parse_port(p: int) int ! str {
+    if (p < 1024) or (p > 65535) {
+        fail "port out of range"
+    }
+    return p
+}
+
+pure fn check_endpoint(p: int) int ! str {
+    port = try parse_port(p) with "validating endpoint"
+    return port
+}
+
+pure fn label_verdict(v: Verdict) str {
+    match v {
+        Allow(code) { return "allow:{code}" }
+        Deny(code) { return "deny:{code}" }
+    }
+    return "unreachable"
+}
+
+run {
+    defer { print("done") }
+    ok = check_endpoint(8443) or 8080
+    fb = check_endpoint(80) catch err {
+        print("root={err_root(err)}")
+        8080
+    }
+    print("{label_verdict(Allow(ok))} fb={fb}")
+}
+```
+
+**Scoped `allow`, bounded `allow alloc`, `arena`, `use ... allow ...`, and `json_decode<T>`:**
+```spar
+allow stdout
+allow alloc 16MB
+allow fs.read("/tmp")
+
+use std/json
+use std/log allow stdout
+
+record JobSpec {
+    id: 1..100000
+    name: str
+    ok: bool
+}
+
+pure fn decode_job(raw: str) JobSpec ! str {
+    return try json_decode<JobSpec>(raw) with "decoding JobSpec"
+}
+
+run {
+    probe = fs_read("/tmp/spar_probe_missing")
+    raw = "\{" + json_kv_int("id", 7) + "," + json_kv_str("name", "build") + "," + json_kv_bool("ok", true) + "\}"
+    arena 16384 {
+        job = decode_job(raw) catch _e {
+            JobSpec(id: 1, name: "fallback", ok: false)
+        }
+        log_info("probe_len={len(probe)} id={job.id} name={job.name} ok={job.ok}")
+    }
+}
+```
+
+**`Secret` (`E0407` guard) and native `Tensor` (`tensor_zeros`, `tensor_clone`, `@`, `tensor_free`):**
+```spar
+allow stdout
+allow alloc
+
+use std/crypto allow alloc
+
+run {
+    key_bytes = str_to_bytes("0123456789abcdef0123456789abcdef")
+    sec = secret_from_bytes(key_bytes)
+    defer { _z = secret_zero(sec) }
+    digest = blake3_hex("spar-secret-demo")
+
+    a = tensor_zeros(2, 2)
+    b = tensor_clone(a)
+    tensor_set(a, 0, 0, 2.0)
+    tensor_set(b, 0, 0, 3.0)
+    prod = a @ b
+    val = tensor_get(prod, 0, 0)
+    tensor_free(a)
+    tensor_free(b)
+    tensor_free(prod)
+    print("digest={str_slice(digest, 0, 12)} secret_len={len(sec)} prod00={val}")
+}
+```
+
+**Monomorphized generics `<T>` and static-dispatch `trait`/`impl`:**
+```spar
+allow stdout
+
+trait Sized {
+    pure fn size() int
+}
+
+record Packet {
+    bytes_n: int
+}
+
+impl Sized for Packet {
+    pure fn size() int { return bytes_n }
+}
+
+pure fn total_size<T: Sized>(a: T, b: T) int {
+    return a.size() + b.size()
+}
+
+run {
+    tot = total_size<Packet>(Packet(bytes_n: 64), Packet(bytes_n: 128))
+    print("total={tot}")
+}
+```
+
+**v0.6.0 Lock-free MPMC `Chan`, persistent `parallel {}`, pure `bit_popcount`, and `eprint`:**
+```spar
+allow stdout
+allow stderr
+allow alloc 4MB
+
+pure fn produce_bits(ch: Chan, n: int) int {
+    for i in 0..n {
+        _ok = chan_send(ch, bit_popcount(i))
+    }
+    chan_close(ch)
+    return n
+}
+
+pure fn consume_sum(ch: Chan) int {
+    acc = 0
+    for {
+        v = chan_recv(ch)
+        if v == none {
+            break
+        }
+        acc += v or 0
+    }
+    return acc
+}
+
+run {
+    ch = chan_new(64)
+    parallel {
+        sent = produce_bits(ch, 16)
+        total = consume_sum(ch)
+    }
+    if sent != 16 {
+        eprint("short send")
+    }
+    print("sent={sent} bits_sum={total}")
+}
+```
+
+---
+
+## 3. Exact Error & Lint Repair Map
+
+| Code | Meaning | Principled Fix |
+| :--- | :--- | :--- |
+| `E0201` | Ambiguous precedence or chained comparison | Parenthesize `((a & b) == 0)`, `(a and b) or c`, `(0 <= x) and (x < 10)` |
+| `E0301` | Type mismatch (e.g. `int + float`) | Convert explicitly (`x as float` / `x as int`) or align types |
+| `E0311` | Wrong call argument count | Match exact arity via `spar doc --json` / `spar_stdlib_doc` |
+| `E0401` | Disallowed effect in file | Remove side effect or add minimal scoped `allow` |
+| `E0402` | Side effect in `pure fn` | Keep function pure (move I/O to caller) or drop `pure` intentionally |
+| `E0404` | `arena` exceeds `allow alloc <cap>` | Lower `arena` budget or raise `allow alloc <cap>` deliberately |
+| `E0406` | Module exceeds granted capabilities | Delegate module's declared caps: `use std/fs allow fs.read, fs.write, alloc` |
+| `E0407` | `Secret` printed, logged, or interpolated | Never print/format `Secret`; log only `len(sec)` or hash (unsuppressible) |
+| `E0408` | Classical-only KEX or signature under `--strict-pqc` | Use `hybrid_kem_*` (`X25519+ML-KEM-768`), `https_fetch_get_pqc`, or FIPS 204 `ml_dsa_65_*` signatures |
+| `E0409` | Exceeds `--max-allow=<csv>` ceiling | Refactor to satisfy caller's least-privilege policy ceiling |
+| `E0410` | Invalid/broad scoped path in `allow(...)` | Use canonical absolute paths without `..` or root wildcards |
+| `E0411` | Feature or capability unsupported on target backend | Remove the unsupported OS/target construct (e.g. `fs.*`/`net.*`/`parallel` on `wasm32`) or target a native OS |
+| `E0501` | Mutating read-only parameter | Copy to local, return new value, or use a mutating `record` method |
+| `E0502` | Receiver also passed to mutating method | Copy argument into separate local before calling method |
+| `E0503` | Conflicting writes in `parallel { ... }` | Bind each branch to a distinct local with independent inputs |
+| `E0601` | Value outside range `lo..hi` | Validate/clamp input before construction or widen range legitimately |
+| `E0603` | Sequence index out of bounds | Guard `(i >= 0) and (i < len(xs))` or iterate `for i in 0..len(xs)` |
+| `E0604` | Division or modulo by zero | Guard divisor (`if d == 0 { fail ... }`) or add `given d != 0` |
+| `E0605` | `ensure` or trap counterexample (`--prove`) | Fix logic bug shown by counterexample or tighten `given` |
+| `E0701` | Non-exhaustive `match` on `choice` | Handle every variant explicitly |
+| `E0703` | Ignored fallible `T ! E` result | Handle via `try expr with "ctx"`, `or default`, or `catch e { ... }` |
+| `E0802` | Missing trait method in `impl` | Implement every method on the `trait` with matching purity |
+| `E0803` | Type fails `<T: Trait>` bound | Implement `impl Trait for T { ... }` or pass conforming type |
+| `W1001` | Unused local variable | Remove binding or prefix with `_` |
+| `W1002` | Unused `use` import | Delete unused `use` line |
+| `W1003` | Ignored error/quarantine/resource | Handle explicitly and clean up with `defer` |
+| `W1004` | Over-privileged unused `allow` | Delete unused `allow` line |
+| `W1008` | Non-canonical formatting under `--strict-fmt` | Run `spar fmt -w <file_or_dir>` |
+| `P2001` | Quadratic `s = s + ...` in loop | Use `bytes_new` + `bytes_push` + `str_slice(buf, 0, len(buf))` |
+| `P2002` | Unbounded alloc in hot loop | Wrap loop body in `arena <budget> { ... }` |
+
+---
+
+## 4. Compact 43-Module `std/*` Index (Live from `spar doc --json`)
+
+| Module | Required `allow` | Key Types & Top Exported Functions |
+| :--- | :--- | :--- |
+| `std/async` | `alloc`, `clock` | types: `SimNet`, `IoRing`; `epoll_select2`, `epoll_select_many`, `async_sleep_ms` (+2) |
+| `std/bigint` | `alloc` | types: `U128`, `BigInt`, `MontCtx`; `u64_lt`, `u64_shr`, `u128_from_int` (+39) |
+| `std/cli` | `alloc`, `env` | `cli_has_flag`, `cli_get_opt`, `cli_pos_arg` (+2) |
+| `std/codec` | **pure (`0`)** | `utf8_is_ascii`, `utf8_is_valid_range`, `utf8_is_valid` (+27) |
+| `std/crypto` | `alloc` | types: `Sha256Ws`, `Sha256Stream`, `Ed25519Workspace`; `ct_eq_bytes`, `bytes_is_all_zero`, `bytes_concat` (+81) |
+| `std/csv` | `alloc` | types: `CsvRows`, `CsvTable`; `csv_parse`, `csv_rows_count`, `csv_row_len` (+19) |
+| `std/deflate` | `alloc` | `crc32_update`, `crc32`, `adler32_update` (+10) |
+| `std/dfa` | **pure (`0`)** | `SDFA_HEADER_LEN`, `SDFA_VERSION`, `SDFA_FLAG_HAS_TRANSITIONS` (+16) |
+| `std/dns` | `fs.read`, `alloc`, `net.connect` | `dns_ipv4_parse`, `dns_is_ipv4`, `dns_ipv4_to_str` (+9) |
+| `std/dpor` | **pure (`0`)** | `DPOR_READ`, `DPOR_WRITE`, `DPOR_WRITE_LOCAL` (+25) |
+| `std/fixed` | **pure (`0`)** | types: `FixedResult`; `FIXED_Q32_SHIFT`, `FIXED_Q32_ONE`, `FIXED_Q32_HALF` (+54) |
+| `std/fs` | `fs.read`, `fs.write`, `alloc` | `fs_read_str`, `fs_read_nofollow_checked`, `fs_read_range_nofollow_checked` (+3) |
+| `std/fs_safe` | `fs.read`, `alloc` | `fs_check_no_symlink_ancestors`, `fs_check_no_symlink_under`, `fs_errno_name` (+2) |
+| `std/gen_arena` | `alloc` | types: `GenHandle`, `GenArena`; `GEN_ARENA_MAX_CAP`, `GEN_ARENA_MAX_GEN`, `gen_arena_clamp_cap` (+25) |
+| `std/harness` | `stdout`, `fs.read`, `fs.write`, `alloc`, `clock`, `proc` | `h_str_eq`, `h_str_contains`, `h_str_to_bytes` (+12) |
+| `std/http` | `alloc`, `net.connect` | types: `HttpReuseportConfig`; `http_parse_status`, `http_parse_body`, `http_get_header` (+25) |
+| `std/https` | `fs.read`, `alloc`, `clock`, `net.connect` | types: `ParsedUrl`; `https_parse_url`, `https_load_system_ca`, `https_fetch_raw` (+4) |
+| `std/json` | **pure (`0`)** | types: `JsonKey`, `JsonIntVal`, `JsonBoolVal`; `json_escape`, `json_str`, `json_int` (+17) |
+| `std/kv` | `fs.read`, `fs.write`, `alloc` | types: `KvStore`; `kv_open`, `kv_put`, `kv_put_batch` (+7) |
+| `std/llm` | `alloc`, `net.connect` | types: `LlmEndpoint`; `llm_build_chat_body`, `llm_build_tool_body`, `llm_extract_content` (+6) |
+| `std/log` | `stdout` | `log_info`, `log_warn`, `log_err` |
+| `std/math` | **pure (`0`)** | `math_pi`, `math_tau`, `math_e` (+40) |
+| `std/mem` | **pure (`0`)** | types: `RingCursor`; `mem_lsr64`, `mem_align_up`, `mem_align_down` (+45) |
+| `std/mesh` | `alloc`, `clock`, `net.listen`, `net.connect` | types: `MeshFrame`, `MeshSimPipe`, `MeshRpcFrame`; `mesh_kind_record`, `mesh_kind_tensor`, `mesh_kind_sparow_chunk` (+55) |
+| `std/ml` | `alloc` | types: `StandardScaler`, `MinMaxScaler`, `SplitIndices`; `ml_scaler_fit`, `ml_scaler_transform`, `ml_scaler_fit_transform` (+47) |
+| `std/net_wire` | **pure (`0`)** | `ipv4_pack`, `ipv4_parse`, `ipv4_octet` (+24) |
+| `std/path` | **pure (`0`)** | `path_join`, `path_dirname`, `path_basename` (+2) |
+| `std/path_safe` | **pure (`0`)** | `path_utf8_is_valid`, `path_has_ctrl_or_nul`, `path_is_unc_or_device` (+8) |
+| `std/proc` | `alloc`, `proc` | `proc_run_code`, `proc_run` |
+| `std/provenance` | `fs.read`, `fs.write`, `alloc` | types: `ProvenanceManifest`; `prov_hash_file`, `prov_canonical_payload`, `prov_sign_ml_dsa_65` (+6) |
+| `std/quic` | `alloc` | types: `QuicConn`; `quic_client_new`, `quic_server_new`, `quic_server_set_auth_seed` (+41) |
+| `std/regex` | `alloc` | types: `Regex`, `RegexMatch`, `RegexMatchList`; `regex_compile`, `regex_find_from`, `regex_find` (+5) |
+| `std/router` | `alloc` | types: `StrKV`, `HttpServerReq`, `RouteMatch`; `http_url_decode`, `http_path_decode`, `http_parse_query` (+15) |
+| `std/stats` | `alloc` | `stats_sum`, `stats_mean`, `stats_variance` (+18) |
+| `std/sync` | `alloc` | types: `AtomicCounter`, `AtomicFlag`, `OnceFlag`; `atomic_counter_new`, `atomic_flag_new`, `once_flag_new` (+4) |
+| `std/table` | `alloc` | types: `IntColStats`, `QuarantineStats`, `CsvQuarantine`; `bitmap_word_count`, `bitmap_byte_len`, `bitmap_new` (+34) |
+| `std/test` | **pure (`0`)** | `assert_eq_int`, `assert_eq_str`, `assert_true` (+4) |
+| `std/time` | **pure (`0`)** | types: `DateTime`; `time_is_leap_year`, `time_days_in_month`, `time_is_valid` (+10) |
+| `std/tls` | `alloc`, `net.connect` | types: `TlsConfig`, `TlsResult`, `TlsConn`; `tls_hkdf_sha384_extract`, `tls_hkdf_sha384_expand_label`, `tls_derive_secret_sha384` (+12) |
+| `std/trace` | `fs.read`, `fs.write`, `alloc`, `clock` | types: `TraceRecorder`, `TraceFrame`, `AuthorityKey`; `TRACE_VERSION`, `TRACE_FLAG_HAS_INDEX`, `TRACE_KIND_LOG` (+63) |
+| `std/vec` | `alloc` | types: `HnswIndex`; `vec_l2_sq_row`, `vec_l2_sq_rows`, `vec_cosine_dist_row` (+1) |
+| `std/view` | `fs.read`, `fs.write`, `alloc`, `clock` | `VIEW_SUB_MD`, `VIEW_SUB_TENSOR`, `VIEW_SUB_TABLE` (+12) |
+| `std/x509` | `alloc` | types: `X509Cert`; `x509_pack_push_der`, `x509_pack_append_der`, `x509_pack_der_chain` (+11) |
+
+---
+
+## 5. Anti-Patterns ("Do NOT Generate This")
+
+| Habit (Python / Rust / Go / C) | Why It Fails | Idiomatic SparLang |
+| :--- | :--- | :--- |
+| `let x = 1` / `var` / `mut` | Not keywords | `x = 1` (`xs: [str] = []`) |
+| Semicolons `x = 1;` | Syntax noise | Newline-delimited `x = 1` |
+| `&&`, `||`, `!flag` | Rejected sigils | `and`, `or`, `not flag` |
+| `while cond` / C `for (;;)` | One loop keyword only | `for cond { ... }` / `for i in 0..n { ... }` |
+| `def f():` / `func` / `-> T` | Wrong fn syntax | `pure fn f(x: int) int { return x }` |
+| `import json` | Bypasses attenuation | `use std/json` / `use std/fs allow fs.read, fs.write, alloc` |
+| `try/except` / `try {} catch` | Value-level `T ! E` only | `try f() with "ctx"` / `f() or 0` / `f() catch e { ... }` |
+| `null` / `nil` / `None` | Not valid keywords | `T?` with `none` or `choice` |
+| `int + float` | `E0301` type mismatch | `(n as float) + 1.5` |
+| `a & b == 0` / `a and b or c` / `0 <= x < 10` | `E0201` precedence/chain | `((a & b) == 0)` / `(a and b) or c` / `(0 <= x) and (x < 10)` |
+| `"{"` for JSON literal brace | Starts interpolation | `"\{"` or `json_decode<T>` |
+| Blanket `allow fs.read` / `allow proc` / `allow ffi` | Ambient authority | `allow fs.read("/exact/dir")`, `allow proc("/usr/bin/exact")` |
+| `@suppress(E0401)` / unused `allow` | Unsuppressible / `W1004` | Fix effect boundary; delete unused `allow` |
+| `print("{sec}")` | `E0407` Secret leak | `Secret` + `defer { _z = secret_zero(sec) }`, never print |
+| `extern "libc.so.6"` / `sh -c` | Violates Zero-C & safety | Pure `std/*` modules & argv-only `std/proc` |
+| `s = s + x` / unbounded loop alloc | `P2001` / `P2002` | `bytes_new` + `bytes_push` + `str_slice(buf, 0, len(buf))` & `arena 16384 { ... }` |
+
+---
+
+## Part 2 — Complete 43-Module `std/*` API Reference (Live Compiler Signatures)
+
+Every record layout, required capability, and public function signature below is extracted directly from `./bin/spar doc --json std/<mod>.spar` (internal `_`-prefixed helpers omitted).
+
+### `std/async` (`std/async.spar`)
+
+- **Purpose:** Zero-C epoll/kqueue reactor, scope deadlines & SimNet
+- **Required capabilities:** `alloc`, `clock`
+- **Import syntax:** `use std/async allow alloc, clock`
+
+**Records:**
+
+- `record SimNet` (88 B packed): `{ drop_pct: int, max_jitter_ms: int, part_node: int, sent: int, dropped: int, delivered: int, q_deliver: [int], q_src: [int], q_dst: [int], q_val: [int], q_active: [int] }`
+  - method: `fn init(dp: int, mj: int)  # effects: alloc`
+  - method: `fn send(src_node: int, dst_node: int, payload: int, base_lat_ms: int) bool  # effects: clock`
+  - method: `fn set_partition(node_id: int)`
+  - method: `fn heal_partition()`
+  - method: `fn poll_next(out_msg: [int]) bool  # effects: clock`
+  - method: `fn advance_to_next_event() int  # effects: clock`
+- `record IoRing` (96 B packed): `{ meta: [int], buf_state: [int], req_used: [int], req_caller_ud: [int], req_buf_id: [int], dummy_buf: bytes, fb_op: [int], fb_fd: [int], fb_arg: [int], fb_ud: [int], fb_cqe_ud: [int], fb_cqe_res: [int] }`
+  - method: `fn state() int`
+  - method: `fn is_uring() bool`
+  - method: `fn is_fallback() bool`
+  - method: `fn fallback_reason_code() int`
+  - method: `fn capacity() int`
+  - method: `fn pending_submit() int`
+  - method: `fn in_flight() int`
+  - method: `fn buf_status(buf_id: int) int`
+  - method: `fn reprobe_attempt() int`
+  - method: `fn alloc_buf() int`
+  - method: `fn free_buf(buf_id: int) int`
+  - method: `fn prep_rw(buf_id: int, op: int, fd: int, buf: bytes, len_or_ev: int, user_data: int) int  # effects: alloc`
+  - method: `fn prep_nop(user_data: int) int  # effects: alloc`
+  - method: `fn prep_poll_add(fd: int, events: int, user_data: int) int  # effects: alloc`
+  - method: `fn submit_wait(min_complete: int) int  # effects: alloc`
+  - method: `fn reap(out_ud_res: [int], max_n: int) int  # effects: alloc`
+  - method: `fn begin_drain() int`
+  - method: `fn close() int  # effects: alloc`
+
+**Exported Functions (5):**
+
+```text
+fn epoll_select2(fd_a: int, fd_b: int, timeout_ms: int) int  # effects: alloc
+fn epoll_select_many(fds: [int], timeout_ms: int) int  # effects: alloc
+fn async_sleep_ms(ms: int)  # effects: alloc,clock
+fn io_ring_open(entries: int) IoRing  # effects: alloc
+fn io_ring_open_fallback(entries: int, deny_reason: int) IoRing  # effects: alloc
+```
+
+### `std/bigint` (`std/bigint.spar`)
+
+- **Purpose:** Pure U128/u64 primality + arbitrary-precision BigInt, Montgomery CIOS & Miller-Rabin
+- **Required capabilities:** `alloc`
+- **Import syntax:** `use std/bigint allow alloc`
+
+**Records:**
+
+- `record U128` (16 B packed): `{ hi: int, lo: int }`
+- `record BigInt` (16 B packed): `{ neg: int, limbs: [int] }`
+- `record MontCtx` (32 B packed): `{ mod_n: BigInt, k: int, n0_inv: int, r2: BigInt }`
+
+**Exported Functions (42):**
+
+```text
+pure fn u64_lt(a: int, b: int) bool
+pure fn u64_shr(x: int, k: int) int
+pure fn u128_from_int(v: int) U128
+pure fn u128_eq(a: U128, b: U128) bool
+pure fn u128_cmp(a: U128, b: U128) int
+pure fn u128_add(a: U128, b: U128) U128
+pure fn u128_sub(a: U128, b: U128) U128
+pure fn u128_mul64(a: int, b: int) U128
+pure fn u64_rem(a: int, m: int) int
+pure fn u64_mod_mul(a: int, b: int, m: int) int
+pure fn u64_mod_pow(base: int, exp: int, m: int) int
+pure fn u64_is_prime(n: int) bool
+fn bigint_zero() BigInt  # effects: alloc
+fn bigint_one() BigInt  # effects: alloc
+fn bigint_from_int(v: int) BigInt  # effects: alloc
+pure fn bigint_is_zero(a: BigInt) bool
+pure fn bigint_is_even(a: BigInt) bool
+pure fn bigint_bit_len(a: BigInt) int
+pure fn bigint_cmp(a: BigInt, b: BigInt) int
+pure fn bigint_eq(a: BigInt, b: BigInt) bool
+fn bigint_abs(a: BigInt) BigInt  # effects: alloc
+fn bigint_neg(a: BigInt) BigInt  # effects: alloc
+fn bigint_add(a: BigInt, b: BigInt) BigInt  # effects: alloc
+fn bigint_sub(a: BigInt, b: BigInt) BigInt  # effects: alloc
+fn bigint_mul(a: BigInt, b: BigInt) BigInt  # effects: alloc
+fn bigint_shl(a: BigInt, bits: int) BigInt  # effects: alloc
+fn bigint_shr(a: BigInt, bits: int) BigInt  # effects: alloc
+fn bigint_div(a: BigInt, b: BigInt) BigInt ! str  # effects: alloc
+fn bigint_mod(a: BigInt, b: BigInt) BigInt ! str  # effects: alloc
+fn bigint_from_str(s: str) BigInt ! str  # effects: alloc
+fn bigint_to_str(a: BigInt) str  # effects: alloc
+fn bigint_to_hex(a: BigInt) str  # effects: alloc
+fn bigint_gcd(a: BigInt, b: BigInt) BigInt  # effects: alloc
+fn bigint_pow(base: BigInt, exp: int) BigInt ! str  # effects: alloc
+fn mont_ctx(m: BigInt) MontCtx ! str  # effects: alloc
+fn mont_mul(ctx: MontCtx, a: BigInt, b: BigInt) BigInt  # effects: alloc
+fn mont_to(ctx: MontCtx, a: BigInt) BigInt ! str  # effects: alloc
+fn mont_from(ctx: MontCtx, a_mont: BigInt) BigInt  # effects: alloc
+fn mont_pow(ctx: MontCtx, base: BigInt, exp: BigInt) BigInt ! str  # effects: alloc
+fn bigint_mod_pow(base: BigInt, exp: BigInt, m: BigInt) BigInt ! str  # effects: alloc
+fn bigint_mod_inv(a: BigInt, m: BigInt) BigInt ! str  # effects: alloc
+fn bigint_is_probable_prime(n: BigInt, rounds: int) bool  # effects: alloc
+```
+
+### `std/cli` (`std/cli.spar`)
+
+- **Purpose:** CLI argument & environment helpers
+- **Required capabilities:** `alloc`, `env`
+- **Import syntax:** `use std/cli allow alloc, env`
+
+**Exported Functions (5):**
+
+```text
+fn cli_has_flag(flag: str) bool
+fn cli_get_opt(flag: str) str?
+fn cli_pos_arg(idx: int) str?
+fn cli_pos_arg_skip(idx: int, opt_flags: str) str?
+fn cli_env_get(key: str) str?  # effects: env
+```
+
+### `std/codec` (`std/codec.spar`)
+
+- **Purpose:** Pure Zero-Copy UTF-8, Deterministic CBOR (RFC 8949) & CSV (RFC 4180)
+- **Required capabilities:** **pure (`0`)**
+- **Import syntax:** `use std/codec`
+
+**Exported Functions (30):**
+
+```text
+pure fn utf8_is_ascii(buf: bytes) bool
+pure fn utf8_is_valid_range(buf: bytes, start: int, end_pos: int) bool
+pure fn utf8_is_valid(buf: bytes) bool
+pure fn utf8_is_valid_str(s: str) bool
+pure fn utf8_decode_at(buf: bytes, pos: int, end_pos: int, out_pair: [int]) bool
+pure fn utf8_count_codepoints(buf: bytes, start: int, end_pos: int) int
+pure fn utf8_encode_cp(out: bytes, cp: int) bool
+pure fn cbor_encode_head(out: bytes, major: int, val: int) bool
+pure fn cbor_encode_uint(out: bytes, v: int) bool
+pure fn cbor_encode_int(out: bytes, v: int) bool
+pure fn cbor_encode_bytes(out: bytes, data: bytes, start: int, n: int) bool
+pure fn cbor_encode_text(out: bytes, s: str) bool
+pure fn cbor_encode_array_header(out: bytes, n: int) bool
+pure fn cbor_encode_map_header(out: bytes, n: int) bool
+pure fn cbor_encode_tag(out: bytes, tag: int) bool
+pure fn cbor_encode_bool(out: bytes, v: bool)
+pure fn cbor_encode_null(out: bytes)
+pure fn cbor_encode_f64(out: bytes, v: float)
+pure fn cbor_decode_head(buf: bytes, pos: int, end_pos: int, canonical: bool, out_meta: [int]) bool
+pure fn cbor_decode_int(buf: bytes, pos: int, end_pos: int, canonical: bool, out_res: [int]) bool
+pure fn cbor_decode_bytes_span(buf: bytes, pos: int, end_pos: int, canonical: bool, out_span: [int]) bool
+pure fn cbor_decode_text_span(buf: bytes, pos: int, end_pos: int, canonical: bool, out_span: [int]) bool
+pure fn cbor_decode_bool(buf: bytes, pos: int, end_pos: int, out_res: [int]) bool
+pure fn cbor_is_null(buf: bytes, pos: int, end_pos: int) bool
+pure fn cbor_decode_f64(buf: bytes, pos: int, end_pos: int, out_pos: [int]) float
+pure fn cbor_skip_value(buf: bytes, pos: int, end_pos: int, canonical: bool, max_depth: int) int
+pure fn cbor_validate(buf: bytes, canonical: bool) bool
+pure fn csv_next_field(buf: bytes, pos: int, end_pos: int, delim: int, out_meta: [int]) bool
+pure fn csv_unescape_field(buf: bytes, start: int, flen: int, quoted: bool, out: bytes) bool
+pure fn csv_write_field(out: bytes, src: bytes, start: int, flen: int, delim: int) bool
+```
+
+### `std/crypto` (`std/crypto.spar`)
+
+- **Purpose:** SHA-2/3, BLAKE3, AEAD, Ed25519, X25519, ML-KEM-768, ML-DSA-65
+- **Required capabilities:** `alloc`
+- **Import syntax:** `use std/crypto allow alloc`
+
+**Records:**
+
+- `record Sha256Ws` (32 B packed): `{ h: [int], tail: bytes, k: [int], w: [int] }`
+- `record Sha256Stream` (32 B packed): `{ h: [int], buf: bytes, meta: [int], w: [int] }`
+- `record Ed25519Workspace` (304 B packed): `{ base: [int], d: [int], d2: [int], sqrt_m1: [int], z0: [int], l_order: [int], sha_k: [int], torsion: bytes, sha_h: [int], sha_w: [int], sha_blk: bytes, red_x: [int], k_sc: bytes, a_neg: [int], p12: [int], r: [int], mul_t: [int], px: [int], py: [int], pz: [int], pt: [int], qx: [int], qy: [int], qz: [int], qt: [int], a: [int], b: [int], c: [int], dt: [int], e: [int], f: [int], g: [int], h: [int], t: [int], pack_t: [int], pack_m: [int], b0: bytes, b1: bytes }`
+- `record Blake3Stream` (64 B packed): `{ cv_stack: [int], chunk_cv: [int], buf: bytes, bw: [int], pblk: [int], ws_m: [int], ws_mt: [int], meta: [int] }`
+
+**Exported Functions (84):**
+
+```text
+pure fn ct_eq_bytes(a: bytes, b: bytes) bool
+pure fn bytes_is_all_zero(b: bytes) bool
+fn bytes_concat(a: bytes, b: bytes) bytes  # effects: alloc
+fn bytes_slice(a: bytes, lo: int, hi: int) bytes  # effects: alloc
+fn str_to_bytes(s: str) bytes  # effects: alloc
+fn bytes_to_hex(b: bytes) str  # effects: alloc
+fn hex_to_bytes(s: str) bytes  # effects: alloc
+fn sha256_bytes(msg: bytes) bytes  # effects: alloc
+fn sha256_str(s: str) bytes  # effects: alloc
+fn sha256_hex(s: str) str  # effects: alloc
+fn sha256_ws_new() Sha256Ws  # effects: alloc
+pure fn sha256_into(ws: Sha256Ws, msg: bytes, src_off: int, src_len: int, dst: bytes, dst_off: int) int
+pure fn sha256_stream_reset(s: Sha256Stream)
+fn sha256_stream_new() Sha256Stream  # effects: alloc
+pure fn sha256_stream_update(s: Sha256Stream, data: bytes, off: int, n: int) int
+pure fn sha256_stream_final_into(s: Sha256Stream, dst: bytes, dst_off: int) int
+fn sha256_stream_final(s: Sha256Stream) bytes  # effects: alloc
+fn hmac_sha256(key: bytes, msg: bytes) bytes  # effects: alloc
+fn hkdf_extract(salt: bytes, ikm: bytes) bytes  # effects: alloc
+fn hkdf_expand(prk: bytes, info: bytes, out_len: int) bytes  # effects: alloc
+fn chacha20_block(key: bytes, counter: int, nonce: bytes) bytes  # effects: alloc
+fn chacha20_xor(key: bytes, counter: int, nonce: bytes, data: bytes) bytes  # effects: alloc
+fn poly1305_mac(key32: bytes, msg: bytes) bytes  # effects: alloc
+fn aead_chacha20_poly1305_seal(key: bytes, nonce: bytes, aad: bytes, pt: bytes) bytes  # effects: alloc
+fn aead_chacha20_poly1305_open(key: bytes, nonce: bytes, aad: bytes, ct_tag: bytes) bytes ! str  # effects: alloc
+fn x25519(scalar: bytes, u_coord: bytes) bytes  # effects: alloc
+fn x25519_checked(scalar: bytes, u_coord: bytes) bytes ! str  # effects: alloc
+fn x25519_public_key(priv: bytes) bytes  # effects: alloc
+fn sha512_bytes(msg: bytes) bytes  # effects: alloc
+fn sha384_bytes(msg: bytes) bytes  # effects: alloc
+fn ed25519_public_key(seed32: bytes) bytes  # effects: alloc
+fn ed25519_sign(seed32: bytes, msg: bytes) bytes  # effects: alloc
+fn ed25519_workspace_new() Ed25519Workspace  # effects: alloc
+pure fn ed25519_verify_ws(pub32: bytes, msg: bytes, sig64: bytes, ws: Ed25519Workspace) bool
+fn ed25519_verify(pub32: bytes, msg: bytes, sig64: bytes) bool  # effects: alloc
+fn blake3_bytes(msg: bytes) bytes  # effects: alloc
+fn blake3_hex(s: str) str  # effects: alloc
+pure fn blake3_stream_reset(s: Blake3Stream)
+fn blake3_stream_new() Blake3Stream  # effects: alloc
+pure fn blake3_stream_update(s: Blake3Stream, data: bytes, off: int, n: int) int
+pure fn blake3_stream_final_into(s: Blake3Stream, dst: bytes, dst_off: int) int
+fn blake3_stream_final(s: Blake3Stream) bytes  # effects: alloc
+fn hchacha20(key32: bytes, nonce16: bytes) bytes  # effects: alloc
+fn aead_xchacha20_poly1305_seal(key32: bytes, nonce24: bytes, aad: bytes, pt: bytes) bytes  # effects: alloc
+fn aead_xchacha20_poly1305_open(key32: bytes, nonce24: bytes, aad: bytes, ct_tag: bytes) bytes ! str  # effects: alloc
+fn sha3_256_bytes(msg: bytes) bytes  # effects: alloc
+fn sha3_512_bytes(msg: bytes) bytes  # effects: alloc
+fn shake128_bytes(msg: bytes, out_len: int) bytes  # effects: alloc
+fn shake256_bytes(msg: bytes, out_len: int) bytes  # effects: alloc
+fn ml_kem_768_keygen(d32: bytes, z32: bytes, out_ek: bytes, out_dk: bytes) int  # effects: alloc
+fn ml_kem_768_encaps(ek: bytes, m32: bytes, out_ct: bytes) bytes ! str  # effects: alloc
+fn ml_kem_768_decaps(dk: bytes, ct: bytes) bytes ! str  # effects: alloc
+fn hybrid_kem_keygen(d32: bytes, z32: bytes, x_priv32: bytes, out_pk: bytes, out_sk: bytes) int  # effects: alloc
+fn hybrid_kem_encaps(pk: bytes, m32: bytes, x_eph_priv32: bytes, out_ct: bytes) bytes ! str  # effects: alloc
+fn hybrid_kem_decaps(sk: bytes, ct: bytes) bytes ! str  # effects: alloc
+fn hybrid_kem_encaps_raw(pk: bytes, m32: bytes, x_eph_priv32: bytes, out_ct: bytes) bytes ! str  # effects: alloc
+fn hybrid_kem_decaps_raw(sk: bytes, ct: bytes) bytes ! str  # effects: alloc
+fn ecdsa_p256_verify(pub65: bytes, msg_hash32: bytes, sig_r32: bytes, sig_s32: bytes) bool  # effects: alloc
+fn ecdsa_p384_verify(pub97: bytes, msg_hash: bytes, sig_r48: bytes, sig_s48: bytes) bool  # effects: alloc
+fn rsa_pkcs1v15_verify(mod_be: bytes, exp_be: bytes, hash_alg: int, msg_hash: bytes, sig_be: bytes) bool  # effects: alloc
+fn rsa_pss_verify(mod_be: bytes, exp_be: bytes, hash_alg: int, msg_hash: bytes, sig_be: bytes) bool  # effects: alloc
+fn ml_dsa_65_keygen(xi32: bytes, out_pk: bytes, out_sk: bytes) int  # effects: alloc
+fn ml_dsa_65_sign(sk: bytes, msg: bytes, ctx: bytes, rnd32: bytes) bytes ! str  # effects: alloc
+fn ml_dsa_65_verify(pk: bytes, msg: bytes, ctx: bytes, sig: bytes) bool  # effects: alloc
+fn ecdh_p384_public_key(priv48: bytes) bytes ! str  # effects: alloc
+fn ecdh_p384_shared_secret(priv48: bytes, peer_pub97: bytes) bytes ! str  # effects: alloc
+fn ml_kem_1024_keygen(d32: bytes, z32: bytes, out_ek: bytes, out_dk: bytes) int  # effects: alloc
+fn ml_kem_1024_encaps(ek: bytes, m32: bytes, out_ct: bytes) bytes ! str  # effects: alloc
+fn ml_kem_1024_decaps(dk: bytes, ct: bytes) bytes ! str  # effects: alloc
+fn hybrid_kem_p384_1024_keygen(d32: bytes, z32: bytes, p384_priv48: bytes, out_pk: bytes, out_sk: bytes) int  # effects: alloc
+fn hybrid_kem_p384_1024_encaps_raw(pk: bytes, m32: bytes, p384_eph_priv48: bytes, out_ct: bytes) bytes ! str  # effects: alloc
+fn hybrid_kem_p384_1024_decaps_raw(sk: bytes, ct: bytes) bytes ! str  # effects: alloc
+fn hybrid_kem_p384_1024_encaps(pk: bytes, m32: bytes, p384_eph_priv48: bytes, out_ct: bytes) bytes ! str  # effects: alloc
+fn hybrid_kem_p384_1024_decaps(sk: bytes, ct: bytes) bytes ! str  # effects: alloc
+fn ml_dsa_87_keygen(xi32: bytes, out_pk: bytes, out_sk: bytes) int  # effects: alloc
+fn ml_dsa_87_sign(sk: bytes, msg: bytes, ctx: bytes, rnd32: bytes) bytes ! str  # effects: alloc
+fn ml_dsa_87_verify(pk: bytes, msg: bytes, ctx: bytes, sig: bytes) bool  # effects: alloc
+fn aes256_encrypt_block(key32: bytes, block16: bytes) bytes  # effects: alloc
+fn aes256_gcm_encrypt(key32: bytes, nonce12: bytes, aad: bytes, plaintext: bytes) bytes ! str  # effects: alloc
+fn aes256_gcm_decrypt(key32: bytes, nonce12: bytes, aad: bytes, ct_and_tag: bytes) bytes ! str  # effects: alloc
+fn hmac_sha512(key: bytes, msg: bytes) bytes  # effects: alloc
+fn slh_dsa_sha2_256f_keygen(sk_seed32: bytes, sk_prf32: bytes, pk_seed32: bytes, out_pk64: bytes, out_sk128: bytes) int ! str  # effects: alloc
+fn slh_dsa_sha2_256f_sign(sk128: bytes, msg: bytes, ctx: bytes, opt_rand32: bytes) bytes ! str  # effects: alloc
+fn slh_dsa_sha2_256f_verify(pk64: bytes, msg: bytes, ctx: bytes, sig: bytes) bool  # effects: alloc
+```
+
+### `std/csv` (`std/csv.spar`)
+
+- **Purpose:** RFC 4180 CSV parser/encoder & tabular wrangling (select, filter, group, sort, join)
+- **Required capabilities:** `alloc`
+- **Import syntax:** `use std/csv allow alloc`
+
+**Records:**
+
+- `record CsvRows` (32 B packed): `{ cells: [str], row_starts: [int], row_lens: [int], nrows: int }`
+- `record CsvTable` (32 B packed): `{ headers: [str], cells: [str], ncols: int, nrows: int }`
+
+**Exported Functions (22):**
+
+```text
+fn csv_parse(text: str) CsvRows ! str  # effects: alloc
+pure fn csv_rows_count(rows: CsvRows) int
+pure fn csv_row_len(rows: CsvRows, row: int) int
+pure fn csv_row_get(rows: CsvRows, row: int, col: int) str
+fn csv_row_slice(rows: CsvRows, row: int)[str]  # effects: alloc
+fn csv_parse_table(text: str) CsvTable ! str  # effects: alloc
+fn csv_encode_field(field: str) str  # effects: alloc
+fn csv_encode_row(fields: [str]) str  # effects: alloc
+fn csv_encode_rows(rows: CsvRows) str  # effects: alloc
+fn csv_encode(rows: CsvRows) str  # effects: alloc
+fn csv_encode_table(tbl: CsvTable) str  # effects: alloc
+pure fn csv_table_get(tbl: CsvTable, row: int, col: int) str
+fn csv_table_row(tbl: CsvTable, row: int)[str]  # effects: alloc
+pure fn csv_table_col_index(tbl: CsvTable, name: str) int
+fn csv_table_col(tbl: CsvTable, name: str)[str] ! str  # effects: alloc
+fn csv_table_select(tbl: CsvTable, cols: [str]) CsvTable ! str  # effects: alloc
+fn csv_table_filter_eq(tbl: CsvTable, col: str, val: str) CsvTable ! str  # effects: alloc
+fn csv_table_group_count(tbl: CsvTable, col: str, out_counts: {str: int}) int ! str  # effects: alloc
+fn csv_table_group_sum_int(tbl: CsvTable, key_col: str, val_col: str, out_sums: {str: int}) int ! str  # effects: alloc
+fn csv_table_sort_by(tbl: CsvTable, col: str, ascending: bool) CsvTable ! str  # effects: alloc
+fn csv_table_sort_by_int(tbl: CsvTable, col: str, ascending: bool) CsvTable ! str  # effects: alloc
+fn csv_table_inner_join(left: CsvTable, right: CsvTable, key_col: str) CsvTable ! str  # effects: alloc
+```
+
+### `std/deflate` (`std/deflate.spar`)
+
+- **Purpose:** Zero-C RFC 1950/1951/1952 DEFLATE, Zlib & Gzip compression/decompression + pure CRC32/Adler32 (`allow alloc`)
+- **Required capabilities:** `alloc`
+- **Import syntax:** `use std/deflate allow alloc`
+
+**Exported Functions (13):**
+
+```text
+pure fn crc32_update(crc: int, data: bytes, start: int, end_pos: int) int
+pure fn crc32(data: bytes) int
+pure fn adler32_update(adler: int, data: bytes, start: int, end_pos: int) int
+pure fn adler32(data: bytes) int
+fn inflate_raw_range(src: bytes, start: int, end_pos: int, max_out: int) bytes ! str  # effects: alloc
+fn inflate_raw(src: bytes, max_out: int) bytes ! str  # effects: alloc
+fn zlib_decompress_range(src: bytes, start: int, end_pos: int, max_out: int) bytes ! str  # effects: alloc
+fn zlib_decompress(src: bytes, max_out: int) bytes ! str  # effects: alloc
+fn gzip_decompress_range(src: bytes, start: int, end_pos: int, max_out: int) bytes ! str  # effects: alloc
+fn gzip_decompress(src: bytes, max_out: int) bytes ! str  # effects: alloc
+fn deflate_raw(src: bytes, level: int) bytes  # effects: alloc
+fn zlib_compress(src: bytes, level: int) bytes  # effects: alloc
+fn gzip_compress(src: bytes, level: int) bytes  # effects: alloc
+```
+
+### `std/dfa` (`std/dfa.spar`)
+
+- **Purpose:** Pure zero-alloc binary "SDFA" deterministic finite automaton builder, validator & O(1) evaluator (`0 allow`)
+- **Required capabilities:** **pure (`0`)**
+- **Import syntax:** `use std/dfa`
+
+**Exported Functions (19):**
+
+```text
+pure fn SDFA_HEADER_LEN() int
+pure fn SDFA_VERSION() int
+pure fn SDFA_FLAG_HAS_TRANSITIONS() int
+pure fn SDFA_DEAD_STATE() int
+pure fn sdfa_words_per_state(vocab_size: int) int
+pure fn sdfa_byte_len(num_states: int, vocab_size: int, has_transitions: bool) int
+pure fn sdfa_init_buffer(buf: bytes, off: int, num_states: int, vocab_size: int, start_state: int, has_transitions: bool) bool
+pure fn sdfa_set_rule(buf: bytes, off: int, state: int, token_id: int, next_state: int) bool
+pure fn sdfa_clear_rule(buf: bytes, off: int, state: int, token_id: int) bool
+pure fn sdfa_set_range(buf: bytes, off: int, state: int, lo_tok: int, hi_tok: int, next_state: int) bool
+pure fn sdfa_validate(buf: bytes, off: int, dlen: int) bool
+pure fn sdfa_header_info(buf: bytes, off: int, dlen: int, out6: [int]) bool
+pure fn sdfa_allows(buf: bytes, off: int, dlen: int, state: int, token_id: int) bool
+pure fn sdfa_step(buf: bytes, off: int, dlen: int, state: int, token_id: int) int
+pure fn sdfa_count_allowed(buf: bytes, off: int, dlen: int, state: int) int
+pure fn sdfa_run_tokens(buf: bytes, off: int, dlen: int, tokens: [int], tok_len: int) int
+pure fn sdfa_step_str(buf: bytes, off: int, dlen: int, state: int, s: str, start_pos: int, end_pos: int) int
+pure fn sdfa_match_str(buf: bytes, off: int, dlen: int, s: str, accept_state: int) bool
+pure fn sdfa_match_bytes(buf: bytes, off: int, dlen: int, input: bytes, accept_state: int) bool
+```
+
+### `std/dns` (`std/dns.spar`)
+
+- **Purpose:** RFC 1035 DNS resolver over direct sockets
+- **Required capabilities:** `fs.read`, `alloc`, `net.connect`
+- **Import syntax:** `use std/dns allow fs.read, alloc, net.connect`
+
+**Exported Functions (12):**
+
+```text
+pure fn dns_ipv4_parse(host: str) int ! str
+pure fn dns_is_ipv4(host: str) bool
+pure fn dns_ipv4_to_str(a: int, b: int, c: int, d: int) str
+fn dns_build_query(txid: int, hostname: str) bytes ! str  # effects: alloc
+fn dns_parse_response(pkt: bytes, expected_txid: int, expected_host: str) str ! str  # effects: alloc
+fn dns_lookup_hosts(hostname: str) str  # effects: fs.read,alloc
+pure fn dns_parse_resolv_conf(content: str) str
+fn dns_system_nameservers() str  # effects: fs.read,alloc
+fn dns_resolve_via_port(hostname: str, nameserver_ip: str, port: int, timeout_ms: int) str ! str  # effects: alloc,net.connect
+fn dns_resolve_via(hostname: str, nameserver_ip: str, timeout_ms: int) str ! str  # effects: alloc,net.connect
+fn dns_resolve_timeout(hostname: str, timeout_ms: int) str ! str  # effects: fs.read,alloc,net.connect
+fn dns_resolve(hostname: str) str ! str  # effects: fs.read,alloc,net.connect
+```
+
+### `std/dpor` (`std/dpor.spar`)
+
+- **Purpose:** Exhaustive Stateless Dynamic Partial-Order Reduction (DPOR) Model Checker
+- **Required capabilities:** **pure (`0`)**
+- **Import syntax:** `use std/dpor`
+
+**Exported Functions (28):**
+
+```text
+pure fn DPOR_READ() int
+pure fn DPOR_WRITE() int
+pure fn DPOR_WRITE_LOCAL() int
+pure fn DPOR_ADD_LOCAL() int
+pure fn DPOR_ATOMIC_ADD() int
+pure fn DPOR_CAS() int
+pure fn DPOR_LOCK() int
+pure fn DPOR_UNLOCK() int
+pure fn DPOR_CHAN_SEND() int
+pure fn DPOR_CHAN_RECV() int
+pure fn DPOR_ASSERT_EQ() int
+pure fn DPOR_ASSERT_LOCAL_EQ() int
+pure fn DPOR_OK() int
+pure fn DPOR_ERR_DEADLOCK() int
+pure fn DPOR_ERR_ASSERT() int
+pure fn DPOR_ERR_UNLOCK() int
+pure fn DPOR_ERR_BUDGET() int
+pure fn DPOR_ERR_INVALID() int
+pure fn DPOR_MAX_THREADS() int
+pure fn DPOR_MAX_REGS() int
+pure fn DPOR_MAX_LOCKS() int
+pure fn DPOR_MAX_CHANS() int
+pure fn DPOR_MAX_LOCALS() int
+pure fn DPOR_MAX_DEPTH() int
+pure fn DPOR_WORK_INTS() int
+pure fn dpor_ops_dependent(op1: int, obj1: int, op2: int, obj2: int) int
+pure fn dpor_ops_may_race(op1: int, obj1: int, op2: int, obj2: int) int
+pure fn dpor_verify(prog: [int], pc_base: [int], pc_len: [int], init_regs: [int], nt: int, nregs: int, nlocks: int, nchans: int, max_traces: int, work: [int], stats: [int], cex: [int]) int
+```
+
+### `std/fixed` (`std/fixed.spar`)
+
+- **Purpose:** Pure deterministic signed Q32.32 & Q48.16 fixed-point math with exact 128-bit mul/div/sqrt (`0 allow`)
+- **Required capabilities:** **pure (`0`)**
+- **Import syntax:** `use std/fixed`
+
+**Records:**
+
+- `record FixedResult` (16 B packed): `{ ok: bool, val: int }`
+
+**Exported Functions (57):**
+
+```text
+pure fn FIXED_Q32_SHIFT() int
+pure fn FIXED_Q32_ONE() int
+pure fn FIXED_Q32_HALF() int
+pure fn FIXED_Q16_SHIFT() int
+pure fn FIXED_Q16_ONE() int
+pure fn FIXED_Q16_HALF() int
+pure fn q32_from_int(n: int) int
+pure fn q32_to_int(x: int) int
+pure fn q32_to_int_floor(x: int) int
+pure fn q32_to_int_round(x: int) int
+pure fn q32_from_ratio(num: int, den: int) int
+pure fn q32_from_milli(m: int) int
+pure fn q32_from_micro(u: int) int
+pure fn q32_try_from_float(x: float) FixedResult
+pure fn q32_from_float(x: float) int  # given: r.ok
+pure fn q32_to_float(x: int) float
+pure fn q32_add(a: int, b: int) int
+pure fn q32_sub(a: int, b: int) int
+pure fn q32_neg(x: int) int
+pure fn q32_abs(x: int) int
+pure fn q32_mul(a: int, b: int) int
+pure fn q32_div(a: int, b: int) int
+pure fn q32_add_sat(a: int, b: int) int
+pure fn q32_sub_sat(a: int, b: int) int
+pure fn q32_mul_sat(a: int, b: int) int
+pure fn q32_min(a: int, b: int) int
+pure fn q32_max(a: int, b: int) int
+pure fn q32_clamp(x: int, lo: int, hi: int) int  # given: lo <= hi
+pure fn q32_lerp(a: int, b: int, t: int) int
+pure fn q32_sqrt(x: int) int  # given: x >= 0
+pure fn q32_try_sqrt(x: int) FixedResult
+pure fn q16_from_int(n: int) int
+pure fn q16_to_int(x: int) int
+pure fn q16_to_int_floor(x: int) int
+pure fn q16_to_int_round(x: int) int
+pure fn q16_from_ratio(num: int, den: int) int
+pure fn q16_from_milli(m: int) int
+pure fn q16_try_from_float(x: float) FixedResult
+pure fn q16_from_float(x: float) int  # given: r.ok
+pure fn q16_to_float(x: int) float
+pure fn q16_add(a: int, b: int) int
+pure fn q16_sub(a: int, b: int) int
+pure fn q16_neg(x: int) int
+pure fn q16_abs(x: int) int
+pure fn q16_mul(a: int, b: int) int
+pure fn q16_div(a: int, b: int) int
+pure fn q16_add_sat(a: int, b: int) int
+pure fn q16_sub_sat(a: int, b: int) int
+pure fn q16_mul_sat(a: int, b: int) int
+pure fn q16_min(a: int, b: int) int
+pure fn q16_max(a: int, b: int) int
+pure fn q16_clamp(x: int, lo: int, hi: int) int  # given: lo <= hi
+pure fn q16_lerp(a: int, b: int, t: int) int
+pure fn q16_sqrt(x: int) int  # given: x >= 0
+pure fn q16_try_sqrt(x: int) FixedResult
+pure fn q32_to_q16(x: int) int
+pure fn q16_to_q32(x: int) int
+```
+
+### `std/fs` (`std/fs.spar`)
+
+- **Purpose:** Capability-scoped file read, write & exists helpers
+- **Required capabilities:** `fs.read`, `fs.write`, `alloc`
+- **Import syntax:** `use std/fs allow fs.read, fs.write, alloc`
+
+**Exported Functions (6):**
+
+```text
+fn fs_read_str(path: str) str ! str  # effects: fs.read,alloc
+fn fs_read_nofollow_checked(path: str, max_bytes: int) bytes ! str  # effects: fs.read,alloc
+fn fs_read_range_nofollow_checked(path: str, offset: int, max_bytes: int) bytes ! str  # effects: fs.read,alloc
+fn fs_write_nofollow_checked(path: str, data: bytes) int ! str  # effects: fs.write
+fn fs_exists(path: str) bool  # effects: fs.read,alloc
+fn fs_write_str(path: str, content: str) int ! str  # effects: fs.write,alloc
+```
+
+### `std/fs_safe` (`std/fs_safe.spar`)
+
+- **Purpose:** Audited Symlink-Resistant & Errno-Aware Filesystem Helpers
+- **Required capabilities:** `fs.read`, `alloc`
+- **Import syntax:** `use std/fs_safe allow fs.read, alloc`
+
+**Exported Functions (5):**
+
+```text
+fn fs_check_no_symlink_ancestors(path: str) int  # effects: fs.read,alloc
+fn fs_check_no_symlink_under(root: str, rel: str) int  # effects: fs.read,alloc
+pure fn fs_errno_name(err: int) str
+fn fs_read_safe_nofollow(path: str, max_bytes: int) bytes ! str  # effects: fs.read,alloc
+fn fs_read_safe_under(root: str, rel: str, max_bytes: int) bytes ! str  # effects: fs.read,alloc
+```
+
+### `std/gen_arena` (`std/gen_arena.spar`)
+
+- **Purpose:** O(1) generational handle arena & intrusive free-list with overflow-safe slot retirement (`allow alloc`)
+- **Required capabilities:** `alloc`
+- **Import syntax:** `use std/gen_arena allow alloc`
+
+**Records:**
+
+- `record GenHandle` (16 B packed): `{ idx: int, gen: int }`
+  - `check idx >= -1`
+  - `check gen >= 0`
+- `record GenArena` (40 B packed): `{ meta: [int], gens: [int], next_free: [int], vals_i64: [int], vals_f64: [float] }`
+  - `check len(meta) >= 6`
+
+**Exported Functions (28):**
+
+```text
+pure fn GEN_ARENA_MAX_CAP() int
+pure fn GEN_ARENA_MAX_GEN() int
+pure fn gen_arena_clamp_cap(cap: int) int  # ensure: it >= 0 and it <= 16777216
+pure fn gen_arena_clamp_max_gen(max_gen: int) int  # ensure: it >= 1 and it <= 2147483647
+pure fn gen_arena_next_gen(cur_gen: int, max_gen: int) int  # given: cur_gen >= 1 and max_gen >= 1 and max_gen <= 2147483647 | ensure: it >= 0 and it <= max_gen
+pure fn gen_handle_pack_parts(idx: int, gen: int) int  # given: idx >= 0 and idx <= 2147483647; gen >= 1 and gen <= 2147483647 | ensure: it > 0
+pure fn gen_handle_unpack_idx(packed: int) int  # ensure: it >= -1 and it <= 2147483647
+pure fn gen_handle_unpack_gen(packed: int) int  # ensure: it >= 0 and it <= 2147483647
+pure fn gen_handle_invalid() GenHandle
+pure fn gen_handle_is_null(h: GenHandle) bool
+pure fn gen_handle_eq(a: GenHandle, b: GenHandle) bool
+pure fn gen_handle_pack(h: GenHandle) int
+pure fn gen_handle_unpack(packed: int) GenHandle
+fn gen_arena_new_with_max_gen(cap: int, max_gen: int) GenArena  # effects: alloc
+fn gen_arena_new(cap: int) GenArena  # effects: alloc
+pure fn gen_arena_cap(a: GenArena) int
+pure fn gen_arena_len(a: GenArena) int
+pure fn gen_arena_retired(a: GenArena) int
+pure fn gen_arena_is_valid(a: GenArena, h: GenHandle) bool
+pure fn gen_arena_alloc(a: GenArena) GenHandle
+pure fn gen_arena_alloc_i64(a: GenArena, val: int) GenHandle
+pure fn gen_arena_alloc_f64(a: GenArena, val: float) GenHandle
+pure fn gen_arena_free(a: GenArena, h: GenHandle) bool
+pure fn gen_arena_get_i64(a: GenArena, h: GenHandle) int ! str
+pure fn gen_arena_set_i64(a: GenArena, h: GenHandle, val: int) bool
+pure fn gen_arena_get_f64(a: GenArena, h: GenHandle) float ! str
+pure fn gen_arena_set_f64(a: GenArena, h: GenHandle, val: float) bool
+pure fn gen_arena_clear(a: GenArena)
+```
+
+### `std/harness` (`std/harness.spar`)
+
+- **Purpose:** Opt-in Cross-OS Pure-SparLang Test Harness Library
+- **Required capabilities:** `stdout`, `fs.read`, `fs.write`, `alloc`, `clock`, `proc`
+- **Import syntax:** `use std/harness allow stdout, fs.read, fs.write, alloc, clock, proc`
+
+**Exported Functions (15):**
+
+```text
+pure fn h_str_eq(a: str, b: str) bool
+pure fn h_str_contains(hay: str, needle: str) bool
+fn h_str_to_bytes(s: str) bytes  # effects: alloc
+fn h_bytes_copy_str(b: bytes) str  # effects: alloc
+fn h_rand_hex16() str  # effects: alloc
+fn h_new_suite()[int]  # effects: alloc,clock
+fn h_check(s: [int], label: str, cond: bool, detail: str)  # effects: stdout
+fn h_assert_eq(s: [int], label: str, got: int, want: int)  # effects: stdout
+fn h_assert_str_eq(s: [int], label: str, got: str, want: str)  # effects: stdout
+fn h_assert_contains(s: [int], label: str, hay: str, needle: str)  # effects: stdout
+fn h_finish(s: [int], name: str) int  # effects: stdout,clock
+fn h_mktemp_dir(root: str, prefix: str) str  # effects: fs.write,alloc
+fn h_rmtree(path: str) int  # effects: fs.read,fs.write,alloc
+fn h_write_excl(path: str, content: str) int  # effects: fs.write,alloc
+fn h_exec_io(bin: str, argv: [str], env_kv: [str], cwd: str, stdin_s: str, out_stdout: bytes, out_stderr: bytes) int  # effects: alloc,proc
+```
+
+### `std/http` (`std/http.spar`)
+
+- **Purpose:** Zero-C HTTP/1.1 client & message helpers
+- **Required capabilities:** `alloc`, `net.connect`
+- **Import syntax:** `use std/http allow alloc, net.connect`
+
+**Records:**
+
+- `record HttpReuseportConfig` (56 B packed): `{ port: int, workers: int, max_events: int, read_buf_bytes: int, arena_bytes: int, poll_timeout_ms: int, keep_alive: bool }`
+
+**Exported Functions (28):**
+
+```text
+pure fn http_parse_status(raw_resp: str) int ! str
+pure fn http_parse_body(raw_resp: str) str ! str
+pure fn http_get_header(resp: str, name_lower: str) str?
+pure fn http_decode_chunked(raw_body: str) str ! str
+pure fn http_extract_decoded_body(resp: str) str ! str
+pure fn http_extract_decoded_body_tls(resp: str, got_close_notify: bool) str ! str
+pure fn http_build_request(method: str, host: str, path: str, auth_header: str, body: str) str
+pure fn http_build_request_ua(method: str, host: str, path: str, auth_header: str, body: str) str
+fn http_request_local(port: int, host: str, method: str, path: str, auth: str, body: str) str ! str  # effects: alloc,net.connect
+fn http_request_local_timeout(host_ip: str, port: int, req: str, timeout_ms: int) str ! str  # effects: alloc,net.connect
+fn http_get_local_timeout(host_ip: str, port: int, path: str, timeout_ms: int) str ! str  # effects: alloc,net.connect
+fn http_get_local(port: int, path: str, auth: str) str ! str  # effects: alloc,net.connect
+fn http_post_json_local(port: int, path: str, auth: str, body_json: str) str ! str  # effects: alloc,net.connect
+fn https_request_timeout(host_ip: str, port: int, sni: str, cert_pin: str, req_raw: str, timeout_ms: int) str ! str  # effects: alloc,net.connect
+fn https_request(host_ip: str, port: int, sni: str, cert_pin: str, req_raw: str) str ! str  # effects: alloc,net.connect
+fn https_get_timeout(host_ip: str, port: int, sni: str, cert_pin: str, path: str, timeout_ms: int) str ! str  # effects: alloc,net.connect
+fn https_get(host_ip: str, port: int, sni: str, cert_pin: str, path: str, auth: str) str ! str  # effects: alloc,net.connect
+fn https_post_json(host_ip: str, port: int, sni: str, cert_pin: str, path: str, body_json: str) str ! str  # effects: alloc,net.connect
+fn https_post_pinned(host_ip: str, port: int, sni: str, cert_pin: str, path: str, body_json: str) str ! str  # effects: alloc,net.connect
+fn https_post_json_auth(host_ip: str, port: int, sni: str, path: str, auth: str, body_json: str) str ! str
+fn https_request_config(host_ip: str, cfg: TlsConfig, req_raw: str) TlsResult ! str  # effects: alloc,net.connect
+fn https_get_config(host_ip: str, cfg: TlsConfig, path: str, auth: str) str ! str  # effects: alloc,net.connect
+fn https_post_json_config(host_ip: str, cfg: TlsConfig, path: str, auth: str, body_json: str) str ! str  # effects: alloc,net.connect
+pure fn http_validate_reuseport_config(cfg: HttpReuseportConfig) bool ! str
+pure fn http_reuseport_config(port: int, workers: int) HttpReuseportConfig ! str
+pure fn http_format_response_into(out: bytes, status_code: int, content_type: str, body: str, keep_alive: bool) int
+pure fn http_parse_request_target(req: bytes, out_method: bytes, out_path: bytes) bool
+pure fn http_request_wants_close(req: bytes) bool
+```
+
+### `std/https` (`std/https.spar`)
+
+- **Purpose:** Verified HTTPS client (DNS + TLS 1.3 + Hybrid PQC + CA)
+- **Required capabilities:** `fs.read`, `alloc`, `clock`, `net.connect`
+- **Import syntax:** `use std/https allow fs.read, alloc, clock, net.connect`
+
+**Records:**
+
+- `record ParsedUrl` (24 B packed): `{ host: str, port: int, path: str }`
+
+**Exported Functions (7):**
+
+```text
+pure fn https_parse_url(url: str) ParsedUrl ! str
+fn https_load_system_ca() str ! str  # effects: fs.read,alloc
+fn https_fetch_raw(url: str, auth: str, timeout_ms: int, require_pqc: bool) TlsResult ! str  # effects: fs.read,alloc,clock,net.connect
+fn https_fetch_get(url: str, auth: str, timeout_ms: int) str ! str  # effects: fs.read,alloc,clock,net.connect
+fn https_fetch_get_pqc(url: str, auth: str, timeout_ms: int) str ! str  # effects: fs.read,alloc,clock,net.connect
+fn https_fetch_post_json(url: str, auth: str, body_json: str, timeout_ms: int) str ! str  # effects: fs.read,alloc,clock,net.connect
+fn https_fetch_with_ca(url: str, ca_pem: str, auth: str, timeout_ms: int, require_pqc: bool) str ! str  # effects: fs.read,alloc,clock,net.connect
+```
+
+### `std/json` (`std/json.spar`)
+
+- **Purpose:** Pure RFC 8259 JSON encoder, validator & scanner (`0 allow`)
+- **Required capabilities:** **pure (`0`)**
+- **Import syntax:** `use std/json`
+
+**Records:**
+
+- `record JsonKey` (32 B packed): `{ start: int, end: int, has_esc: bool, val_pos: int }`
+- `record JsonIntVal` (16 B packed): `{ val: int, next_pos: int }`
+- `record JsonBoolVal` (16 B packed): `{ val: bool, next_pos: int }`
+- `record JsonStrVal` (16 B packed): `{ val: str, next_pos: int }`
+
+**Exported Functions (20):**
+
+```text
+pure fn json_escape(s: str) str
+pure fn json_str(s: str) str
+pure fn json_int(n: int) str
+pure fn json_bool(b: bool) str
+pure fn json_kv_str(k: str, v: str) str
+pure fn json_kv_int(k: str, v: int) str
+pure fn json_kv_bool(k: str, v: bool) str
+pure fn json_obj_begin(doc: str) int ! str
+pure fn json_obj_end(doc: str, pos: int) bool ! str
+pure fn json_obj_next_key(doc: str, pos: int) JsonKey ! str
+pure fn json_key_is(doc: str, k: JsonKey, target: str) bool ! str
+pure fn json_key_str(doc: str, k: JsonKey) str ! str
+pure fn json_read_int(doc: str, pos: int) JsonIntVal ! str
+pure fn json_read_bool(doc: str, pos: int) JsonBoolVal ! str
+pure fn json_read_str(doc: str, pos: int) JsonStrVal ! str
+pure fn json_skip_field(doc: str, pos: int) int ! str
+pure fn json_get_str(doc: str, key: str) str ! str
+pure fn json_get_int(doc: str, key: str) int ! str
+pure fn json_get_bool(doc: str, key: str) bool ! str
+pure fn json_validate_obj(doc: str) bool ! str
+```
+
+### `std/kv` (`std/kv.spar`)
+
+- **Purpose:** Durable embedded KV store (WAL + MemTable + SSTable)
+- **Required capabilities:** `fs.read`, `fs.write`, `alloc`
+- **Import syntax:** `use std/kv allow fs.read, fs.write, alloc`
+
+**Records:**
+
+- `record KvStore` (104 B packed): `{ dir: str, wal_path: str, sst_path: str, wal_buf: str, keys: [str], vals: [str], alive: [int], live_count: int, wal_records: int, corrupt_frames: int, ht_slots: [int], ht_cap: int, wal_dirty: int }`
+  - method: `fn init(store_dir: str)  # effects: alloc`
+  - method: `fn open() int  # effects: fs.read,fs.write,alloc`
+  - method: `fn put(k: str, v: str) int  # effects: fs.write,alloc`
+  - method: `fn put_batch(ks: [str], vs: [str]) int  # effects: fs.write,alloc`
+  - method: `fn delete(k: str) int  # effects: fs.write,alloc`
+  - method: `fn get(k: str) str?`
+  - method: `fn has(k: str) bool`
+  - method: `fn count() int`
+  - method: `fn live_keys()[str]  # effects: alloc`
+  - method: `fn scan_prefix(prefix: str)[str]  # effects: alloc`
+  - method: `fn compact() int  # effects: fs.write,alloc`
+
+**Exported Functions (10):**
+
+```text
+fn kv_open(store_dir: str) KvStore ! str  # effects: fs.read,fs.write,alloc
+fn kv_put(kv: KvStore, k: str, v: str) int  # effects: fs.write,alloc
+fn kv_put_batch(kv: KvStore, ks: [str], vs: [str]) int  # effects: fs.write,alloc
+fn kv_get(kv: KvStore, k: str) str?
+fn kv_delete(kv: KvStore, k: str) int  # effects: fs.write,alloc
+fn kv_has(kv: KvStore, k: str) bool
+fn kv_count(kv: KvStore) int
+fn kv_compact(kv: KvStore) int  # effects: fs.write,alloc
+fn kv_keys(kv: KvStore)[str]  # effects: alloc
+fn kv_scan_prefix(kv: KvStore, prefix: str)[str]  # effects: alloc
+```
+
+### `std/llm` (`std/llm.spar`)
+
+- **Purpose:** Structured LLM inference & tool-calling client
+- **Required capabilities:** `alloc`, `net.connect`
+- **Import syntax:** `use std/llm allow alloc, net.connect`
+
+**Records:**
+
+- `record LlmEndpoint` (40 B packed): `{ port: 1..65535, path: str, model: str, api_key: str, max_resp_bytes: 256..65536, cert_pin: str }`
+
+**Exported Functions (9):**
+
+```text
+pure fn llm_build_chat_body(model: str, sys_prompt: str, user_prompt: str, schema_json: str) str
+pure fn llm_build_tool_body(model: str, sys_prompt: str, user_prompt: str, tools_json_arr: str) str
+pure fn llm_extract_content(resp_json: str) str ! str
+pure fn llm_extract_tool_name(resp_json: str) str ! str
+pure fn llm_extract_tool_args(resp_json: str) str ! str
+fn llm_infer(ep: LlmEndpoint, sys_prompt: str, user_prompt: str, schema_json: str) str ! str  # effects: alloc,net.connect
+fn llm_infer_tools(ep: LlmEndpoint, sys_prompt: str, user_prompt: str, tools_json_arr: str) str ! str  # effects: alloc,net.connect
+fn llm_infer_https(ep: LlmEndpoint, host_ip: str, sni: str, sys_prompt: str, user_prompt: str, schema_json: str) str ! str  # effects: alloc,net.connect
+fn llm_infer_https_verified(ep: LlmEndpoint, host_ip: str, cfg: TlsConfig, sys_prompt: str, user_prompt: str, schema_json: str) str ! str  # effects: alloc,net.connect
+```
+
+### `std/log` (`std/log.spar`)
+
+- **Purpose:** Structured JSONL logging (`stdout` only)
+- **Required capabilities:** `stdout`
+- **Import syntax:** `use std/log allow stdout`
+
+**Exported Functions (3):**
+
+```text
+fn log_info(msg: str)  # effects: stdout
+fn log_warn(msg: str)  # effects: stdout
+fn log_err(err: str)  # effects: stdout
+```
+
+### `std/math` (`std/math.spar`)
+
+- **Purpose:** Pure IEEE-754 f64 transcendentals, trig, hyperbolic & `erf` (`0 allow`)
+- **Required capabilities:** **pure (`0`)**
+- **Import syntax:** `use std/math`
+
+**Exported Functions (43):**
+
+```text
+pure fn math_pi() float
+pure fn math_tau() float
+pure fn math_e() float
+pure fn math_ln2() float
+pure fn math_ln10() float
+pure fn math_sqrt2() float
+pure fn math_inf() float
+pure fn math_nan() float
+pure fn math_is_nan(x: float) bool
+pure fn math_is_inf(x: float) bool
+pure fn math_is_finite(x: float) bool
+pure fn math_abs(x: float) float
+pure fn math_min(a: float, b: float) float
+pure fn math_max(a: float, b: float) float
+pure fn math_clamp(x: float, lo: float, hi: float) float
+pure fn math_sign(x: float) float
+pure fn math_trunc(x: float) float
+pure fn math_floor(x: float) float
+pure fn math_ceil(x: float) float
+pure fn math_round(x: float) float
+pure fn math_fmod(a: float, b: float) float
+pure fn math_deg_to_rad(deg: float) float
+pure fn math_rad_to_deg(rad: float) float
+pure fn math_sqrt(x: float) float
+pure fn math_hypot(a: float, b: float) float
+pure fn math_exp(x: float) float
+pure fn math_expm1(x: float) float
+pure fn math_ln(x: float) float
+pure fn math_log10(x: float) float
+pure fn math_log2(x: float) float
+pure fn math_pow(base: float, exp_v: float) float
+pure fn math_sin(x: float) float
+pure fn math_cos(x: float) float
+pure fn math_tan(x: float) float
+pure fn math_atan(x: float) float
+pure fn math_atan2(y: float, x: float) float
+pure fn math_asin(x: float) float
+pure fn math_acos(x: float) float
+pure fn math_sinh(x: float) float
+pure fn math_cosh(x: float) float
+pure fn math_tanh(x: float) float
+pure fn math_sigmoid(x: float) float
+pure fn math_erf(x: float) float
+```
+
+### `std/mem` (`std/mem.spar`)
+
+- **Purpose:** Pure binary endianness, IEEE-754 F16/BF16/F32/F64 bit codecs, overlap-safe range ops & `RingCursor` (`0 allow`)
+- **Required capabilities:** **pure (`0`)**
+- **Import syntax:** `use std/mem`
+
+**Records:**
+
+- `record RingCursor` (32 B packed): `{ cap: int, head: int, tail: int, count: int }`
+  - `check cap >= 1`
+  - `check head >= 0`
+  - `check tail >= 0`
+  - `check count >= 0`
+  - `check count <= cap`
+  - method: `pure fn is_empty() bool`
+  - method: `pure fn is_full() bool`
+  - method: `pure fn size() int`
+  - method: `pure fn free() int`
+  - method: `pure fn peek_index() int`
+  - method: `pure fn push_index() int`
+  - method: `pure fn advance_push() int`
+  - method: `pure fn advance_pop() int`
+  - method: `pure fn reset()`
+
+**Exported Functions (48):**
+
+```text
+pure fn mem_lsr64(x: int, n: int) int
+pure fn mem_align_up(val: int, align: int) int
+pure fn mem_align_down(val: int, align: int) int
+pure fn mem_is_aligned(val: int, align: int) bool
+pure fn mem_is_pow2(n: int) bool
+pure fn mem_ranges_overlap(a0: int, a1: int, b0: int, b1: int) bool
+pure fn mem_has_range(b: bytes, off: int, n: int) bool
+pure fn mem_read_u8(b: bytes, off: int) int
+pure fn mem_read_i8(b: bytes, off: int) int
+pure fn mem_read_u16_le(b: bytes, off: int) int
+pure fn mem_read_u16_be(b: bytes, off: int) int
+pure fn mem_read_i16_le(b: bytes, off: int) int
+pure fn mem_read_i16_be(b: bytes, off: int) int
+pure fn mem_read_u32_le(b: bytes, off: int) int
+pure fn mem_read_u32_be(b: bytes, off: int) int
+pure fn mem_read_i32_le(b: bytes, off: int) int
+pure fn mem_read_i32_be(b: bytes, off: int) int
+pure fn mem_read_u64_le(b: bytes, off: int) int
+pure fn mem_read_u64_be(b: bytes, off: int) int
+pure fn mem_write_u8(b: bytes, off: int, v: int) bool
+pure fn mem_write_u16_le(b: bytes, off: int, v: int) bool
+pure fn mem_write_u16_be(b: bytes, off: int, v: int) bool
+pure fn mem_write_u32_le(b: bytes, off: int, v: int) bool
+pure fn mem_write_u32_be(b: bytes, off: int, v: int) bool
+pure fn mem_write_u64_le(b: bytes, off: int, v: int) bool
+pure fn mem_write_u64_be(b: bytes, off: int, v: int) bool
+pure fn mem_f16_to_bits(x: float) int
+pure fn mem_bits_to_f16(bits16: int) float
+pure fn mem_f32_to_bits(x: float) int
+pure fn mem_bits_to_f32(bits: int) float
+pure fn mem_bf16_to_bits(x: float) int
+pure fn mem_bits_to_bf16(bits16: int) float
+pure fn mem_f64_to_bits(x: float) int
+pure fn mem_bits_to_f64(bits: int) float
+pure fn mem_read_f32_le(b: bytes, off: int) float
+pure fn mem_read_f32_be(b: bytes, off: int) float
+pure fn mem_read_f64_le(b: bytes, off: int) float
+pure fn mem_read_f64_be(b: bytes, off: int) float
+pure fn mem_write_f32_le(b: bytes, off: int, v: float) bool
+pure fn mem_write_f32_be(b: bytes, off: int, v: float) bool
+pure fn mem_write_f64_le(b: bytes, off: int, v: float) bool
+pure fn mem_write_f64_be(b: bytes, off: int, v: float) bool
+pure fn mem_eq_range(a: bytes, a_off: int, b: bytes, b_off: int, n: int) bool
+pure fn mem_ct_eq_range(a: bytes, a_off: int, b: bytes, b_off: int, n: int) bool
+pure fn mem_copy_range(dst: bytes, dst_off: int, src: bytes, src_off: int, n: int) bool
+pure fn mem_fill_range(dst: bytes, off: int, n: int, val: int) bool
+pure fn mem_is_zero_range(b: bytes, off: int, n: int) bool
+pure fn ring_cursor_new(cap_in: int) RingCursor
+```
+
+### `std/mesh` (`std/mesh.spar`)
+
+- **Purpose:** Typed binary wire protocol, weight sync & mesh sim
+- **Required capabilities:** `alloc`, `clock`, `net.listen`, `net.connect`
+- **Import syntax:** `use std/mesh allow alloc, clock, net.listen, net.connect`
+
+**Records:**
+
+- `record MeshFrame` (32 B packed): `{ kind: int, flags: int, seq: int, payload: bytes }`
+  - method: `fn init(k: int, fl: int, s: int, data: bytes)`
+  - method: `fn payload_len() int`
+  - method: `fn encode() bytes  # effects: alloc`
+- `record MeshSimPipe` (160 B packed): `{ cap: int, drop_pct: int, max_jitter_ms: int, part_node: int, part_start_ms: int, part_end_ms: int, lat_01_ms: int, lat_12_ms: int, s1_proc_ms: int, s2_proc_ms: int, retry_timeout_ms: int, retry_backoff_ms: int, sent: int, retries: int, delivered: int, backpressure_stalls: int, nacks: int, net_dropped: int, sim_elapsed_ms: int, trace_hash: int }`
+  - method: `fn init(buf_cap: int, dp: int, mj: int)`
+  - method: `fn set_stage_latencies(l01: int, l12: int, p1: int, p2: int)`
+  - method: `fn set_partition_window(node_id: int, start_ms: int, end_ms: int)`
+  - method: `fn set_retry_policy(timeout_ms: int, backoff_ms: int)`
+  - method: `fn run (num_items: int) int  # effects: alloc,clock`
+- `record MeshRpcFrame` (32 B packed): `{ kind: int, req_id: int, method: str, payload: bytes }`
+- `record MeshPqcTunnel` (80 B packed): `{ qc: QuicConn, st: [int], local_id: str, remote_id_buf: bytes, local_pk: bytes, local_sk: bytes, pinned_peer_pk: bytes, mauth_rx: bytes, rpc_rx_c: bytes, rpc_rx_s: bytes }`
+
+**Exported Functions (58):**
+
+```text
+pure fn mesh_kind_record() int
+pure fn mesh_kind_tensor() int
+pure fn mesh_kind_sparow_chunk() int
+pure fn mesh_kind_ack() int
+pure fn mesh_kind_nack() int
+fn mesh_encode_frame_with_flags(kind: int, flags: int, seq: int, payload: bytes) bytes  # effects: alloc
+fn mesh_encode_frame(kind: int, seq: int, payload: bytes) bytes  # effects: alloc
+fn mesh_encode_ack(seq: int) bytes  # effects: alloc
+fn mesh_encode_nack(seq: int, reason_code: int) bytes  # effects: alloc
+fn mesh_decode_frame(raw: bytes, out_meta: [int]) bytes ! str  # effects: alloc
+fn mesh_encode_frame_auth(kind: int, seq_id: int, payload: bytes, key: bytes) bytes ! str  # effects: alloc
+fn mesh_decode_frame_auth(frame: bytes, key: bytes) MeshFrame ! str  # effects: alloc
+fn mesh_pack_tensor(t: Tensor) bytes  # effects: alloc
+fn mesh_unpack_tensor(b: bytes) Tensor ! str  # effects: alloc
+fn mesh_connect_ipv4(ip_nbo: int, port: int) int ! str  # effects: net.connect
+fn mesh_set_timeout(fd: int, timeout_ms: int) int ! str  # effects: net.listen
+fn mesh_clear_timeout(fd: int) int ! str  # effects: net.listen
+fn mesh_send_frame(fd: int, frame: bytes) int ! str  # effects: net.listen
+fn mesh_recv_frame(fd: int, out_meta: [int]) bytes ! str  # effects: alloc,net.listen
+fn mesh_send_frame_auth(fd: int, kind: int, seq_id: int, payload: bytes, key: bytes) int ! str  # effects: alloc,net.listen
+fn mesh_recv_frame_auth(fd: int, key: bytes) MeshFrame ! str  # effects: alloc,net.listen
+fn mesh_recv_frame_timeout(fd: int, timeout_ms: int) MeshFrame ! str  # effects: alloc,net.listen
+fn mesh_recv_frame_auth_timeout(fd: int, key: bytes, timeout_ms: int) MeshFrame ! str  # effects: alloc,net.listen
+fn mesh_artifact_sha256_hex(data: bytes) str  # effects: alloc
+fn mesh_verify_artifact(data: bytes, expected_sha256_hex: str) bool  # effects: alloc
+fn mesh_artifact_blake3_hex(data: bytes) str  # effects: alloc
+fn mesh_verify_artifact_blake3(data: bytes, expected_blake3_hex: str) bool  # effects: alloc
+fn mesh_send_tensor(fd: int, seq: int, t: Tensor) int ! str  # effects: alloc,net.listen
+fn mesh_recv_tensor(fd: int, out_meta: [int]) Tensor ! str  # effects: alloc,net.listen
+fn mesh_send_sparow_chunked(fd: int, data: bytes, chunk_size: int, window_cap: int) int ! str  # effects: alloc,net.listen
+fn mesh_recv_sparow_chunked(fd: int, num_chunks: int, expected_sha256_hex: str, ack_window: int) bytes ! str  # effects: alloc,net.listen
+fn mesh_send_sparow_tcp_auth(fd: int, data: bytes, chunk_size: int, key: bytes) int ! str  # effects: alloc,net.listen
+fn mesh_recv_sparow_tcp_auth(fd: int, key: bytes) bytes ! str  # effects: alloc,net.listen
+fn mesh_pqc_client_new(local_id: str, local_pk: bytes, local_sk: bytes, pinned_server_pk: bytes, dcid: bytes, scid: bytes) MeshPqcTunnel ! str  # effects: alloc
+fn mesh_pqc_server_new(local_id: str, local_pk: bytes, local_sk: bytes, pinned_client_pk: bytes, scid: bytes) MeshPqcTunnel ! str  # effects: alloc
+fn mesh_pqc_client_new_cnsa20(local_id: str, local_pk2592: bytes, local_sk4896: bytes, pinned_server_pk2592: bytes, dcid: bytes, scid: bytes) MeshPqcTunnel ! str  # effects: alloc
+fn mesh_pqc_server_new_cnsa20(local_id: str, local_pk2592: bytes, local_sk4896: bytes, pinned_client_pk2592: bytes, scid: bytes) MeshPqcTunnel ! str  # effects: alloc
+pure fn mesh_pqc_auth_alg(tun: MeshPqcTunnel) int
+pure fn mesh_pqc_phase(tun: MeshPqcTunnel) int
+pure fn mesh_pqc_is_authenticated(tun: MeshPqcTunnel) bool
+fn mesh_pqc_remote_id(tun: MeshPqcTunnel) str
+fn mesh_pqc_channel_binding(tun: MeshPqcTunnel) bytes ! str  # effects: alloc
+fn mesh_pqc_close(tun: MeshPqcTunnel)
+fn mesh_pqc_build_close(tun: MeshPqcTunnel, err_code: int, reason: str) bytes ! str  # effects: alloc
+fn mesh_pqc_start_handshake(tun: MeshPqcTunnel) bytes ! str  # effects: alloc
+fn mesh_pqc_process_packet(tun: MeshPqcTunnel, pkt: bytes) bytes ! str  # effects: alloc
+fn mesh_pqc_send_auth(tun: MeshPqcTunnel, rnd32: bytes) bytes ! str  # effects: alloc
+fn mesh_pqc_poll_auth(tun: MeshPqcTunnel) bool ! str  # effects: alloc
+fn mesh_pqc_rpc_call(tun: MeshPqcTunnel, method: str, payload: bytes) bytes ! str  # effects: alloc
+fn mesh_pqc_rpc_reply(tun: MeshPqcTunnel, req_id: int, payload: bytes) bytes ! str  # effects: alloc
+fn mesh_pqc_rpc_error(tun: MeshPqcTunnel, req_id: int, err_msg: str) bytes ! str  # effects: alloc
+pure fn mesh_pqc_rpc_last_req_id(tun: MeshPqcTunnel) int
+fn mesh_pqc_rpc_has_frame(tun: MeshPqcTunnel) bool  # effects: alloc
+fn mesh_pqc_rpc_recv(tun: MeshPqcTunnel) MeshRpcFrame ! str  # effects: alloc
+fn mesh_pqc_key_update(tun: MeshPqcTunnel) int ! str  # effects: alloc
+fn mesh_pqc_send_ack(tun: MeshPqcTunnel) bytes ! str  # effects: alloc
+fn mesh_pqc_on_pto_loss(tun: MeshPqcTunnel) bytes ! str  # effects: alloc
+fn mesh_pqc_send_credit(tun: MeshPqcTunnel, add_bytes: int) bytes ! str  # effects: alloc
+```
+
+### `std/ml` (`std/ml.spar`)
+
+- **Purpose:** Deterministic scikit-learn + pre/post-training ML engine (LoRA, DPO, AdamW, AllReduce)
+- **Required capabilities:** `alloc`
+- **Import syntax:** `use std/ml allow alloc`
+
+**Records:**
+
+- `record StandardScaler` (24 B packed): `{ means: [float], stds: [float], n_features: int }`
+- `record MinMaxScaler` (24 B packed): `{ mins: [float], ranges: [float], n_features: int }`
+- `record SplitIndices` (16 B packed): `{ train_idx: [int], test_idx: [int] }`
+- `record AdamWState` (24 B packed): `{ m: [float], v: [float], step: int }`
+- `record LinearModel` (24 B packed): `{ weights: [float], bias: float, n_features: int }`
+- `record LogisticModel` (24 B packed): `{ weights: [float], bias: float, n_features: int }`
+- `record KMeansModel` (40 B packed): `{ centroids: [float], k: int, n_dims: int, inertia: float, iters: int }`
+- `record DecisionTree` (56 B packed): `{ feat: [int], thresh: [float], left: [int], right: [int], leaf_class: [int], n_features: int, n_classes: int }`
+- `record LoraAdapter` (48 B packed): `{ a: [float], b: [float], in_d: int, out_d: int, rank: int, alpha: float }`
+
+**Exported Functions (50):**
+
+```text
+fn ml_scaler_fit(x: [float], n_samples: int, n_features: int) StandardScaler ! str  # effects: alloc
+fn ml_scaler_transform(sc: StandardScaler, x: [float], n_samples: int)[float] ! str  # effects: alloc
+fn ml_scaler_fit_transform(x: [float], n_samples: int, n_features: int)[float] ! str  # effects: alloc
+fn ml_minmax_fit(x: [float], n_samples: int, n_features: int) MinMaxScaler ! str  # effects: alloc
+fn ml_minmax_transform(sc: MinMaxScaler, x: [float], n_samples: int)[float] ! str  # effects: alloc
+fn ml_train_test_split(n_samples: int, test_ratio: float, seed: int) SplitIndices ! str  # effects: alloc
+fn ml_one_hot(labels: [int], n_classes: int)[float] ! str  # effects: alloc
+fn ml_adamw_new(n_params: int) AdamWState ! str  # effects: alloc
+fn ml_adamw_step(state: AdamWState, params: [float], grads: [float], lr: float, beta1: float, beta2: float, eps: float, weight_decay: float) AdamWState ! str  # effects: alloc
+fn ml_clip_grad_norm(grads: [float], max_norm: float) float ! str
+pure fn ml_cosine_lr(step: int, warmup_steps: int, total_steps: int, max_lr: float, min_lr: float) float ! str
+fn ml_ridge_fit(x: [float], n_samples: int, n_features: int, y: [float], l2_alpha: float, lr: float, epochs: int) LinearModel ! str  # effects: alloc
+fn ml_linear_predict(m: LinearModel, x: [float], n_samples: int)[float] ! str  # effects: alloc
+fn ml_logistic_fit(x: [float], n_samples: int, n_features: int, y: [float], l2_alpha: float, lr: float, epochs: int) LogisticModel ! str  # effects: alloc
+fn ml_logistic_predict_proba(m: LogisticModel, x: [float], n_samples: int)[float] ! str  # effects: alloc
+fn ml_logistic_predict(m: LogisticModel, x: [float], n_samples: int, threshold: float)[int] ! str  # effects: alloc
+fn ml_kmeans_fit(x: [float], n_samples: int, n_dims: int, k: int, max_iters: int, seed: int) KMeansModel ! str  # effects: alloc
+fn ml_kmeans_predict(m: KMeansModel, x: [float], n_samples: int)[int] ! str  # effects: alloc
+fn ml_knn_predict_class(x_train: [float], y_train: [int], n_train: int, n_dims: int, x_query: [float], n_query: int, k: int, n_classes: int)[int] ! str  # effects: alloc
+fn ml_tree_fit(x: [float], n_samples: int, n_features: int, y: [int], n_classes: int, max_depth: int, min_samples_split: int) DecisionTree ! str  # effects: alloc
+fn ml_tree_predict(tree: DecisionTree, x: [float], n_samples: int)[int] ! str  # effects: alloc
+pure fn ml_mse(y_true: [float], y_pred: [float]) float ! str
+pure fn ml_rmse(y_true: [float], y_pred: [float]) float ! str
+pure fn ml_mae(y_true: [float], y_pred: [float]) float ! str
+pure fn ml_r2_score(y_true: [float], y_pred: [float]) float ! str
+pure fn ml_accuracy(y_true: [int], y_pred: [int]) float ! str
+pure fn ml_precision_binary(y_true: [int], y_pred: [int]) float ! str
+pure fn ml_recall_binary(y_true: [int], y_pred: [int]) float ! str
+pure fn ml_f1_binary(y_true: [int], y_pred: [int]) float ! str
+fn ml_confusion_matrix(y_true: [int], y_pred: [int], n_classes: int)[int] ! str  # effects: alloc
+pure fn ml_cross_entropy_loss(probs: [float], targets: [int], batch: int, n_classes: int) float ! str
+fn ml_linear_forward(x: [float], w: [float], b: [float], batch: int, in_d: int, out_d: int)[float] ! str  # effects: alloc
+fn ml_linear_backward(x: [float], w: [float], dout: [float], batch: int, in_d: int, out_d: int, dx: [float], dw: [float], db: [float]) bool ! str
+fn ml_relu_forward(x: [float])[float]  # effects: alloc
+fn ml_relu_backward(x: [float], dout: [float])[float] ! str  # effects: alloc
+fn ml_gelu_forward(x: [float])[float]  # effects: alloc
+fn ml_gelu_backward(x: [float], dout: [float])[float] ! str  # effects: alloc
+fn ml_silu_forward(x: [float])[float]  # effects: alloc
+fn ml_silu_backward(x: [float], dout: [float])[float] ! str  # effects: alloc
+fn ml_rmsnorm_forward(x: [float], weight: [float], batch: int, dim: int, eps: float)[float] ! str  # effects: alloc
+fn ml_rmsnorm_backward(x: [float], weight: [float], dout: [float], batch: int, dim: int, eps: float, dx: [float], dweight: [float]) bool ! str  # effects: alloc
+fn ml_softmax_ce_forward_backward(logits: [float], targets: [int], batch: int, vocab: int, dlogits: [float]) float ! str  # effects: alloc
+fn ml_lora_new(in_d: int, out_d: int, rank: int, alpha: float, seed: int) LoraAdapter ! str  # effects: alloc
+fn ml_lora_forward(ad: LoraAdapter, x: [float], batch: int)[float] ! str  # effects: alloc
+fn ml_lora_backward(ad: LoraAdapter, x: [float], dout: [float], batch: int, dx: [float], da: [float], db: [float]) bool ! str  # effects: alloc
+fn ml_lora_merge(ad: LoraAdapter, base_w: [float])[float] ! str  # effects: alloc
+pure fn ml_dpo_loss(pi_chosen: float, pi_rejected: float, ref_chosen: float, ref_rejected: float, beta: float) float ! str
+fn ml_dpo_grad(pi_chosen: float, pi_rejected: float, ref_chosen: float, ref_rejected: float, beta: float, out_grads: [float]) float ! str
+fn ml_allreduce_mean(worker_grads_flat: [float], n_workers: int, n_params: int)[float] ! str  # effects: alloc
+fn ml_init_xavier(n_in: int, n_out: int, seed: int)[float] ! str  # effects: alloc
+```
+
+### `std/net_wire` (`std/net_wire.spar`)
+
+- **Purpose:** Pure IPv4/IPv6, Big-Endian Wire & RFC 9000 QUIC Codecs
+- **Required capabilities:** **pure (`0`)**
+- **Import syntax:** `use std/net_wire`
+
+**Exported Functions (27):**
+
+```text
+pure fn ipv4_pack(a: int, b: int, c: int, d: int) int
+pure fn ipv4_parse(s: str) int
+pure fn ipv4_octet(nbo: int, idx: int) int
+pure fn ipv4_in_cidr(nbo: int, net_nbo: int, prefix_len: int) bool
+pure fn ipv4_write_str(out: bytes, nbo: int) int
+pure fn ipv4_format(nbo: int) str
+pure fn ipv6_parse_into(s: str, out: bytes) int
+pure fn ipv6_write_str(out: bytes, buf: bytes, off: int) int
+pure fn ipv6_format(buf: bytes) str
+pure fn be_u16(buf: bytes, off: int) int
+pure fn be_u32(buf: bytes, off: int) int
+pure fn be_u64(buf: bytes, off: int) int
+pure fn put_be_u16(out: bytes, v: int) int
+pure fn put_be_u32(out: bytes, v: int) int
+pure fn put_be_u64(out: bytes, v: int) int
+pure fn quic_varint_len(v: int) int
+pure fn quic_varint_encode(out: bytes, v: int) int
+pure fn quic_varint_decode(buf: bytes, off: int, out_val_len: [int]) int
+pure fn quic_parse_header(buf: bytes, off: int, out_hdr: [int]) int
+pure fn quic_encode_long_header(out: bytes, pkt_type: int, version: int, dcid: bytes, scid: bytes) int
+pure fn quic_encode_short_header(out: bytes, spin: int, key_phase: int, pn_len: int, dcid: bytes) int
+pure fn quic_parse_frame_head(buf: bytes, off: int, out_frm: [int]) int
+pure fn quic_encode_crypto_frame(out: bytes, crypto_off: int, payload: bytes) int
+pure fn quic_encode_stream_frame(out: bytes, stream_id: int, stream_off: int, fin: int, payload: bytes) int
+pure fn quic_parse_tp_entry(buf: bytes, off: int, out_tp: [int]) int
+pure fn quic_encode_tp_int(out: bytes, param_id: int, val: int) int
+pure fn quic_encode_tp_bytes(out: bytes, param_id: int, val: bytes) int
+```
+
+### `std/path` (`std/path.spar`)
+
+- **Purpose:** Pure POSIX path helpers & traversal guard (`0 allow`)
+- **Required capabilities:** **pure (`0`)**
+- **Import syntax:** `use std/path`
+
+**Exported Functions (5):**
+
+```text
+pure fn path_join(a: str, b: str) str
+pure fn path_dirname(p: str) str
+pure fn path_basename(p: str) str
+pure fn path_ext(p: str) str
+pure fn path_is_safe_rel(p: str) bool
+```
+
+### `std/path_safe` (`std/path_safe.spar`)
+
+- **Purpose:** Pure Cross-Platform Path Security Validators (Zero C, 0 allow)
+- **Required capabilities:** **pure (`0`)**
+- **Import syntax:** `use std/path_safe`
+
+**Exported Functions (11):**
+
+```text
+pure fn path_utf8_is_valid(s: str) bool
+pure fn path_has_ctrl_or_nul(s: str) bool
+pure fn path_is_unc_or_device(p: str) bool
+pure fn path_has_ads_colon(p: str) bool
+pure fn path_is_win_reserved_stem(seg: str) bool
+pure fn path_has_traversal_segment(p: str) bool
+pure fn path_is_blocked_sys_root(p: str) bool
+pure fn path_cli_is_safe(p: str) bool
+pure fn path_rel_is_safe(p: str) bool
+pure fn path_child_name_is_safe(name: str) bool
+pure fn path_join_safe(root: str, rel: str) str
+```
+
+### `std/proc` (`std/proc.spar`)
+
+- **Purpose:** Capability-attenuated, argv-only subprocesses (no shell)
+- **Required capabilities:** `alloc`, `proc`
+- **Import syntax:** `use std/proc allow alloc, proc`
+
+**Exported Functions (2):**
+
+```text
+fn proc_run_code(bin: str, argv: [str], mem_mb: int, cpu_sec: int, out_rc: [int]) str ! str  # effects: alloc,proc
+fn proc_run(bin: str, argv: [str], mem_mb: int, cpu_sec: int) str ! str  # effects: alloc,proc
+```
+
+### `std/provenance` (`std/provenance.spar`)
+
+- **Purpose:** FIPS 204 ML-DSA-65 & Ed25519 release provenance
+- **Required capabilities:** `fs.read`, `fs.write`, `alloc`
+- **Import syntax:** `use std/provenance allow fs.read, fs.write, alloc`
+
+**Records:**
+
+- `record ProvenanceManifest` (88 B packed): `{ schema_version: str, subject: str, binary_blake3: str, model_blake3: str, input_blake3: str, output_blake3: str, clean_rows: int, quarantined_rows: int, sig_alg: str, pubkey_hex: str, sig_hex: str }`
+
+**Exported Functions (9):**
+
+```text
+fn prov_hash_file(path: str) str ! str  # effects: fs.read,alloc
+pure fn prov_canonical_payload(m: ProvenanceManifest) str
+fn prov_sign_ml_dsa_65(m: ProvenanceManifest, sk: bytes, pk: bytes, rnd32: bytes) ProvenanceManifest ! str  # effects: alloc
+fn prov_sign_ed25519(m: ProvenanceManifest, seed32: bytes) ProvenanceManifest ! str  # effects: alloc
+fn prov_verify_manifest(m: ProvenanceManifest, expected_pubkey_hex: str, require_pqc: bool) bool ! str  # effects: alloc
+fn prov_to_json(m: ProvenanceManifest) str
+fn prov_from_json(raw: str) ProvenanceManifest ! str  # effects: alloc
+fn prov_write_file(path: str, m: ProvenanceManifest) int ! str  # effects: fs.write,alloc
+fn prov_verify_file(path: str, expected_pubkey_hex: str, require_pqc: bool) ProvenanceManifest ! str  # effects: fs.read,alloc
+```
+
+### `std/quic` (`std/quic.spar`)
+
+- **Purpose:** Pure-SparLang Post-Quantum QUIC v0.1 Transport Core (RFC 9000 / RFC 9001 / RFC 10024)
+- **Required capabilities:** `alloc`
+- **Import syntax:** `use std/quic allow alloc`
+
+**Records:**
+
+- `record QuicConn` (272 B packed): `{ st: [int], streams: [int], stream_rx: [bytes], unacked_pns: [int], unacked_frames: [bytes], unacked_epoch: [int], dcid: bytes, scid: bytes, orig_dcid: bytes, x_priv: bytes, mlkem_dk: bytes, hs_transcript: bytes, hs_secret: bytes, c_hs_key: bytes, c_hs_iv: bytes, c_hs_hp: bytes, s_hs_key: bytes, s_hs_iv: bytes, s_hs_hp: bytes, c_fin_key: bytes, s_fin_key: bytes, c_app_secret: bytes, s_app_secret: bytes, c_app_key: bytes, c_app_iv: bytes, c_app_hp: bytes, s_app_key: bytes, s_app_iv: bytes, s_app_hp: bytes, prev_rx_key: bytes, prev_rx_iv: bytes, auth_sk: bytes, auth_pk: bytes, exporter_secret: bytes }`
+
+**Exported Functions (44):**
+
+```text
+fn quic_client_new(dcid: bytes, scid: bytes, init_conn_max: int, init_stream_max: int) QuicConn ! str  # effects: alloc
+fn quic_server_new(scid: bytes, init_conn_max: int, init_stream_max: int) QuicConn ! str  # effects: alloc
+fn quic_server_set_auth_seed(c: QuicConn, ed25519_seed32: bytes) int ! str
+fn quic_client_pin_server_pk(c: QuicConn, ed25519_pk32: bytes) int ! str
+fn quic_server_set_auth_mldsa65(c: QuicConn, mldsa65_sk4032: bytes) int ! str
+fn quic_server_set_auth_mldsa87(c: QuicConn, mldsa87_sk4896: bytes) int ! str
+fn quic_client_pin_server_mldsa65(c: QuicConn, mldsa65_pk1952: bytes) int ! str
+fn quic_client_pin_server_mldsa87(c: QuicConn, mldsa87_pk2592: bytes) int ! str
+fn quic_set_kem_profile(c: QuicConn, kem_profile: int) int ! str
+fn quic_set_aead(c: QuicConn, aead_alg: int) int ! str
+fn quic_allow_external_auth_insecure(c: QuicConn) int ! str
+fn quic_set_cnsa20_profile(c: QuicConn) int ! str
+pure fn quic_auth_alg(c: QuicConn) int
+pure fn quic_kem_profile(c: QuicConn) int
+pure fn quic_aead_alg(c: QuicConn) int
+pure fn quic_is_cnsa20(c: QuicConn) bool
+pure fn quic_state(c: QuicConn) int
+pure fn quic_epoch(c: QuicConn) int
+pure fn quic_key_phase(c: QuicConn) int
+pure fn quic_key_updates(c: QuicConn) int
+pure fn quic_next_pn(c: QuicConn) int
+pure fn quic_unacked(c: QuicConn) int
+pure fn quic_acked(c: QuicConn) int
+pure fn quic_lost(c: QuicConn) int
+pure fn quic_cwnd(c: QuicConn) int
+pure fn quic_conn_max_data(c: QuicConn) int
+pure fn quic_conn_sent(c: QuicConn) int
+pure fn quic_conn_credit(c: QuicConn) int
+pure fn quic_last_close_err(c: QuicConn) int
+pure fn quic_stream_state(c: QuicConn, sid: int) int
+pure fn quic_stream_credit(c: QuicConn, sid: int) int
+pure fn quic_stream_sent(c: QuicConn, sid: int) int
+fn quic_client_start_handshake(c: QuicConn) bytes ! str  # effects: alloc
+fn quic_process_packet(c: QuicConn, pkt: bytes) bytes ! str  # effects: alloc
+fn quic_open_stream(c: QuicConn) int ! str
+fn quic_send_stream(c: QuicConn, sid: int, data: bytes, fin: bool) bytes ! str  # effects: alloc
+fn quic_recv_stream(c: QuicConn, sid: int) bytes  # effects: alloc
+fn quic_send_ack(c: QuicConn) bytes ! str  # effects: alloc
+fn quic_send_flow_credit(c: QuicConn, sid: int, add_conn: int, add_stream: int) bytes ! str  # effects: alloc
+fn quic_initiate_key_update(c: QuicConn) int ! str  # effects: alloc
+fn quic_on_pto_loss(c: QuicConn) bytes ! str  # effects: alloc
+fn quic_build_close(c: QuicConn, err_code: int, reason: str) bytes ! str  # effects: alloc
+fn quic_export_keying_material(c: QuicConn, label: str, context: bytes, out_len: int) bytes ! str  # effects: alloc
+fn quic_close(c: QuicConn)
+```
+
+### `std/regex` (`std/regex.spar`)
+
+- **Purpose:** Linear-time ReDoS-immune Thompson NFA regex engine (`allow alloc`)
+- **Required capabilities:** `alloc`
+- **Import syntax:** `use std/regex allow alloc`
+
+**Records:**
+
+- `record Regex` (64 B packed): `{ pattern: str, op: [int], arg1: [int], out1: [int], out2: [int], cc_words: [int], start: int, nstates: int }`
+- `record RegexMatch` (32 B packed): `{ matched: bool, start: int, end: int, text: str }`
+- `record RegexMatchList` (32 B packed): `{ count: int, starts: [int], ends: [int], texts: [str] }`
+
+**Exported Functions (8):**
+
+```text
+fn regex_compile(pat: str) Regex ! str  # effects: alloc
+fn regex_find_from(re: Regex, text: str, offset: int) RegexMatch  # effects: alloc
+fn regex_find(re: Regex, text: str) RegexMatch  # effects: alloc
+fn regex_is_match(re: Regex, text: str) bool  # effects: alloc
+fn regex_match_at(ml: RegexMatchList, idx: int) RegexMatch
+fn regex_find_all(re: Regex, text: str) RegexMatchList  # effects: alloc
+fn regex_replace_all(re: Regex, text: str, repl: str) str  # effects: alloc
+fn regex_split(re: Regex, text: str)[str]  # effects: alloc
+```
+
+### `std/router` (`std/router.spar`)
+
+- **Purpose:** Zero-network HTTP/1.1 server parser, URL router & query engine (`allow alloc`)
+- **Required capabilities:** `alloc`
+- **Import syntax:** `use std/router allow alloc`
+
+**Records:**
+
+- `record StrKV` (24 B packed): `{ keys: [str], vals: [str], count: int }`
+- `record HttpServerReq` (64 B packed): `{ method: str, raw_target: str, path: str, query: str, version: str, header_names: [str], header_vals: [str], body: str }`
+- `record RouteMatch` (32 B packed): `{ matched: bool, handler_id: int, param_names: [str], param_vals: [str] }`
+- `record HttpRouter` (24 B packed): `{ methods: [str], patterns: [str], handler_ids: [int] }`
+
+**Exported Functions (18):**
+
+```text
+fn http_url_decode(s: str) str ! str  # effects: alloc
+fn http_path_decode(s: str) str ! str  # effects: alloc
+fn http_parse_query(qs: str) StrKV ! str  # effects: alloc
+pure fn query_get(q: StrKV, name: str) str
+pure fn query_has(q: StrKV, name: str) bool
+fn http_parse_server_request(raw: str) HttpServerReq ! str  # effects: alloc
+pure fn http_req_header(req: HttpServerReq, name: str) str
+pure fn http_req_has_header(req: HttpServerReq, name: str) bool
+fn http_router_new() HttpRouter  # effects: alloc
+fn http_route_add(r: HttpRouter, method: str, pattern: str, handler_id: int) bool  # effects: alloc
+fn http_route_match(r: HttpRouter, method: str, path: str) RouteMatch  # effects: alloc
+pure fn route_param(m: RouteMatch, name: str) str
+pure fn route_has_param(m: RouteMatch, name: str) bool
+pure fn http_status_text(status: int) str
+pure fn http_res_build(status: int, content_type: str, body: str) str
+pure fn http_res_json(status: int, json_body: str) str
+pure fn http_res_text(status: int, text_body: str) str
+fn http_res_error_json(status: int, msg: str) str  # effects: alloc
+```
+
+### `std/stats` (`std/stats.spar`)
+
+- **Purpose:** Numerically stable descriptive stats, quantiles, OLS & softmax (`allow alloc`)
+- **Required capabilities:** `alloc`
+- **Import syntax:** `use std/stats allow alloc`
+
+**Exported Functions (21):**
+
+```text
+pure fn stats_sum(xs: [float]) float
+pure fn stats_mean(xs: [float]) float ! str
+pure fn stats_variance(xs: [float]) float ! str
+pure fn stats_sample_variance(xs: [float]) float ! str
+pure fn stats_stddev(xs: [float]) float ! str
+pure fn stats_sample_stddev(xs: [float]) float ! str
+pure fn stats_min(xs: [float]) float ! str
+pure fn stats_max(xs: [float]) float ! str
+fn stats_median(xs: [float]) float ! str  # effects: alloc
+fn stats_quantile(xs: [float], q: float) float ! str  # effects: alloc
+fn stats_iqr(xs: [float]) float ! str  # effects: alloc
+pure fn stats_covariance(xs: [float], ys: [float]) float ! str
+pure fn stats_pearson(xs: [float], ys: [float]) float ! str
+pure fn stats_ols_slope(xs: [float], ys: [float]) float ! str
+pure fn stats_ols_intercept(xs: [float], ys: [float]) float ! str
+pure fn stats_ols_r2(xs: [float], ys: [float]) float ! str
+fn stats_zscore(xs: [float])[float] ! str  # effects: alloc
+pure fn stats_l2_norm(xs: [float]) float
+pure fn stats_cosine(xs: [float], ys: [float]) float ! str
+fn stats_softmax(xs: [float])[float] ! str  # effects: alloc
+pure fn stats_argmax(xs: [float]) int ! str
+```
+
+### `std/sync` (`std/sync.spar`)
+
+- **Purpose:** Lock-free `AtomicCounter`/`AtomicFlag`/`OnceFlag`, cyclic `SpinBarrier`, wait-free `SpscRingInt`/`SpscRingBytes` & `MpscQueue` (`allow alloc`)
+- **Required capabilities:** `alloc`
+- **Import syntax:** `use std/sync allow alloc`
+
+**Records:**
+
+- `record AtomicCounter` (8 B packed): `{ slots: [int] }`
+  - `check len(slots) >= 8`
+  - method: `pure fn load() int`
+  - method: `pure fn store(v: int)`
+  - method: `pure fn fetch_add(delta: int) int`
+  - method: `pure fn fetch_sub(delta: int) int`
+  - method: `pure fn inc() int`
+  - method: `pure fn dec() int`
+  - method: `pure fn cas(expected: int, desired: int) bool`
+  - method: `pure fn swap(desired: int) int`
+- `record AtomicFlag` (8 B packed): `{ slots: [int] }`
+  - `check len(slots) >= 8`
+  - method: `pure fn is_set() bool`
+  - method: `pure fn set()`
+  - method: `pure fn clear()`
+  - method: `pure fn test_and_set() bool`
+- `record OnceFlag` (8 B packed): `{ slots: [int] }`
+  - `check len(slots) >= 8`
+  - method: `pure fn try_begin() bool`
+  - method: `pure fn finish()`
+  - method: `pure fn wait()`
+  - method: `pure fn is_done() bool`
+- `record SpinBarrier` (16 B packed): `{ parties: int, slots: [int] }`
+  - `check (parties >= 1) and (parties <= 1024)`
+  - `check len(slots) >= 16`
+  - method: `pure fn wait() bool`
+- `record SpscRingInt` (32 B packed): `{ cap: int, mask: int, buf: [int], ctrl: [int] }`
+  - `check (cap >= 2) and (cap <= 16777216)`
+  - `check mask == (cap - 1)`
+  - `check (len(buf) >= cap) and (len(ctrl) >= 32)`
+  - method: `pure fn try_push(val: int) bool`
+  - method: `pure fn try_pop(out1: [int]) bool`
+  - method: `pure fn try_pop_opt() int?`
+  - method: `pure fn len_approx() int`
+  - method: `pure fn capacity() int`
+  - method: `pure fn is_empty() bool`
+  - method: `pure fn is_full() bool`
+  - method: `pure fn close()`
+  - method: `pure fn is_closed() bool`
+  - method: `pure fn dropped_count() int`
+- `record SpscRingBytes` (48 B packed): `{ cap: int, mask: int, slot_bytes: int, slab: bytes, lens: [int], ctrl: [int] }`
+  - `check (cap >= 2) and (cap <= 16777216)`
+  - `check mask == (cap - 1)`
+  - `check slot_bytes >= 1`
+  - `check ((len(lens) >= cap) and (len(ctrl) >= 32)) and (len(slab) >= (cap * slot_bytes))`
+  - method: `pure fn try_push_bytes(src: bytes, src_off: int, n: int) bool`
+  - method: `pure fn try_acquire_write_slot() int`
+  - method: `pure fn commit_write_slot(n: int) bool`
+  - method: `pure fn peek_len() int`
+  - method: `pure fn try_peek_view() bytes`
+  - method: `pure fn commit_pop() bool`
+  - method: `pure fn try_pop_into(dst: bytes, dst_off: int) int`
+  - method: `pure fn len_approx() int`
+  - method: `pure fn capacity() int`
+  - method: `pure fn is_empty() bool`
+  - method: `pure fn is_full() bool`
+  - method: `pure fn close()`
+  - method: `pure fn is_closed() bool`
+  - method: `pure fn dropped_count() int`
+- `record MpscQueue` (24 B packed): `{ ch: Chan, cap: int, stats: [int] }`
+  - `check (cap >= 1) and (cap <= 1048576)`
+  - `check len(stats) >= 24`
+  - method: `pure fn try_push(val: int) bool`
+  - method: `pure fn push(val: int) bool`
+  - method: `pure fn try_pop() int?`
+  - method: `pure fn pop() int?`
+  - method: `pure fn close()`
+  - method: `pure fn size() int`
+  - method: `pure fn pushed_count() int`
+  - method: `pure fn popped_count() int`
+  - method: `pure fn dropped_count() int`
+
+**Exported Functions (7):**
+
+```text
+fn atomic_counter_new(init: int) AtomicCounter  # effects: alloc
+fn atomic_flag_new(init: bool) AtomicFlag  # effects: alloc
+fn once_flag_new() OnceFlag  # effects: alloc
+fn spin_barrier_new(parties_in: int) SpinBarrier ! str  # effects: alloc
+fn spsc_ring_int_new(cap_pow2: int) SpscRingInt ! str  # effects: alloc
+fn spsc_ring_bytes_new(cap_pow2: int, slot_bytes_in: int) SpscRingBytes ! str  # effects: alloc
+fn mpsc_queue_new(cap_in: int) MpscQueue ! str  # effects: alloc
+```
+
+### `std/table` (`std/table.spar`)
+
+- **Purpose:** Arrow-compatible columnar tables & Quarantine ETL
+- **Required capabilities:** `alloc`
+- **Import syntax:** `use std/table allow alloc`
+
+**Records:**
+
+- `record IntColStats` (48 B packed): `{ count: int, valid_count: int, null_count: int, sum_val: int, min_val: int, max_val: int }`
+  - `check count >= 0`
+  - `check valid_count >= 0`
+  - `check null_count >= 0`
+  - method: `fn compute(vals: [int], valid_bm: [int], nrows: int)`
+- `record QuarantineStats` (32 B packed): `{ total_rows: int, clean_rows: int, quarantined_rows: int, null_cells: int }`
+  - `check total_rows >= 0`
+  - `check clean_rows >= 0`
+  - `check quarantined_rows >= 0`
+  - `check null_cells >= 0`
+- `record CsvQuarantine` (72 B packed): `{ clean_keys: [str], clean_vals: [int], valid_bm: [int], bad_rows: [str], bad_reasons: [str], total_rows: int, clean_rows: int, quarantined_rows: int, null_cells: int }`
+  - `check total_rows >= 0`
+  - `check clean_rows >= 0`
+  - `check quarantined_rows >= 0`
+  - `check null_cells >= 0`
+  - method: `fn ingest_kv_csv(csv_text: str, has_header: bool, min_val: int, max_val: int)  # effects: alloc`
+- `record TableGroups` (24 B packed): `{ keys: [str], vals: [int], count: int }`
+- `record QuarantineMask` (32 B packed): `{ nrows: int, valid_bm: [int], error_codes: [int], quarantined_count: int }`
+  - `check nrows >= 0`
+  - `check quarantined_count >= 0`
+  - `check quarantined_count <= nrows`
+  - method: `fn mark_quarantined(row: int, code: int)`
+  - method: `fn mark_valid(row: int)`
+  - method: `pure fn is_clean(row: int) bool`
+  - method: `pure fn is_quarantined(row: int) bool`
+  - method: `pure fn error_code(row: int) int`
+  - method: `pure fn clean_count() int`
+  - method: `pure fn quarantine_rate_bps() int`
+  - method: `fn merge_and(other: QuarantineMask)`
+  - method: `fn clean_indices()[int]  # effects: alloc`
+  - method: `fn quarantined_indices()[int]  # effects: alloc`
+  - method: `fn to_envelope_json(source_id: str) str  # effects: alloc`
+
+**Exported Functions (37):**
+
+```text
+pure fn bitmap_word_count(nrows: int) int
+pure fn bitmap_byte_len(nrows: int) int
+fn bitmap_new(nrows: int)[int]  # effects: alloc
+fn bitmap_all_valid(nrows: int)[int]  # effects: alloc
+pure fn bitmap_is_valid(bm: [int], row: int) bool
+fn bitmap_set_valid(bm: [int], row: int, ok: bool)
+pure fn bitmap_valid_count(bm: [int], nrows: int) int
+pure fn bitmap_null_count(bm: [int], nrows: int) int
+pure fn table_filter_gt_sum(vals: [int], valid_bm: [int], nrows: int, threshold: int) int
+pure fn table_filter_gt_count(vals: [int], valid_bm: [int], nrows: int, threshold: int) int
+pure fn table_filter_range_sum(vals: [int], valid_bm: [int], nrows: int, lo: int, hi: int) int
+pure fn table_col_stats_into(vals: [int], valid_bm: [int], nrows: int, out6: [int])
+fn table_col_stats(vals: [int], valid_bm: [int], nrows: int)[int]  # effects: alloc
+fn table_group_sum(keys: [str], vals: [int], valid_bm: [int], nrows: int, out_sums: {str: int}) int  # effects: alloc
+fn table_group_count(keys: [str], valid_bm: [int], nrows: int, out_counts: {str: int}) int  # effects: alloc
+fn table_empty_strs()[str]  # effects: alloc
+fn table_empty_ints()[int]  # effects: alloc
+fn table_arrow_schema_json(table_name: str, col_name: str, nrows: int, null_cnt: int) str  # effects: alloc
+pure fn table_quarantine_summary_json(total_rows: int, clean_rows: int, quarantined_rows: int, null_cells: int) str
+fn table_group_count_all(keys: [str], bm: [int]) TableGroups  # effects: alloc
+fn table_group_sum_all(keys: [str], vals: [int], bm: [int]) TableGroups  # effects: alloc
+fn table_filter_range_indices(vals: [int], bm: [int], min_v: int, max_v: int)[int]  # effects: alloc
+fn table_top_k_indices(vals: [int], bm: [int], k: int)[int]  # effects: alloc
+pure fn QERR_NONE() int
+pure fn QERR_NULL() int
+pure fn QERR_TYPE() int
+pure fn QERR_RANGE() int
+pure fn QERR_SCHEMA() int
+pure fn QERR_TRUNCATED() int
+pure fn QERR_DUPLICATE() int
+pure fn QERR_CUSTOM() int
+fn quarantine_mask_new(nrows_in: int) QuarantineMask  # effects: alloc
+fn quarantine_validate_range_int(vals: [int], valid_bm: [int], min_v: int, max_v: int, qm: QuarantineMask) int
+fn quarantine_validate_finite_float(vals: [float], valid_bm: [int], min_v: float, max_v: float, qm: QuarantineMask) int
+fn quarantine_compact_int(vals: [int], qm: QuarantineMask)[int]  # effects: alloc
+fn quarantine_compact_str(vals: [str], qm: QuarantineMask)[str]  # effects: alloc
+fn quarantine_divert_int(vals: [int], qm: QuarantineMask)[int]  # effects: alloc
+```
+
+### `std/test` (`std/test.spar`)
+
+- **Purpose:** Pure assertions & deterministic property fuzzing (`0 allow`)
+- **Required capabilities:** **pure (`0`)**
+- **Import syntax:** `use std/test`
+
+**Exported Functions (7):**
+
+```text
+pure fn assert_eq_int(actual: int, expected: int, label: str) bool ! str
+pure fn assert_eq_str(actual: str, expected: str, label: str) bool ! str
+pure fn assert_true(cond: bool, label: str) bool ! str
+pure fn fuzz_prng_next(state: int) int
+pure fn fuzz_sample_int(lo: int, hi: int, idx: int, seed: int) int
+pure fn fuzz_find_counterexample(lo: int, hi: int, trials: int, seed: int, ok_lo: int, ok_hi: int) int?
+pure fn format_test_summary(suite: str, passed: int, failed: int) str
+```
+
+### `std/time` (`std/time.spar`)
+
+- **Purpose:** Pure Gregorian calendar, RFC 3339 parse/format & durations (`0 allow`)
+- **Required capabilities:** **pure (`0`)**
+- **Import syntax:** `use std/time`
+
+**Records:**
+
+- `record DateTime` (56 B packed): `{ year: int, month: int, day: int, hour: int, minute: int, second: int, offset_sec: int }`
+
+**Exported Functions (13):**
+
+```text
+pure fn time_is_leap_year(year: int) bool
+pure fn time_days_in_month(year: int, month: int) int
+pure fn time_is_valid(dt: DateTime) bool
+pure fn time_from_unix(unix_sec: int) DateTime
+pure fn time_from_unix_offset(unix_sec: int, offset_sec: int) DateTime ! str
+pure fn time_to_unix(dt: DateTime) int ! str
+pure fn time_weekday(unix_sec: int) int
+pure fn time_day_of_year(year: int, month: int, day: int) int ! str
+pure fn time_format_rfc3339(dt: DateTime) str ! str
+pure fn time_parse_rfc3339(s: str) DateTime ! str
+pure fn time_add_sec(dt: DateTime, delta_sec: int) DateTime ! str
+pure fn time_diff_sec(a: DateTime, b: DateTime) int ! str
+pure fn time_format_duration(total_sec: int) str
+```
+
+### `std/tls` (`std/tls.spar`)
+
+- **Purpose:** RFC 8446 TLS 1.3 + Hybrid PQC X25519MLKEM768
+- **Required capabilities:** `alloc`, `net.connect`
+- **Import syntax:** `use std/tls allow alloc, net.connect`
+
+**Records:**
+
+- `record TlsConfig` (64 B packed): `{ port: int, sni: str, ca_pem: str, cert_pin_sha256: str, now_unix_s: int, timeout_ms: int, hybrid_pqc: bool, require_pqc: bool, insecure_skip_verify: bool, policy: int, require_close_notify: bool }`
+- `record TlsResult` (48 B packed): `{ data: bytes, negotiated_group: int, cert_sha256: str, chain_depth: int, got_close_notify: bool, negotiated_cipher: int }`
+- `record TlsConn` (48 B packed): `{ fd: int, c_seq: int, s_seq: int, closed: int, keys: bytes, cert_sha256: str }`
+
+**Exported Functions (15):**
+
+```text
+fn tls_hkdf_sha384_extract(salt: bytes, ikm: bytes) bytes  # effects: alloc
+fn tls_hkdf_sha384_expand_label(secret: bytes, label: str, ctx: bytes, out_len: int) bytes  # effects: alloc
+fn tls_derive_secret_sha384(secret: bytes, label: str, transcript: bytes) bytes  # effects: alloc
+fn ipv4_parse(host: str) int ! str
+fn tls_encrypt_record_bytes(cipher: int, inner_type: int, inner_data: bytes, key: bytes, iv: bytes, seq: int) bytes ! str  # effects: alloc
+fn tls_decrypt_record_bytes(cipher: int, raw_rec: bytes, key: bytes, iv: bytes, seq: int) bytes ! str  # effects: alloc
+pure fn tls_cert_verify_scheme_allowed(policy: int, sig_scheme: int) bool
+fn tls_build_cnsa20_client_hello(sni: str, cli_rand: bytes, cli_sid: bytes, p384_mlkem1024_pk: bytes, mlkem1024_ek: bytes) bytes  # effects: alloc
+fn tls_build_hybrid_pqc_client_hello(sni: str, cli_rand: bytes, hybrid_pk: bytes, x25519_pub: bytes) bytes  # effects: alloc
+fn tls_parse_server_hello_policy(sh_hs: bytes, expected_sid: bytes, policy: int, out_meta: [int]) bytes ! str  # effects: alloc
+fn tls_exchange_config(host_ip: str, cfg: TlsConfig, req_data: bytes) TlsResult ! str  # effects: alloc,net.connect
+fn tls_exchange_bytes_timeout(host_ip: str, port: int, sni: str, cert_pin_sha256: str, req_data: bytes, timeout_ms: int) bytes ! str  # effects: alloc,net.connect
+fn tls_exchange_bytes(host_ip: str, port: int, sni: str, cert_pin_sha256: str, req_data: bytes) bytes ! str  # effects: alloc,net.connect
+fn tls_exchange_str_timeout(host_ip: str, port: int, sni: str, cert_pin_sha256: str, req: str, timeout_ms: int) str ! str  # effects: alloc,net.connect
+fn tls_exchange_str(host_ip: str, port: int, sni: str, cert_pin_sha256: str, req: str) str ! str  # effects: alloc,net.connect
+```
+
+### `std/trace` (`std/trace.spar`)
+
+- **Purpose:** `.spartrace` v1.0 binary flight recorder & verifier
+- **Required capabilities:** `fs.read`, `fs.write`, `alloc`, `clock`
+- **Import syntax:** `use std/trace allow fs.read, fs.write, alloc, clock`
+
+**Records:**
+
+- `record TraceRecorder` (32 B packed): `{ buf: bytes, meta: [int], idx_ts: [int], idx_off: [int] }`
+  - method: `fn init(cap_bytes: int)  # effects: alloc`
+  - method: `fn emit_frame(kind: int, level: int, payload: bytes)  # effects: clock`
+  - method: `fn log(level: int, msg: str)  # effects: alloc,clock`
+  - method: `fn span_enter(title: str) int  # effects: alloc,clock`
+  - method: `fn span_exit(sid: int, start_ns: int, title: str)  # effects: alloc,clock`
+  - method: `fn metric(name: str, val: float)  # effects: alloc,clock`
+  - method: `fn emit_verified(vs: VerifiedState) bool  # effects: alloc,clock`
+  - method: `fn finalize() bytes  # effects: alloc`
+  - method: `fn save(path: str) int  # effects: fs.write,alloc`
+  - method: `fn frame_count() int`
+  - method: `fn active_span_id() int`
+  - method: `fn span_start_ns() int`
+  - method: `fn index_count() int`
+- `record TraceFrame` (48 B packed): `{ timestamp_ns: int, span_id: int, kind: int, level: int, offset: int, payload: bytes }`
+- `record AuthorityKey` (32 B packed): `{ key_id: str, pk: bytes, sk: bytes, destroyed: [int] }`
+- `record VerifiedState` (72 B packed): `{ seq: int, signed: int, domain: str, auth_id: str, prev_hash: bytes, state_hash: bytes, payload: bytes, pk: bytes, sig: bytes }`
+
+**Exported Functions (66):**
+
+```text
+pure fn TRACE_VERSION() int
+pure fn TRACE_FLAG_HAS_INDEX() int
+pure fn TRACE_KIND_LOG() int
+pure fn TRACE_KIND_SPAN_ENTER() int
+pure fn TRACE_KIND_SPAN_EXIT() int
+pure fn TRACE_KIND_METRIC() int
+pure fn TRACE_KIND_VIEW() int
+pure fn TRACE_KIND_INFER() int
+pure fn TRACE_KIND_VERIFIED() int
+pure fn TRACE_LVL_TRACE() int
+pure fn TRACE_LVL_DEBUG() int
+pure fn TRACE_LVL_INFO() int
+pure fn TRACE_LVL_WARN() int
+pure fn TRACE_LVL_ERROR() int
+pure fn TRACE_LVL_FATAL() int
+pure fn trace_verify_header(data: bytes) bool
+fn trace_save_file(path: str, data: bytes) int ! str  # effects: fs.write
+pure fn trace_frame_count(data: bytes) int
+fn trace_read_frame_at(data: bytes, offset: int) TraceFrame ! str  # effects: alloc
+fn trace_read_frame(data: bytes, index: int) TraceFrame ! str  # effects: alloc
+pure fn trace_seek_ts(data: bytes, target_ts_ns: int) int
+fn trace_load_file(path: str, max_bytes: int) bytes ! str  # effects: fs.read,alloc
+fn authority_keygen(key_id: str, seed32: bytes) AuthorityKey ! str  # effects: alloc
+fn trace_auth_mldsa87_new(key_id: str, seed32: bytes) AuthorityKey ! str  # effects: alloc
+fn trace_auth_mldsa87_from_secret(key_id: str, pk2592: bytes, sk4896: bytes) AuthorityKey ! str  # effects: alloc
+fn authority_from_secret(key_id: str, pk: bytes, sk: bytes) AuthorityKey ! str  # effects: alloc
+pure fn authority_key_id(auth: AuthorityKey) str
+fn authority_public_key(auth: AuthorityKey) bytes  # effects: alloc
+fn authority_public_key_hex(auth: AuthorityKey) str  # effects: alloc
+pure fn authority_is_active(auth: AuthorityKey) bool
+pure fn authority_sig_alg(auth: AuthorityKey) int
+fn authority_destroy(auth: AuthorityKey)
+fn verified_verify(vs: VerifiedState) bool  # effects: alloc
+fn verified_verify_signed(vs: VerifiedState, expected_pk: bytes) bool  # effects: alloc
+fn verified_verify_mldsa87(vs: VerifiedState, expected_pk2592: bytes) bool  # effects: alloc
+fn verified_verify_link(prev: VerifiedState, next_vs: VerifiedState) bool  # effects: alloc
+fn verified_verify_link_signed(prev: VerifiedState, next_vs: VerifiedState, expected_pk: bytes) bool  # effects: alloc
+fn verified_genesis(domain: str, payload: bytes) VerifiedState ! str  # effects: alloc
+fn verified_advance(prev: VerifiedState, payload: bytes) VerifiedState ! str  # effects: alloc
+fn verified_genesis_signed(auth: AuthorityKey, domain: str, payload: bytes, rnd32: bytes) VerifiedState ! str  # effects: alloc
+fn verified_advance_signed(prev: VerifiedState, auth: AuthorityKey, payload: bytes, rnd32: bytes) VerifiedState ! str  # effects: alloc
+fn verified_genesis_str(domain: str, payload: str) VerifiedState ! str  # effects: alloc
+fn verified_advance_str(prev: VerifiedState, payload: str) VerifiedState ! str  # effects: alloc
+fn verified_genesis_int(domain: str, val: int) VerifiedState ! str  # effects: alloc
+fn verified_advance_int(prev: VerifiedState, val: int) VerifiedState ! str  # effects: alloc
+fn verified_genesis_signed_str(auth: AuthorityKey, domain: str, payload: str, rnd32: bytes) VerifiedState ! str  # effects: alloc
+fn verified_advance_signed_str(prev: VerifiedState, auth: AuthorityKey, payload: str, rnd32: bytes) VerifiedState ! str  # effects: alloc
+pure fn verified_seq(vs: VerifiedState) int
+pure fn verified_is_signed(vs: VerifiedState) bool
+pure fn verified_sig_alg(vs: VerifiedState) int
+pure fn verified_domain(vs: VerifiedState) str
+pure fn verified_authority_id(vs: VerifiedState) str
+fn verified_payload_bytes(vs: VerifiedState) bytes  # effects: alloc
+fn verified_payload_str(vs: VerifiedState) str
+pure fn verified_payload_int(vs: VerifiedState) int ! str
+fn verified_hash(vs: VerifiedState) bytes  # effects: alloc
+fn verified_hash_hex(vs: VerifiedState) str  # effects: alloc
+fn verified_prev_hash(vs: VerifiedState) bytes  # effects: alloc
+fn verified_pubkey(vs: VerifiedState) bytes  # effects: alloc
+fn verified_signature(vs: VerifiedState) bytes  # effects: alloc
+fn verified_encode(vs: VerifiedState) bytes ! str  # effects: alloc
+fn verified_decode(raw: bytes) VerifiedState ! str  # effects: alloc
+fn verified_decode_signed(raw: bytes, expected_pk: bytes) VerifiedState ! str  # effects: alloc
+fn trace_extract_verified(data: bytes, frame_index: int) VerifiedState ! str  # effects: alloc
+fn trace_verify_verified_chain(data: bytes, expected_pk: bytes) int ! str  # effects: alloc
+fn trace_verify_mldsa87(data: bytes, expected_pk2592: bytes) int ! str  # effects: alloc
+```
+
+### `std/vec` (`std/vec.spar`)
+
+- **Purpose:** HNSW vector similarity search index
+- **Required capabilities:** `alloc`
+- **Import syntax:** `use std/vec allow alloc`
+
+**Records:**
+
+- `record HnswIndex` (104 B packed): `{ dim: int, max_n: int, m_cap: int, ef_search: int, metric: int, count: int, entry_node: int, top_layer: int, rng_state: int, vecs: Tensor, adj: [int], deg: [int], node_lvl: [int] }`
+  - method: `fn init(d: int, cap: int, m: int, ef: int, met: int)  # effects: alloc`
+  - method: `fn insert(q: Tensor) int  # effects: alloc`
+  - method: `fn search_topk(q: Tensor, k: int, out_ids: [int], out_dists: Tensor) int  # effects: alloc`
+  - method: `fn destroy()`
+
+**Exported Functions (4):**
+
+```text
+fn vec_l2_sq_row(vecs: Tensor, row_a: int, q: Tensor, dim: int) float
+fn vec_l2_sq_rows(vecs: Tensor, row_a: int, row_b: int, dim: int) float
+fn vec_cosine_dist_row(vecs: Tensor, row_a: int, q: Tensor, dim: int) float
+fn vec_cosine_dist_rows(vecs: Tensor, row_a: int, row_b: int, dim: int) float
+```
+
+### `std/view` (`std/view.spar`)
+
+- **Purpose:** Declarative visual notebook API over `.spartrace`
+- **Required capabilities:** `fs.read`, `fs.write`, `alloc`, `clock`
+- **Import syntax:** `use std/view allow fs.read, fs.write, alloc, clock`
+
+**Exported Functions (15):**
+
+```text
+pure fn VIEW_SUB_MD() int
+pure fn VIEW_SUB_TENSOR() int
+pure fn VIEW_SUB_TABLE() int
+pure fn VIEW_SUB_DIFF_TENSOR() int
+pure fn VIEW_SUB_DAG() int
+fn view_section_begin(tr: TraceRecorder, title: str) int  # effects: alloc,clock
+fn view_section_end(tr: TraceRecorder, sid: int, start_ns: int, title: str)  # effects: alloc,clock
+fn view_md(tr: TraceRecorder, text: str)  # effects: alloc,clock
+fn view_metric(tr: TraceRecorder, name: str, val: float)  # effects: alloc,clock
+fn view_tensor(tr: TraceRecorder, title: str, t: Tensor)  # effects: alloc,clock
+fn view_diff_tensor(tr: TraceRecorder, title: str, expected: Tensor, actual: Tensor)  # effects: alloc,clock
+fn view_table(tr: TraceRecorder, title: str, total_rows: int, clean_rows: int, null_cells: int, bad_rows: int)  # effects: alloc,clock
+fn view_table_preview(tr: TraceRecorder, title: str, stats4: [int], preview_tsv: str)  # effects: alloc,clock
+fn view_dag(tr: TraceRecorder, title: str, edges_nl: str)  # effects: alloc,clock
+fn view_infer_token(tr: TraceRecorder, tok_str: str, logit: float, valid_cnt: int, vocab_sz: int)  # effects: alloc,clock
+```
+
+### `std/x509` (`std/x509.spar`)
+
+- **Purpose:** RFC 5280 / RFC 6125 X.509 certificate verifier
+- **Required capabilities:** `alloc`
+- **Import syntax:** `use std/x509 allow alloc`
+
+**Records:**
+
+- `record X509Cert` (104 B packed): `{ version: int, not_before_unix: int, not_after_unix: int, is_ca: bool, has_pathlen: bool, pathlen: int, has_key_usage: bool, ku_digital_sig: bool, ku_key_cert_sign: bool, has_san: bool, has_eku: bool, eku_server_auth: bool, tbs_raw: bytes, issuer_raw: bytes, subject_raw: bytes, spki_raw: bytes, sig_alg_raw: bytes, sig_val: bytes, san_raw: bytes, common_name: str }`
+
+**Exported Functions (14):**
+
+```text
+fn x509_pack_push_der(packed: bytes, der: bytes)
+fn x509_pack_append_der(packed: bytes, der: bytes) bytes  # effects: alloc
+fn x509_pack_der_chain(a: bytes, b: bytes) bytes  # effects: alloc
+fn x509_pack_count(packed: bytes) int ! str
+fn x509_pack_get(packed: bytes, idx: int) bytes ! str  # effects: alloc
+fn x509_b64_decode(s: str) bytes ! str  # effects: alloc
+fn x509_pem_to_der_list(pem_bundle: str) bytes ! str  # effects: alloc
+fn x509_parse_cert(cert_der: bytes) X509Cert ! str  # effects: alloc
+fn x509_extract_spki(cert_der: bytes, out_kind: [int], out_aux: bytes) bytes ! str  # effects: alloc
+fn x509_verify_cert_sig(child_der: bytes, issuer_der: bytes) bool ! str  # effects: alloc
+fn x509_check_pqc_policy(cert: X509Cert, policy_id: int) bool ! str  # effects: alloc
+fn x509_match_hostname(cert_der: bytes, hostname: str) bool ! str  # effects: alloc
+fn x509_verify_chain(chain_packed: bytes, ca_bundle_pem: str, hostname: str, now_unix_s: int) int ! str  # effects: alloc
+fn x509_verify_chain_pqc(chain_packed: bytes, ca_bundle_pem: str, hostname: str, now_unix_s: int, policy_id: int) int ! str  # effects: alloc
+```
+
+---
+
+## Part 3 — All 10 Verified Idiomatic Recipes (Live from `spar guide export --format=llm`)
+
+### Recipe 01: Minimal Pure Binary Under Kernel Sandbox (`hello_sandbox`)
+
+- **Source:** [`guide/01_hello_sandbox.spar`](guide/01_hello_sandbox.spar) | **Allows:** `stdout` | **Tags:** core, hello, sandbox, capabilities, pure
+
+```spar
+# GUIDE hello_sandbox | Minimal Pure Binary Under Kernel Sandbox
+# ALLOWS: stdout | TAGS: core, hello, sandbox, capabilities, pure
+# ANTIPATTERN: Never declare broad ambient allows (fs.read, net.connect, proc) for pure compute tasks; keep each binary at least privilege
+
+allow stdout
+
+pure fn greet_score(base: int, bonus: int) int {
+    return (base * 2) + bonus
+}
+
+run {
+    score = greet_score(18, 6)
+    print("hello spar sandbox: score={score}")
+}
+```
+
+### Recipe 02: Auto-Packed Records, Exhaustive Choices, Causal Errors & LIFO Defer (`records_choices_errors`)
+
+- **Source:** [`guide/02_records_choices_errors.spar`](guide/02_records_choices_errors.spar) | **Allows:** `stdout` | **Tags:** core, record, choice, match, errors, try, defer
+
+```spar
+# GUIDE records_choices_errors | Auto-Packed Records, Exhaustive Choices, Causal Errors & LIFO Defer
+# ALLOWS: stdout | TAGS: core, record, choice, match, errors, try, defer
+# ANTIPATTERN: Never ignore fallible T ! E return values (triggers E0703) or leave choice matches non-exhaustive (triggers E0701)
+
+allow stdout
+
+record TaskSpec {
+    id: 1..100000 = 1
+    priority: 1..5 = 3
+    retries: 0..10 = 2
+    name: str
+    check retries <= 10
+}
+
+choice DispatchOutcome {
+    Accepted(int)
+    Deferred(int)
+    Rejected(int)
+}
+
+pure fn parse_port(raw: int) int ! str {
+    if (raw < 1024) or (raw > 65535) {
+        fail "port out of unprivileged range 1024..65535"
+    }
+    return raw
+}
+
+pure fn validate_endpoint(port: int) int ! str {
+    p = try parse_port(port) with "validating service endpoint"
+    return p
+}
+
+pure fn describe_outcome(out: DispatchOutcome) str {
+    match out {
+        Accepted(w) { return "accepted by worker #{w}" }
+        Deferred(ms) { return "deferred {ms}ms" }
+        Rejected(c) { return "rejected code={c}" }
+    }
+    return "unknown"
+}
+
+fn run_with_cleanup(port: int) int {
+    defer { print("cleanup: step 1 (runs last)") }
+    defer { print("cleanup: step 2 (runs first, LIFO)") }
+
+    ok_port = validate_endpoint(port) catch err {
+        print("caught error root={err_root(err)}")
+        8080
+    }
+    return ok_port
+}
+
+run {
+    spec = TaskSpec(id: 42, priority: 1, name: "reindex")
+    a = describe_outcome(Accepted(7))
+    b = describe_outcome(Deferred(250))
+    c = describe_outcome(Rejected(429))
+
+    good = validate_endpoint(8443) or 8080
+    fallback = run_with_cleanup(80)
+    print("task={spec.name} id={spec.id} good={good} fallback={fallback}")
+    print("outcomes: {a} | {b} | {c}")
+}
+```
+
+### Recipe 03: Ranged Integers, Inline Contracts & Bounded Proof Verification (`contracts_and_prove`)
+
+- **Source:** [`guide/03_contracts_and_prove.spar`](guide/03_contracts_and_prove.spar) | **Allows:** `stdout` | **Tags:** contracts, given, ensure, check, prove, range, safety
+
+```spar
+# GUIDE contracts_and_prove | Ranged Integers, Inline Contracts & Bounded Proof Verification
+# ALLOWS: stdout | TAGS: contracts, given, ensure, check, prove, range, safety
+# ANTIPATTERN: Never validate invariants only in ad-hoc caller comments; encode ranges (1..65535) and given/ensure contracts so `spar check --prove` catches bugs with E0605 counterexamples
+
+allow stdout
+
+record NetPolicy {
+    listen_port: 1..65535 = 8080
+    max_conns: 1..4096 = 128
+    timeout_ms: 100..60000 = 5000
+    check max_conns >= 1
+}
+
+# Intentional E0605 counterexample: `spar test` passes the concrete examples below,
+# while `spar check --prove` catches `1 + INT64_MAX` integer overflow (`E0605`)
+# because `a` and `b` lack an upper bound.
+pure fn bounded_add(a: int, b: int) int {
+    given a >= 0 and b >= 0
+    ensure it >= a
+    return a + b
+}
+
+pure fn apply_cap(val: int, cap: int) int {
+    given val >= 0 and cap > 0
+    ensure it >= 0 and it <= cap
+    if val > cap {
+        return cap
+    }
+    return val
+}
+
+example bounded_add {
+    bounded_add(10, 5) == 15
+    bounded_add(0, 42) == 42
+}
+
+example apply_cap {
+    apply_cap(250, 100) == 100
+    apply_cap(40, 100) == 40
+    apply_cap(0, 10) == 0
+}
+
+run {
+    pol = NetPolicy(listen_port: 8443, max_conns: 256, timeout_ms: 3000)
+    total = bounded_add(pol.max_conns, 64)
+    capped = apply_cap(total, 300)
+    print("policy port={pol.listen_port} total={total} capped={capped}")
+}
+```
+
+### Recipe 04: Zero-Overhead Monomorphized Generics & Static Trait Bounds (`generics_and_traits`)
+
+- **Source:** [`guide/04_generics_and_traits.spar`](guide/04_generics_and_traits.spar) | **Allows:** `stdout` | **Tags:** generics, traits, impl, monomorphization, polymorphism
+
+```spar
+# GUIDE generics_and_traits | Zero-Overhead Monomorphized Generics & Static Trait Bounds
+# ALLOWS: stdout | TAGS: generics, traits, impl, monomorphization, polymorphism
+# ANTIPATTERN: Never leave an impl block incomplete (triggers E0802) or pass a type that does not implement a required <T: Trait> bound (triggers E0803)
+
+allow stdout
+
+trait Measurable {
+    pure fn weight() int
+    pure fn label() str
+}
+
+record ModelChunk {
+    bytes_kb: int
+    tag: str
+}
+
+impl Measurable for ModelChunk {
+    pure fn weight() int { return bytes_kb }
+    pure fn label() str { return tag }
+}
+
+record IndexShard {
+    vectors: int
+    shard_id: str
+}
+
+impl Measurable for IndexShard {
+    pure fn weight() int { return vectors * 4 }
+    pure fn label() str { return shard_id }
+}
+
+record Pair<K, V> {
+    first: K
+    second: V
+
+    pure fn key() K { return first }
+}
+
+pure fn clamp_generic<T>(x: T, lo: T, hi: T) T {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+pure fn combined_weight<T: Measurable>(a: T, b: T) int {
+    return a.weight() + b.weight()
+}
+
+run {
+    ci = clamp_generic<int>(150, 0, 100)
+    cf = clamp_generic<float>(0.25, 0.5, 1.0)
+
+    c1 = ModelChunk(bytes_kb: 256, tag: "embed")
+    c2 = ModelChunk(bytes_kb: 512, tag: "mlp")
+    cw = combined_weight<ModelChunk>(c1, c2)
+
+    s1 = IndexShard(vectors: 100, shard_id: "s0")
+    s2 = IndexShard(vectors: 150, shard_id: "s1")
+    sw = combined_weight<IndexShard>(s1, s2)
+
+    p = Pair<str, int>(first: c1.label(), second: cw)
+    print("clamped=({ci}, {cf}) chunks_kb={cw} shards_w={sw} pair={p.key()}:{p.second}")
+}
+```
+
+### Recipe 05: Post-Quantum ML-KEM-768, AEAD, BLAKE3 & Secret Zeroization (`secret_and_crypto`)
+
+- **Source:** [`guide/05_secret_and_crypto.spar`](guide/05_secret_and_crypto.spar) | **Allows:** `stdout, alloc` | **Tags:** crypto, pqc, ml-kem, blake3, aead, secret, security
+
+```spar
+# GUIDE secret_and_crypto | Post-Quantum ML-KEM-768, AEAD, BLAKE3 & Secret Zeroization
+# ALLOWS: stdout, alloc | TAGS: crypto, pqc, ml-kem, blake3, aead, secret, security
+# ANTIPATTERN: Never print, interpolate, or format a Secret value (e.g. `print(sec)` or `"{sec}"` triggers compile-time error E0407); always zeroize with `defer { _ = secret_zero(sec) }`
+
+allow stdout
+allow alloc
+
+use std/crypto allow alloc
+
+run {
+    # 1. BLAKE3 fast cryptographic hash
+    digest = blake3_hex("spar-pqc-guide")
+
+    # 2. Post-quantum NIST FIPS 203 ML-KEM-768 key encapsulation + Hybrid X25519+ML-KEM-768
+    d = bytes_new(32)
+    z = bytes_new(32)
+    m = bytes_new(32)
+    x_priv = bytes_new(32)
+    x_eph = bytes_new(32)
+    for i in 0..32 {
+        bytes_push(d, (i * 3) % 251)
+        bytes_push(z, (32 + (i * 5)) % 251)
+        bytes_push(m, (64 + (i * 7)) % 251)
+        bytes_push(x_priv, (96 + i) % 251)
+        bytes_push(x_eph, (128 + i) % 251)
+    }
+
+    hpk = bytes_new(1232)
+    hsk = bytes_new(2448)
+    hct = bytes_new(1136)
+    _kg = hybrid_kem_keygen(d, z, x_priv, hpk, hsk)
+
+    ss_sender = hybrid_kem_encaps(hpk, m, x_eph, hct) catch e {
+        print("encaps failed: {e}")
+        exit(1)
+        bytes_new(1)
+    }
+    ss_recv = hybrid_kem_decaps(hsk, hct) catch e {
+        print("decaps failed: {e}")
+        exit(1)
+        bytes_new(1)
+    }
+
+    # 3. Wrap derived key material in mlock'd Secret with deterministic LIFO zeroization
+    sec = secret_from_bytes(ss_sender)
+    defer { _z = secret_zero(sec) }
+    sec_len = len(sec)
+    # Anti-pattern (compile-time E0407): print(sec) or print("{sec}") is forbidden!
+
+    # 4. Authenticated encryption with XChaCha20-Poly1305 using the hybrid shared secret
+    nonce24 = bytes_new(24)
+    for i in 0..24 { bytes_push(nonce24, i + 1) }
+    aad = str_to_bytes("guide:v1")
+    pt = str_to_bytes("post-quantum confidential payload")
+    sealed = aead_xchacha20_poly1305_seal(ss_sender, nonce24, aad, pt)
+    opened = aead_xchacha20_poly1305_open(ss_recv, nonce24, aad, sealed) catch e {
+        print("aead open failed: {e}")
+        exit(1)
+        bytes_new(1)
+    }
+
+    kem_match = ct_eq_bytes(ss_sender, ss_recv)
+    aead_match = ct_eq_bytes(opened, pt)
+    if (not kem_match) or (not aead_match) {
+        print("crypto verification failed")
+        exit(1)
+    }
+    print("blake3={str_slice(digest, 0, 16)}... kem_ok={kem_match} aead_ok={aead_match} secret_bytes={sec_len}")
+}
+```
+
+### Recipe 06: Durable Crash-Safe KV Store under Landlock (`durable_kv_store`)
+
+- **Source:** [`guide/06_durable_kv_store.spar`](guide/06_durable_kv_store.spar) | **Allows:** `stdout, alloc, fs.read, fs.write` | **Tags:** kv, storage, wal, sstable, compaction, crash-recovery, sandbox
+
+```spar
+# GUIDE durable_kv_store | Durable Crash-Safe KV Store under Landlock
+# ALLOWS: stdout, alloc, fs.read, fs.write | TAGS: kv, storage, wal, sstable, compaction, crash-recovery, sandbox
+# ANTIPATTERN: Never omit fs_write_file_sync/WAL checks or ignore KvStore errors; always scope fs.read/fs.write to the exact data directory
+
+allow stdout
+allow alloc
+allow fs.read("/tmp")
+allow fs.write("/tmp")
+
+use std/kv allow fs.read, fs.write, alloc
+use std/fs allow fs.read, fs.write, alloc
+
+fn open_fresh_store(store_dir: str) KvStore {
+    kv = KvStore(
+        dir: "",
+        wal_path: "",
+        sst_path: "",
+        wal_buf: "",
+        keys: seq_new(1),
+        vals: seq_new(1),
+        alive: seq_new(1),
+        live_count: 0,
+        wal_records: 0,
+        corrupt_frames: 0
+    )
+    kv.init(store_dir)
+    return kv
+}
+
+run {
+    store_dir = "/tmp"
+    wal_p = "/tmp/wal.log"
+    sst_p = "/tmp/data.sst"
+    _z1 = fs_write_file_sync(wal_p, bytes_new(0))
+    _z2 = fs_write_file_sync(sst_p, bytes_new(0))
+    defer {
+        _c1 = fs_write_file_sync(wal_p, bytes_new(0))
+        _c2 = fs_write_file_sync(sst_p, bytes_new(0))
+    }
+
+    kv = open_fresh_store(store_dir)
+    r0 = kv.open()
+    if r0 < 0 {
+        print("kv open failed")
+        exit(1)
+    }
+
+    _p1 = kv.put("cfg:host", "127.0.0.1")
+    _p2 = kv.put("cfg:port", "8443")
+    _p3 = kv.put("cfg:port", "9443")
+    _p4 = kv.put("tmp:token", "ephemeral")
+    _d1 = kv.delete("tmp:token")
+
+    compacted = kv.compact()
+    _p5 = kv.put("state:epoch", "7")
+
+    # Simulate power-loss crash with a bad checksum frame + truncated tail in WAL
+    cur_wal = fs_read_str(wal_p) catch _e { "" }
+    _w = fs_write_str(wal_p, cur_wal + "P|626164|76616c|0000000000000000\nP|partial") catch _e { 0 }
+
+    # Reopen into a fresh KvStore to verify SSTable + WAL crash recovery
+    kv2 = open_fresh_store(store_dir)
+    replayed = kv2.open()
+    port_val = kv2.get("cfg:port") or "MISSING"
+    epoch_val = kv2.get("state:epoch") or "MISSING"
+    deleted_gone = is_none(kv2.get("tmp:token"))
+    cfg_keys = kv2.scan_prefix("cfg:")
+
+    ok = (compacted == 2) and
+         ((replayed == 3) and
+          ((kv2.corrupt_frames == 2) and
+           ((port_val == "9443") and ((epoch_val == "7") and (deleted_gone and (len(cfg_keys) == 2))))))
+    if not ok {
+        print("kv verification failed")
+        exit(1)
+    }
+    print("kv_ok=true compacted={compacted} replayed={replayed} corrupt_skipped={kv2.corrupt_frames} port={port_val} epoch={epoch_val}")
+}
+```
+
+### Recipe 07: Arrow Columnar Table, CsvQuarantine & Pure JSON Summary (`arrow_table_quarantine`)
+
+- **Source:** [`guide/07_arrow_table_quarantine.spar`](guide/07_arrow_table_quarantine.spar) | **Allows:** `stdout, alloc` | **Tags:** table, arrow, quarantine, csv, json, etl, data
+
+```spar
+# GUIDE arrow_table_quarantine | Arrow Columnar Table, CsvQuarantine & Pure JSON Summary
+# ALLOWS: stdout, alloc | TAGS: table, arrow, quarantine, csv, json, etl, data
+# ANTIPATTERN: Never drop or panic on corrupt CSV rows silently; route bad rows to CsvQuarantine and check Arrow validity bitmaps before aggregating
+
+allow stdout
+allow alloc
+
+use std/table allow alloc
+use std/json
+
+run {
+    csv_raw = "sensor,reading\nalpha,120\nbeta,null\ngamma,245\ndelta,NaN\nepsilon,185\nbad_row_no_comma\nzeta,99999\neta,160\n"
+
+    q = CsvQuarantine(
+        clean_keys: table_empty_strs(),
+        clean_vals: table_empty_ints(),
+        valid_bm: table_empty_ints(),
+        bad_rows: table_empty_strs(),
+        bad_reasons: table_empty_strs()
+    )
+    q.ingest_kv_csv(csv_raw, true, 0, 1000)
+
+    valid_cnt = bitmap_valid_count(q.valid_bm, q.clean_rows)
+    null_cnt = bitmap_null_count(q.valid_bm, q.clean_rows)
+    sum_gt_150 = table_filter_gt_sum(q.clean_vals, q.valid_bm, q.clean_rows, 150)
+    stats = table_col_stats(q.clean_vals, q.valid_bm, q.clean_rows)
+
+    summary = "\{" +
+        json_kv_int("total_rows", q.total_rows) + "," +
+        json_kv_int("clean_rows", q.clean_rows) + "," +
+        json_kv_int("valid_cells", valid_cnt) + "," +
+        json_kv_int("null_cells", null_cnt) + "," +
+        json_kv_int("quarantined", q.quarantined_rows) + "," +
+        json_kv_int("sum_gt_150", sum_gt_150) + "," +
+        json_kv_int("min_val", stats[4]) + "," +
+        json_kv_int("max_val", stats[5]) + "\}"
+
+    valid_json = json_validate_obj(summary) catch e {
+        print("invalid json: {e}")
+        exit(1)
+        false
+    }
+    parsed_q = json_get_int(summary, "quarantined") catch _e { -1 }
+    if (not valid_json) or ((parsed_q != 2) or (sum_gt_150 != 590)) {
+        print("table quarantine verification failed")
+        exit(1)
+    }
+    print(summary)
+}
+```
+
+### Recipe 08: Offline-Runnable DNS, X.509 System CA, TLS 1.3 Hybrid PQC & HTTPS URL Validation (`https_pqc_and_x509`)
+
+- **Source:** [`guide/08_https_pqc_and_x509.spar`](guide/08_https_pqc_and_x509.spar) | **Allows:** `stdout, alloc, clock, net.connect, fs.read` | **Tags:** https, tls, pqc, x509, dns, security, networking
+
+```spar
+# GUIDE https_pqc_and_x509 | Offline-Runnable DNS, X.509 System CA, TLS 1.3 Hybrid PQC & HTTPS URL Validation
+# ALLOWS: stdout, alloc, clock, net.connect, fs.read | TAGS: https, tls, pqc, x509, dns, security, networking
+# ANTIPATTERN: Never leave TlsConfig with both ca_pem and cert_pin_sha256 empty (fails closed) or set insecure_skip_verify: true in production; never accept unvalidated HTTP URLs
+
+allow stdout
+allow alloc
+allow clock
+allow net.connect
+allow fs.read("/etc/ssl/certs")
+
+use std/crypto allow alloc
+use std/dns allow net.connect, fs.read, alloc
+use std/x509 allow alloc
+use std/tls allow net.connect, alloc
+use std/https allow net.connect, fs.read, clock, alloc
+
+run {
+    # 1. Strict HTTPS URL parsing (rejects plain http://, fragments #, userinfo @)
+    u = https_parse_url("https://api.example.com:8443/v1/models") catch e {
+        print("url parse failed: {e}")
+        exit(1)
+        ParsedUrl(host: "", port: 0, path: "")
+    }
+    bad_rejected = false
+    _bad = https_parse_url("http://insecure.example.com/") catch _e {
+        bad_rejected = true
+        ParsedUrl(host: "", port: 0, path: "")
+    }
+
+    # 2. Pure RFC 1035 DNS packet builder & resolv.conf parser (offline)
+    dns_pkt = dns_build_query(0x4242, u.host) catch e {
+        print("dns query failed: {e}")
+        exit(1)
+        bytes_new(1)
+    }
+    ns_csv = dns_parse_resolv_conf("nameserver 1.1.1.1\nnameserver 9.9.9.9\n")
+
+    # 3. Load & parse Linux system root CA bundle with pure-Spar X.509 DER/PEM parser
+    ca_pem = https_load_system_ca() catch e {
+        print("system CA load failed: {e}")
+        exit(1)
+        ""
+    }
+    packed_roots = x509_pem_to_der_list(ca_pem) catch e {
+        print("PEM parse failed: {e}")
+        exit(1)
+        bytes_new(1)
+    }
+    root_count = x509_pack_count(packed_roots) catch _e { 0 }
+    first_der = x509_pack_get(packed_roots, 0) catch _e { bytes_new(1) }
+    first_cert = x509_parse_cert(first_der) catch e {
+        print("cert parse failed: {e}")
+        exit(1)
+        _x509_empty_cert()
+    }
+
+    # 4. Construct fail-closed Hybrid PQC TLS 1.3 config & RFC 8446 0x11EC ClientHello
+    now = clock_unix_sec()
+    cfg = TlsConfig(
+        port: u.port,
+        sni: u.host,
+        ca_pem: ca_pem,
+        now_unix_s: now,
+        timeout_ms: 5000,
+        hybrid_pqc: true,
+        require_pqc: true,
+        insecure_skip_verify: false
+    )
+
+    # Verify fail-closed TlsConfig rejects missing trust anchor BEFORE opening a socket
+    empty_cfg = TlsConfig(port: 443, sni: u.host, timeout_ms: 1000)
+    fail_closed_ok = false
+    _r = tls_exchange_config("127.0.0.1", empty_cfg, str_to_bytes("GET / HTTP/1.1\r\n\r\n")) catch _e {
+        fail_closed_ok = true
+        TlsResult(data: bytes_new(1), negotiated_group: 0, cert_sha256: "", chain_depth: 0, got_close_notify: false)
+    }
+
+    # Build a real Hybrid X25519+ML-KEM-768 (0x11EC) ClientHello offline
+    seed_d = bytes_new(32)
+    seed_z = bytes_new(32)
+    x_priv = bytes_new(32)
+    for i in 0..32 {
+        bytes_push(seed_d, (i + 11) % 251)
+        bytes_push(seed_z, (i + 47) % 251)
+        bytes_push(x_priv, (i + 83) % 251)
+    }
+    hpk = bytes_new(1232)
+    hsk = bytes_new(2448)
+    _hkg = hybrid_kem_keygen(seed_d, seed_z, x_priv, hpk, hsk)
+    ch = tls_build_hybrid_pqc_client_hello(cfg.sni, seed_d, hpk, x25519_public_key(x_priv))
+
+    ok = bad_rejected and ((len(dns_pkt) > 20) and ((root_count > 10) and (first_cert.is_ca and (fail_closed_ok and (len(ch) > 1300)))))
+    if not ok {
+        print("https/pqc/x509 verification failed")
+        exit(1)
+    }
+    print("url={u.host}:{u.port}{u.path} dns_ns={ns_csv} ca_roots={root_count} pqc_ch_bytes={len(ch)} fail_closed={fail_closed_ok}")
+}
+```
+
+### Recipe 09: Structured Scope Timeouts & Deterministic Fault-Injected Network Simulation (`deterministic_sim_async`)
+
+- **Source:** [`guide/09_deterministic_sim_async.spar`](guide/09_deterministic_sim_async.spar) | **Allows:** `stdout, alloc, clock` | **Tags:** async, sim, scope, timeout, epoll, deterministic, testing
+
+```spar
+# GUIDE deterministic_sim_async | Structured Scope Timeouts & Deterministic Fault-Injected Network Simulation
+# ALLOWS: stdout, alloc, clock | TAGS: async, sim, scope, timeout, epoll, deterministic, testing
+# ANTIPATTERN: Never rely on wall-clock sleeps or unseeded randomness in distributed tests; use `scope timeout` + `std/async` `SimNet` under `spar sim --seed=42`
+
+allow stdout
+allow alloc
+allow clock
+
+use std/async allow alloc, clock
+
+run {
+    # 1. Structured lexical timeout scope (virtualized under `spar sim`, timerfd under `--sandbox`)
+    exp_before = false
+    exp_after = false
+    scope timeout(30) {
+        exp_before = scope_expired()
+        async_sleep_ms(40)
+        exp_after = scope_expired()
+    }
+
+    # 2. FoundationDB-style deterministic fault-injected message bus (`SimNet`)
+    net = SimNet(
+        drop_pct: 0,
+        max_jitter_ms: 0,
+        part_node: -1,
+        sent: 0,
+        dropped: 0,
+        delivered: 0,
+        q_deliver: ints_new(1),
+        q_src: ints_new(1),
+        q_dst: ints_new(1),
+        q_val: ints_new(1),
+        q_active: ints_new(1)
+    )
+    if sim_is_active() {
+        net.init(20, 15)
+    } else {
+        net.init(0, 0)
+    }
+
+    # Partition node 2 briefly, verify packet drop, then heal and send batch
+    net.set_partition(2)
+    part_dropped = not net.send(0, 2, 999, 10)
+    net.heal_partition()
+    for i in 1..13 {
+        _s = net.send(i % 3, (i + 1) % 3, i * 10, 5)
+    }
+
+    # Drain all scheduled events in virtual time (0 ms wall-clock wait)
+    msg = ints_new(3)
+    checksum = 0
+    for net.advance_to_next_event() >= 0 {
+        for net.poll_next(msg) {
+            checksum = ((checksum * 31) + msg[2] + sim_now_ms()) % 1000000007
+        }
+    }
+
+    ok = (not exp_before) and (exp_after and (part_dropped and ((net.sent == 13) and (net.delivered > 0))))
+    if not ok {
+        print("sim verification failed")
+        exit(1)
+    }
+    print("sim_active={sim_is_active()} scope_ok=true sent={net.sent} delivered={net.delivered} dropped={net.dropped} checksum={checksum}")
+}
+```
+
+### Recipe 10: Zero-Pixel .spartrace Flight Recorder & Visual Notebook API (`trace_and_visual_view`)
+
+- **Source:** [`guide/10_trace_and_visual_view.spar`](guide/10_trace_and_visual_view.spar) | **Allows:** `stdout, clock, alloc, fs.read, fs.write` | **Tags:** trace, view, observability, tensor, notebook, spartrace
+
+```spar
+# GUIDE trace_and_visual_view | Zero-Pixel .spartrace Flight Recorder & Visual Notebook API
+# ALLOWS: stdout, clock, alloc, fs.read, fs.write | TAGS: trace, view, observability, tensor, notebook, spartrace
+# ANTIPATTERN: Never emit ad-hoc print debugging for tensors and DAGs in production pipelines; record structured `.spartrace` frames via `std/view` and strip cleanly with `--strip-view`
+
+allow stdout
+allow clock
+allow alloc
+allow fs.read("/tmp")
+allow fs.write("/tmp")
+
+use std/trace allow clock, alloc, fs.read, fs.write
+use std/view allow clock, alloc, fs.read, fs.write
+
+run {
+    tr = TraceRecorder(
+        buf: bytes_new(1),
+        meta: ints_new(1),
+        idx_ts: ints_new(1),
+        idx_off: ints_new(1)
+    )
+    tr.init(65536)
+
+    sid = view_section_begin(tr, "Inference Diagnostics")
+    t0 = tr.span_start_ns()
+    view_md(tr, "# Spar Trace Guide\nStructured flight-recorder trace ready for `spar view --tui` or `--html`.")
+    view_dag(tr, "Pipeline", "Load->Quantize\nQuantize->Decode")
+
+    ref_t = tensor_zeros(4, 4)
+    q8_t = tensor_zeros(4, 4)
+    for r in 0..4 {
+        for c in 0..4 {
+            v = (((r * 4) + c) as float) * 0.125
+            tensor_set(ref_t, r, c, v)
+            tensor_set(q8_t, r, c, v + 0.004)
+        }
+    }
+    view_tensor(tr, "FP64 Reference", ref_t)
+    view_diff_tensor(tr, "FP64 vs Q8 Diff", ref_t, q8_t)
+    view_infer_token(tr, "\"ok\"", 10.5, 2, 32000)
+    view_metric(tr, "snr_db", 44.2)
+    view_section_end(tr, sid, t0, "Inference Diagnostics")
+    tr.log(TRACE_LVL_INFO(), "guide trace completed")
+
+    data = tr.finalize()
+    if not trace_verify_header(data) {
+        print("in-memory spartrace verification failed")
+        exit(1)
+    }
+
+    out_path = "/tmp/spar_guide_trace.spartrace"
+    written = trace_save_file(out_path, data) catch e {
+        print("save failed: {e}")
+        exit(1)
+        0
+    }
+    disk = fs_read(out_path)
+    if (len(disk) != written) or (not trace_verify_header(disk)) {
+        print("on-disk spartrace verification failed")
+        exit(1)
+    }
+
+    print("trace_ok=true bytes={written} frames={tr.frame_count()} index={tr.index_count()} path={out_path}")
+}
+```

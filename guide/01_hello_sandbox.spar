@@ -1,0 +1,16 @@
+# @guide id: hello_sandbox
+# @title: Minimal Pure Binary Under Kernel Sandbox
+# @tags: core, hello, sandbox, capabilities, pure
+# @allows: stdout
+# @antipattern: Never declare broad ambient allows (fs.read, net.connect, proc) for pure compute tasks; keep each binary at least privilege
+
+allow stdout
+
+pure fn greet_score(base: int, bonus: int) int {
+    return (base * 2) + bonus
+}
+
+run {
+    score = greet_score(18, 6)
+    print("hello spar sandbox: score={score}")
+}
