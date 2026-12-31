@@ -1,0 +1,1070 @@
+# std/table.spar — Apache Arrow-compatible columnar tables, validity bitmaps,
+# fused zero-allocation pipelines & two-tier Quarantine data error handling.
+# Zero C, Zero ambient I/O authority — `allow alloc` ONLY.
+# Import with: `use std/table allow alloc`
+# (Importing without explicit `allow alloc` is rejected with E0406.)
+
+allow alloc
+
+# -----------------------------------------------------------------------------
+# 1. Internal Helpers (_tbl_*)
+# -----------------------------------------------------------------------------
+
+pure fn _tbl_hex_byte(v: int) int {
+    d = v & 15
+    if d < 10 { return 48 + d }
+    return 87 + d
+}
+
+fn _tbl_json_escape(s: str) str {
+    n = len(s)
+    need_any = false
+    for i in 0..n {
+        c = str_byte(s, i)
+        if (c == 34) or ((c == 92) or (c < 32)) {
+            need_any = true
+            break
+        }
+    }
+    if not need_any { return s }
+    buf = bytes_new((n * 6) + 16)
+    for i in 0..n {
+        c = str_byte(s, i)
+        if c == 34 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 34)
+        } elif c == 92 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 92)
+        } elif c == 10 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 110)
+        } elif c == 13 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 114)
+        } elif c == 9 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 116)
+        } elif c < 32 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 117)
+            bytes_push(buf, 48)
+            bytes_push(buf, 48)
+            bytes_push(buf, _tbl_hex_byte(c >> 4))
+            bytes_push(buf, _tbl_hex_byte(c))
+        } else {
+            bytes_push(buf, c)
+        }
+    }
+    return str_slice(buf, 0, len(buf))
+}
+
+pure fn _tbl_popcount64(x: int) int {
+    v = x
+    c = 0
+    for v != 0 {
+        v = v & (v -% 1)
+        c += 1
+    }
+    return c
+}
+
+pure fn _tbl_tail_mask(rem: int) int {
+    if rem <= 0 { return 0 }
+    if rem >= 64 { return -1 }
+    if rem == 63 { return ~(1 << 63) }
+    return (1 << rem) - 1
+}
+
+pure fn _tbl_is_null_token(s: str) bool {
+    if len(s) == 0 { return true }
+    if (s == "null") or (s == "NULL") { return true }
+    if (s == "NaN") or (s == "nan") { return true }
+    if (s == "NA") or (s == "N/A") { return true }
+    return false
+}
+
+# Exact overflow-checked signed 64-bit integer parser:
+# Accepts [INT64_MIN = -9223372036854775808 .. INT64_MAX = 9223372036854775807]
+# without mod-2^64 wraparound or overflow trap.
+pure fn _tbl_parse_int64(s: str, out_val: [int]) bool {
+    n = len(s)
+    if (n == 0) or (len(out_val) < 1) { return false }
+    p = 0
+    neg = false
+    c0 = str_byte(s, 0)
+    if c0 == 45 {
+        neg = true
+        p = 1
+    } elif c0 == 43 {
+        p = 1
+    }
+    if p >= n { return false }
+    lim_div = 922337203685477580
+    acc = 0
+    hit_min = false
+    for p < n {
+        c = str_byte(s, p)
+        if (c < 48) or (c > 57) { return false }
+        d = c - 48
+        if hit_min { return false }
+        if acc > lim_div { return false }
+        if acc == lim_div {
+            if neg {
+                if d > 8 { return false }
+                if d == 8 {
+                    hit_min = true
+                    p += 1
+                    continue
+                }
+            } else {
+                if d > 7 { return false }
+            }
+        }
+        acc = (acc * 10) + d
+        p += 1
+    }
+    if hit_min {
+        ints_set(out_val, 0, (-9223372036854775807) - 1)
+        return true
+    }
+    if neg {
+        ints_set(out_val, 0, 0 - acc)
+    } else {
+        ints_set(out_val, 0, acc)
+    }
+    return true
+}
+
+# RFC-4180 single CSV field parser.
+# Stores decoded field into `out_str[out_slot]` and next index into `out_next[0]`.
+# Returns: 0 = ended at EOL, 1 = ended at comma, -1 = unclosed quote, -2 = malformed quoted field
+fn _tbl_parse_csv_field(line: str, pos_in: int, out_str: [str], out_slot: int, out_next: [int]) int {
+    n = len(line)
+    p = pos_in
+    for (p < n) and ((str_byte(line, p) == 32) or (str_byte(line, p) == 9)) {
+        p += 1
+    }
+    if (p < n) and (str_byte(line, p) == 34) {
+        p += 1
+        qbuf = bytes_new((n - p) + 16)
+        closed = false
+        for p < n {
+            c = str_byte(line, p)
+            if c == 34 {
+                if ((p + 1) < n) and (str_byte(line, p + 1) == 34) {
+                    bytes_push(qbuf, 34)
+                    p += 2
+                    continue
+                }
+                closed = true
+                p += 1
+                break
+            }
+            bytes_push(qbuf, c)
+            p += 1
+        }
+        if not closed { return -1 }
+        val = str_slice(qbuf, 0, len(qbuf))
+        for (p < n) and ((str_byte(line, p) == 32) or (str_byte(line, p) == 9)) {
+            p += 1
+        }
+        if p >= n {
+            out_str[out_slot] = val
+            ints_set(out_next, 0, n)
+            return 0
+        }
+        if str_byte(line, p) == 44 {
+            out_str[out_slot] = val
+            ints_set(out_next, 0, p + 1)
+            return 1
+        }
+        return -2
+    }
+    start = pos_in
+    for (p < n) and (str_byte(line, p) != 44) {
+        if str_byte(line, p) == 34 { return -2 }
+        p += 1
+    }
+    raw_f = str_trim(str_slice(line, start, p))
+    out_str[out_slot] = raw_f
+    if p < n {
+        ints_set(out_next, 0, p + 1)
+        return 1
+    }
+    ints_set(out_next, 0, n)
+    return 0
+}
+
+# -----------------------------------------------------------------------------
+# 2. Apache Arrow-Compatible LSB-First Validity Bitmaps
+#    64 rows per int64 word: bit (row & 63) of word (row >> 6)
+#    1 = valid (non-null), 0 = null / invalid
+# -----------------------------------------------------------------------------
+
+pure fn bitmap_word_count(nrows: int) int {
+    if nrows <= 0 { return 0 }
+    return (nrows + 63) / 64
+}
+
+pure fn bitmap_byte_len(nrows: int) int {
+    if nrows <= 0 { return 0 }
+    return (nrows + 7) / 8
+}
+
+fn bitmap_new(nrows: int)[int] {
+    words = bitmap_word_count(nrows)
+    return ints_new(words)
+}
+
+fn bitmap_all_valid(nrows: int)[int] {
+    words = bitmap_word_count(nrows)
+    bm = ints_new(words)
+    if nrows <= 0 { return bm }
+    full = nrows >> 6
+    for w in 0..full {
+        ints_set(bm, w, -1)
+    }
+    rem = nrows & 63
+    if rem > 0 {
+        ints_set(bm, full, _tbl_tail_mask(rem))
+    }
+    return bm
+}
+
+pure fn bitmap_is_valid(bm: [int], row: int) bool {
+    if row < 0 { return false }
+    w = row >> 6
+    if w >= len(bm) { return false }
+    b = row & 63
+    return ((bm[w] >> b) & 1) == 1
+}
+
+fn bitmap_set_valid(bm: [int], row: int, ok: bool) {
+    if row < 0 { return }
+    w = row >> 6
+    if w >= len(bm) { return }
+    mask = 1 << (row & 63)
+    if ok {
+        ints_set(bm, w, bm[w] | mask)
+    } else {
+        ints_set(bm, w, bm[w] & (~mask))
+    }
+}
+
+pure fn bitmap_valid_count(bm: [int], nrows: int) int {
+    if nrows <= 0 { return 0 }
+    nwords = len(bm)
+    full = nrows >> 6
+    rem = nrows & 63
+    total = 0
+    limit = full
+    if limit > nwords { limit = nwords }
+    for w in 0..limit {
+        total += _tbl_popcount64(bm[w])
+    }
+    if (rem > 0) and (full < nwords) {
+        total += _tbl_popcount64(bm[full] & _tbl_tail_mask(rem))
+    }
+    return total
+}
+
+pure fn bitmap_null_count(bm: [int], nrows: int) int {
+    if nrows <= 0 { return 0 }
+    return nrows - bitmap_valid_count(bm, nrows)
+}
+
+# -----------------------------------------------------------------------------
+# 3. Columnar Records & Single-Pass Fused Zero-Allocation Pipelines
+# -----------------------------------------------------------------------------
+
+record IntColStats {
+    count: int = 0
+    valid_count: int = 0
+    null_count: int = 0
+    sum_val: int = 0
+    min_val: int = 0
+    max_val: int = 0
+    check count >= 0
+    check valid_count >= 0
+    check null_count >= 0
+
+    fn compute(vals: [int], valid_bm: [int], nrows: int) {
+        n = nrows
+        if n < 0 { n = 0 }
+        if n > len(vals) { n = len(vals) }
+        count = n
+        valid_count = 0
+        null_count = 0
+        sum_val = 0
+        min_val = 0
+        max_val = 0
+        for i in 0..n {
+            if bitmap_is_valid(valid_bm, i) {
+                v = vals[i]
+                if valid_count == 0 {
+                    min_val = v
+                    max_val = v
+                } else {
+                    if v < min_val { min_val = v }
+                    if v > max_val { max_val = v }
+                }
+                sum_val += v
+                valid_count += 1
+            } else {
+                null_count += 1
+            }
+        }
+    }
+}
+
+record QuarantineStats {
+    total_rows: int = 0
+    clean_rows: int = 0
+    quarantined_rows: int = 0
+    null_cells: int = 0
+    check total_rows >= 0
+    check clean_rows >= 0
+    check quarantined_rows >= 0
+    check null_cells >= 0
+}
+
+pure fn table_filter_gt_sum(vals: [int], valid_bm: [int], nrows: int, threshold: int) int {
+    n = nrows
+    if n <= 0 { return 0 }
+    if n > len(vals) { n = len(vals) }
+    acc = 0
+    for i in 0..n {
+        if bitmap_is_valid(valid_bm, i) {
+            v = vals[i]
+            if v > threshold {
+                acc += v
+            }
+        }
+    }
+    return acc
+}
+
+pure fn table_filter_gt_count(vals: [int], valid_bm: [int], nrows: int, threshold: int) int {
+    n = nrows
+    if n <= 0 { return 0 }
+    if n > len(vals) { n = len(vals) }
+    cnt = 0
+    for i in 0..n {
+        if bitmap_is_valid(valid_bm, i) {
+            if vals[i] > threshold {
+                cnt += 1
+            }
+        }
+    }
+    return cnt
+}
+
+pure fn table_filter_range_sum(vals: [int], valid_bm: [int], nrows: int, lo: int, hi: int) int {
+    n = nrows
+    if n <= 0 { return 0 }
+    if n > len(vals) { n = len(vals) }
+    acc = 0
+    for i in 0..n {
+        if bitmap_is_valid(valid_bm, i) {
+            v = vals[i]
+            if (v >= lo) and (v <= hi) {
+                acc += v
+            }
+        }
+    }
+    return acc
+}
+
+# Pure single-pass fused stats writing 6 slots into caller buffer `out6`:
+#   [0]=count, [1]=valid_count, [2]=null_count, [3]=sum_val, [4]=min_val, [5]=max_val
+pure fn table_col_stats_into(vals: [int], valid_bm: [int], nrows: int, out6: [int]) {
+    if len(out6) < 6 { return }
+    n = nrows
+    if n < 0 { n = 0 }
+    if n > len(vals) { n = len(vals) }
+    vc = 0
+    nc = 0
+    sv = 0
+    mn = 0
+    mx = 0
+    for i in 0..n {
+        if bitmap_is_valid(valid_bm, i) {
+            v = vals[i]
+            if vc == 0 {
+                mn = v
+                mx = v
+            } else {
+                if v < mn { mn = v }
+                if v > mx { mx = v }
+            }
+            sv += v
+            vc += 1
+        } else {
+            nc += 1
+        }
+    }
+    ints_set(out6, 0, n)
+    ints_set(out6, 1, vc)
+    ints_set(out6, 2, nc)
+    ints_set(out6, 3, sv)
+    ints_set(out6, 4, mn)
+    ints_set(out6, 5, mx)
+}
+
+# Heap-safe allocating wrapper returning `[count, valid_count, null_count, sum, min, max]`
+fn table_col_stats(vals: [int], valid_bm: [int], nrows: int)[int] {
+    out6 = ints_new(6)
+    table_col_stats_into(vals, valid_bm, nrows, out6)
+    return out6
+}
+
+# Single-pass fused null-skipping group-by sum populating `out_sums` in place.
+# Returns the number of distinct keys in `out_sums`.
+# Overflow contract: signed int64 addition follows SparLang's checked-arithmetic
+# Trap 101 contract (deterministic fail-closed trap on int64 overflow, never silent wrap).
+# For fallible `! str` overflow handling on tabular data, use `std/csv`'s `csv_table_group_sum_int`.
+fn table_group_sum(keys: [str], vals: [int], valid_bm: [int], nrows: int, out_sums: {str: int}) int {
+    n = nrows
+    if n <= 0 { return len(out_sums) }
+    if n > len(keys) { n = len(keys) }
+    if n > len(vals) { n = len(vals) }
+    i64_min = (-9223372036854775807) - 1
+    for i in 0..n {
+        if bitmap_is_valid(valid_bm, i) {
+            k = keys[i]
+            prev = 0
+            if has(out_sums, k) {
+                prev = out_sums[k] or i64_min
+            }
+            out_sums[k] = prev + vals[i]
+        }
+    }
+    return len(out_sums)
+}
+
+# Single-pass fused null-skipping group-by count populating `out_counts` in place.
+fn table_group_count(keys: [str], valid_bm: [int], nrows: int, out_counts: {str: int}) int {
+    n = nrows
+    if n <= 0 { return len(out_counts) }
+    if n > len(keys) { n = len(keys) }
+    for i in 0..n {
+        if bitmap_is_valid(valid_bm, i) {
+            k = keys[i]
+            prev = out_counts[k] or 0
+            out_counts[k] = prev + 1
+        }
+    }
+    return len(out_counts)
+}
+
+# -----------------------------------------------------------------------------
+# 4. Two-Tier Data Error Ingestion with Quarantine Dead-Letter Routing
+#    Tier 1: Empty / "null" / "NULL" / "NaN" / "NA" value cell -> kept as row
+#            with Arrow validity bit = 0 (`null_cells += 1`).
+#    Tier 2: Malformed row (missing comma, extra column, empty key, non-integer
+#            value, or out-of-range) -> routed to `bad_rows` + `bad_reasons`
+#            without aborting or corrupting the clean columnar batch.
+# -----------------------------------------------------------------------------
+
+fn table_empty_strs()[str] {
+    s: [str] = seq_new(4)
+    return s
+}
+
+fn table_empty_ints()[int] {
+    return ints_new(0)
+}
+
+record CsvQuarantine {
+    clean_keys: [str]
+    clean_vals: [int]
+    valid_bm: [int]
+    bad_rows: [str]
+    bad_reasons: [str]
+    total_rows: int = 0
+    clean_rows: int = 0
+    quarantined_rows: int = 0
+    null_cells: int = 0
+    check total_rows >= 0
+    check clean_rows >= 0
+    check quarantined_rows >= 0
+    check null_cells >= 0
+
+    fn ingest_kv_csv(csv_text: str, has_header: bool, min_val: int, max_val: int) {
+        ck: [str] = seq_new(16)
+        cv: [int] = seq_new(16)
+        cf: [int] = seq_new(16)
+        br: [str] = seq_new(8)
+        breas: [str] = seq_new(8)
+
+        tot = 0
+        nulls = 0
+        skipped_hdr = not has_header
+        slen = len(csv_text)
+        pos = 0
+        fnext = ints_new(1)
+        pbuf = ints_new(1)
+
+        for pos < slen {
+            line_end = pos
+            for (line_end < slen) and (str_byte(csv_text, line_end) != 10) {
+                line_end += 1
+            }
+            raw_end = line_end
+            if (raw_end > pos) and (str_byte(csv_text, raw_end - 1) == 13) {
+                raw_end -= 1
+            }
+            raw_line = str_slice(csv_text, pos, raw_end)
+            pos = line_end + 1
+
+            trimmed_line = str_trim(raw_line)
+            if len(trimmed_line) == 0 {
+                continue
+            }
+            if not skipped_hdr {
+                skipped_hdr = true
+                continue
+            }
+
+            tot += 1
+            fvals = ["", ""]
+            st1 = _tbl_parse_csv_field(raw_line, 0, fvals, 0, fnext)
+            if st1 == -1 {
+                push(br, raw_line)
+                push(breas, "unclosed quote in key field")
+                continue
+            }
+            if st1 == -2 {
+                push(br, raw_line)
+                push(breas, "malformed quoted key field")
+                continue
+            }
+            if st1 == 0 {
+                push(br, raw_line)
+                push(breas, "missing comma delimiter")
+                continue
+            }
+
+            st2 = _tbl_parse_csv_field(raw_line, fnext[0], fvals, 1, fnext)
+            if st2 == -1 {
+                push(br, raw_line)
+                push(breas, "unclosed quote in value field")
+                continue
+            }
+            if st2 == -2 {
+                push(br, raw_line)
+                push(breas, "malformed quoted value field")
+                continue
+            }
+            if st2 == 1 {
+                push(br, raw_line)
+                push(breas, "unexpected extra column")
+                continue
+            }
+
+            key = fvals[0]
+            if len(key) == 0 {
+                push(br, raw_line)
+                push(breas, "empty key")
+                continue
+            }
+
+            raw_val = str_trim(fvals[1])
+            if _tbl_is_null_token(raw_val) {
+                push(ck, key)
+                push(cv, 0)
+                push(cf, 0)
+                nulls += 1
+                continue
+            }
+
+            if not _tbl_parse_int64(raw_val, pbuf) {
+                push(br, raw_line)
+                push(breas, "non-integer value: " + raw_val)
+                continue
+            }
+
+            v = pbuf[0]
+            if (v < min_val) or (v > max_val) {
+                push(br, raw_line)
+                push(breas, "value out of range: " + raw_val)
+                continue
+            }
+
+            push(ck, key)
+            push(cv, v)
+            push(cf, 1)
+        }
+
+        cn = len(cv)
+        bm = bitmap_new(cn)
+        for j in 0..cn {
+            if cf[j] == 1 {
+                bitmap_set_valid(bm, j, true)
+            }
+        }
+
+        clean_keys = ck
+        clean_vals = cv
+        valid_bm = bm
+        bad_rows = br
+        bad_reasons = breas
+        total_rows = tot
+        clean_rows = cn
+        quarantined_rows = len(br)
+        null_cells = nulls
+    }
+}
+
+# -----------------------------------------------------------------------------
+# 5. Apache Arrow-Compatible Metadata & Quarantine JSON Export
+# -----------------------------------------------------------------------------
+
+fn table_arrow_schema_json(table_name: str, col_name: str, nrows: int, null_cnt: int) str {
+    n = nrows
+    if n < 0 { n = 0 }
+    nc = null_cnt
+    if nc < 0 { nc = 0 }
+    if nc > n { nc = n }
+    bm_bytes = bitmap_byte_len(n)
+    data_bytes = n * 8
+    tn = _tbl_json_escape(table_name)
+    cn = _tbl_json_escape(col_name)
+    return "\{\"format\":\"apache-arrow-c-data-compatible\",\"table\":\"" + tn +
+        "\",\"row_count\":" + int_to_str(n) +
+        ",\"columns\":[\{\"name\":\"" + cn +
+        "\",\"dtype\":\"int64\",\"nullable\":true,\"length\":" + int_to_str(n) +
+        ",\"null_count\":" + int_to_str(nc) +
+        ",\"validity_bitmap_order\":\"lsb-first\",\"validity_bitmap_bytes\":" + int_to_str(bm_bytes) +
+        ",\"data_buffer_bytes\":" + int_to_str(data_bytes) + "\}]\}"
+}
+
+pure fn table_quarantine_summary_json(total_rows: int, clean_rows: int, quarantined_rows: int, null_cells: int) str {
+    return "\{\"total_rows\":" + int_to_str(total_rows) +
+        ",\"clean_rows\":" + int_to_str(clean_rows) +
+        ",\"quarantined_rows\":" + int_to_str(quarantined_rows) +
+        ",\"null_cells\":" + int_to_str(null_cells) + "\}"
+}
+
+# -----------------------------------------------------------------------------
+# 6. Additive Columnar Analytics & Selection Helpers
+# -----------------------------------------------------------------------------
+
+record TableGroups {
+    keys: [str]
+    vals: [int]
+    count: int
+}
+
+# Group-by count across all valid rows in `keys` returning distinct keys in
+# first-seen order alongside their counts (null rows skipped via `bm`).
+fn table_group_count_all(keys: [str], bm: [int]) TableGroups {
+    n = len(keys)
+    gkeys: [str] = seq_new(16)
+    gvals: [int] = seq_new(16)
+    kidx: {str: int} = {}
+    for i in 0..n {
+        if bitmap_is_valid(bm, i) {
+            k = keys[i]
+            pos = kidx[k] or -1
+            if pos < 0 {
+                kidx[k] = len(gkeys)
+                push(gkeys, k)
+                push(gvals, 1)
+            } else {
+                ints_set(gvals, pos, gvals[pos] + 1)
+            }
+        }
+    }
+    return TableGroups(keys: gkeys, vals: gvals, count: len(gkeys))
+}
+
+# Group-by sum across all valid rows in `keys`/`vals` returning distinct keys
+# in first-seen order alongside their sums.
+# Overflow contract: signed int64 addition follows SparLang's checked-arithmetic
+# Trap 101 contract (consistent with `table_group_sum`, never silent wrap).
+# For fallible `! str` overflow handling on tabular data, use `std/csv`'s `csv_table_group_sum_int`.
+fn table_group_sum_all(keys: [str], vals: [int], bm: [int]) TableGroups {
+    n = len(keys)
+    if len(vals) < n { n = len(vals) }
+    gkeys: [str] = seq_new(16)
+    gvals: [int] = seq_new(16)
+    kidx: {str: int} = {}
+    for i in 0..n {
+        if bitmap_is_valid(bm, i) {
+            k = keys[i]
+            pos = kidx[k] or -1
+            if pos < 0 {
+                kidx[k] = len(gkeys)
+                push(gkeys, k)
+                push(gvals, vals[i])
+            } else {
+                ints_set(gvals, pos, gvals[pos] + vals[i])
+            }
+        }
+    }
+    return TableGroups(keys: gkeys, vals: gvals, count: len(gkeys))
+}
+
+# Return row indices of valid rows whose values fall in `[min_v, max_v]`.
+fn table_filter_range_indices(vals: [int], bm: [int], min_v: int, max_v: int)[int] {
+    n = len(vals)
+    out: [int] = seq_new(16)
+    if min_v > max_v { return out }
+    for i in 0..n {
+        if bitmap_is_valid(bm, i) {
+            v = vals[i]
+            if (v >= min_v) and (v <= max_v) {
+                push(out, i)
+            }
+        }
+    }
+    return out
+}
+
+# Return row indices of the top `k` valid rows in descending value order
+# (ties broken by smaller row index first, O(N log N) stable merge sort).
+fn table_top_k_indices(vals: [int], bm: [int], k: int)[int] {
+    out: [int] = seq_new(16)
+    if k <= 0 { return out }
+    n = len(vals)
+    valid_idxs: [int] = seq_new(n + 1)
+    for i in 0..n {
+        if bitmap_is_valid(bm, i) {
+            push(valid_idxs, i)
+        }
+    }
+    vn = len(valid_idxs)
+    if vn == 0 { return out }
+
+    order = ints_new(vn)
+    tmp = ints_new(vn)
+    for i in 0..vn {
+        ints_set(order, i, valid_idxs[i])
+    }
+
+    width = 1
+    for width < vn {
+        left = 0
+        for left < vn {
+            mid = left + width
+            if mid > vn { mid = vn }
+            right = left + (width * 2)
+            if right > vn { right = vn }
+            i = left
+            j = mid
+            m = left
+            for (i < mid) and (j < right) {
+                va = vals[order[i]]
+                vb = vals[order[j]]
+                # Descending order; tie-break preserves earlier index (left <= right).
+                if va >= vb {
+                    ints_set(tmp, m, order[i])
+                    i += 1
+                } else {
+                    ints_set(tmp, m, order[j])
+                    j += 1
+                }
+                m += 1
+            }
+            for i < mid {
+                ints_set(tmp, m, order[i])
+                i += 1
+                m += 1
+            }
+            for j < right {
+                ints_set(tmp, m, order[j])
+                j += 1
+                m += 1
+            }
+            for t in left..right {
+                ints_set(order, t, tmp[t])
+            }
+            left = right
+        }
+        width = width * 2
+    }
+
+    lim = k
+    if lim > vn { lim = vn }
+    for i in 0..lim {
+        push(out, order[i])
+    }
+    return out
+}
+
+# -----------------------------------------------------------------------------
+# 7. Columnar Quarantine Bitmasks (`SPAR-QUARANTINE-V1`)
+# -----------------------------------------------------------------------------
+
+pure fn QERR_NONE() int { return 0 }
+
+pure fn QERR_NULL() int { return 1 }
+
+pure fn QERR_TYPE() int { return 2 }
+
+pure fn QERR_RANGE() int { return 3 }
+
+pure fn QERR_SCHEMA() int { return 4 }
+
+pure fn QERR_TRUNCATED() int { return 5 }
+
+pure fn QERR_DUPLICATE() int { return 6 }
+
+pure fn QERR_CUSTOM() int { return 7 }
+
+record QuarantineMask {
+    nrows: int
+    valid_bm: [int]
+    error_codes: [int]
+    quarantined_count: int
+    check nrows >= 0
+    check quarantined_count >= 0
+    check quarantined_count <= nrows
+
+    fn mark_quarantined(row: int, code: int) {
+        if (row < 0) or (row >= nrows) { return }
+        c = code
+        if c <= 0 { c = 7 }
+        if bitmap_is_valid(valid_bm, row) {
+            bitmap_set_valid(valid_bm, row, false)
+            quarantined_count += 1
+        }
+        if row < len(error_codes) {
+            ints_set(error_codes, row, c)
+        }
+    }
+
+    fn mark_valid(row: int) {
+        if (row < 0) or (row >= nrows) { return }
+        if not bitmap_is_valid(valid_bm, row) {
+            bitmap_set_valid(valid_bm, row, true)
+            if quarantined_count > 0 {
+                quarantined_count -= 1
+            }
+        }
+        if row < len(error_codes) {
+            ints_set(error_codes, row, 0)
+        }
+    }
+
+    pure fn is_clean(row: int) bool {
+        if (row < 0) or (row >= nrows) { return false }
+        return bitmap_is_valid(valid_bm, row)
+    }
+
+    pure fn is_quarantined(row: int) bool {
+        if (row < 0) or (row >= nrows) { return false }
+        return not bitmap_is_valid(valid_bm, row)
+    }
+
+    pure fn error_code(row: int) int {
+        if (row < 0) or ((row >= nrows) or (row >= len(error_codes))) { return 0 }
+        return error_codes[row]
+    }
+
+    pure fn clean_count() int {
+        return nrows - quarantined_count
+    }
+
+    pure fn quarantine_rate_bps() int {
+        if nrows <= 0 { return 0 }
+        if quarantined_count > (9223372036854775807 / 10000) {
+            d = nrows / 10000
+            if d <= 0 { return 10000 }
+            return quarantined_count / d
+        }
+        return (quarantined_count * 10000) / nrows
+    }
+
+    fn merge_and(other: QuarantineMask) {
+        lim = nrows
+        if other.nrows < lim { lim = other.nrows }
+        for i in 0..lim {
+            if bitmap_is_valid(valid_bm, i) and (not other.is_clean(i)) {
+                c = other.error_code(i)
+                if c <= 0 { c = 7 }
+                mark_quarantined(i, c)
+            }
+        }
+    }
+
+    fn clean_indices()[int] {
+        out: [int] = seq_new((nrows - quarantined_count) + 1)
+        for i in 0..nrows {
+            if bitmap_is_valid(valid_bm, i) {
+                push(out, i)
+            }
+        }
+        return out
+    }
+
+    fn quarantined_indices()[int] {
+        out: [int] = seq_new(quarantined_count + 1)
+        for i in 0..nrows {
+            if not bitmap_is_valid(valid_bm, i) {
+                push(out, i)
+            }
+        }
+        return out
+    }
+
+    fn to_envelope_json(source_id: str) str {
+        c_null = 0
+        c_type = 0
+        c_range = 0
+        c_schema = 0
+        c_trunc = 0
+        c_dup = 0
+        c_custom = 0
+        for i in 0..nrows {
+            if not bitmap_is_valid(valid_bm, i) {
+                ec = error_code(i)
+                if ec == 1 {
+                    c_null += 1
+                } elif ec == 2 {
+                    c_type += 1
+                } elif ec == 3 {
+                    c_range += 1
+                } elif ec == 4 {
+                    c_schema += 1
+                } elif ec == 5 {
+                    c_trunc += 1
+                } elif ec == 6 {
+                    c_dup += 1
+                } else {
+                    c_custom += 1
+                }
+            }
+        }
+        sid = _tbl_json_escape(source_id)
+        return "\{\"format\":\"SPAR-QUARANTINE-V1\",\"source_id\":\"" + sid +
+            "\",\"nrows\":" + int_to_str(nrows) +
+            ",\"clean_rows\":" + int_to_str(clean_count()) +
+            ",\"quarantined_rows\":" + int_to_str(quarantined_count) +
+            ",\"quarantine_rate_bps\":" + int_to_str(quarantine_rate_bps()) +
+            ",\"error_counts\":\{\"null\":" + int_to_str(c_null) +
+            ",\"type\":" + int_to_str(c_type) +
+            ",\"range\":" + int_to_str(c_range) +
+            ",\"schema\":" + int_to_str(c_schema) +
+            ",\"truncated\":" + int_to_str(c_trunc) +
+            ",\"duplicate\":" + int_to_str(c_dup) +
+            ",\"custom\":" + int_to_str(c_custom) + "\}\}"
+    }
+}
+
+fn quarantine_mask_new(nrows_in: int) QuarantineMask {
+    n = nrows_in
+    if n < 0 { n = 0 }
+    return QuarantineMask(
+        nrows: n,
+        valid_bm: bitmap_all_valid(n),
+        error_codes: ints_new(n),
+        quarantined_count: 0
+    )
+}
+
+fn quarantine_validate_range_int(vals: [int], valid_bm: [int], min_v: int, max_v: int, qm: QuarantineMask) int {
+    m = qm
+    flagged = 0
+    n = m.nrows
+    vn = len(vals)
+    lim = n
+    if vn < lim { lim = vn }
+    for i in 0..lim {
+        if m.is_clean(i) {
+            if not bitmap_is_valid(valid_bm, i) {
+                m.mark_quarantined(i, QERR_NULL())
+                flagged += 1
+            } else {
+                v = vals[i]
+                if (v < min_v) or (v > max_v) {
+                    m.mark_quarantined(i, QERR_RANGE())
+                    flagged += 1
+                }
+            }
+        }
+    }
+    if lim < n {
+        for j in lim..n {
+            if m.is_clean(j) {
+                m.mark_quarantined(j, QERR_TRUNCATED())
+                flagged += 1
+            }
+        }
+    }
+    return flagged
+}
+
+fn quarantine_validate_finite_float(vals: [float], valid_bm: [int], min_v: float, max_v: float, qm: QuarantineMask) int {
+    m = qm
+    flagged = 0
+    n = m.nrows
+    vn = len(vals)
+    lim = n
+    if vn < lim { lim = vn }
+    bounds_nan = (min_v != min_v) or (max_v != max_v)
+    for i in 0..lim {
+        if m.is_clean(i) {
+            if not bitmap_is_valid(valid_bm, i) {
+                m.mark_quarantined(i, QERR_NULL())
+                flagged += 1
+            } else {
+                v = vals[i]
+                if (v != v) or ((v - v) != 0.0) {
+                    m.mark_quarantined(i, QERR_TYPE())
+                    flagged += 1
+                } elif bounds_nan or ((v < min_v) or (v > max_v)) {
+                    m.mark_quarantined(i, QERR_RANGE())
+                    flagged += 1
+                }
+            }
+        }
+    }
+    if lim < n {
+        for j in lim..n {
+            if m.is_clean(j) {
+                m.mark_quarantined(j, QERR_TRUNCATED())
+                flagged += 1
+            }
+        }
+    }
+    return flagged
+}
+
+fn quarantine_compact_int(vals: [int], qm: QuarantineMask)[int] {
+    lim = qm.nrows
+    if len(vals) < lim { lim = len(vals) }
+    out: [int] = seq_new(qm.clean_count() + 1)
+    for i in 0..lim {
+        if qm.is_clean(i) {
+            push(out, vals[i])
+        }
+    }
+    return out
+}
+
+fn quarantine_compact_str(vals: [str], qm: QuarantineMask)[str] {
+    lim = qm.nrows
+    if len(vals) < lim { lim = len(vals) }
+    out: [str] = seq_new(qm.clean_count() + 1)
+    for i in 0..lim {
+        if qm.is_clean(i) {
+            push(out, vals[i])
+        }
+    }
+    return out
+}
+
+fn quarantine_divert_int(vals: [int], qm: QuarantineMask)[int] {
+    lim = qm.nrows
+    if len(vals) < lim { lim = len(vals) }
+    out: [int] = seq_new(qm.quarantined_count + 1)
+    for i in 0..lim {
+        if qm.is_quarantined(i) {
+            push(out, vals[i])
+        }
+    }
+    return out
+}

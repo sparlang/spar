@@ -1,0 +1,83 @@
+# Spar Flagship AI Showcase:
+# Zero-Libc, Kernel-Sandboxed (Seccomp-BPF + Landlock LSM) Structured AI Code-Review Agent
+# Zero ambient authority: explicitly scoped to stdout, env, alloc, net.connect, and fs.read("/tmp").
+
+allow stdout
+allow env
+allow alloc
+allow net.connect
+allow fs.read("/tmp")
+
+use std/json
+use std/path
+use std/log allow stdout
+use std/llm allow net.connect, alloc
+
+@schema
+choice Severity {
+    Low
+    Medium
+    High
+}
+
+@schema
+record CodeReview {
+    summary: str
+    severity: Severity
+    approved: bool
+}
+
+tool fn load_review_source(rel_path: str) str ! str {
+    if not path_is_safe_rel(rel_path) {
+        fail "rejected unsafe relative path: " + rel_path
+    }
+    full_path = path_join("/tmp", rel_path)
+    raw = fs_read(full_path)
+    n = len(raw)
+    if n > 0 {
+        return str_slice(raw, 0, n)
+    }
+    return "pure fn safe_add(a: int, b: int) int \{ return a + b \}"
+}
+
+fn review_code_with_llm(ep: LlmEndpoint, target: str, source: str) str ! str {
+    sys_prompt = "You are a strict Spar security reviewer. Return only JSON matching the schema."
+    user_prompt = "Review file " + target + ":\n" + source
+    schema = schema_json(CodeReview)
+    raw_reply = try llm_infer(ep, sys_prompt, user_prompt, schema) with "requesting structured code review"
+    _ok = try json_validate_obj(raw_reply) with "validating code review JSON"
+    summary = try json_get_str(raw_reply, "summary") with "reading review.summary"
+    severity = try json_get_str(raw_reply, "severity") with "reading review.severity"
+    approved = try json_get_bool(raw_reply, "approved") with "reading review.approved"
+    return "\{" + json_kv_str("target", target) + "," + json_kv_str("severity", severity) + "," + json_kv_bool("approved", approved) + "," + json_kv_str("summary", summary) + "\}"
+}
+
+run {
+    port_s = env_get("SPAR_LLM_PORT") or "18799"
+    port = str_to_int(port_s) or 18799
+    if (port < 1) or (port > 65535) {
+        log_err("invalid SPAR_LLM_PORT value")
+        exit(1)
+    }
+
+    model = env_get("SPAR_LLM_MODEL") or "spar-local"
+    api_key = env_get("SPAR_LLM_KEY") or ""
+    rel_path = env_get("SPAR_REVIEW_FILE") or "sample.spar"
+
+    source = load_review_source(rel_path) catch err {
+        log_err(err)
+        exit(1)
+        ""
+    }
+
+    log_info("starting sandboxed_ai_agent for " + rel_path)
+    ep = LlmEndpoint(port: port, path: "/v1/chat/completions", model: model, api_key: api_key, max_resp_bytes: 16384)
+    report = review_code_with_llm(ep, rel_path, source) catch err {
+        log_err(err)
+        exit(1)
+        ""
+    }
+
+    log_info("code review completed")
+    print(report)
+}

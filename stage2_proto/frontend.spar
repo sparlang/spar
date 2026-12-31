@@ -1,0 +1,4430 @@
+# stage2_proto/frontend.spar — Zero-C Lexer, Parser & Direct Flat-Arena Typed SSA Builder
+# 100% PURE (0 allow): imports only `stage2_proto/ir` and `std/mem`.
+#
+# Lowers SparLang source directly into flat-arena Typed SSA (SCIR-SSA) in a single pass
+# with structured control-flow phis, immediate trivial-phi elimination, and record value ops.
+
+use stage2_proto/ir
+use std/mem
+
+# ---- Token Kinds ----
+pure fn TK_EOF() int { return 0 }
+pure fn TK_ID() int { return 1 }
+pure fn TK_INT() int { return 2 }
+pure fn TK_FLT() int { return 3 }
+pure fn TK_STR() int { return 4 }
+pure fn TK_NL() int { return 5 }
+pure fn TK_GIVEN() int { return 6 }
+pure fn TK_CHOICE() int { return 7 }
+pure fn TK_MATCH() int { return 8 }
+pure fn TK_CONST() int { return 9 }
+
+pure fn TK_FN() int { return 10 }
+pure fn TK_PURE() int { return 11 }
+pure fn TK_RECORD() int { return 12 }
+pure fn TK_ALLOW() int { return 13 }
+pure fn TK_RETURN() int { return 14 }
+pure fn TK_IF() int { return 15 }
+pure fn TK_ELIF() int { return 16 }
+pure fn TK_ELSE() int { return 17 }
+pure fn TK_FOR() int { return 18 }
+pure fn TK_IN() int { return 19 }
+pure fn TK_WHILE() int { return 20 }
+pure fn TK_BREAK() int { return 21 }
+pure fn TK_CONTINUE() int { return 22 }
+pure fn TK_AND() int { return 23 }
+pure fn TK_OR() int { return 24 }
+pure fn TK_NOT() int { return 25 }
+pure fn TK_TRUE() int { return 26 }
+pure fn TK_FALSE() int { return 27 }
+pure fn TK_RUN() int { return 28 }
+pure fn TK_AS() int { return 29 }
+
+pure fn TK_LP() int { return 30 }
+pure fn TK_RP() int { return 31 }
+pure fn TK_LB() int { return 32 }
+pure fn TK_RB() int { return 33 }
+pure fn TK_LS() int { return 34 }
+pure fn TK_RS() int { return 35 }
+pure fn TK_COMMA() int { return 36 }
+pure fn TK_COLON() int { return 37 }
+pure fn TK_SEMI() int { return 38 }
+pure fn TK_DOT() int { return 39 }
+pure fn TK_DOTDOT() int { return 40 }
+pure fn TK_FATARROW() int { return 41 }
+pure fn TK_ENSURE() int { return 42 }
+pure fn TK_BANG() int { return 43 }
+pure fn TK_QMARK() int { return 44 }
+pure fn TK_FAIL() int { return 45 }
+pure fn TK_TRY() int { return 46 }
+pure fn TK_CATCH() int { return 47 }
+pure fn TK_NONE() int { return 48 }
+pure fn TK_SOME() int { return 49 }
+
+pure fn TK_PLUS() int { return 50 }
+pure fn TK_MINUS() int { return 51 }
+pure fn TK_STAR() int { return 52 }
+pure fn TK_SLASH() int { return 53 }
+pure fn TK_MOD() int { return 54 }
+pure fn TK_PLUSW() int { return 55 }
+pure fn TK_MINUSW() int { return 56 }
+pure fn TK_STARW() int { return 57 }
+pure fn TK_BAND() int { return 58 }
+pure fn TK_BOR() int { return 59 }
+pure fn TK_BXOR() int { return 60 }
+pure fn TK_SHL() int { return 61 }
+pure fn TK_SHR() int { return 62 }
+pure fn TK_BNOT() int { return 63 }
+
+pure fn TK_EQ() int { return 70 }
+pure fn TK_NE() int { return 71 }
+pure fn TK_LT() int { return 72 }
+pure fn TK_LE() int { return 73 }
+pure fn TK_GT() int { return 74 }
+pure fn TK_GE() int { return 75 }
+
+pure fn TK_ASSIGN() int { return 80 }
+pure fn TK_PLUSEQ() int { return 81 }
+pure fn TK_MINUSEQ() int { return 82 }
+pure fn TK_STAREQ() int { return 83 }
+pure fn TK_ANDEQ() int { return 84 }
+pure fn TK_OREQ() int { return 85 }
+pure fn TK_XOREQ() int { return 86 }
+pure fn TK_SHLEQ() int { return 87 }
+pure fn TK_SHREQ() int { return 88 }
+pure fn TK_PLUSWEQ() int { return 89 }
+pure fn TK_MINUSWEQ() int { return 90 }
+pure fn TK_STARWEQ() int { return 91 }
+pure fn TK_ARENA() int { return 92 }
+
+# ---- Lexer Helpers ----
+pure fn is_alpha(c: int) int {
+    if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 { return 1 }
+    return 0
+}
+
+pure fn is_dig(c: int) int {
+    if c >= 48 and c <= 57 { return 1 }
+    return 0
+}
+
+pure fn is_hex(c: int) int {
+    if (c >= 48 and c <= 57) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102) { return 1 }
+    return 0
+}
+
+pure fn push_tok(toks: [int], cnt: int, k: int, pos: int, slen: int, line: int) int {
+    # Reserve final 2 slots for guaranteed TK_EOF() + lookahead safety (Wave 18B Red-Team H4b)
+    if k != TK_EOF() and cnt >= (MAX_TOKS() - 2) { return MAX_TOKS() - 1 }
+    if cnt >= MAX_TOKS() { return cnt }
+    b = cnt * 4
+    ints_set(toks, b, k)
+    ints_set(toks, b + 1, pos)
+    ints_set(toks, b + 2, slen)
+    ints_set(toks, b + 3, line)
+    return cnt + 1
+}
+
+pure fn kw_kind(src: bytes, pos: int, slen: int) int {
+    if s2_slice_eq(src, pos, slen, "given") == 1 { return TK_GIVEN() }
+    if s2_slice_eq(src, pos, slen, "ensure") == 1 { return TK_ENSURE() }
+    if s2_slice_eq(src, pos, slen, "choice") == 1 { return TK_CHOICE() }
+    if s2_slice_eq(src, pos, slen, "match") == 1 { return TK_MATCH() }
+    if s2_slice_eq(src, pos, slen, "const") == 1 { return TK_CONST() }
+    if s2_slice_eq(src, pos, slen, "fn") == 1 { return TK_FN() }
+    if s2_slice_eq(src, pos, slen, "pure") == 1 { return TK_PURE() }
+    if s2_slice_eq(src, pos, slen, "record") == 1 { return TK_RECORD() }
+    if s2_slice_eq(src, pos, slen, "allow") == 1 { return TK_ALLOW() }
+    if s2_slice_eq(src, pos, slen, "return") == 1 { return TK_RETURN() }
+    if s2_slice_eq(src, pos, slen, "if") == 1 { return TK_IF() }
+    if s2_slice_eq(src, pos, slen, "elif") == 1 { return TK_ELIF() }
+    if s2_slice_eq(src, pos, slen, "else") == 1 { return TK_ELSE() }
+    if s2_slice_eq(src, pos, slen, "for") == 1 { return TK_FOR() }
+    if s2_slice_eq(src, pos, slen, "in") == 1 { return TK_IN() }
+    if s2_slice_eq(src, pos, slen, "while") == 1 { return TK_WHILE() }
+    if s2_slice_eq(src, pos, slen, "break") == 1 { return TK_BREAK() }
+    if s2_slice_eq(src, pos, slen, "continue") == 1 { return TK_CONTINUE() }
+    if s2_slice_eq(src, pos, slen, "and") == 1 { return TK_AND() }
+    if s2_slice_eq(src, pos, slen, "or") == 1 { return TK_OR() }
+    if s2_slice_eq(src, pos, slen, "not") == 1 { return TK_NOT() }
+    if s2_slice_eq(src, pos, slen, "true") == 1 { return TK_TRUE() }
+    if s2_slice_eq(src, pos, slen, "false") == 1 { return TK_FALSE() }
+    if s2_slice_eq(src, pos, slen, "run") == 1 { return TK_RUN() }
+    if s2_slice_eq(src, pos, slen, "as") == 1 { return TK_AS() }
+    if s2_slice_eq(src, pos, slen, "fail") == 1 { return TK_FAIL() }
+    if s2_slice_eq(src, pos, slen, "try") == 1 { return TK_TRY() }
+    if s2_slice_eq(src, pos, slen, "catch") == 1 { return TK_CATCH() }
+    if s2_slice_eq(src, pos, slen, "none") == 1 { return TK_NONE() }
+    if s2_slice_eq(src, pos, slen, "some") == 1 { return TK_SOME() }
+    if s2_slice_eq(src, pos, slen, "arena") == 1 { return TK_ARENA() }
+    return TK_ID()
+}
+
+pure fn s2_lex(src: bytes, toks: [int]) int {
+    n = len(src)
+    i = 0
+    line = 1
+    cnt = 0
+    for i < n {
+        c = bytes_get(src, i)
+        if c == 32 or c == 9 or c == 13 {
+            i += 1
+            continue
+        }
+        if c == 35 {
+            # # line comment
+            for i < n and bytes_get(src, i) != 10 { i += 1 }
+            continue
+        }
+        if c == 10 {
+            cnt = push_tok(toks, cnt, TK_NL(), i, 1, line)
+            line += 1
+            i += 1
+            continue
+        }
+        if is_alpha(c) == 1 {
+            s = i
+            for i < n and (is_alpha(bytes_get(src, i)) == 1 or is_dig(bytes_get(src, i)) == 1) {
+                i += 1
+            }
+            k = kw_kind(src, s, i - s)
+            cnt = push_tok(toks, cnt, k, s, i - s, line)
+            continue
+        }
+        if is_dig(c) == 1 {
+            s = i
+            if c == 48 and (i + 1) < n and (bytes_get(src, i + 1) == 120 or bytes_get(src, i + 1) == 88) {
+                i += 2
+                for i < n and (is_hex(bytes_get(src, i)) == 1 or bytes_get(src, i) == 95) { i += 1 }
+                cnt = push_tok(toks, cnt, TK_INT(), s, i - s, line)
+                continue
+            }
+            for i < n and (is_dig(bytes_get(src, i)) == 1 or bytes_get(src, i) == 95) { i += 1 }
+            is_f = 0
+            if i < n and bytes_get(src, i) == 46 and (i + 1) < n and is_dig(bytes_get(src, i + 1)) == 1 {
+                is_f = 1
+                i += 1
+                for i < n and (is_dig(bytes_get(src, i)) == 1 or bytes_get(src, i) == 95) { i += 1 }
+            }
+            if i < n and (bytes_get(src, i) == 101 or bytes_get(src, i) == 69) {
+                is_f = 1
+                i += 1
+                if i < n and (bytes_get(src, i) == 43 or bytes_get(src, i) == 45) { i += 1 }
+                for i < n and is_dig(bytes_get(src, i)) == 1 { i += 1 }
+            }
+            if is_f == 1 {
+                cnt = push_tok(toks, cnt, TK_FLT(), s, i - s, line)
+            } else {
+                cnt = push_tok(toks, cnt, TK_INT(), s, i - s, line)
+            }
+            continue
+        }
+        if c == 34 {
+            # String literal
+            i += 1
+            s = i
+            for i < n and bytes_get(src, i) != 34 {
+                if bytes_get(src, i) == 92 and (i + 1) < n { i += 2 }
+                else { i += 1 }
+            }
+            cnt = push_tok(toks, cnt, TK_STR(), s, i - s, line)
+            if i < n { i += 1 }
+            continue
+        }
+        # Multi-char operators
+        c2 = 0
+        c3 = 0
+        if (i + 1) < n { c2 = bytes_get(src, i + 1) }
+        if (i + 2) < n { c3 = bytes_get(src, i + 2) }
+        if c == 43 and c2 == 37 and c3 == 61 { cnt = push_tok(toks, cnt, TK_PLUSWEQ(), i, 3, line); i += 3; continue }
+        if c == 45 and c2 == 37 and c3 == 61 { cnt = push_tok(toks, cnt, TK_MINUSWEQ(), i, 3, line); i += 3; continue }
+        if c == 42 and c2 == 37 and c3 == 61 { cnt = push_tok(toks, cnt, TK_STARWEQ(), i, 3, line); i += 3; continue }
+        if c == 60 and c2 == 60 and c3 == 61 { cnt = push_tok(toks, cnt, TK_SHLEQ(), i, 3, line); i += 3; continue }
+        if c == 62 and c2 == 62 and c3 == 61 { cnt = push_tok(toks, cnt, TK_SHREQ(), i, 3, line); i += 3; continue }
+
+        if c == 46 and c2 == 46 { cnt = push_tok(toks, cnt, TK_DOTDOT(), i, 2, line); i += 2; continue }
+        if c == 43 and c2 == 37 { cnt = push_tok(toks, cnt, TK_PLUSW(), i, 2, line); i += 2; continue }
+        if c == 45 and c2 == 37 { cnt = push_tok(toks, cnt, TK_MINUSW(), i, 2, line); i += 2; continue }
+        if c == 42 and c2 == 37 { cnt = push_tok(toks, cnt, TK_STARW(), i, 2, line); i += 2; continue }
+        if c == 60 and c2 == 60 { cnt = push_tok(toks, cnt, TK_SHL(), i, 2, line); i += 2; continue }
+        if c == 62 and c2 == 62 { cnt = push_tok(toks, cnt, TK_SHR(), i, 2, line); i += 2; continue }
+        if c == 61 and c2 == 61 { cnt = push_tok(toks, cnt, TK_EQ(), i, 2, line); i += 2; continue }
+        if c == 61 and c2 == 62 { cnt = push_tok(toks, cnt, TK_FATARROW(), i, 2, line); i += 2; continue }
+        if c == 33 and c2 == 61 { cnt = push_tok(toks, cnt, TK_NE(), i, 2, line); i += 2; continue }
+        if c == 60 and c2 == 61 { cnt = push_tok(toks, cnt, TK_LE(), i, 2, line); i += 2; continue }
+        if c == 62 and c2 == 61 { cnt = push_tok(toks, cnt, TK_GE(), i, 2, line); i += 2; continue }
+        if c == 43 and c2 == 61 { cnt = push_tok(toks, cnt, TK_PLUSEQ(), i, 2, line); i += 2; continue }
+        if c == 45 and c2 == 61 { cnt = push_tok(toks, cnt, TK_MINUSEQ(), i, 2, line); i += 2; continue }
+        if c == 42 and c2 == 61 { cnt = push_tok(toks, cnt, TK_STAREQ(), i, 2, line); i += 2; continue }
+        if c == 38 and c2 == 61 { cnt = push_tok(toks, cnt, TK_ANDEQ(), i, 2, line); i += 2; continue }
+        if c == 124 and c2 == 61 { cnt = push_tok(toks, cnt, TK_OREQ(), i, 2, line); i += 2; continue }
+        if c == 94 and c2 == 61 { cnt = push_tok(toks, cnt, TK_XOREQ(), i, 2, line); i += 2; continue }
+
+        # Single-char tokens
+        if c == 40 { cnt = push_tok(toks, cnt, TK_LP(), i, 1, line) }
+        elif c == 41 { cnt = push_tok(toks, cnt, TK_RP(), i, 1, line) }
+        elif c == 123 { cnt = push_tok(toks, cnt, TK_LB(), i, 1, line) }
+        elif c == 125 { cnt = push_tok(toks, cnt, TK_RB(), i, 1, line) }
+        elif c == 91 { cnt = push_tok(toks, cnt, TK_LS(), i, 1, line) }
+        elif c == 93 { cnt = push_tok(toks, cnt, TK_RS(), i, 1, line) }
+        elif c == 44 { cnt = push_tok(toks, cnt, TK_COMMA(), i, 1, line) }
+        elif c == 58 { cnt = push_tok(toks, cnt, TK_COLON(), i, 1, line) }
+        elif c == 59 { cnt = push_tok(toks, cnt, TK_SEMI(), i, 1, line) }
+        elif c == 46 { cnt = push_tok(toks, cnt, TK_DOT(), i, 1, line) }
+        elif c == 43 { cnt = push_tok(toks, cnt, TK_PLUS(), i, 1, line) }
+        elif c == 45 { cnt = push_tok(toks, cnt, TK_MINUS(), i, 1, line) }
+        elif c == 42 { cnt = push_tok(toks, cnt, TK_STAR(), i, 1, line) }
+        elif c == 47 { cnt = push_tok(toks, cnt, TK_SLASH(), i, 1, line) }
+        elif c == 37 { cnt = push_tok(toks, cnt, TK_MOD(), i, 1, line) }
+        elif c == 38 { cnt = push_tok(toks, cnt, TK_BAND(), i, 1, line) }
+        elif c == 124 { cnt = push_tok(toks, cnt, TK_BOR(), i, 1, line) }
+        elif c == 94 { cnt = push_tok(toks, cnt, TK_BXOR(), i, 1, line) }
+        elif c == 126 { cnt = push_tok(toks, cnt, TK_BNOT(), i, 1, line) }
+        elif c == 60 { cnt = push_tok(toks, cnt, TK_LT(), i, 1, line) }
+        elif c == 62 { cnt = push_tok(toks, cnt, TK_GT(), i, 1, line) }
+        elif c == 61 { cnt = push_tok(toks, cnt, TK_ASSIGN(), i, 1, line) }
+        elif c == 33 { cnt = push_tok(toks, cnt, TK_BANG(), i, 1, line) }
+        elif c == 63 { cnt = push_tok(toks, cnt, TK_QMARK(), i, 1, line) }
+        i += 1
+    }
+    if cnt >= (MAX_TOKS() - 2) {
+        # Ensure TK_EOF sentinel is placed in reserved slots and signal overflow to caller
+        b_e1 = (MAX_TOKS() - 2) * 4
+        ints_set(toks, b_e1, TK_EOF())
+        ints_set(toks, b_e1 + 1, n)
+        ints_set(toks, b_e1 + 2, 0)
+        ints_set(toks, b_e1 + 3, line)
+        b_e2 = (MAX_TOKS() - 1) * 4
+        ints_set(toks, b_e2, TK_EOF())
+        ints_set(toks, b_e2 + 1, n)
+        ints_set(toks, b_e2 + 2, 0)
+        ints_set(toks, b_e2 + 3, line)
+        return MAX_TOKS()
+    }
+    cnt = push_tok(toks, cnt, TK_EOF(), n, 0, line)
+    return cnt
+}
+
+# ---- Number Literal Parsers ----
+pure fn parse_i64_lit(src: bytes, pos: int, slen: int) int {
+    if slen >= 2 and bytes_get(src, pos) == 48 and (bytes_get(src, pos + 1) == 120 or bytes_get(src, pos + 1) == 88) {
+        acc = 0
+        for i in 2..slen {
+            c = bytes_get(src, pos + i)
+            if c == 95 { continue }
+            d = 0
+            if c >= 48 and c <= 57 { d = c - 48 }
+            elif c >= 65 and c <= 70 { d = (c - 65) + 10 }
+            elif c >= 97 and c <= 102 { d = (c - 97) + 10 }
+            acc = (acc << 4) | d
+        }
+        return acc
+    }
+    acc = 0
+    for i in 0..slen {
+        c = bytes_get(src, pos + i)
+        if c == 95 { continue }
+        acc = (acc *% 10) +% (c - 48)
+    }
+    return acc
+}
+
+pure fn parse_f64_bits(src: bytes, pos: int, slen: int) int {
+    i = 0
+    int_part = 0.0
+    for i < slen {
+        c = bytes_get(src, pos + i)
+        if c == 95 { i += 1; continue }
+        if c == 46 or c == 101 or c == 69 { break }
+        int_part = (int_part * 10.0) + ((c - 48) as float)
+        i += 1
+    }
+    frac = 0.0
+    scale = 0.1
+    if i < slen and bytes_get(src, pos + i) == 46 {
+        i += 1
+        for i < slen {
+            c = bytes_get(src, pos + i)
+            if c == 95 { i += 1; continue }
+            if c == 101 or c == 69 { break }
+            frac = frac + (((c - 48) as float) * scale)
+            scale = scale * 0.1
+            i += 1
+        }
+    }
+    val = int_part + frac
+    if i < slen and (bytes_get(src, pos + i) == 101 or bytes_get(src, pos + i) == 69) {
+        i += 1
+        esgn = 1
+        if i < slen and bytes_get(src, pos + i) == 45 { esgn = -1; i += 1 }
+        elif i < slen and bytes_get(src, pos + i) == 43 { i += 1 }
+        exp = 0
+        for i < slen {
+            c = bytes_get(src, pos + i)
+            if is_dig(c) == 1 {
+                # Cap exponent at 400 to prevent checked-i64 overflow and CPU freeze (Wave 18B H4a)
+                if exp < 400 { exp = (exp * 10) + (c - 48) }
+            }
+            i += 1
+        }
+        p10 = 1.0
+        for k in 0..exp { p10 = p10 * 10.0 }
+        if esgn < 0 { val = val / p10 }
+        else { val = val * p10 }
+    }
+    return mem_f64_to_bits(val)
+}
+
+# ---- Parser State ----
+# pst[0] = tok_idx, pst[1] = cur_fid, pst[2] = cur_blk, pst[3] = nvars,
+# pst[4] = loop_depth, pst[5] = cur_brk_blk, pst[6] = cur_cnt_blk,
+# pst[7] = brk_sp (stack cursor in brk_stk), pst[8] = param_pool_top,
+# pst[9] = snap_sp, pst[10] = cnt_sp (stack cursor in cnt_stk), pst[11] = is_dead_blk (1 after ret/break/cont)
+# var_tbl: MAX_VARS locals * 4 ints: [name_pos, name_len, ty, cur_ssa_val]
+# snap_stk: nested snapshot stack for if/else/loops (MAX_SNAP ints)
+# brk_stk: nested stack of break/continue edge snapshots (32 * BRK_STRIDE ints = [blk, nvars, val[0..MAX_VARS-1]])
+record ParseCtx {
+    pst: [int]
+    toks: [int]
+    var_tbl: [int]
+    snap_stk: [int]
+    brk_stk: [int]
+}
+
+pure fn p_tk(p: ParseCtx, off: int) int {
+    idx = p.pst[0] + off
+    if idx < 0 or idx >= MAX_TOKS() { return 0 }
+    return p.toks[idx * 4]
+}
+
+pure fn p_pos(p: ParseCtx, off: int) int {
+    idx = p.pst[0] + off
+    if idx < 0 or idx >= MAX_TOKS() { return 0 }
+    return p.toks[idx * 4 + 1]
+}
+
+pure fn p_len(p: ParseCtx, off: int) int {
+    idx = p.pst[0] + off
+    if idx < 0 or idx >= MAX_TOKS() { return 0 }
+    return p.toks[idx * 4 + 2]
+}
+
+pure fn p_adv(p: ParseCtx) {
+    ints_set(p.pst, 0, p.pst[0] + 1)
+}
+
+pure fn p_skip_nl(p: ParseCtx) {
+    for p_tk(p, 0) == TK_NL() or p_tk(p, 0) == TK_SEMI() { p_adv(p) }
+}
+
+# Wave 26D (C1): Resolve owning module's effective capability bitmask for a function/run byte offset.
+# When `ir.meta[19] == 0` (single-file / Wasm32), returns global `ir.meta[7]`.
+# When `ir.meta[19] > 0` (multi-module), looks up `[start, end, eff_caps]` in `ir.work3` and intersects with `ir.meta[7]` (fail-closed 0 if outside all spans!).
+pure fn s2_mod_caps_for_pos(ir: SSA, pos: int) int {
+    nmods = ir.meta[19]
+    if nmods <= 0 { return ir.meta[7] }
+    for mi in 0..nmods {
+        mb = mi * 3
+        if pos >= ir.work3[mb] and pos < ir.work3[mb + 1] {
+            return ir.work3[mb + 2] & ir.meta[7]
+        }
+    }
+    return 0
+}
+
+pure fn p_err(ir: SSA, p: ParseCtx, code: int) {
+    if ir.meta[9] == 0 {
+        ints_set(ir.meta, 9, code)
+        ints_set(ir.meta, 10, p_pos(p, 0))
+    }
+}
+
+# ---- Symbol Lookups ----
+pure fn find_rec(ir: SSA, src: bytes, pos: int, slen: int) int {
+    n = ir.meta[3]
+    for i in 0..n {
+        if ir.rec_name_pos[i] < 0 { continue }
+        if s2_slices_eq(src, ir.rec_name_pos[i], ir.rec_name_len[i], pos, slen) == 1 {
+            return i
+        }
+    }
+    return -1
+}
+
+pure fn find_rec_field(ir: SSA, src: bytes, rid: int, pos: int, slen: int) int {
+    base = ir.rec_field_base[rid]
+    nf = ir.rec_nfields[rid]
+    for i in 0..nf {
+        if s2_slices_eq(src, ir.fld_name_pos[base + i], ir.fld_name_len[base + i], pos, slen) == 1 {
+            return i
+        }
+    }
+    return -1
+}
+
+pure fn find_fn(ir: SSA, src: bytes, pos: int, slen: int) int {
+    n = ir.meta[2]
+    for i in 0..n {
+        if s2_slices_eq(src, ir.fn_name_pos[i], ir.fn_name_len[i], pos, slen) == 1 {
+            return i
+        }
+    }
+    return -1
+}
+
+pure fn find_var(p: ParseCtx, src: bytes, pos: int, slen: int) int {
+    nv = p.pst[3]
+    for k in 0..nv {
+        i = (nv - 1) - k
+        b = i * 4
+        if s2_slices_eq(src, p.var_tbl[b], p.var_tbl[b + 1], pos, slen) == 1 {
+            return i
+        }
+    }
+    return -1
+}
+
+# Wave 26K: Scoped `arena N { ... }` lifetime taint & LIFO cleanup helpers
+# pst[22] = arena_depth (0..8); pst[24 + d*3 + {0:ah_ssa, 1:loop_depth, 2:saved_nvars}]
+pure fn fe_cur_arena_ah(p: ParseCtx) int {
+    d = p.pst[22]
+    if d <= 0 { return -1 }
+    return p.pst[24 + ((d - 1) * 3)]
+}
+
+pure fn fe_arena_depth(ir: SSA, v: int, depth: int) int {
+    if v < 0 or v >= ir.meta[0] { return 0 }
+    return ir.work1[v]
+}
+
+# Wave 26N: Incremental O(1) amortized 1-based source line tracker (active ONLY under `--debug-traps`, `ir.meta[25] != 0`!)
+pure fn fe_sync_line(ir: SSA, src: bytes, p: ParseCtx) {
+    if ir.meta[25] == 0 { return }
+    pos = p_pos(p, 0)
+    n = len(src)
+    if pos < 0 { pos = 0 }
+    if pos > n { pos = n }
+    last_p = p.pst[48]
+    ln = p.pst[49]
+    if ln <= 0 or pos < last_p {
+        last_p = 0
+        ln = 1
+    }
+    for i in last_p..pos {
+        if bytes_get(src, i) == 10 { ln += 1 }
+    }
+    ints_set(p.pst, 48, pos)
+    ints_set(p.pst, 49, ln)
+    ints_set(ir.meta, 26, ln)
+}
+
+pure fn fe_emit_arena_exits_to_loop(ir: SSA, p: ParseCtx, min_loop_depth: int) {
+    if p.pst[11] != 0 { return }
+    d = p.pst[22]
+    for k in 0..d {
+        idx = (d - 1) - k
+        ld = p.pst[24 + (idx * 3) + 1]
+        if ld < min_loop_depth { break }
+        ah = p.pst[24 + (idx * 3)]
+        if ah >= 0 {
+            _ = ssa_append_ins(ir, p.pst[2], OP_ARENA_EXIT(), TY_VOID(), ah, -1, -1, 0)
+        }
+    }
+}
+
+pure fn set_var(ir: SSA, p: ParseCtx, src: bytes, pos: int, slen: int, ty: int, val: int) int {
+    vid = find_var(p, src, pos, slen)
+    vd = fe_arena_depth(ir, val, 0)
+    if vid >= 0 {
+        old_ty = p.var_tbl[(vid * 4) + 2]
+        if ty_strict_compat(old_ty, ty) == 0 {
+            if ty_is_rec(old_ty) == 1 or ty_is_rec(ty) == 1 { p_err(ir, p, 9015) }
+            else { p_err(ir, p, 9006) }
+            return vid
+        }
+        if vd > ir.work2[vid] {
+            p_err(ir, p, 9025)
+            return vid
+        }
+        ints_set(p.var_tbl, (vid * 4) + 3, val)
+        return vid
+    }
+    vid = p.pst[3]
+    if vid >= MAX_VARS() {
+        p_err(ir, p, 9005)
+        return MAX_VARS() - 1
+    }
+    if vd > p.pst[22] {
+        p_err(ir, p, 9025)
+        return vid
+    }
+    b = vid * 4
+    ints_set(p.var_tbl, b, pos)
+    ints_set(p.var_tbl, b + 1, slen)
+    ints_set(p.var_tbl, b + 2, ty)
+    ints_set(p.var_tbl, b + 3, val)
+    ints_set(ir.work2, vid, p.pst[22])
+    ints_set(p.pst, 3, vid + 1)
+    return vid
+}
+
+pure fn ty_strict_compat(a: int, b: int) int {
+    if a == b { return 1 }
+    if (a == TY_I64() or a == TY_BOOL()) and (b == TY_I64() or b == TY_BOOL()) { return 1 }
+    return 0
+}
+
+pure fn reject_rec(ir: SSA, p: ParseCtx, v: int) int {
+    if v >= 0 and ty_is_rec(ir.ins_ty[v]) == 1 {
+        p_err(ir, p, 9015)
+        return 1
+    }
+    return 0
+}
+
+# Wave 26H Red-Team C1: Reject non-scalar/pointer types (`str`, `bytes`, `[int]`, `ptr`, records) in arithmetic/cmp/casts/bool!
+pure fn reject_non_scalar(ir: SSA, p: ParseCtx, v: int) int {
+    if v < 0 { return 0 }
+    t = ir.ins_ty[v]
+    if ty_is_rec(t) == 1 {
+        p_err(ir, p, 9015)
+        return 1
+    }
+    if t == TY_STR() or t == TY_BYTES() or t == TY_INTS() or t == TY_PTR() or ty_is_rslice(t) == 1 {
+        p_err(ir, p, 9006)
+        return 1
+    }
+    return 0
+}
+
+# Wave 26L: Contiguous flat value-record slice `[Record]` helpers (0 B bloat on hello!)
+pure fn rec_is_flat_value(ir: SSA, rid: int) int {
+    if rid < 0 or rid >= ir.meta[3] { return 0 }
+    if is_choice_rec(ir, rid) == 1 or is_synth_rec(ir, rid) == 1 { return 0 }
+    nf = ir.rec_nfields[rid]
+    if nf < 1 or nf > 16 { return 0 }
+    fb = ir.rec_field_base[rid]
+    for i in 0..nf {
+        fty = ir.fld_ty[fb + i]
+        if fty != TY_I64() and fty != TY_BOOL() and fty != TY_F64() { return 0 }
+    }
+    return 1
+}
+
+pure fn rslice_pow2_sh(nf: int) int {
+    if nf == 1 { return 0 }
+    if nf == 2 { return 1 }
+    if nf == 4 { return 2 }
+    if nf == 8 { return 3 }
+    if nf == 16 { return 4 }
+    return -1
+}
+
+pure fn emit_rslice_len(ir: SSA, blk: int, arr_v: int, nf: int) int {
+    wlen = ssa_append_ins(ir, blk, OP_INTS_LEN(), TY_I64(), arr_v, -1, -1, 0)
+    if nf <= 1 { return wlen }
+    sh = rslice_pow2_sh(nf)
+    if sh > 0 {
+        return ssa_append_ins(ir, blk, OP_LSR(), TY_I64(), wlen, emit_i64(ir, blk, sh), -1, 0)
+    }
+    return ssa_append_ins(ir, blk, OP_SDIV(), TY_I64(), wlen, emit_i64(ir, blk, nf), -1, 0)
+}
+
+pure fn emit_rslice_word_idx(ir: SSA, blk: int, idx_v: int, nf: int, fidx: int) int {
+    base = idx_v
+    if nf > 1 {
+        sh = rslice_pow2_sh(nf)
+        if sh > 0 { base = ssa_append_ins(ir, blk, OP_SHL(), TY_I64(), idx_v, emit_i64(ir, blk, sh), -1, 0) }
+        else { base = ssa_append_ins(ir, blk, OP_MUL_W(), TY_I64(), idx_v, emit_i64(ir, blk, nf), -1, 0) }
+    }
+    if fidx > 0 {
+        return ssa_append_ins(ir, blk, OP_ADD_W(), TY_I64(), base, emit_i64(ir, blk, fidx), -1, 0)
+    }
+    return base
+}
+
+pure fn emit_rslice_load_field(ir: SSA, blk: int, ptr_v: int, idx_v: int, nf: int, fidx: int, fty: int) int {
+    widx = emit_rslice_word_idx(ir, blk, idx_v, nf, fidx)
+    raw = ssa_append_ins(ir, blk, OP_LOAD_I64(), TY_I64(), ptr_v, widx, -1, 1)
+    if fty == TY_F64() { return ssa_append_ins(ir, blk, OP_BITS2F(), TY_F64(), raw, -1, -1, 0) }
+    if fty == TY_BOOL() { ints_set(ir.ins_ty, raw, TY_BOOL()) }
+    return raw
+}
+
+pure fn emit_rslice_store_field(ir: SSA, blk: int, ptr_v: int, idx_v: int, nf: int, fidx: int, fty: int, val_v: int) {
+    widx = emit_rslice_word_idx(ir, blk, idx_v, nf, fidx)
+    raw = val_v
+    if fty == TY_F64() { raw = ssa_append_ins(ir, blk, OP_F2BITS(), TY_I64(), val_v, -1, -1, 0) }
+    _ = ssa_append_ins(ir, blk, OP_STORE_I64(), TY_VOID(), ptr_v, widx, raw, 1)
+}
+
+pure fn emit_rslice_load_rec(ir: SSA, blk: int, arr_v: int, idx_v: int, rid: int) int {
+    nf = ir.rec_nfields[rid]
+    fb = ir.rec_field_base[rid]
+    lim = emit_rslice_len(ir, blk, arr_v, nf)
+    _ = ssa_append_ins(ir, blk, OP_CHK_IDX(), TY_VOID(), idx_v, lim, -1, 0)
+    ptr_v = ssa_append_ins(ir, blk, OP_INTS_PTR(), TY_PTR(), arr_v, -1, -1, 0)
+    ab = ssa_alloc_args(ir, nf)
+    for fi in 0..nf {
+        fv = emit_rslice_load_field(ir, blk, ptr_v, idx_v, nf, fi, ir.fld_ty[fb + fi])
+        ints_set(ir.arg_pool, ab + fi, fv)
+    }
+    return ssa_append_ins(ir, blk, OP_REC_NEW(), TY_REC_BASE() + rid, ab, nf, -1, rid)
+}
+
+pure fn is_reserved_name(src: bytes, pos: int, slen: int) int {
+    if s2_slice_eq(src, pos, slen, "int") == 1 or s2_slice_eq(src, pos, slen, "float") == 1 or s2_slice_eq(src, pos, slen, "bool") == 1 { return 1 }
+    if s2_slice_eq(src, pos, slen, "str") == 1 or s2_slice_eq(src, pos, slen, "bytes") == 1 { return 1 }
+    if s2_slice_eq(src, pos, slen, "print") == 1 or s2_slice_eq(src, pos, slen, "print_int") == 1 or s2_slice_eq(src, pos, slen, "len") == 1 { return 1 }
+    if s2_slice_eq(src, pos, slen, "to_int") == 1 or s2_slice_eq(src, pos, slen, "to_float") == 1 or s2_slice_eq(src, pos, slen, "sqrt") == 1 { return 1 }
+    if s2_slice_eq(src, pos, slen, "bytes_new") == 1 or s2_slice_eq(src, pos, slen, "bytes_zeroed") == 1 or s2_slice_eq(src, pos, slen, "bytes_get") == 1 or s2_slice_eq(src, pos, slen, "bytes_set") == 1 { return 1 }
+    if s2_slice_eq(src, pos, slen, "ints_new") == 1 or s2_slice_eq(src, pos, slen, "ints_get") == 1 or s2_slice_eq(src, pos, slen, "ints_set") == 1 or s2_slice_eq(src, pos, slen, "recs_new") == 1 { return 1 }
+    if s2_slice_eq(src, pos, slen, "umulh") == 1 or s2_slice_eq(src, pos, slen, "lsr") == 1 { return 1 }
+    if s2_slice_eq(src, pos, slen, "abs") == 1 or s2_slice_eq(src, pos, slen, "min") == 1 or s2_slice_eq(src, pos, slen, "max") == 1 { return 1 }
+    if s2_slice_eq(src, pos, slen, "str_byte") == 1 or s2_slice_eq(src, pos, slen, "str_eq") == 1 { return 1 }
+    if s2_slice_eq(src, pos, slen, "is_ok") == 1 or s2_slice_eq(src, pos, slen, "is_err") == 1 { return 1 }
+    if s2_slice_eq(src, pos, slen, "is_some") == 1 or s2_slice_eq(src, pos, slen, "is_none") == 1 { return 1 }
+    return 0
+}
+
+pure fn parse_base_type(ir: SSA, src: bytes, p: ParseCtx, strict_known: int) int {
+    k = p_tk(p, 0)
+    if k == TK_LS() {
+        # [int] or Wave 26L contiguous flat value-record slice `[Record]`
+        p_adv(p)
+        if p_tk(p, 0) != TK_ID() {
+            if strict_known == 1 { p_err(ir, p, 9017); return -1 }
+            if p_tk(p, 0) == TK_RS() { p_adv(p) }
+            return TY_INTS()
+        }
+        epos = p_pos(p, 0)
+        elen = p_len(p, 0)
+        p_adv(p)
+        if p_tk(p, 0) != TK_RS() {
+            if strict_known == 1 { p_err(ir, p, 9017); return -1 }
+            return TY_INTS()
+        }
+        p_adv(p)
+        if s2_slice_eq(src, epos, elen, "int") == 1 { return TY_INTS() }
+        rrid = find_rec(ir, src, epos, elen)
+        if rrid >= 0 {
+            if rec_is_flat_value(ir, rrid) == 0 {
+                p_err(ir, p, 9015)
+                return -1
+            }
+            return ty_rslice(rrid)
+        }
+        if strict_known == 1 { p_err(ir, p, 9017); return -1 }
+        return TY_INTS()
+    }
+    if k == TK_ID() {
+        pos = p_pos(p, 0)
+        slen = p_len(p, 0)
+        p_adv(p)
+        if s2_slice_eq(src, pos, slen, "int") == 1 { return TY_I64() }
+        if s2_slice_eq(src, pos, slen, "float") == 1 { return TY_F64() }
+        if s2_slice_eq(src, pos, slen, "bool") == 1 { return TY_BOOL() }
+        if s2_slice_eq(src, pos, slen, "str") == 1 { return TY_STR() }
+        if s2_slice_eq(src, pos, slen, "bytes") == 1 { return TY_BYTES() }
+        rid = find_rec(ir, src, pos, slen)
+        if rid >= 0 { return TY_REC_BASE() + rid }
+        if strict_known == 1 { p_err(ir, p, 9017); return -1 }
+    } elif strict_known == 1 {
+        p_err(ir, p, 9017)
+        return -1
+    }
+    return TY_I64()
+}
+
+pure fn parse_type_mode(ir: SSA, src: bytes, p: ParseCtx, allow_synth: int) int {
+    t = parse_base_type(ir, src, p, 1)
+    if t < 0 or ir.meta[9] != 0 { return TY_I64() }
+    if p_tk(p, 0) == TK_QMARK() {
+        if allow_synth == 0 {
+            p_err(ir, p, 9017)
+            return TY_I64()
+        }
+        p_adv(p)
+        if p_tk(p, 0) == TK_QMARK() {
+            p_err(ir, p, 9017)
+            return TY_I64()
+        }
+        t = intern_opt_ty(ir, p, t)
+        if ir.meta[9] != 0 { return TY_I64() }
+    }
+    if p_tk(p, 0) == TK_BANG() {
+        if allow_synth == 0 {
+            p_err(ir, p, 9017)
+            return TY_I64()
+        }
+        p_adv(p)
+        e = parse_base_type(ir, src, p, 1)
+        if e < 0 or ir.meta[9] != 0 { return TY_I64() }
+        if p_tk(p, 0) == TK_QMARK() or p_tk(p, 0) == TK_BANG() {
+            p_err(ir, p, 9017)
+            return TY_I64()
+        }
+        t = intern_result_ty(ir, p, t, e)
+        if ir.meta[9] != 0 { return TY_I64() }
+    }
+    return t
+}
+
+pure fn parse_type(ir: SSA, src: bytes, p: ParseCtx) int {
+    return parse_type_mode(ir, src, p, 1)
+}
+
+pure fn find_const(ir: SSA, src: bytes, p: ParseCtx, pos: int, slen: int) int {
+    nc = p.pst[13]
+    for i in 0..nc {
+        cb = i * 4
+        if s2_slices_eq(src, ir.bwork2[cb], ir.bwork2[cb + 1], pos, slen) == 1 { return i }
+    }
+    return -1
+}
+
+# ---- Wave 26A/26C/26I: Tagged `choice`, Result `T ! E`, & Optional `T?` Metadata Helpers ----
+# Record kind table: `ir.bwork2[1024 + rid*4 + {0:kind, 1:a, 2:b, 3:rsv}]` (`rid` in 0..MAX_RECS-1 -> 1024..1535):
+#   kind == 0: user `record`
+#   kind == 1: user `choice` ADT (`a = var_base`, `b = n_vars`)
+#   kind == 2: synthetic Result `T ! E` (`a = ok_ty`, `b = err_ty`; fields `[tag(0=Ok,1=Err), ok_ty, err_ty]`)
+#   kind == 3: synthetic Optional `T?` (`a = inner_ty`, `b = 0`; fields `[has(0=none,1=some), inner_ty]`)
+# Variant table: `ir.bwork2[FE_VARIANT_BASE() + vid*8 + {0:rid, 1:tag, 2:npos, 3:nlen, 4:arity, 5:fld_off}]` (`vid` in 0..255 -> 4096..6143, disjoint from record-kind 1024..1535 and ensure/param 3328..3407!).
+pure fn FE_VARIANT_BASE() int { return 4096 }
+pure fn rec_kind(ir: SSA, rid: int) int {
+    if rid < 0 or rid >= MAX_RECS() { return 0 }
+    return ir.bwork2[1024 + (rid * 4)]
+}
+
+pure fn is_choice_rec(ir: SSA, rid: int) int {
+    if rec_kind(ir, rid) == 1 { return 1 }
+    return 0
+}
+
+pure fn is_result_rec(ir: SSA, rid: int) int {
+    if rec_kind(ir, rid) == 2 { return 1 }
+    return 0
+}
+
+pure fn is_opt_rec(ir: SSA, rid: int) int {
+    if rec_kind(ir, rid) == 3 { return 1 }
+    return 0
+}
+
+pure fn is_synth_rec(ir: SSA, rid: int) int {
+    if rec_kind(ir, rid) >= 2 { return 1 }
+    return 0
+}
+
+pure fn ty_is_result(ir: SSA, ty: int) int {
+    if ty_is_rec(ty) == 1 and is_result_rec(ir, ty_rec_id(ty)) == 1 { return 1 }
+    return 0
+}
+
+pure fn ty_is_opt(ir: SSA, ty: int) int {
+    if ty_is_rec(ty) == 1 and is_opt_rec(ir, ty_rec_id(ty)) == 1 { return 1 }
+    return 0
+}
+
+pure fn res_ok_ty(ir: SSA, ty: int) int {
+    return ir.bwork2[1024 + (ty_rec_id(ty) * 4) + 1]
+}
+
+pure fn res_err_ty(ir: SSA, ty: int) int {
+    return ir.bwork2[1024 + (ty_rec_id(ty) * 4) + 2]
+}
+
+pure fn opt_inner_ty(ir: SSA, ty: int) int {
+    return ir.bwork2[1024 + (ty_rec_id(ty) * 4) + 1]
+}
+
+pure fn ty_valid_synth_elem_d(ir: SSA, ty: int, allow_opt: int, depth: int) int {
+    if depth >= 4 { return 0 }
+    if ty == TY_I64() or ty == TY_F64() or ty == TY_BOOL() { return 1 }
+    if ty_is_rec(ty) == 1 {
+        rid = ty_rec_id(ty)
+        k = rec_kind(ir, rid)
+        if k == 1 { return 1 }
+        if k == 0 {
+            nf = ir.rec_nfields[rid]
+            fb = ir.rec_field_base[rid]
+            for fi in 0..nf {
+                if ty_valid_synth_elem_d(ir, ir.fld_ty[fb + fi], 0, depth + 1) == 0 { return 0 }
+            }
+            return 1
+        }
+        if k == 3 and allow_opt == 1 {
+            return ty_valid_synth_elem_d(ir, opt_inner_ty(ir, ty), 0, depth + 1)
+        }
+    }
+    return 0
+}
+
+pure fn ty_valid_synth_elem(ir: SSA, ty: int, allow_opt: int) int {
+    return ty_valid_synth_elem_d(ir, ty, allow_opt, 0)
+}
+
+pure fn intern_opt_ty(ir: SSA, p: ParseCtx, inner_ty: int) int {
+    if ty_valid_synth_elem(ir, inner_ty, 0) == 0 {
+        p_err(ir, p, 9017)
+        return TY_I64()
+    }
+    n = ir.meta[3]
+    for i in 0..n {
+        cb = 1024 + (i * 4)
+        if ir.bwork2[cb] == 3 and ir.bwork2[cb + 1] == inner_ty {
+            return TY_REC_BASE() + i
+        }
+    }
+    rid = ir.meta[3]
+    fbase = ir.meta[4]
+    if rid >= MAX_RECS() or (fbase + 2) > MAX_FIELDS() {
+        p_err(ir, p, 9005)
+        return TY_I64()
+    }
+    ints_set(ir.rec_name_pos, rid, -1)
+    ints_set(ir.rec_name_len, rid, 0)
+    ints_set(ir.rec_field_base, rid, fbase)
+    ints_set(ir.rec_nfields, rid, 2)
+    ints_set(ir.fld_name_pos, fbase, -1)
+    ints_set(ir.fld_name_len, fbase, 0)
+    ints_set(ir.fld_ty, fbase, TY_I64())
+    ints_set(ir.fld_name_pos, fbase + 1, -1)
+    ints_set(ir.fld_name_len, fbase + 1, 0)
+    ints_set(ir.fld_ty, fbase + 1, inner_ty)
+    ints_set(ir.meta, 4, fbase + 2)
+    ints_set(ir.meta, 3, rid + 1)
+    cb = 1024 + (rid * 4)
+    ints_set(ir.bwork2, cb, 3)
+    ints_set(ir.bwork2, cb + 1, inner_ty)
+    ints_set(ir.bwork2, cb + 2, 0)
+    ints_set(ir.bwork2, cb + 3, 0)
+    return TY_REC_BASE() + rid
+}
+
+pure fn intern_result_ty(ir: SSA, p: ParseCtx, ok_ty: int, err_ty: int) int {
+    if ty_valid_synth_elem(ir, ok_ty, 1) == 0 or ty_valid_synth_elem(ir, err_ty, 0) == 0 {
+        p_err(ir, p, 9017)
+        return TY_I64()
+    }
+    n = ir.meta[3]
+    for i in 0..n {
+        cb = 1024 + (i * 4)
+        if ir.bwork2[cb] == 2 and ir.bwork2[cb + 1] == ok_ty and ir.bwork2[cb + 2] == err_ty {
+            return TY_REC_BASE() + i
+        }
+    }
+    rid = ir.meta[3]
+    fbase = ir.meta[4]
+    if rid >= MAX_RECS() or (fbase + 3) > MAX_FIELDS() {
+        p_err(ir, p, 9005)
+        return TY_I64()
+    }
+    ints_set(ir.rec_name_pos, rid, -1)
+    ints_set(ir.rec_name_len, rid, 0)
+    ints_set(ir.rec_field_base, rid, fbase)
+    ints_set(ir.rec_nfields, rid, 3)
+    ints_set(ir.fld_name_pos, fbase, -1)
+    ints_set(ir.fld_name_len, fbase, 0)
+    ints_set(ir.fld_ty, fbase, TY_I64())
+    ints_set(ir.fld_name_pos, fbase + 1, -1)
+    ints_set(ir.fld_name_len, fbase + 1, 0)
+    ints_set(ir.fld_ty, fbase + 1, ok_ty)
+    ints_set(ir.fld_name_pos, fbase + 2, -1)
+    ints_set(ir.fld_name_len, fbase + 2, 0)
+    ints_set(ir.fld_ty, fbase + 2, err_ty)
+    ints_set(ir.meta, 4, fbase + 3)
+    ints_set(ir.meta, 3, rid + 1)
+    cb = 1024 + (rid * 4)
+    ints_set(ir.bwork2, cb, 2)
+    ints_set(ir.bwork2, cb + 1, ok_ty)
+    ints_set(ir.bwork2, cb + 2, err_ty)
+    ints_set(ir.bwork2, cb + 3, 0)
+    return TY_REC_BASE() + rid
+}
+
+pure fn find_variant(ir: SSA, src: bytes, p: ParseCtx, pos: int, slen: int) int {
+    nv = p.pst[14]
+    for i in 0..nv {
+        vb = FE_VARIANT_BASE() + (i * 8)
+        if s2_slices_eq(src, ir.bwork2[vb + 2], ir.bwork2[vb + 3], pos, slen) == 1 { return i }
+    }
+    return -1
+}
+
+pure fn parse_strict_scalar_ty(src: bytes, p: ParseCtx) int {
+    if p_tk(p, 0) != TK_ID() { return -1 }
+    tp = p_pos(p, 0)
+    tl = p_len(p, 0)
+    ty = -1
+    if s2_slice_eq(src, tp, tl, "int") == 1 { ty = TY_I64() }
+    elif s2_slice_eq(src, tp, tl, "float") == 1 { ty = TY_F64() }
+    elif s2_slice_eq(src, tp, tl, "bool") == 1 { ty = TY_BOOL() }
+    if ty >= 0 { p_adv(p) }
+    return ty
+}
+
+pure fn parse_const_ann_ty(src: bytes, p: ParseCtx) int {
+    if p_tk(p, 0) == TK_LS() {
+        p_adv(p)
+        if p_tk(p, 0) != TK_ID() or s2_slice_eq(src, p_pos(p, 0), p_len(p, 0), "int") == 0 { return -1 }
+        p_adv(p)
+        if p_tk(p, 0) != TK_RS() { return -1 }
+        p_adv(p)
+        return TY_CONST_INTS()
+    }
+    if p_tk(p, 0) == TK_ID() and s2_slice_eq(src, p_pos(p, 0), p_len(p, 0), "str") == 1 {
+        p_adv(p)
+        return TY_STR()
+    }
+    return parse_strict_scalar_ty(src, p)
+}
+
+pure fn emit_typed_zero_d(ir: SSA, blk: int, ty: int, depth: int) int {
+    if ty == TY_F64() {
+        return ssa_append_ins(ir, blk, OP_CONST_F64(), TY_F64(), -1, -1, -1, 0)
+    }
+    if ty == TY_STR() {
+        # Wave 26H Red-Team M1: Never emit null TY_STR (0); always emit valid empty string with 8B length header!
+        esid = ssa_add_empty_str(ir)
+        return ssa_append_ins(ir, blk, OP_CONST_STR(), TY_STR(), -1, -1, -1, esid)
+    }
+    if ty_is_rec(ty) == 1 {
+        if depth >= 4 {
+            if ir.meta[9] == 0 { ints_set(ir.meta, 9, 9017) }
+            return ssa_append_ins(ir, blk, OP_CONST_I64(), TY_I64(), -1, -1, -1, 0)
+        }
+        rid = ty_rec_id(ty)
+        nf = ir.rec_nfields[rid]
+        fbase = ir.rec_field_base[rid]
+        base = ssa_alloc_args(ir, nf)
+        for fi in 0..nf {
+            z = emit_typed_zero_d(ir, blk, ir.fld_ty[fbase + fi], depth + 1)
+            ints_set(ir.arg_pool, base + fi, z)
+        }
+        return ssa_append_ins(ir, blk, OP_REC_NEW(), ty, base, nf, -1, rid)
+    }
+    return ssa_append_ins(ir, blk, OP_CONST_I64(), ty, -1, -1, -1, 0)
+}
+
+pure fn emit_typed_zero(ir: SSA, blk: int, ty: int) int {
+    return emit_typed_zero_d(ir, blk, ty, 0)
+}
+
+pure fn emit_result_ok(ir: SSA, blk: int, res_ty: int, ok_val: int) int {
+    rid = ty_rec_id(res_ty)
+    err_ty = res_err_ty(ir, res_ty)
+    base = ssa_alloc_args(ir, 3)
+    tag_v = ssa_append_ins(ir, blk, OP_CONST_I64(), TY_I64(), -1, -1, -1, 0)
+    err_z = emit_typed_zero(ir, blk, err_ty)
+    ints_set(ir.arg_pool, base, tag_v)
+    ints_set(ir.arg_pool, base + 1, ok_val)
+    ints_set(ir.arg_pool, base + 2, err_z)
+    return ssa_append_ins(ir, blk, OP_REC_NEW(), res_ty, base, 3, -1, rid)
+}
+
+pure fn emit_result_err(ir: SSA, blk: int, res_ty: int, err_val: int) int {
+    rid = ty_rec_id(res_ty)
+    ok_ty = res_ok_ty(ir, res_ty)
+    base = ssa_alloc_args(ir, 3)
+    tag_v = ssa_append_ins(ir, blk, OP_CONST_I64(), TY_I64(), -1, -1, -1, 1)
+    ok_z = emit_typed_zero(ir, blk, ok_ty)
+    ints_set(ir.arg_pool, base, tag_v)
+    ints_set(ir.arg_pool, base + 1, ok_z)
+    ints_set(ir.arg_pool, base + 2, err_val)
+    return ssa_append_ins(ir, blk, OP_REC_NEW(), res_ty, base, 3, -1, rid)
+}
+
+pure fn emit_opt_some(ir: SSA, blk: int, opt_ty: int, inner_val: int) int {
+    rid = ty_rec_id(opt_ty)
+    base = ssa_alloc_args(ir, 2)
+    has_v = ssa_append_ins(ir, blk, OP_CONST_I64(), TY_I64(), -1, -1, -1, 1)
+    ints_set(ir.arg_pool, base, has_v)
+    ints_set(ir.arg_pool, base + 1, inner_val)
+    return ssa_append_ins(ir, blk, OP_REC_NEW(), opt_ty, base, 2, -1, rid)
+}
+
+pure fn emit_opt_none(ir: SSA, blk: int, opt_ty: int) int {
+    rid = ty_rec_id(opt_ty)
+    inner_ty = opt_inner_ty(ir, opt_ty)
+    base = ssa_alloc_args(ir, 2)
+    has_v = ssa_append_ins(ir, blk, OP_CONST_I64(), TY_I64(), -1, -1, -1, 0)
+    z = emit_typed_zero(ir, blk, inner_ty)
+    ints_set(ir.arg_pool, base, has_v)
+    ints_set(ir.arg_pool, base + 1, z)
+    return ssa_append_ins(ir, blk, OP_REC_NEW(), opt_ty, base, 2, -1, rid)
+}
+
+pure fn emit_variant_ctor(ir: SSA, p: ParseCtx, blk: int, vid: int, sp0: int, argc: int) int {
+    vb = FE_VARIANT_BASE() + (vid * 8)
+    rid = ir.bwork2[vb]
+    vtag = ir.bwork2[vb + 1]
+    arity = ir.bwork2[vb + 4]
+    foff = ir.bwork2[vb + 5]
+    if argc != arity {
+        p_err(ir, p, 9015)
+        return ssa_append_ins(ir, blk, OP_CONST_I64(), TY_I64(), -1, -1, -1, 0)
+    }
+    fbase = ir.rec_field_base[rid]
+    nf = ir.rec_nfields[rid]
+    for ai in 0..argc {
+        av = p.snap_stk[sp0 + ai]
+        want_ty = ir.fld_ty[fbase + foff + ai]
+        if ir.ins_ty[av] != want_ty {
+            p_err(ir, p, 9015)
+            return ssa_append_ins(ir, blk, OP_CONST_I64(), TY_I64(), -1, -1, -1, 0)
+        }
+    }
+    base = ssa_alloc_args(ir, nf)
+    tag_v = ssa_append_ins(ir, blk, OP_CONST_I64(), TY_I64(), -1, -1, -1, vtag)
+    ints_set(ir.arg_pool, base, tag_v)
+    for fi in 1..nf {
+        if fi >= foff and fi < (foff + arity) {
+            ints_set(ir.arg_pool, base + fi, p.snap_stk[sp0 + (fi - foff)])
+        } else {
+            z = emit_typed_zero(ir, blk, ir.fld_ty[fbase + fi])
+            ints_set(ir.arg_pool, base + fi, z)
+        }
+    }
+    return ssa_append_ins(ir, blk, OP_REC_NEW(), TY_REC_BASE() + rid, base, nf, -1, rid)
+}
+
+# Parse one capability entry inside `allow ...` (supports `stdout`, `alloc [N<MB|KB|GB>]`; rejects unknown/unsupported caps with 9010).
+pure fn parse_one_allow_cap(ir: SSA, src: bytes, p: ParseCtx) int {
+    if p_tk(p, 0) != TK_ID() {
+        p_err(ir, p, 9010)
+        return 0
+    }
+    cpos = p_pos(p, 0)
+    clen = p_len(p, 0)
+    if s2_slice_eq(src, cpos, clen, "stdout") == 1 {
+        p_adv(p)
+        if p_tk(p, 0) == TK_DOT() { p_err(ir, p, 9010); return 0 }
+        ints_set(ir.meta, 7, ir.meta[7] | 1)
+        return 1
+    }
+    if s2_slice_eq(src, cpos, clen, "alloc") == 1 {
+        p_adv(p)
+        if p_tk(p, 0) == TK_DOT() { p_err(ir, p, 9010); return 0 }
+        # Optional memory budget suffix (e.g. `allow alloc 64MB`; Red-Team M1: strict positive int + unit allowlist)
+        if p_tk(p, 0) == TK_INT() {
+            bv = parse_i64_lit(src, p_pos(p, 0), p_len(p, 0))
+            if bv <= 0 { p_err(ir, p, 9010); return 0 }
+            p_adv(p)
+            if p_tk(p, 0) == TK_ID() {
+                up = p_pos(p, 0)
+                ul = p_len(p, 0)
+                uok = 0
+                if s2_slice_eq(src, up, ul, "B") == 1 or s2_slice_eq(src, up, ul, "KB") == 1 { uok = 1 }
+                elif s2_slice_eq(src, up, ul, "MB") == 1 or s2_slice_eq(src, up, ul, "GB") == 1 { uok = 1 }
+                if uok == 0 { p_err(ir, p, 9010); return 0 }
+                p_adv(p)
+            }
+        }
+        ints_set(ir.meta, 7, ir.meta[7] | 2)
+        return 1
+    }
+    p_err(ir, p, 9010)
+    return 0
+}
+
+# ---- Pass 1 Prescan: Register all records, top-level consts & function signatures ----
+pure fn prescan_decls(ir: SSA, src: bytes, p: ParseCtx) {
+    ints_set(p.pst, 0, 0)
+    ints_set(p.pst, 8, 0)
+    ints_set(p.pst, 13, 0)
+    ints_set(p.pst, 14, 0)
+    for ri in 0..MAX_RECS() {
+        ints_set(ir.bwork2, 1024 + (ri * 4), 0)
+    }
+    # Sub-pass 1a: collect top-level `record`, `choice`, `const`, and `allow` directives (Red-Team C1: brace-depth gated + strict EOL)
+    bdepth = 0
+    for p_tk(p, 0) != TK_EOF() and ir.meta[9] == 0 {
+        k = p_tk(p, 0)
+        if k == TK_LB() {
+            bdepth += 1
+            p_adv(p)
+            continue
+        }
+        if k == TK_RB() {
+            if bdepth > 0 { bdepth -= 1 }
+            p_adv(p)
+            continue
+        }
+        if bdepth > 0 {
+            p_adv(p)
+            continue
+        }
+        if k == TK_GIVEN() or k == TK_ENSURE() {
+            p_err(ir, p, 9016)
+            return
+        }
+        if k == TK_ALLOW() {
+            p_adv(p)
+            if parse_one_allow_cap(ir, src, p) == 0 { return }
+            for p_tk(p, 0) == TK_COMMA() {
+                p_adv(p)
+                if parse_one_allow_cap(ir, src, p) == 0 { return }
+            }
+            if p_tk(p, 0) != TK_NL() and p_tk(p, 0) != TK_EOF() {
+                p_err(ir, p, 9010)
+                return
+            }
+            continue
+        }
+        if k == TK_CONST() {
+            p_adv(p)
+            if p_tk(p, 0) != TK_ID() { p_err(ir, p, 9014); return }
+            cpos = p_pos(p, 0)
+            clen = p_len(p, 0)
+            if s2_slice_eq(src, cpos, clen, "_") == 1 or find_const(ir, src, p, cpos, clen) >= 0 or find_rec(ir, src, cpos, clen) >= 0 or find_variant(ir, src, p, cpos, clen) >= 0 or is_reserved_name(src, cpos, clen) == 1 { p_err(ir, p, 9014); return }
+            nc = p.pst[13]
+            if nc >= 256 { p_err(ir, p, 9005); return }
+            p_adv(p)
+            ann_ty = -1
+            if p_tk(p, 0) == TK_COLON() {
+                p_adv(p)
+                ann_ty = parse_const_ann_ty(src, p)
+                if ann_ty < 0 { p_err(ir, p, 9014); return }
+            }
+            if p_tk(p, 0) != TK_ASSIGN() { p_err(ir, p, 9014); return }
+            p_adv(p)
+            neg = 0
+            if p_tk(p, 0) == TK_MINUS() { neg = 1; p_adv(p) }
+            cty = -1
+            cimm = 0
+            if p_tk(p, 0) == TK_INT() {
+                v = parse_i64_lit(src, p_pos(p, 0), p_len(p, 0))
+                if neg == 1 { v = 0 -% v }
+                cty = TY_I64()
+                cimm = v
+                p_adv(p)
+            } elif p_tk(p, 0) == TK_FLT() {
+                bits = parse_f64_bits(src, p_pos(p, 0), p_len(p, 0))
+                if neg == 1 { bits = bits ^ (1 << 63) }
+                cty = TY_F64()
+                cimm = bits
+                p_adv(p)
+            } elif neg == 0 and (p_tk(p, 0) == TK_TRUE() or p_tk(p, 0) == TK_FALSE()) {
+                cty = TY_BOOL()
+                if p_tk(p, 0) == TK_TRUE() { cimm = 1 }
+                p_adv(p)
+            } elif neg == 0 and p_tk(p, 0) == TK_STR() {
+                sid_c = ssa_add_str(ir, src, p_pos(p, 0), p_len(p, 0))
+                if ir.meta[9] != 0 { return }
+                cty = TY_STR()
+                cimm = sid_c
+                p_adv(p)
+            } elif neg == 0 and p_tk(p, 0) == TK_LS() {
+                p_adv(p)
+                cid_a = ssa_cint_begin(ir)
+                if cid_a < 0 or ir.meta[9] != 0 { return }
+                n_el = 0
+                for p_tk(p, 0) != TK_RS() and p_tk(p, 0) != TK_EOF() and ir.meta[9] == 0 {
+                    for p_tk(p, 0) == TK_NL() { p_adv(p) }
+                    if p_tk(p, 0) == TK_RS() { break }
+                    eneg = 0
+                    if p_tk(p, 0) == TK_MINUS() { eneg = 1; p_adv(p) }
+                    if p_tk(p, 0) != TK_INT() { p_err(ir, p, 9014); return }
+                    ev = parse_i64_lit(src, p_pos(p, 0), p_len(p, 0))
+                    if eneg == 1 { ev = 0 -% ev }
+                    if ssa_cint_push(ir, cid_a, ev) == 0 { return }
+                    n_el += 1
+                    p_adv(p)
+                    for p_tk(p, 0) == TK_NL() { p_adv(p) }
+                    if p_tk(p, 0) == TK_COMMA() {
+                        p_adv(p)
+                        continue
+                    }
+                    if p_tk(p, 0) == TK_RS() { break }
+                    p_err(ir, p, 9014)
+                    return
+                }
+                if ir.meta[9] != 0 { return }
+                if p_tk(p, 0) != TK_RS() { p_err(ir, p, 9014); return }
+                p_adv(p)
+                if n_el == 0 and ann_ty != TY_CONST_INTS() { p_err(ir, p, 9014); return }
+                cty = TY_CONST_INTS()
+                cimm = cid_a
+            } else {
+                p_err(ir, p, 9014)
+                return
+            }
+            if ann_ty >= 0 and ann_ty != cty { p_err(ir, p, 9014); return }
+            if p_tk(p, 0) != TK_NL() and p_tk(p, 0) != TK_EOF() {
+                p_err(ir, p, 9014)
+                return
+            }
+            cb = nc * 4
+            ints_set(ir.bwork2, cb, cpos)
+            ints_set(ir.bwork2, cb + 1, clen)
+            ints_set(ir.bwork2, cb + 2, cty)
+            ints_set(ir.bwork2, cb + 3, cimm)
+            ints_set(p.pst, 13, nc + 1)
+            continue
+        }
+        if k == TK_CHOICE() {
+            p_adv(p)
+            if p_tk(p, 0) != TK_ID() { p_err(ir, p, 9015); return }
+            cn_pos = p_pos(p, 0)
+            cn_len = p_len(p, 0)
+            if s2_slice_eq(src, cn_pos, cn_len, "_") == 1 or is_reserved_name(src, cn_pos, cn_len) == 1 { p_err(ir, p, 9015); return }
+            if find_rec(ir, src, cn_pos, cn_len) >= 0 or find_const(ir, src, p, cn_pos, cn_len) >= 0 or find_variant(ir, src, p, cn_pos, cn_len) >= 0 {
+                p_err(ir, p, 9015)
+                return
+            }
+            rid = ir.meta[3]
+            if rid >= MAX_RECS() { p_err(ir, p, 9005); return }
+            fbase = ir.meta[4]
+            if fbase >= MAX_FIELDS() { p_err(ir, p, 9005); return }
+            ints_set(ir.rec_name_pos, rid, cn_pos)
+            ints_set(ir.rec_name_len, rid, cn_len)
+            ints_set(ir.rec_field_base, rid, fbase)
+            # Field 0 is the hidden internal discriminant tag (`fld_name_pos = -1, len = 0`)
+            ints_set(ir.fld_name_pos, fbase, -1)
+            ints_set(ir.fld_name_len, fbase, 0)
+            ints_set(ir.fld_ty, fbase, TY_I64())
+            nf = 1
+            p_adv(p)
+            p_skip_nl(p)
+            if p_tk(p, 0) != TK_LB() { p_err(ir, p, 9015); return }
+            p_adv(p)
+            vbase = p.pst[14]
+            n_vars = 0
+            for p_tk(p, 0) != TK_RB() and p_tk(p, 0) != TK_EOF() {
+                p_skip_nl(p)
+                if p_tk(p, 0) == TK_RB() { break }
+                if p_tk(p, 0) != TK_ID() { p_err(ir, p, 9015); return }
+                vpos = p_pos(p, 0)
+                vlen = p_len(p, 0)
+                if s2_slice_eq(src, vpos, vlen, "_") == 1 or is_reserved_name(src, vpos, vlen) == 1 or s2_slices_eq(src, vpos, vlen, cn_pos, cn_len) == 1 {
+                    p_err(ir, p, 9015)
+                    return
+                }
+                if find_variant(ir, src, p, vpos, vlen) >= 0 or find_rec(ir, src, vpos, vlen) >= 0 or find_const(ir, src, p, vpos, vlen) >= 0 {
+                    p_err(ir, p, 9015)
+                    return
+                }
+                if n_vars >= 32 { p_err(ir, p, 9015); return }
+                vi = p.pst[14]
+                if vi >= 256 { p_err(ir, p, 9005); return }
+                p_adv(p)
+                foff = nf
+                arity = 0
+                if p_tk(p, 0) == TK_LP() {
+                    p_adv(p)
+                    if p_tk(p, 0) == TK_RP() { p_err(ir, p, 9015); return }
+                    for p_tk(p, 0) != TK_RP() and p_tk(p, 0) != TK_EOF() {
+                        if p_tk(p, 0) == TK_ID() and p_tk(p, 1) == TK_COLON() {
+                            p_adv(p); p_adv(p)
+                        }
+                        pty = parse_strict_scalar_ty(src, p)
+                        if pty < 0 { p_err(ir, p, 9015); return }
+                        if arity >= 8 { p_err(ir, p, 9015); return }
+                        if (fbase + nf) >= MAX_FIELDS() { p_err(ir, p, 9005); return }
+                        ints_set(ir.fld_name_pos, fbase + nf, -1)
+                        ints_set(ir.fld_name_len, fbase + nf, 0)
+                        ints_set(ir.fld_ty, fbase + nf, pty)
+                        nf += 1
+                        arity += 1
+                        if p_tk(p, 0) == TK_COMMA() {
+                            p_adv(p)
+                            if p_tk(p, 0) == TK_RP() { p_err(ir, p, 9015); return }
+                        } else {
+                            break
+                        }
+                    }
+                    if p_tk(p, 0) != TK_RP() { p_err(ir, p, 9015); return }
+                    p_adv(p)
+                }
+                vb = FE_VARIANT_BASE() + (vi * 8)
+                ints_set(ir.bwork2, vb, rid)
+                ints_set(ir.bwork2, vb + 1, n_vars)
+                ints_set(ir.bwork2, vb + 2, vpos)
+                ints_set(ir.bwork2, vb + 3, vlen)
+                ints_set(ir.bwork2, vb + 4, arity)
+                ints_set(ir.bwork2, vb + 5, foff)
+                ints_set(p.pst, 14, vi + 1)
+                n_vars += 1
+                if p_tk(p, 0) == TK_COMMA() {
+                    p_adv(p)
+                } elif p_tk(p, 0) != TK_NL() and p_tk(p, 0) != TK_RB() and p_tk(p, 0) != TK_SEMI() {
+                    p_err(ir, p, 9015)
+                    return
+                }
+            }
+            if p_tk(p, 0) != TK_RB() or n_vars == 0 { p_err(ir, p, 9015); return }
+            p_adv(p)
+            ints_set(ir.rec_nfields, rid, nf)
+            ints_set(ir.meta, 4, fbase + nf)
+            ints_set(ir.meta, 3, rid + 1)
+            cb = 1024 + (rid * 4)
+            ints_set(ir.bwork2, cb, 1)
+            ints_set(ir.bwork2, cb + 1, vbase)
+            ints_set(ir.bwork2, cb + 2, n_vars)
+            ints_set(ir.bwork2, cb + 3, 0)
+            continue
+        }
+        if k == TK_RECORD() {
+            p_adv(p)
+            rid = ir.meta[3]
+            if rid >= MAX_RECS() {
+                p_err(ir, p, 9005)
+                return
+            }
+            if p_tk(p, 0) != TK_ID() { p_err(ir, p, 9002); return }
+            rn_pos = p_pos(p, 0)
+            rn_len = p_len(p, 0)
+            if is_reserved_name(src, rn_pos, rn_len) == 1 or find_rec(ir, src, rn_pos, rn_len) >= 0 or find_const(ir, src, p, rn_pos, rn_len) >= 0 or find_variant(ir, src, p, rn_pos, rn_len) >= 0 {
+                p_err(ir, p, 9015)
+                return
+            }
+            ints_set(ir.rec_name_pos, rid, rn_pos)
+            ints_set(ir.rec_name_len, rid, rn_len)
+            fbase = ir.meta[4]
+            ints_set(ir.rec_field_base, rid, fbase)
+            p_adv(p)
+            p_skip_nl(p)
+            if p_tk(p, 0) != TK_LB() { p_err(ir, p, 9002); return }
+            p_adv(p)
+            nf = 0
+            for p_tk(p, 0) != TK_RB() and p_tk(p, 0) != TK_EOF() {
+                p_skip_nl(p)
+                if p_tk(p, 0) == TK_RB() { break }
+                if p_tk(p, 0) == TK_CHOICE() { p_err(ir, p, 9015); return }
+                if p_tk(p, 0) != TK_ID() { p_err(ir, p, 9002); return }
+                fpos = p_pos(p, 0)
+                flen = p_len(p, 0)
+                p_adv(p)
+                if p_tk(p, 0) != TK_COLON() { p_err(ir, p, 9002); return }
+                p_adv(p)
+                fty = parse_type_mode(ir, src, p, 0)
+                if ir.meta[9] != 0 { return }
+                idx = fbase + nf
+                if idx >= MAX_FIELDS() {
+                    p_err(ir, p, 9005)
+                    return
+                }
+                ints_set(ir.fld_name_pos, idx, fpos)
+                ints_set(ir.fld_name_len, idx, flen)
+                ints_set(ir.fld_ty, idx, fty)
+                nf += 1
+                if p_tk(p, 0) == TK_COMMA() { p_adv(p) }
+            }
+            if p_tk(p, 0) != TK_RB() { p_err(ir, p, 9002); return }
+            p_adv(p)
+            ints_set(ir.rec_nfields, rid, nf)
+            ints_set(ir.meta, 4, fbase + nf)
+            ints_set(ir.meta, 3, rid + 1)
+            continue
+        }
+        p_adv(p)
+    }
+
+    # Sub-pass 1b: collect all function signatures and optional `run { ... }` entry block
+    ints_set(p.pst, 0, 0)
+    for p_tk(p, 0) != TK_EOF() {
+        if p_tk(p, 0) == TK_CONST() {
+            p_adv(p)
+            sdepth = 0
+            for p_tk(p, 0) != TK_EOF() {
+                tkc = p_tk(p, 0)
+                if tkc == TK_LS() { sdepth += 1 }
+                elif tkc == TK_RS() and sdepth > 0 { sdepth -= 1 }
+                elif tkc == TK_NL() and sdepth == 0 { break }
+                p_adv(p)
+            }
+            continue
+        }
+        if p_tk(p, 0) == TK_RECORD() or p_tk(p, 0) == TK_CHOICE() {
+            for p_tk(p, 0) != TK_LB() and p_tk(p, 0) != TK_EOF() { p_adv(p) }
+            if p_tk(p, 0) == TK_LB() {
+                depth = 1
+                p_adv(p)
+                for depth > 0 and p_tk(p, 0) != TK_EOF() {
+                    if p_tk(p, 0) == TK_LB() { depth += 1 }
+                    elif p_tk(p, 0) == TK_RB() { depth -= 1 }
+                    p_adv(p)
+                }
+            }
+            continue
+        }
+        if p_tk(p, 0) == TK_RUN() {
+            if ir.meta[8] >= 0 {
+                p_err(ir, p, 9015)
+                return
+            }
+            fid = ir.meta[2]
+            if fid >= MAX_FNS() {
+                p_err(ir, p, 9005)
+                return
+            }
+            ints_set(ir.fn_name_pos, fid, p_pos(p, 0))
+            ints_set(ir.fn_name_len, fid, p_len(p, 0))
+            ints_set(ir.fn_is_pure, fid, 0)
+            ints_set(ir.fn_param_base, fid, p.pst[8])
+            ints_set(ir.fn_nparams, fid, 0)
+            ints_set(ir.fn_ret_ty, fid, TY_VOID())
+            ints_set(ir.meta, 8, fid)
+            ints_set(ir.meta, 2, fid + 1)
+            p_adv(p)
+            p_skip_nl(p)
+            if p_tk(p, 0) != TK_LB() { p_err(ir, p, 9002); return }
+            depth = 1
+            p_adv(p)
+            for depth > 0 and p_tk(p, 0) != TK_EOF() {
+                if p_tk(p, 0) == TK_LB() { depth += 1 }
+                elif p_tk(p, 0) == TK_RB() { depth -= 1 }
+                p_adv(p)
+            }
+            if depth != 0 { p_err(ir, p, 9002); return }
+            continue
+        }
+        is_p = 0
+        if p_tk(p, 0) == TK_PURE() and p_tk(p, 1) == TK_FN() {
+            is_p = 1
+            p_adv(p)
+        }
+        if p_tk(p, 0) == TK_FN() {
+            p_adv(p)
+            fid = ir.meta[2]
+            if fid >= MAX_FNS() {
+                p_err(ir, p, 9005)
+                return
+            }
+            if p_tk(p, 0) != TK_ID() {
+                p_err(ir, p, 9005)
+                return
+            }
+            if p_tk(p, 0) == TK_ID() {
+                npos = p_pos(p, 0)
+                nlen = p_len(p, 0)
+                if is_reserved_name(src, npos, nlen) == 1 or find_variant(ir, src, p, npos, nlen) >= 0 or find_rec(ir, src, npos, nlen) >= 0 or find_const(ir, src, p, npos, nlen) >= 0 or find_fn(ir, src, npos, nlen) >= 0 {
+                    p_err(ir, p, 9015)
+                    return
+                }
+                ints_set(ir.fn_name_pos, fid, npos)
+                ints_set(ir.fn_name_len, fid, nlen)
+                ints_set(ir.fn_is_pure, fid, is_p)
+                if s2_slice_eq(src, npos, nlen, "main") == 1 {
+                    if ir.meta[8] >= 0 {
+                        p_err(ir, p, 9015)
+                        return
+                    }
+                    ints_set(ir.meta, 8, fid)
+                }
+                p_adv(p)
+                if p_tk(p, 0) == TK_LP() { p_adv(p) }
+                pbase = p.pst[8]
+                ints_set(ir.fn_param_base, fid, pbase)
+                np = 0
+                for p_tk(p, 0) != TK_RP() and p_tk(p, 0) != TK_EOF() {
+                    if p_tk(p, 0) == TK_ID() {
+                        pp = p_pos(p, 0)
+                        pl = p_len(p, 0)
+                        if find_const(ir, src, p, pp, pl) >= 0 {
+                            p_err(ir, p, 9014)
+                            return
+                        }
+                        if find_variant(ir, src, p, pp, pl) >= 0 or find_rec(ir, src, pp, pl) >= 0 {
+                            p_err(ir, p, 9015)
+                            return
+                        }
+                        # Wave 26B Red-Team H1: reject duplicate parameter names in the same fn signature!
+                        for prev_pi in 0..np {
+                            if s2_slices_eq(src, pp, pl, ir.param_pos[pbase + prev_pi], ir.param_len[pbase + prev_pi]) == 1 {
+                                p_err(ir, p, 9002)
+                                return
+                            }
+                        }
+                        p_adv(p)
+                        if p_tk(p, 0) == TK_COLON() { p_adv(p) }
+                        pt = parse_type(ir, src, p)
+                        if ir.meta[9] != 0 { return }
+                        if s2_slice_eq(src, npos, nlen, "main") == 1 and (ty_is_rec(pt) == 1 or ty_is_rslice(pt) == 1) {
+                            p_err(ir, p, 9017)
+                            return
+                        }
+                        if (pbase + np) >= MAX_PARAMS() {
+                            p_err(ir, p, 9005)
+                            return
+                        }
+                        ints_set(ir.param_pos, pbase + np, pp)
+                        ints_set(ir.param_len, pbase + np, pl)
+                        ints_set(ir.param_ty, pbase + np, pt)
+                        np += 1
+                    } else {
+                        p_adv(p)
+                    }
+                    if p_tk(p, 0) == TK_COMMA() { p_adv(p) }
+                }
+                if p_tk(p, 0) == TK_RP() { p_adv(p) }
+                ints_set(ir.fn_nparams, fid, np)
+                ints_set(p.pst, 8, pbase + np)
+                rty = TY_VOID()
+                if p_tk(p, 0) != TK_LB() and p_tk(p, 0) != TK_NL() and p_tk(p, 0) != TK_EOF() {
+                    rty = parse_type(ir, src, p)
+                    if ir.meta[9] != 0 { return }
+                }
+                if s2_slice_eq(src, npos, nlen, "main") == 1 and (ty_is_rec(rty) == 1 or ty_is_rslice(rty) == 1) {
+                    p_err(ir, p, 9017)
+                    return
+                }
+                ints_set(ir.fn_ret_ty, fid, rty)
+                ints_set(ir.meta, 2, fid + 1)
+                # Skip body braces cleanly (Red-Team M3: require `{` and balanced `}`!)
+                p_skip_nl(p)
+                if p_tk(p, 0) != TK_LB() { p_err(ir, p, 9002); return }
+                depth = 1
+                p_adv(p)
+                for depth > 0 and p_tk(p, 0) != TK_EOF() {
+                    if p_tk(p, 0) == TK_LB() { depth += 1 }
+                    elif p_tk(p, 0) == TK_RB() { depth -= 1 }
+                    p_adv(p)
+                }
+                if depth != 0 { p_err(ir, p, 9002); return }
+                continue
+            }
+        }
+        p_adv(p)
+    }
+}
+
+# ---- Expression Parser -> Direct Typed SSA ----
+pure fn emit_i64(ir: SSA, blk: int, v: int) int {
+    return ssa_append_ins(ir, blk, OP_CONST_I64(), TY_I64(), -1, -1, -1, v)
+}
+
+pure fn parse_primary(ir: SSA, src: bytes, p: ParseCtx) int {
+    fe_sync_line(ir, src, p)
+    blk = p.pst[2]
+    k = p_tk(p, 0)
+    if k == TK_INT() {
+        v = parse_i64_lit(src, p_pos(p, 0), p_len(p, 0))
+        p_adv(p)
+        return ssa_append_ins(ir, blk, OP_CONST_I64(), TY_I64(), -1, -1, -1, v)
+    }
+    if k == TK_FLT() {
+        bits = parse_f64_bits(src, p_pos(p, 0), p_len(p, 0))
+        p_adv(p)
+        return ssa_append_ins(ir, blk, OP_CONST_F64(), TY_F64(), -1, -1, -1, bits)
+    }
+    if k == TK_STR() {
+        sid = ssa_add_str(ir, src, p_pos(p, 0), p_len(p, 0))
+        p_adv(p)
+        return ssa_append_ins(ir, blk, OP_CONST_STR(), TY_STR(), -1, -1, -1, sid)
+    }
+    if k == TK_TRUE() {
+        p_adv(p)
+        return ssa_append_ins(ir, blk, OP_CONST_I64(), TY_BOOL(), -1, -1, -1, 1)
+    }
+    if k == TK_FALSE() {
+        p_adv(p)
+        return ssa_append_ins(ir, blk, OP_CONST_I64(), TY_BOOL(), -1, -1, -1, 0)
+    }
+    if k == TK_NONE() {
+        p_adv(p)
+        exp = p.pst[19]
+        if exp < 0 or ty_is_opt(ir, exp) == 0 {
+            p_err(ir, p, 9017)
+            return emit_i64(ir, blk, 0)
+        }
+        return emit_opt_none(ir, blk, exp)
+    }
+    if k == TK_SOME() {
+        p_adv(p)
+        if p_tk(p, 0) != TK_LP() { p_err(ir, p, 9017); return emit_i64(ir, blk, 0) }
+        p_adv(p)
+        old_e = p.pst[19]
+        ints_set(p.pst, 19, -1)
+        iv = parse_expr(ir, src, p)
+        ints_set(p.pst, 19, old_e)
+        if ir.meta[9] != 0 { return emit_i64(ir, p.pst[2], 0) }
+        if p_tk(p, 0) != TK_RP() { p_err(ir, p, 9017); return emit_i64(ir, p.pst[2], 0) }
+        p_adv(p)
+        opt_ty = intern_opt_ty(ir, p, ir.ins_ty[iv])
+        if ir.meta[9] != 0 { return emit_i64(ir, p.pst[2], 0) }
+        return emit_opt_some(ir, p.pst[2], opt_ty, iv)
+    }
+    if k == TK_LP() {
+        p_adv(p)
+        v = parse_expr(ir, src, p)
+        if p_tk(p, 0) == TK_RP() { p_adv(p) }
+        return v
+    }
+    if k == TK_ID() {
+        npos = p_pos(p, 0)
+        nlen = p_len(p, 0)
+        p_adv(p)
+        # Wave 26B Red-Team M1: resolve `it` inside `ensure` BEFORE qualified `ChoiceName.Variant`!
+        if p.pst[16] == 1 and p.pst[17] >= 0 and s2_slice_eq(src, npos, nlen, "it") == 1 and p_tk(p, 0) != TK_LP() {
+            return p.pst[17]
+        }
+        # Qualified `ChoiceName.Variant` or `ChoiceName.Variant(args)` constructor
+        if p_tk(p, 0) == TK_DOT() and find_var(p, src, npos, nlen) < 0 {
+            crid = find_rec(ir, src, npos, nlen)
+            if crid >= 0 and is_choice_rec(ir, crid) == 1 {
+                p_adv(p)
+                if p_tk(p, 0) != TK_ID() { p_err(ir, p, 9015); return emit_i64(ir, blk, 0) }
+                vpos = p_pos(p, 0)
+                vlen = p_len(p, 0)
+                p_adv(p)
+                vid = find_variant(ir, src, p, vpos, vlen)
+                if vid < 0 or ir.bwork2[FE_VARIANT_BASE() + (vid * 8)] != crid {
+                    p_err(ir, p, 9015)
+                    return emit_i64(ir, blk, 0)
+                }
+                if p_tk(p, 0) == TK_LP() {
+                    p_adv(p)
+                    old_exp_v = p.pst[19]
+                    ints_set(p.pst, 19, -1)
+                    sp0 = p.pst[9]
+                    argc = 0
+                    for p_tk(p, 0) != TK_RP() and p_tk(p, 0) != TK_EOF() and ir.meta[9] == 0 {
+                        p_skip_nl(p)
+                        if p_tk(p, 0) == TK_RP() { break }
+                        if p_tk(p, 0) == TK_ID() and p_tk(p, 1) == TK_COLON() { p_adv(p); p_adv(p) }
+                        av = parse_expr(ir, src, p)
+                        if (sp0 + argc) >= MAX_SNAP() { p_err(ir, p, 9009); break }
+                        ints_set(p.snap_stk, sp0 + argc, av)
+                        argc += 1
+                        ints_set(p.pst, 9, sp0 + argc)
+                        p_skip_nl(p)
+                        if p_tk(p, 0) == TK_COMMA() { p_adv(p) }
+                    }
+                    ints_set(p.pst, 19, old_exp_v)
+                    if p_tk(p, 0) == TK_RP() { p_adv(p) }
+                    ints_set(p.pst, 9, sp0)
+                    if argc == 0 { p_err(ir, p, 9015); return emit_i64(ir, p.pst[2], 0) }
+                    return emit_variant_ctor(ir, p, p.pst[2], vid, sp0, argc)
+                }
+                return emit_variant_ctor(ir, p, p.pst[2], vid, p.pst[9], 0)
+            }
+        }
+        if p_tk(p, 0) == TK_LP() {
+            # Function call, record constructor, or builtin
+            p_adv(p)
+            # Wave 26G: zero-alloc read-only `len(CONST_INTS)` and `ints_get(CONST_INTS, idx)` fast paths (H2: never hijack `ensure` `it`!)
+            if s2_slice_eq(src, npos, nlen, "len") == 1 {
+                sv_l = p.pst[0]
+                p_skip_nl(p)
+                if p_tk(p, 0) == TK_ID() and not (p.pst[16] == 1 and p.pst[17] >= 0 and s2_slice_eq(src, p_pos(p, 0), p_len(p, 0), "it") == 1) {
+                    cl_id = find_const(ir, src, p, p_pos(p, 0), p_len(p, 0))
+                    if cl_id >= 0 and ir.bwork2[(cl_id * 4) + 2] == TY_CONST_INTS() {
+                        p_adv(p)
+                        p_skip_nl(p)
+                        if p_tk(p, 0) == TK_RP() {
+                            p_adv(p)
+                            return emit_i64(ir, p.pst[2], ir.cint_len[ir.bwork2[(cl_id * 4) + 3]])
+                        }
+                    }
+                }
+                ints_set(p.pst, 0, sv_l)
+            }
+            if s2_slice_eq(src, npos, nlen, "ints_get") == 1 {
+                sv_g = p.pst[0]
+                p_skip_nl(p)
+                if p_tk(p, 0) == TK_ID() and not (p.pst[16] == 1 and p.pst[17] >= 0 and s2_slice_eq(src, p_pos(p, 0), p_len(p, 0), "it") == 1) {
+                    cg_id = find_const(ir, src, p, p_pos(p, 0), p_len(p, 0))
+                    if cg_id >= 0 and ir.bwork2[(cg_id * 4) + 2] == TY_CONST_INTS() {
+                        cint_idx = ir.bwork2[(cg_id * 4) + 3]
+                        p_adv(p)
+                        p_skip_nl(p)
+                        if p_tk(p, 0) == TK_COMMA() {
+                            p_adv(p)
+                            p_skip_nl(p)
+                            old_eg = p.pst[19]
+                            ints_set(p.pst, 19, -1)
+                            idx_g = parse_expr(ir, src, p)
+                            ints_set(p.pst, 19, old_eg)
+                            if ir.meta[9] != 0 { return emit_i64(ir, p.pst[2], 0) }
+                            p_skip_nl(p)
+                            if p_tk(p, 0) != TK_RP() { p_err(ir, p, 9006); return emit_i64(ir, p.pst[2], 0) }
+                            p_adv(p)
+                            if reject_rec(ir, p, idx_g) == 1 or ir.ins_ty[idx_g] != TY_I64() {
+                                if ir.meta[9] == 0 { p_err(ir, p, 9006) }
+                                return emit_i64(ir, p.pst[2], 0)
+                            }
+                            return ssa_append_ins(ir, p.pst[2], OP_CONST_INTS_GET(), TY_I64(), idx_g, -1, -1, cint_idx)
+                        }
+                    }
+                }
+                ints_set(p.pst, 0, sv_g)
+            }
+            # Wave 26L: `recs_new(RecName, count)` contiguous flat value-record slice allocation (arena-aware!)
+            if s2_slice_eq(src, npos, nlen, "recs_new") == 1 {
+                blk_rn = p.pst[2]
+                if p.pst[16] == 1 { p_err(ir, p, 9016); return emit_i64(ir, blk_rn, 0) }
+                if ir.fn_is_pure[p.pst[1]] == 1 { p_err(ir, p, 9013); return emit_i64(ir, blk_rn, 0) }
+                if (p.pst[21] & 2) == 0 { p_err(ir, p, 9012); return emit_i64(ir, blk_rn, 0) }
+                p_skip_nl(p)
+                if p_tk(p, 0) != TK_ID() { p_err(ir, p, 9015); return emit_i64(ir, blk_rn, 0) }
+                r_rid = find_rec(ir, src, p_pos(p, 0), p_len(p, 0))
+                p_adv(p)
+                if rec_is_flat_value(ir, r_rid) == 0 { p_err(ir, p, 9015); return emit_i64(ir, blk_rn, 0) }
+                p_skip_nl(p)
+                if p_tk(p, 0) != TK_COMMA() { p_err(ir, p, 9002); return emit_i64(ir, blk_rn, 0) }
+                p_adv(p)
+                p_skip_nl(p)
+                cnt_v = parse_expr(ir, src, p)
+                p_skip_nl(p)
+                if p_tk(p, 0) == TK_RP() { p_adv(p) } else { p_err(ir, p, 9002) }
+                blk_rn = p.pst[2]
+                if ir.meta[9] != 0 { return emit_i64(ir, blk_rn, 0) }
+                if reject_rec(ir, p, cnt_v) == 1 or ir.ins_ty[cnt_v] != TY_I64() { p_err(ir, p, 9006); return emit_i64(ir, blk_rn, 0) }
+                nf_rn = ir.rec_nfields[r_rid]
+                max_n = 268435456 / nf_rn
+                ok_lo = ssa_append_ins(ir, blk_rn, OP_GE(), TY_BOOL(), cnt_v, emit_i64(ir, blk_rn, 0), -1, 0)
+                ok_hi = ssa_append_ins(ir, blk_rn, OP_LE(), TY_BOOL(), cnt_v, emit_i64(ir, blk_rn, max_n), -1, 0)
+                ok_rn = ssa_append_ins(ir, blk_rn, OP_AND(), TY_BOOL(), ok_lo, ok_hi, -1, 0)
+                prod_rn = cnt_v
+                if nf_rn > 1 {
+                    sh_rn = rslice_pow2_sh(nf_rn)
+                    if sh_rn > 0 { prod_rn = ssa_append_ins(ir, blk_rn, OP_SHL(), TY_I64(), cnt_v, emit_i64(ir, blk_rn, sh_rn), -1, 0) }
+                    else { prod_rn = ssa_append_ins(ir, blk_rn, OP_MUL_W(), TY_I64(), cnt_v, emit_i64(ir, blk_rn, nf_rn), -1, 0) }
+                }
+                safe_n = ssa_append_ins(ir, blk_rn, OP_SELECT(), TY_I64(), ok_rn, prod_rn, emit_i64(ir, blk_rn, -1), 0)
+                ints_set(ir.meta, 12, 1)
+                ah_rn = fe_cur_arena_ah(p)
+                nv_rn = ssa_append_ins(ir, blk_rn, OP_INTS_NEW(), ty_rslice(r_rid), safe_n, ah_rn, -1, 0)
+                if p.pst[22] > 0 { ints_set(ir.work1, nv_rn, p.pst[22]) }
+                return nv_rn
+            }
+            # Pre-lookup user fn signature so `foo(none)` gets parameter expected optional type!
+            cfid_hint = find_fn(ir, src, npos, nlen)
+            hint_np = 0
+            hint_pb = 0
+            if cfid_hint >= 0 {
+                hint_np = ir.fn_nparams[cfid_hint]
+                hint_pb = ir.fn_param_base[cfid_hint]
+            }
+            old_exp_c = p.pst[19]
+            # Parse arguments into temporary array via snap_stk (Red-Team H1: strict 8192 bounds guard!)
+            sp0 = p.pst[9]
+            argc = 0
+            for p_tk(p, 0) != TK_RP() and p_tk(p, 0) != TK_EOF() and ir.meta[9] == 0 {
+                p_skip_nl(p)
+                if p_tk(p, 0) == TK_RP() { break }
+                if p_tk(p, 0) == TK_ID() and p_tk(p, 1) == TK_COLON() {
+                    p_adv(p); p_adv(p)
+                }
+                if cfid_hint >= 0 and argc < hint_np {
+                    hpt = ir.param_ty[hint_pb + argc]
+                    if ty_is_opt(ir, hpt) == 1 { ints_set(p.pst, 19, hpt) }
+                    else { ints_set(p.pst, 19, -1) }
+                } else {
+                    ints_set(p.pst, 19, -1)
+                }
+                av = parse_expr(ir, src, p)
+                if (sp0 + argc) >= MAX_SNAP() { p_err(ir, p, 9009); break }
+                ints_set(p.snap_stk, sp0 + argc, av)
+                argc += 1
+                ints_set(p.pst, 9, sp0 + argc)
+                p_skip_nl(p)
+                if p_tk(p, 0) == TK_COMMA() { p_adv(p) }
+            }
+            ints_set(p.pst, 19, old_exp_c)
+            if p_tk(p, 0) == TK_RP() { p_adv(p) }
+            ints_set(p.pst, 9, sp0)
+            blk = p.pst[2]
+            if ir.meta[9] != 0 { return emit_i64(ir, blk, 0) }
+
+            # Builtins (Wave 25B + 26A Red-Team C1 + 26B contract purity!)
+            if s2_slice_eq(src, npos, nlen, "print") == 1 and argc == 1 {
+                if p.pst[16] == 1 { p_err(ir, p, 9016); return emit_i64(ir, blk, 0) }
+                if ir.fn_is_pure[p.pst[1]] == 1 { p_err(ir, p, 9013); return emit_i64(ir, blk, 0) }
+                if (p.pst[21] & 1) == 0 { p_err(ir, p, 9011); return emit_i64(ir, blk, 0) }
+                a0 = p.snap_stk[sp0]
+                if reject_rec(ir, p, a0) == 1 { return emit_i64(ir, blk, 0) }
+                if ir.ins_ty[a0] == TY_STR() {
+                    return ssa_append_ins(ir, blk, OP_PRINT_STR(), TY_VOID(), a0, -1, -1, 0)
+                } elif ir.ins_ty[a0] == TY_F64() {
+                    ints_set(ir.meta, 15, 1)
+                    return ssa_append_ins(ir, blk, OP_PRINT_F64(), TY_VOID(), a0, -1, -1, 0)
+                } else {
+                    if reject_non_scalar(ir, p, a0) == 1 { return emit_i64(ir, blk, 0) }
+                    ints_set(ir.meta, 13, 1)
+                    return ssa_append_ins(ir, blk, OP_PRINT_INT(), TY_VOID(), a0, -1, -1, 0)
+                }
+            }
+            if s2_slice_eq(src, npos, nlen, "print_int") == 1 and argc == 1 {
+                if p.pst[16] == 1 { p_err(ir, p, 9016); return emit_i64(ir, blk, 0) }
+                if ir.fn_is_pure[p.pst[1]] == 1 { p_err(ir, p, 9013); return emit_i64(ir, blk, 0) }
+                if (p.pst[21] & 1) == 0 { p_err(ir, p, 9011); return emit_i64(ir, blk, 0) }
+                if reject_non_scalar(ir, p, p.snap_stk[sp0]) == 1 { return emit_i64(ir, blk, 0) }
+                ints_set(ir.meta, 13, 1)
+                return ssa_append_ins(ir, blk, OP_PRINT_INT(), TY_VOID(), p.snap_stk[sp0], -1, -1, 0)
+            }
+            if (s2_slice_eq(src, npos, nlen, "bytes_new") == 1 or s2_slice_eq(src, npos, nlen, "bytes_zeroed") == 1) and argc == 1 {
+                if p.pst[16] == 1 { p_err(ir, p, 9016); return emit_i64(ir, blk, 0) }
+                if ir.fn_is_pure[p.pst[1]] == 1 { p_err(ir, p, 9013); return emit_i64(ir, blk, 0) }
+                if (p.pst[21] & 2) == 0 { p_err(ir, p, 9012); return emit_i64(ir, blk, 0) }
+                a0 = p.snap_stk[sp0]
+                if reject_rec(ir, p, a0) == 1 { return emit_i64(ir, blk, 0) }
+                if ir.ins_ty[a0] != TY_I64() { p_err(ir, p, 9006); return emit_i64(ir, blk, 0) }
+                ints_set(ir.meta, 12, 1)
+                ah_b = fe_cur_arena_ah(p)
+                nv_b = ssa_append_ins(ir, blk, OP_BYTES_NEW(), TY_BYTES(), a0, ah_b, -1, 0)
+                if p.pst[22] > 0 { ints_set(ir.work1, nv_b, p.pst[22]) }
+                return nv_b
+            }
+            if s2_slice_eq(src, npos, nlen, "bytes_get") == 1 and argc == 2 {
+                a0 = p.snap_stk[sp0]; a1 = p.snap_stk[sp0 + 1]
+                if reject_rec(ir, p, a0) == 1 or reject_rec(ir, p, a1) == 1 { return emit_i64(ir, blk, 0) }
+                if ir.ins_ty[a0] != TY_BYTES() or ir.ins_ty[a1] != TY_I64() { p_err(ir, p, 9006); return emit_i64(ir, blk, 0) }
+                return ssa_append_ins(ir, blk, OP_BYTES_GET(), TY_I64(), a0, a1, -1, 0)
+            }
+            if s2_slice_eq(src, npos, nlen, "bytes_set") == 1 and argc == 3 {
+                if p.pst[16] == 1 { p_err(ir, p, 9016); return emit_i64(ir, blk, 0) }
+                a0 = p.snap_stk[sp0]; a1 = p.snap_stk[sp0 + 1]; a2 = p.snap_stk[sp0 + 2]
+                if reject_rec(ir, p, a0) == 1 or reject_rec(ir, p, a1) == 1 or reject_rec(ir, p, a2) == 1 { return emit_i64(ir, blk, 0) }
+                if ir.ins_ty[a0] != TY_BYTES() or ir.ins_ty[a1] != TY_I64() or ir.ins_ty[a2] != TY_I64() { p_err(ir, p, 9006); return emit_i64(ir, blk, 0) }
+                return ssa_append_ins(ir, blk, OP_BYTES_SET(), TY_VOID(), a0, a1, a2, 0)
+            }
+            if s2_slice_eq(src, npos, nlen, "ints_new") == 1 and argc == 1 {
+                if p.pst[16] == 1 { p_err(ir, p, 9016); return emit_i64(ir, blk, 0) }
+                if ir.fn_is_pure[p.pst[1]] == 1 { p_err(ir, p, 9013); return emit_i64(ir, blk, 0) }
+                if (p.pst[21] & 2) == 0 { p_err(ir, p, 9012); return emit_i64(ir, blk, 0) }
+                a0 = p.snap_stk[sp0]
+                if reject_rec(ir, p, a0) == 1 { return emit_i64(ir, blk, 0) }
+                if ir.ins_ty[a0] != TY_I64() { p_err(ir, p, 9006); return emit_i64(ir, blk, 0) }
+                ints_set(ir.meta, 12, 1)
+                ah_i = fe_cur_arena_ah(p)
+                nv_i = ssa_append_ins(ir, blk, OP_INTS_NEW(), TY_INTS(), a0, ah_i, -1, 0)
+                if p.pst[22] > 0 { ints_set(ir.work1, nv_i, p.pst[22]) }
+                return nv_i
+            }
+            if s2_slice_eq(src, npos, nlen, "ints_get") == 1 and argc == 2 {
+                a0 = p.snap_stk[sp0]; a1 = p.snap_stk[sp0 + 1]
+                if reject_rec(ir, p, a0) == 1 or reject_rec(ir, p, a1) == 1 { return emit_i64(ir, blk, 0) }
+                if ir.ins_ty[a0] != TY_INTS() or ir.ins_ty[a1] != TY_I64() { p_err(ir, p, 9006); return emit_i64(ir, blk, 0) }
+                return ssa_append_ins(ir, blk, OP_INTS_GET(), TY_I64(), a0, a1, -1, 0)
+            }
+            if s2_slice_eq(src, npos, nlen, "ints_set") == 1 and argc == 3 {
+                if p.pst[16] == 1 { p_err(ir, p, 9016); return emit_i64(ir, blk, 0) }
+                a0 = p.snap_stk[sp0]; a1 = p.snap_stk[sp0 + 1]; a2 = p.snap_stk[sp0 + 2]
+                if reject_rec(ir, p, a0) == 1 or reject_rec(ir, p, a1) == 1 or reject_rec(ir, p, a2) == 1 { return emit_i64(ir, blk, 0) }
+                if ir.ins_ty[a0] != TY_INTS() or ir.ins_ty[a1] != TY_I64() or ir.ins_ty[a2] != TY_I64() { p_err(ir, p, 9006); return emit_i64(ir, blk, 0) }
+                return ssa_append_ins(ir, blk, OP_INTS_SET(), TY_VOID(), a0, a1, a2, 0)
+            }
+            if s2_slice_eq(src, npos, nlen, "len") == 1 and argc == 1 {
+                a0 = p.snap_stk[sp0]
+                if reject_rec(ir, p, a0) == 1 { return emit_i64(ir, blk, 0) }
+                if ir.ins_ty[a0] == TY_INTS() {
+                    return ssa_append_ins(ir, blk, OP_INTS_LEN(), TY_I64(), a0, -1, -1, 0)
+                }
+                if ir.ins_ty[a0] == TY_BYTES() {
+                    return ssa_append_ins(ir, blk, OP_BYTES_LEN(), TY_I64(), a0, -1, -1, 0)
+                }
+                if ir.ins_ty[a0] == TY_STR() {
+                    return ssa_append_ins(ir, blk, OP_STR_LEN(), TY_I64(), a0, -1, -1, 0)
+                }
+                if ty_is_rslice(ir.ins_ty[a0]) == 1 {
+                    rid_l = ty_rslice_rid(ir.ins_ty[a0])
+                    return emit_rslice_len(ir, blk, a0, ir.rec_nfields[rid_l])
+                }
+                p_err(ir, p, 9006)
+                return emit_i64(ir, blk, 0)
+            }
+            if s2_slice_eq(src, npos, nlen, "str_byte") == 1 {
+                if argc != 2 { p_err(ir, p, 9006); return emit_i64(ir, blk, 0) }
+                a0 = p.snap_stk[sp0]; a1 = p.snap_stk[sp0 + 1]
+                if ir.ins_ty[a0] != TY_STR() or ir.ins_ty[a1] != TY_I64() {
+                    p_err(ir, p, 9006)
+                    return emit_i64(ir, blk, 0)
+                }
+                return ssa_append_ins(ir, blk, OP_STR_GET(), TY_I64(), a0, a1, -1, 0)
+            }
+            if s2_slice_eq(src, npos, nlen, "abs") == 1 {
+                if argc != 1 { p_err(ir, p, 9006); return emit_i64(ir, blk, 0) }
+                a0 = p.snap_stk[sp0]
+                if ir.ins_ty[a0] != TY_I64() { p_err(ir, p, 9006); return emit_i64(ir, blk, 0) }
+                z0 = emit_i64(ir, blk, 0)
+                neg0 = ssa_append_ins(ir, blk, OP_SUB_W(), TY_I64(), z0, a0, -1, 0)
+                lt0 = ssa_append_ins(ir, blk, OP_LT(), TY_BOOL(), a0, z0, -1, 0)
+                return ssa_append_ins(ir, blk, OP_SELECT(), TY_I64(), lt0, neg0, a0, 0)
+            }
+            if s2_slice_eq(src, npos, nlen, "str_eq") == 1 {
+                if argc != 2 { p_err(ir, p, 9006); return emit_i64(ir, blk, 0) }
+                a0 = p.snap_stk[sp0]; a1 = p.snap_stk[sp0 + 1]
+                if ir.ins_ty[a0] != TY_STR() or ir.ins_ty[a1] != TY_STR() {
+                    p_err(ir, p, 9006)
+                    return emit_i64(ir, blk, 0)
+                }
+                if ir.ins_op[a0] == OP_CONST_STR() and ir.ins_op[a1] == OP_CONST_STR() {
+                    s0 = ir.ins_imm[a0]; s1 = ir.ins_imm[a1]
+                    n0 = ir.str_len[s0]; n1 = ir.str_len[s1]
+                    eq_v = 1
+                    if n0 != n1 {
+                        eq_v = 0
+                    } else {
+                        o0 = ir.str_off[s0]; o1 = ir.str_off[s1]
+                        for ki in 0..n0 {
+                            if bytes_get(ir.str_buf, o0 + ki) != bytes_get(ir.str_buf, o1 + ki) {
+                                eq_v = 0
+                                break
+                            }
+                        }
+                    }
+                    return ssa_append_ins(ir, blk, OP_CONST_I64(), TY_BOOL(), -1, -1, -1, eq_v)
+                }
+                if p.pst[11] == 1 {
+                    return ssa_append_ins(ir, blk, OP_CONST_I64(), TY_BOOL(), -1, -1, -1, 0)
+                }
+                # Wave 26H: First-class runtime `str_eq(a, b)` (0 allocs, 0 bounds traps, works on any runtime/loop str!)
+                fid_se = p.pst[1]
+                la_v = ssa_append_ins(ir, blk, OP_STR_LEN(), TY_I64(), a0, -1, -1, 0)
+                lb_v = ssa_append_ins(ir, blk, OP_STR_LEN(), TY_I64(), a1, -1, -1, 0)
+                leq_v = ssa_append_ins(ir, blk, OP_EQ(), TY_BOOL(), la_v, lb_v, -1, 0)
+                z0_se = emit_i64(ir, blk, 0)
+                cf_se = ssa_append_ins(ir, blk, OP_CONST_I64(), TY_BOOL(), -1, -1, -1, 0)
+                ct_se = ssa_append_ins(ir, blk, OP_CONST_I64(), TY_BOOL(), -1, -1, -1, 1)
+                hdr_se = ssa_new_blk(ir, fid_se)
+                body_se = ssa_new_blk(ir, fid_se)
+                step_se = ssa_new_blk(ir, fid_se)
+                done_se = ssa_new_blk(ir, fid_se)
+                if ir.meta[9] != 0 { return cf_se }
+                ssa_set_term(ir, blk, TERM_BR(), leq_v, hdr_se, done_se)
+                kpb = ssa_alloc_args(ir, 4)
+                if ir.meta[9] != 0 { return cf_se }
+                k_phi = ssa_append_ins(ir, hdr_se, OP_PHI(), TY_I64(), kpb, 2, -1, 0)
+                kin = ssa_append_ins(ir, hdr_se, OP_LT(), TY_BOOL(), k_phi, la_v, -1, 0)
+                ssa_set_term(ir, hdr_se, TERM_BR(), kin, body_se, done_se)
+                ba_se = ssa_append_ins(ir, body_se, OP_LOAD_U8(), TY_I64(), a0, k_phi, -1, 0)
+                bb_se = ssa_append_ins(ir, body_se, OP_LOAD_U8(), TY_I64(), a1, k_phi, -1, 0)
+                beq_se = ssa_append_ins(ir, body_se, OP_EQ(), TY_BOOL(), ba_se, bb_se, -1, 0)
+                ssa_set_term(ir, body_se, TERM_BR(), beq_se, step_se, done_se)
+                one_se = emit_i64(ir, step_se, 1)
+                k_nxt = ssa_append_ins(ir, step_se, OP_ADD_W(), TY_I64(), k_phi, one_se, -1, 0)
+                ssa_set_term(ir, step_se, TERM_JMP(), -1, hdr_se, -1)
+                ints_set(ir.arg_pool, kpb, blk)
+                ints_set(ir.arg_pool, kpb + 1, z0_se)
+                ints_set(ir.arg_pool, kpb + 2, step_se)
+                ints_set(ir.arg_pool, kpb + 3, k_nxt)
+                rpb = ssa_alloc_args(ir, 6)
+                if ir.meta[9] != 0 { return cf_se }
+                ints_set(ir.arg_pool, rpb, blk)
+                ints_set(ir.arg_pool, rpb + 1, cf_se)
+                ints_set(ir.arg_pool, rpb + 2, hdr_se)
+                ints_set(ir.arg_pool, rpb + 3, ct_se)
+                ints_set(ir.arg_pool, rpb + 4, body_se)
+                ints_set(ir.arg_pool, rpb + 5, cf_se)
+                res_se = ssa_append_ins(ir, done_se, OP_PHI(), TY_BOOL(), rpb, 3, -1, 0)
+                ints_set(p.pst, 2, done_se)
+                return res_se
+            }
+            if s2_slice_eq(src, npos, nlen, "clamp") == 1 and find_fn(ir, src, npos, nlen) < 0 and find_rec(ir, src, npos, nlen) < 0 and find_variant(ir, src, p, npos, nlen) < 0 {
+                if argc != 3 { p_err(ir, p, 9006); return emit_i64(ir, blk, 0) }
+                a0 = p.snap_stk[sp0]; a1 = p.snap_stk[sp0 + 1]; a2 = p.snap_stk[sp0 + 2]
+                if ir.ins_ty[a0] != TY_I64() or ir.ins_ty[a1] != TY_I64() or ir.ins_ty[a2] != TY_I64() {
+                    p_err(ir, p, 9006)
+                    return emit_i64(ir, blk, 0)
+                }
+                gt_hi = ssa_append_ins(ir, blk, OP_GT(), TY_BOOL(), a0, a2, -1, 0)
+                t_hi = ssa_append_ins(ir, blk, OP_SELECT(), TY_I64(), gt_hi, a2, a0, 0)
+                lt_lo = ssa_append_ins(ir, blk, OP_LT(), TY_BOOL(), t_hi, a1, -1, 0)
+                return ssa_append_ins(ir, blk, OP_SELECT(), TY_I64(), lt_lo, a1, t_hi, 0)
+            }
+            if s2_slice_eq(src, npos, nlen, "min") == 1 or s2_slice_eq(src, npos, nlen, "max") == 1 {
+                if argc != 2 { p_err(ir, p, 9006); return emit_i64(ir, blk, 0) }
+                a0 = p.snap_stk[sp0]; a1 = p.snap_stk[sp0 + 1]
+                if ir.ins_ty[a0] != TY_I64() or ir.ins_ty[a1] != TY_I64() { p_err(ir, p, 9006); return emit_i64(ir, blk, 0) }
+                cmp_op = OP_LT()
+                if s2_slice_eq(src, npos, nlen, "max") == 1 { cmp_op = OP_GT() }
+                cc_mm = ssa_append_ins(ir, blk, cmp_op, TY_BOOL(), a0, a1, -1, 0)
+                return ssa_append_ins(ir, blk, OP_SELECT(), TY_I64(), cc_mm, a0, a1, 0)
+            }
+            if (s2_slice_eq(src, npos, nlen, "float") == 1 or s2_slice_eq(src, npos, nlen, "to_float") == 1) and argc == 1 {
+                if reject_non_scalar(ir, p, p.snap_stk[sp0]) == 1 { return emit_i64(ir, blk, 0) }
+                return ssa_append_ins(ir, blk, OP_I2F(), TY_F64(), p.snap_stk[sp0], -1, -1, 0)
+            }
+            if (s2_slice_eq(src, npos, nlen, "int") == 1 or s2_slice_eq(src, npos, nlen, "to_int") == 1) and argc == 1 {
+                if reject_non_scalar(ir, p, p.snap_stk[sp0]) == 1 { return emit_i64(ir, blk, 0) }
+                return ssa_append_ins(ir, blk, OP_F2I(), TY_I64(), p.snap_stk[sp0], -1, -1, 0)
+            }
+            if s2_slice_eq(src, npos, nlen, "sqrt") == 1 and argc == 1 {
+                if reject_non_scalar(ir, p, p.snap_stk[sp0]) == 1 { return emit_i64(ir, blk, 0) }
+                return ssa_append_ins(ir, blk, OP_FSQRT(), TY_F64(), p.snap_stk[sp0], -1, -1, 0)
+            }
+            if s2_slice_eq(src, npos, nlen, "umulh") == 1 and argc == 2 {
+                if reject_non_scalar(ir, p, p.snap_stk[sp0]) == 1 or reject_non_scalar(ir, p, p.snap_stk[sp0 + 1]) == 1 { return emit_i64(ir, blk, 0) }
+                return ssa_append_ins(ir, blk, OP_UMULH(), TY_I64(), p.snap_stk[sp0], p.snap_stk[sp0 + 1], -1, 0)
+            }
+            if s2_slice_eq(src, npos, nlen, "lsr") == 1 and argc == 2 {
+                if reject_non_scalar(ir, p, p.snap_stk[sp0]) == 1 or reject_non_scalar(ir, p, p.snap_stk[sp0 + 1]) == 1 { return emit_i64(ir, blk, 0) }
+                return ssa_append_ins(ir, blk, OP_LSR(), TY_I64(), p.snap_stk[sp0], p.snap_stk[sp0 + 1], -1, 0)
+            }
+            if (s2_slice_eq(src, npos, nlen, "is_ok") == 1 or s2_slice_eq(src, npos, nlen, "is_err") == 1) {
+                if argc != 1 {
+                    p_err(ir, p, 9017)
+                    return emit_i64(ir, blk, 0)
+                }
+                if ty_is_result(ir, ir.ins_ty[p.snap_stk[sp0]]) == 0 {
+                    p_err(ir, p, 9017)
+                    return emit_i64(ir, blk, 0)
+                }
+                tag_v = ssa_append_ins(ir, blk, OP_REC_GET(), TY_I64(), p.snap_stk[sp0], -1, -1, 0)
+                z_v = emit_i64(ir, blk, 0)
+                if s2_slice_eq(src, npos, nlen, "is_ok") == 1 {
+                    return ssa_append_ins(ir, blk, OP_EQ(), TY_BOOL(), tag_v, z_v, -1, 0)
+                }
+                return ssa_append_ins(ir, blk, OP_NE(), TY_BOOL(), tag_v, z_v, -1, 0)
+            }
+            if (s2_slice_eq(src, npos, nlen, "is_some") == 1 or s2_slice_eq(src, npos, nlen, "is_none") == 1) {
+                if argc != 1 {
+                    p_err(ir, p, 9017)
+                    return emit_i64(ir, blk, 0)
+                }
+                if ty_is_opt(ir, ir.ins_ty[p.snap_stk[sp0]]) == 0 {
+                    p_err(ir, p, 9017)
+                    return emit_i64(ir, blk, 0)
+                }
+                has_v = ssa_append_ins(ir, blk, OP_REC_GET(), TY_I64(), p.snap_stk[sp0], -1, -1, 0)
+                z_v = emit_i64(ir, blk, 0)
+                if s2_slice_eq(src, npos, nlen, "is_some") == 1 {
+                    return ssa_append_ins(ir, blk, OP_NE(), TY_BOOL(), has_v, z_v, -1, 0)
+                }
+                return ssa_append_ins(ir, blk, OP_EQ(), TY_BOOL(), has_v, z_v, -1, 0)
+            }
+
+            # Choice variant constructor `Variant(args)`? (Red-Team L1: forbid `UnitVariant()` empty parens!)
+            vctor = find_variant(ir, src, p, npos, nlen)
+            if vctor >= 0 {
+                if argc == 0 { p_err(ir, p, 9015); return emit_i64(ir, blk, 0) }
+                return emit_variant_ctor(ir, p, blk, vctor, sp0, argc)
+            }
+
+            # Record constructor? (Direct `ChoiceName(...)` forbidden; Red-Team C2: strict field arity & type check!)
+            rid = find_rec(ir, src, npos, nlen)
+            if rid >= 0 {
+                if is_choice_rec(ir, rid) == 1 {
+                    p_err(ir, p, 9015)
+                    return emit_i64(ir, blk, 0)
+                }
+                nf_r = ir.rec_nfields[rid]
+                if argc != nf_r {
+                    p_err(ir, p, 9007)
+                    return emit_i64(ir, blk, 0)
+                }
+                fb_r = ir.rec_field_base[rid]
+                for ai in 0..argc {
+                    av = p.snap_stk[sp0 + ai]
+                    want_ft = ir.fld_ty[fb_r + ai]
+                    if ty_strict_compat(ir.ins_ty[av], want_ft) == 0 {
+                        if ty_is_rec(ir.ins_ty[av]) == 1 or ty_is_rec(want_ft) == 1 { p_err(ir, p, 9015) }
+                        else { p_err(ir, p, 9006) }
+                        return emit_i64(ir, blk, 0)
+                    }
+                }
+                base = ssa_alloc_args(ir, argc)
+                for ai in 0..argc {
+                    ints_set(ir.arg_pool, base + ai, p.snap_stk[sp0 + ai])
+                }
+                return ssa_append_ins(ir, blk, OP_REC_NEW(), TY_REC_BASE() + rid, base, argc, -1, rid)
+            }
+
+            # User function call (Red-Team C2: strict arity & parameter type verification; Wave 26B + H2: contract purity!)
+            cfid = find_fn(ir, src, npos, nlen)
+            if cfid >= 0 {
+                np_c = ir.fn_nparams[cfid]
+                pb_c = ir.fn_param_base[cfid]
+                if p.pst[16] == 1 {
+                    if ir.fn_is_pure[cfid] == 0 {
+                        p_err(ir, p, 9016)
+                        return emit_i64(ir, blk, 0)
+                    }
+                    # Red-Team H2: disallow calling pure fns that take mutable buffer handles inside contracts!
+                    for pi_m in 0..np_c {
+                        pt_m = ir.param_ty[pb_c + pi_m]
+                        if pt_m == TY_BYTES() or pt_m == TY_INTS() or ty_is_rslice(pt_m) == 1 {
+                            p_err(ir, p, 9016)
+                            return emit_i64(ir, blk, 0)
+                        }
+                    }
+                }
+                if argc != np_c {
+                    p_err(ir, p, 9007)
+                    return emit_i64(ir, blk, 0)
+                }
+                for ai in 0..argc {
+                    av = p.snap_stk[sp0 + ai]
+                    want_pt = ir.param_ty[pb_c + ai]
+                    if ty_strict_compat(ir.ins_ty[av], want_pt) == 0 {
+                        if ty_is_rec(ir.ins_ty[av]) == 1 or ty_is_rec(want_pt) == 1 { p_err(ir, p, 9015) }
+                        else { p_err(ir, p, 9006) }
+                        return emit_i64(ir, blk, 0)
+                    }
+                }
+                base = ssa_alloc_args(ir, argc)
+                for ai in 0..argc {
+                    ints_set(ir.arg_pool, base + ai, p.snap_stk[sp0 + ai])
+                }
+                return ssa_append_ins(ir, blk, OP_CALL(), ir.fn_ret_ty[cfid], base, argc, -1, cfid)
+            }
+            p_err(ir, p, 301)
+            return emit_i64(ir, blk, 0)
+        }
+
+        # Wave 26B: `it` binding inside `ensure` postcondition expressions
+        if p.pst[16] == 1 and p.pst[17] >= 0 and s2_slice_eq(src, npos, nlen, "it") == 1 {
+            return p.pst[17]
+        }
+        # Variable, top-level `const`, or unit `choice` variant reference
+        vid = find_var(p, src, npos, nlen)
+        if vid >= 0 {
+            if p.pst[16] == 1 and p.pst[17] >= 0 and vid < 64 {
+                return ir.bwork2[3344 + vid]
+            }
+            return p.var_tbl[(vid * 4) + 3]
+        }
+        cid = find_const(ir, src, p, npos, nlen)
+        if cid >= 0 {
+            cb = cid * 4
+            cty = ir.bwork2[cb + 2]
+            cimm = ir.bwork2[cb + 3]
+            if cty == TY_F64() {
+                return ssa_append_ins(ir, blk, OP_CONST_F64(), TY_F64(), -1, -1, -1, cimm)
+            }
+            if cty == TY_STR() {
+                return ssa_append_ins(ir, blk, OP_CONST_STR(), TY_STR(), -1, -1, -1, cimm)
+            }
+            if cty == TY_CONST_INTS() {
+                if p_tk(p, 0) == TK_LS() {
+                    p_adv(p)
+                    p_skip_nl(p)
+                    old_ec = p.pst[19]
+                    ints_set(p.pst, 19, -1)
+                    idx_c = parse_expr(ir, src, p)
+                    ints_set(p.pst, 19, old_ec)
+                    if ir.meta[9] != 0 { return emit_i64(ir, p.pst[2], 0) }
+                    p_skip_nl(p)
+                    if p_tk(p, 0) != TK_RS() { p_err(ir, p, 9002); return emit_i64(ir, p.pst[2], 0) }
+                    p_adv(p)
+                    if reject_rec(ir, p, idx_c) == 1 or ir.ins_ty[idx_c] != TY_I64() {
+                        if ir.meta[9] == 0 { p_err(ir, p, 9006) }
+                        return emit_i64(ir, p.pst[2], 0)
+                    }
+                    return ssa_append_ins(ir, p.pst[2], OP_CONST_INTS_GET(), TY_I64(), idx_c, -1, -1, cimm)
+                }
+                p_err(ir, p, 9014)
+                return emit_i64(ir, blk, 0)
+            }
+            return ssa_append_ins(ir, blk, OP_CONST_I64(), cty, -1, -1, -1, cimm)
+        }
+        uvar = find_variant(ir, src, p, npos, nlen)
+        if uvar >= 0 {
+            return emit_variant_ctor(ir, p, blk, uvar, p.pst[9], 0)
+        }
+        p_err(ir, p, 302)
+        return emit_i64(ir, blk, 0)
+    }
+    p_err(ir, p, 303)
+    p_adv(p)
+    return emit_i64(ir, blk, 0)
+}
+
+pure fn parse_postfix(ir: SSA, src: bytes, p: ParseCtx) int {
+    v = parse_primary(ir, src, p)
+    for p_tk(p, 0) == TK_DOT() or p_tk(p, 0) == TK_LS() {
+        blk = p.pst[2]
+        if p_tk(p, 0) == TK_DOT() {
+            p_adv(p)
+            if p_tk(p, 0) == TK_ID() {
+                fpos = p_pos(p, 0)
+                flen = p_len(p, 0)
+                p_adv(p)
+                ty = ir.ins_ty[v]
+                if ty_is_rec(ty) == 1 {
+                    rid = ty_rec_id(ty)
+                    if is_choice_rec(ir, rid) == 1 {
+                        p_err(ir, p, 9015)
+                        return emit_i64(ir, blk, 0)
+                    }
+                    if is_synth_rec(ir, rid) == 1 {
+                        p_err(ir, p, 9017)
+                        return emit_i64(ir, blk, 0)
+                    }
+                    fidx = find_rec_field(ir, src, rid, fpos, flen)
+                    if fidx >= 0 {
+                        fty = ir.fld_ty[ir.rec_field_base[rid] + fidx]
+                        v = ssa_append_ins(ir, blk, OP_REC_GET(), fty, v, -1, -1, fidx)
+                    } else {
+                        p_err(ir, p, 304)
+                    }
+                } else {
+                    p_err(ir, p, 9006)
+                    return emit_i64(ir, blk, 0)
+                }
+            }
+        } elif p_tk(p, 0) == TK_LS() {
+            p_adv(p)
+            idx = parse_expr(ir, src, p)
+            if p_tk(p, 0) == TK_RS() { p_adv(p) }
+            blk = p.pst[2]
+            if reject_rec(ir, p, v) == 1 or reject_rec(ir, p, idx) == 1 { return emit_i64(ir, blk, 0) }
+            if ir.ins_ty[idx] != TY_I64() {
+                p_err(ir, p, 9006)
+                return emit_i64(ir, blk, 0)
+            }
+            if ir.ins_ty[v] == TY_INTS() {
+                v = ssa_append_ins(ir, blk, OP_INTS_GET(), TY_I64(), v, idx, -1, 0)
+            } elif ir.ins_ty[v] == TY_BYTES() {
+                v = ssa_append_ins(ir, blk, OP_BYTES_GET(), TY_I64(), v, idx, -1, 0)
+            } elif ty_is_rslice(ir.ins_ty[v]) == 1 {
+                rid_rs = ty_rslice_rid(ir.ins_ty[v])
+                nf_rs = ir.rec_nfields[rid_rs]
+                # Fast path: `nodes[i].field` loads ONLY the requested field (1 LDR + 1 OP_CHK_IDX)!
+                if p_tk(p, 0) == TK_DOT() and p_tk(p, 1) == TK_ID() {
+                    p_adv(p)
+                    fpos_rs = p_pos(p, 0); flen_rs = p_len(p, 0)
+                    p_adv(p)
+                    fidx_rs = find_rec_field(ir, src, rid_rs, fpos_rs, flen_rs)
+                    if fidx_rs < 0 { p_err(ir, p, 304); return emit_i64(ir, blk, 0) }
+                    fty_rs = ir.fld_ty[ir.rec_field_base[rid_rs] + fidx_rs]
+                    lim_rs = emit_rslice_len(ir, blk, v, nf_rs)
+                    _ = ssa_append_ins(ir, blk, OP_CHK_IDX(), TY_VOID(), idx, lim_rs, -1, 0)
+                    ptr_rs = ssa_append_ins(ir, blk, OP_INTS_PTR(), TY_PTR(), v, -1, -1, 0)
+                    v = emit_rslice_load_field(ir, blk, ptr_rs, idx, nf_rs, fidx_rs, fty_rs)
+                } else {
+                    v = emit_rslice_load_rec(ir, blk, v, idx, rid_rs)
+                }
+            } else {
+                p_err(ir, p, 9006)
+                return emit_i64(ir, blk, 0)
+            }
+        }
+    }
+    if p_tk(p, 0) == TK_AS() {
+        p_adv(p)
+        dst_ty = parse_type(ir, src, p)
+        blk = p.pst[2]
+        if reject_non_scalar(ir, p, v) == 1 { return emit_i64(ir, blk, 0) }
+        if ty_is_rec(dst_ty) == 1 {
+            p_err(ir, p, 9015)
+            return emit_i64(ir, blk, 0)
+        }
+        if dst_ty == TY_STR() or dst_ty == TY_BYTES() or dst_ty == TY_INTS() or dst_ty == TY_PTR() or ty_is_rslice(dst_ty) == 1 {
+            p_err(ir, p, 9006)
+            return emit_i64(ir, blk, 0)
+        }
+        if dst_ty == TY_F64() and ir.ins_ty[v] != TY_F64() {
+            v = ssa_append_ins(ir, blk, OP_I2F(), TY_F64(), v, -1, -1, 0)
+        } elif dst_ty == TY_I64() and ir.ins_ty[v] == TY_F64() {
+            v = ssa_append_ins(ir, blk, OP_F2I(), TY_I64(), v, -1, -1, 0)
+        }
+    }
+    return v
+}
+
+pure fn parse_try_expr(ir: SSA, src: bytes, p: ParseCtx) int {
+    p_adv(p)
+    if p.pst[16] == 1 {
+        p_err(ir, p, 9016)
+        return emit_i64(ir, p.pst[2], 0)
+    }
+    old_e_t = p.pst[19]
+    ints_set(p.pst, 19, -1)
+    v = parse_unary(ir, src, p)
+    ints_set(p.pst, 19, old_e_t)
+    if ir.meta[9] != 0 { return emit_i64(ir, p.pst[2], 0) }
+    # Optional `with "context label"` clause
+    if p_tk(p, 0) == TK_ID() and s2_slice_eq(src, p_pos(p, 0), p_len(p, 0), "with") == 1 {
+        p_adv(p)
+        if p_tk(p, 0) != TK_STR() {
+            p_err(ir, p, 9017)
+            return emit_i64(ir, p.pst[2], 0)
+        }
+        p_adv(p)
+    }
+    v_ty = ir.ins_ty[v]
+    fid_t = p.pst[1]
+    exp_rty = ir.fn_ret_ty[fid_t]
+    if ty_is_result(ir, v_ty) == 0 or ty_is_result(ir, exp_rty) == 0 {
+        p_err(ir, p, 9017)
+        return emit_i64(ir, p.pst[2], 0)
+    }
+    if res_err_ty(ir, v_ty) != res_err_ty(ir, exp_rty) {
+        p_err(ir, p, 9017)
+        return emit_i64(ir, p.pst[2], 0)
+    }
+    cur_b = p.pst[2]
+    was_dead = p.pst[11]
+    tag_v = ssa_append_ins(ir, cur_b, OP_REC_GET(), TY_I64(), v, -1, -1, 0)
+    z_v = emit_i64(ir, cur_b, 0)
+    is_err_v = ssa_append_ins(ir, cur_b, OP_NE(), TY_BOOL(), tag_v, z_v, -1, 0)
+    err_b = ssa_new_blk(ir, fid_t)
+    ok_b = ssa_new_blk(ir, fid_t)
+    if was_dead == 0 {
+        ssa_set_term(ir, cur_b, TERM_BR(), is_err_v, err_b, ok_b)
+    }
+    # Error propagation block: return Err(e) (rewrapped if Ok types differ)
+    ints_set(p.pst, 2, err_b)
+    ints_set(p.pst, 11, was_dead)
+    ret_v = v
+    if v_ty != exp_rty {
+        ev_t = ssa_append_ins(ir, err_b, OP_REC_GET(), res_err_ty(ir, v_ty), v, -1, -1, 2)
+        ret_v = emit_result_err(ir, err_b, exp_rty, ev_t)
+    }
+    if fe_arena_depth(ir, ret_v, 0) > 0 {
+        p_err(ir, p, 9025)
+        ints_set(p.pst, 2, ok_b)
+        ints_set(p.pst, 11, was_dead)
+        return emit_i64(ir, ok_b, 0)
+    }
+    emit_ensure_checks(ir, src, p, fid_t, ret_v)
+    if ir.meta[9] != 0 {
+        ints_set(p.pst, 2, ok_b)
+        ints_set(p.pst, 11, was_dead)
+        return emit_i64(ir, ok_b, 0)
+    }
+    if p.pst[11] == 0 {
+        fe_emit_arena_exits_to_loop(ir, p, 0)
+        ssa_set_term(ir, p.pst[2], TERM_RET(), ret_v, -1, -1)
+    }
+    # Success continuation block: unwrap Ok payload
+    ints_set(p.pst, 2, ok_b)
+    ints_set(p.pst, 11, was_dead)
+    return ssa_append_ins(ir, ok_b, OP_REC_GET(), res_ok_ty(ir, v_ty), v, -1, -1, 1)
+}
+
+pure fn parse_unary(ir: SSA, src: bytes, p: ParseCtx) int {
+    k = p_tk(p, 0)
+    if k == TK_TRY() { return parse_try_expr(ir, src, p) }
+    if k == TK_MINUS() {
+        p_adv(p)
+        v = parse_unary(ir, src, p)
+        blk = p.pst[2]
+        if reject_non_scalar(ir, p, v) == 1 { return emit_i64(ir, blk, 0) }
+        if ir.ins_ty[v] == TY_F64() {
+            return ssa_append_ins(ir, blk, OP_FNEG(), TY_F64(), v, -1, -1, 0)
+        }
+        return ssa_append_ins(ir, blk, OP_NEG(), TY_I64(), v, -1, -1, 0)
+    }
+    if k == TK_BNOT() {
+        p_adv(p)
+        v = parse_unary(ir, src, p)
+        if reject_non_scalar(ir, p, v) == 1 { return emit_i64(ir, p.pst[2], 0) }
+        return ssa_append_ins(ir, p.pst[2], OP_BITNOT(), TY_I64(), v, -1, -1, 0)
+    }
+    if k == TK_NOT() {
+        p_adv(p)
+        v = parse_unary(ir, src, p)
+        if reject_non_scalar(ir, p, v) == 1 { return emit_i64(ir, p.pst[2], 0) }
+        return ssa_append_ins(ir, p.pst[2], OP_NOT(), TY_BOOL(), v, -1, -1, 0)
+    }
+    return parse_postfix(ir, src, p)
+}
+
+pure fn parse_mul(ir: SSA, src: bytes, p: ParseCtx) int {
+    lhs = parse_unary(ir, src, p)
+    for p_tk(p, 0) == TK_STAR() or p_tk(p, 0) == TK_SLASH() or p_tk(p, 0) == TK_MOD() or p_tk(p, 0) == TK_STARW() {
+        k = p_tk(p, 0)
+        p_adv(p)
+        rhs = parse_unary(ir, src, p)
+        blk = p.pst[2]
+        if reject_non_scalar(ir, p, lhs) == 1 or reject_non_scalar(ir, p, rhs) == 1 { return emit_i64(ir, blk, 0) }
+        if ir.ins_ty[lhs] == TY_F64() {
+            if k == TK_STAR() { lhs = ssa_append_ins(ir, blk, OP_FMUL(), TY_F64(), lhs, rhs, -1, 0) }
+            else { lhs = ssa_append_ins(ir, blk, OP_FDIV(), TY_F64(), lhs, rhs, -1, 0) }
+        } else {
+            if k == TK_STAR() { lhs = ssa_append_ins(ir, blk, OP_MUL(), TY_I64(), lhs, rhs, -1, 0) }
+            elif k == TK_STARW() { lhs = ssa_append_ins(ir, blk, OP_MUL_W(), TY_I64(), lhs, rhs, -1, 0) }
+            elif k == TK_SLASH() { lhs = ssa_append_ins(ir, blk, OP_SDIV(), TY_I64(), lhs, rhs, -1, 0) }
+            else { lhs = ssa_append_ins(ir, blk, OP_SREM(), TY_I64(), lhs, rhs, -1, 0) }
+        }
+    }
+    return lhs
+}
+
+pure fn parse_add(ir: SSA, src: bytes, p: ParseCtx) int {
+    lhs = parse_mul(ir, src, p)
+    for p_tk(p, 0) == TK_PLUS() or p_tk(p, 0) == TK_MINUS() or p_tk(p, 0) == TK_PLUSW() or p_tk(p, 0) == TK_MINUSW() {
+        k = p_tk(p, 0)
+        p_adv(p)
+        rhs = parse_mul(ir, src, p)
+        blk = p.pst[2]
+        if reject_non_scalar(ir, p, lhs) == 1 or reject_non_scalar(ir, p, rhs) == 1 { return emit_i64(ir, blk, 0) }
+        if ir.ins_ty[lhs] == TY_F64() {
+            if k == TK_PLUS() { lhs = ssa_append_ins(ir, blk, OP_FADD(), TY_F64(), lhs, rhs, -1, 0) }
+            else { lhs = ssa_append_ins(ir, blk, OP_FSUB(), TY_F64(), lhs, rhs, -1, 0) }
+        } else {
+            if k == TK_PLUS() { lhs = ssa_append_ins(ir, blk, OP_ADD(), TY_I64(), lhs, rhs, -1, 0) }
+            elif k == TK_MINUS() { lhs = ssa_append_ins(ir, blk, OP_SUB(), TY_I64(), lhs, rhs, -1, 0) }
+            elif k == TK_PLUSW() { lhs = ssa_append_ins(ir, blk, OP_ADD_W(), TY_I64(), lhs, rhs, -1, 0) }
+            else { lhs = ssa_append_ins(ir, blk, OP_SUB_W(), TY_I64(), lhs, rhs, -1, 0) }
+        }
+    }
+    return lhs
+}
+
+pure fn parse_shift(ir: SSA, src: bytes, p: ParseCtx) int {
+    lhs = parse_add(ir, src, p)
+    for p_tk(p, 0) == TK_SHL() or p_tk(p, 0) == TK_SHR() {
+        k = p_tk(p, 0)
+        p_adv(p)
+        rhs = parse_add(ir, src, p)
+        blk = p.pst[2]
+        if reject_non_scalar(ir, p, lhs) == 1 or reject_non_scalar(ir, p, rhs) == 1 { return emit_i64(ir, blk, 0) }
+        if k == TK_SHL() { lhs = ssa_append_ins(ir, blk, OP_SHL(), TY_I64(), lhs, rhs, -1, 0) }
+        else { lhs = ssa_append_ins(ir, blk, OP_ASR(), TY_I64(), lhs, rhs, -1, 0) }
+    }
+    return lhs
+}
+
+pure fn parse_bitand(ir: SSA, src: bytes, p: ParseCtx) int {
+    lhs = parse_shift(ir, src, p)
+    for p_tk(p, 0) == TK_BAND() {
+        p_adv(p)
+        rhs = parse_shift(ir, src, p)
+        if reject_non_scalar(ir, p, lhs) == 1 or reject_non_scalar(ir, p, rhs) == 1 { return emit_i64(ir, p.pst[2], 0) }
+        lhs = ssa_append_ins(ir, p.pst[2], OP_AND(), TY_I64(), lhs, rhs, -1, 0)
+    }
+    return lhs
+}
+
+pure fn parse_bitxor(ir: SSA, src: bytes, p: ParseCtx) int {
+    lhs = parse_bitand(ir, src, p)
+    for p_tk(p, 0) == TK_BXOR() {
+        p_adv(p)
+        rhs = parse_bitand(ir, src, p)
+        if reject_non_scalar(ir, p, lhs) == 1 or reject_non_scalar(ir, p, rhs) == 1 { return emit_i64(ir, p.pst[2], 0) }
+        lhs = ssa_append_ins(ir, p.pst[2], OP_XOR(), TY_I64(), lhs, rhs, -1, 0)
+    }
+    return lhs
+}
+
+pure fn parse_bitor(ir: SSA, src: bytes, p: ParseCtx) int {
+    lhs = parse_bitxor(ir, src, p)
+    for p_tk(p, 0) == TK_BOR() {
+        p_adv(p)
+        rhs = parse_bitxor(ir, src, p)
+        if reject_non_scalar(ir, p, lhs) == 1 or reject_non_scalar(ir, p, rhs) == 1 { return emit_i64(ir, p.pst[2], 0) }
+        lhs = ssa_append_ins(ir, p.pst[2], OP_OR(), TY_I64(), lhs, rhs, -1, 0)
+    }
+    return lhs
+}
+
+pure fn parse_cmp(ir: SSA, src: bytes, p: ParseCtx) int {
+    lhs = parse_bitor(ir, src, p)
+    k = p_tk(p, 0)
+    if k >= TK_EQ() and k <= TK_GE() {
+        p_adv(p)
+        rhs = parse_bitor(ir, src, p)
+        blk = p.pst[2]
+        if reject_non_scalar(ir, p, lhs) == 1 or reject_non_scalar(ir, p, rhs) == 1 { return emit_i64(ir, blk, 0) }
+        if ir.ins_ty[lhs] == TY_F64() {
+            op = OP_FEQ()
+            if k == TK_NE() { op = OP_FNE() }
+            elif k == TK_LT() { op = OP_FLT() }
+            elif k == TK_LE() { op = OP_FLE() }
+            elif k == TK_GT() { op = OP_FGT() }
+            elif k == TK_GE() { op = OP_FGE() }
+            return ssa_append_ins(ir, blk, op, TY_BOOL(), lhs, rhs, -1, 0)
+        }
+        op = OP_EQ()
+        if k == TK_NE() { op = OP_NE() }
+        elif k == TK_LT() { op = OP_LT() }
+        elif k == TK_LE() { op = OP_LE() }
+        elif k == TK_GT() { op = OP_GT() }
+        elif k == TK_GE() { op = OP_GE() }
+        return ssa_append_ins(ir, blk, op, TY_BOOL(), lhs, rhs, -1, 0)
+    }
+    return lhs
+}
+
+pure fn parse_and(ir: SSA, src: bytes, p: ParseCtx) int {
+    lhs = parse_cmp(ir, src, p)
+    for p_tk(p, 0) == TK_AND() {
+        p_adv(p)
+        rhs = parse_cmp(ir, src, p)
+        if reject_non_scalar(ir, p, lhs) == 1 or reject_non_scalar(ir, p, rhs) == 1 { return emit_i64(ir, p.pst[2], 0) }
+        lhs = ssa_append_ins(ir, p.pst[2], OP_AND(), TY_BOOL(), lhs, rhs, -1, 0)
+    }
+    return lhs
+}
+
+pure fn is_catch_stmt_start(p: ParseCtx) int {
+    k = p_tk(p, 0)
+    if k == TK_RETURN() or k == TK_FAIL() or k == TK_IF() or k == TK_WHILE() or k == TK_FOR() or k == TK_MATCH() or k == TK_BREAK() or k == TK_CONTINUE() or k == TK_ARENA() { return 1 }
+    if k == TK_ALLOW() or k == TK_CONST() or k == TK_CHOICE() or k == TK_GIVEN() or k == TK_ENSURE() { return 1 }
+    if k == TK_ID() {
+        k1 = p_tk(p, 1)
+        if k1 == TK_COLON() { return 1 }
+        if k1 >= TK_ASSIGN() and k1 <= TK_STARWEQ() { return 1 }
+        if k1 == TK_DOT() and p_tk(p, 2) == TK_ID() and p_tk(p, 3) >= TK_ASSIGN() and p_tk(p, 3) <= TK_STARWEQ() { return 1 }
+        if k1 == TK_LS() {
+            off = 2
+            d = 1
+            for d > 0 and p_tk(p, off) != TK_EOF() {
+                tk_s = p_tk(p, off)
+                if tk_s == TK_LS() { d += 1 }
+                elif tk_s == TK_RS() { d -= 1 }
+                off += 1
+            }
+            if p_tk(p, off) == TK_ASSIGN() { return 1 }
+            if p_tk(p, off) == TK_DOT() and p_tk(p, off + 1) == TK_ID() and p_tk(p, off + 2) >= TK_ASSIGN() and p_tk(p, off + 2) <= TK_STARWEQ() { return 1 }
+        }
+    }
+    return 0
+}
+
+pure fn parse_or_unwrap(ir: SSA, src: bytes, p: ParseCtx, lhs: int, lty: int) int {
+    # Wave 26C: Lazy short-circuit `res_or_opt or fallback` (factored out of `parse_expr` to keep recursion stack frame tiny!)
+    p_adv(p)
+    fid_o = p.pst[1]
+    was_dead = p.pst[11]
+    is_res = ty_is_result(ir, lty)
+    ok_ty = opt_inner_ty(ir, lty)
+    if is_res == 1 { ok_ty = res_ok_ty(ir, lty) }
+    cur_b = p.pst[2]
+    tag_v = ssa_append_ins(ir, cur_b, OP_REC_GET(), TY_I64(), lhs, -1, -1, 0)
+    z_v = emit_i64(ir, cur_b, 0)
+    ok_cond = -1
+    if is_res == 1 {
+        ok_cond = ssa_append_ins(ir, cur_b, OP_EQ(), TY_BOOL(), tag_v, z_v, -1, 0)
+    } else {
+        ok_cond = ssa_append_ins(ir, cur_b, OP_NE(), TY_BOOL(), tag_v, z_v, -1, 0)
+    }
+    nv0 = p.pst[3]
+    sp_pre = snap_push(ir, p, nv0)
+    if ir.meta[9] != 0 { return lhs }
+    ok_b = ssa_new_blk(ir, fid_o)
+    fb_b = ssa_new_blk(ir, fid_o)
+    merge_b = ssa_new_blk(ir, fid_o)
+    if was_dead == 0 {
+        ssa_set_term(ir, cur_b, TERM_BR(), ok_cond, ok_b, fb_b)
+    }
+
+    # Evaluate fallback lazily in `fb_b`
+    ints_set(p.pst, 2, fb_b)
+    ints_set(p.pst, 11, was_dead)
+    old_exp_o = p.pst[19]
+    if ty_is_opt(ir, ok_ty) == 1 { ints_set(p.pst, 19, ok_ty) }
+    elif is_res == 0 { ints_set(p.pst, 19, lty) }
+    else { ints_set(p.pst, 19, -1) }
+    fb_v = parse_and(ir, src, p)
+    ints_set(p.pst, 19, old_exp_o)
+    if ir.meta[9] != 0 { ints_set(p.pst, 9, sp_pre); return lhs }
+
+    # Determine unwrap (`T`) vs chain (`T?` / `T ! E`) mode (Red-Team C4: exact type equality, no int<->bool mix!)
+    fb_ty = ir.ins_ty[fb_v]
+    chain_same = 0
+    res_ty = ok_ty
+    if fb_ty == lty {
+        chain_same = 1
+        res_ty = lty
+    } elif fb_ty != ok_ty {
+        p_err(ir, p, 9017)
+        ints_set(p.pst, 9, sp_pre)
+        return lhs
+    }
+
+    ok_v = lhs
+    if chain_same == 0 {
+        ok_v = ssa_append_ins(ir, ok_b, OP_REC_GET(), ok_ty, lhs, -1, -1, 1)
+    }
+    if was_dead == 0 {
+        ssa_set_term(ir, ok_b, TERM_JMP(), -1, merge_b, -1)
+    }
+
+    fb_end = p.pst[2]
+    fb_open = 0
+    if p.pst[11] == 0 and ir.blk_term_op[fb_end] == TERM_NONE() {
+        ssa_set_term(ir, fb_end, TERM_JMP(), -1, merge_b, -1)
+        fb_open = 1
+    }
+
+    ints_set(p.pst, 2, merge_b)
+    ints_set(p.pst, 3, nv0)
+    ints_set(p.pst, 11, was_dead)
+    out_v = ok_v
+    if fb_open == 1 {
+        for vi in 0..nv0 {
+            pv_ok = p.snap_stk[sp_pre + vi]
+            pv_fb = p.var_tbl[(vi * 4) + 3]
+            if pv_ok == pv_fb {
+                ints_set(p.var_tbl, (vi * 4) + 3, pv_ok)
+            } else {
+                vty = p.var_tbl[(vi * 4) + 2]
+                pbase = ssa_alloc_args(ir, 4)
+                ints_set(ir.arg_pool, pbase, ok_b)
+                ints_set(ir.arg_pool, pbase + 1, pv_ok)
+                ints_set(ir.arg_pool, pbase + 2, fb_end)
+                ints_set(ir.arg_pool, pbase + 3, pv_fb)
+                vphi = ssa_append_ins(ir, merge_b, OP_PHI(), vty, pbase, 2, -1, 0)
+                ints_set(p.var_tbl, (vi * 4) + 3, vphi)
+            }
+        }
+        rbase = ssa_alloc_args(ir, 4)
+        ints_set(ir.arg_pool, rbase, ok_b)
+        ints_set(ir.arg_pool, rbase + 1, ok_v)
+        ints_set(ir.arg_pool, rbase + 2, fb_end)
+        ints_set(ir.arg_pool, rbase + 3, fb_v)
+        out_v = ssa_append_ins(ir, merge_b, OP_PHI(), res_ty, rbase, 2, -1, 0)
+    } else {
+        snap_restore(p, sp_pre, nv0)
+    }
+    ints_set(p.pst, 9, sp_pre)
+    return out_v
+}
+
+pure fn parse_catch_expr(ir: SSA, src: bytes, p: ParseCtx, lhs: int, lty: int) int {
+    # Wave 26C: `res catch e { ... }` (factored out of `parse_expr` to keep recursion stack frame tiny!)
+    p_adv(p)
+    if p.pst[16] == 1 {
+        p_err(ir, p, 9016)
+        return lhs
+    }
+    if ty_is_result(ir, lty) == 0 {
+        p_err(ir, p, 9017)
+        return lhs
+    }
+    if p_tk(p, 0) != TK_ID() {
+        p_err(ir, p, 9017)
+        return lhs
+    }
+    epos = p_pos(p, 0)
+    elen = p_len(p, 0)
+    p_adv(p)
+    is_wild_e = s2_slice_eq(src, epos, elen, "_")
+    if is_wild_e == 0 {
+        if is_reserved_name(src, epos, elen) == 1 or find_const(ir, src, p, epos, elen) >= 0 or find_variant(ir, src, p, epos, elen) >= 0 or find_rec(ir, src, epos, elen) >= 0 or find_var(p, src, epos, elen) >= 0 {
+            p_err(ir, p, 9017)
+            return lhs
+        }
+    }
+    p_skip_nl(p)
+    if p_tk(p, 0) != TK_LB() {
+        p_err(ir, p, 9017)
+        return lhs
+    }
+    p_adv(p)
+
+    fid_c = p.pst[1]
+    was_dead = p.pst[11]
+    ok_ty = res_ok_ty(ir, lty)
+    err_ty = res_err_ty(ir, lty)
+    cur_b = p.pst[2]
+    tag_v = ssa_append_ins(ir, cur_b, OP_REC_GET(), TY_I64(), lhs, -1, -1, 0)
+    z_v = emit_i64(ir, cur_b, 0)
+    ok_cond = ssa_append_ins(ir, cur_b, OP_EQ(), TY_BOOL(), tag_v, z_v, -1, 0)
+
+    nv0 = p.pst[3]
+    sp_pre = snap_push(ir, p, nv0)
+    if ir.meta[9] != 0 { return lhs }
+    ok_b = ssa_new_blk(ir, fid_c)
+    err_b = ssa_new_blk(ir, fid_c)
+    merge_b = ssa_new_blk(ir, fid_c)
+    if was_dead == 0 {
+        ssa_set_term(ir, cur_b, TERM_BR(), ok_cond, ok_b, err_b)
+    }
+    ok_v = ssa_append_ins(ir, ok_b, OP_REC_GET(), ok_ty, lhs, -1, -1, 1)
+    if was_dead == 0 {
+        ssa_set_term(ir, ok_b, TERM_JMP(), -1, merge_b, -1)
+    }
+
+    ints_set(p.pst, 2, err_b)
+    ints_set(p.pst, 11, was_dead)
+    ints_set(p.pst, 3, nv0)
+    if is_wild_e == 0 {
+        ev_b = ssa_append_ins(ir, err_b, OP_REC_GET(), err_ty, lhs, -1, -1, 2)
+        set_var(ir, p, src, epos, elen, err_ty, ev_b)
+    }
+    old_exp_k = p.pst[19]
+    last_val = -1
+    catch_div = 0
+    for p_tk(p, 0) != TK_RB() and p_tk(p, 0) != TK_EOF() and ir.meta[9] == 0 {
+        p_skip_nl(p)
+        if p_tk(p, 0) == TK_RB() or p_tk(p, 0) == TK_EOF() { break }
+        if is_catch_stmt_start(p) == 1 {
+            stk_c = p_tk(p, 0)
+            if stk_c == TK_RETURN() or stk_c == TK_FAIL() or stk_c == TK_BREAK() or stk_c == TK_CONTINUE() {
+                catch_div = 1
+            }
+            ints_set(p.pst, 19, -1)
+            parse_stmt(ir, src, p)
+            last_val = -1
+        } else {
+            if ty_is_opt(ir, ok_ty) == 1 { ints_set(p.pst, 19, ok_ty) }
+            else { ints_set(p.pst, 19, -1) }
+            ev_e = parse_expr(ir, src, p)
+            p_skip_nl(p)
+            if p_tk(p, 0) == TK_RB() {
+                if ir.meta[9] == 0 and (p.pst[11] == 1 or catch_div == 1) and ev_e >= 0 and ty_is_result(ir, ir.ins_ty[ev_e]) == 1 {
+                    p_err(ir, p, 9023)
+                    break
+                }
+                last_val = ev_e
+                break
+            } else {
+                if ir.meta[9] == 0 and ev_e >= 0 and ty_is_result(ir, ir.ins_ty[ev_e]) == 1 {
+                    p_err(ir, p, 9023)
+                    break
+                }
+                last_val = -1
+            }
+        }
+        p_skip_nl(p)
+    }
+    ints_set(p.pst, 19, old_exp_k)
+    if ir.meta[9] != 0 {
+        ints_set(p.pst, 3, nv0)
+        ints_set(p.pst, 9, sp_pre)
+        return lhs
+    }
+    if p_tk(p, 0) != TK_RB() {
+        p_err(ir, p, 9017)
+        ints_set(p.pst, 3, nv0)
+        ints_set(p.pst, 9, sp_pre)
+        return lhs
+    }
+    p_adv(p)
+
+    err_end = p.pst[2]
+    err_open = 0
+    if p.pst[11] == 0 and ir.blk_term_op[err_end] == TERM_NONE() {
+        err_open = 1
+    }
+    if err_open == 1 or (was_dead == 1 and catch_div == 0) {
+        if last_val < 0 or ir.ins_ty[last_val] != ok_ty {
+            p_err(ir, p, 9017)
+            ints_set(p.pst, 3, nv0)
+            ints_set(p.pst, 9, sp_pre)
+            return lhs
+        }
+    }
+    if err_open == 1 {
+        ssa_set_term(ir, err_end, TERM_JMP(), -1, merge_b, -1)
+    }
+
+    ints_set(p.pst, 2, merge_b)
+    ints_set(p.pst, 3, nv0)
+    ints_set(p.pst, 11, was_dead)
+    out_c = ok_v
+    if err_open == 1 {
+        for vi in 0..nv0 {
+            pv_ok = p.snap_stk[sp_pre + vi]
+            pv_er = p.var_tbl[(vi * 4) + 3]
+            if pv_ok == pv_er {
+                ints_set(p.var_tbl, (vi * 4) + 3, pv_ok)
+            } else {
+                vty = p.var_tbl[(vi * 4) + 2]
+                pbase = ssa_alloc_args(ir, 4)
+                ints_set(ir.arg_pool, pbase, ok_b)
+                ints_set(ir.arg_pool, pbase + 1, pv_ok)
+                ints_set(ir.arg_pool, pbase + 2, err_end)
+                ints_set(ir.arg_pool, pbase + 3, pv_er)
+                vphi = ssa_append_ins(ir, merge_b, OP_PHI(), vty, pbase, 2, -1, 0)
+                ints_set(p.var_tbl, (vi * 4) + 3, vphi)
+            }
+        }
+        rbase = ssa_alloc_args(ir, 4)
+        ints_set(ir.arg_pool, rbase, ok_b)
+        ints_set(ir.arg_pool, rbase + 1, ok_v)
+        ints_set(ir.arg_pool, rbase + 2, err_end)
+        ints_set(ir.arg_pool, rbase + 3, last_val)
+        out_c = ssa_append_ins(ir, merge_b, OP_PHI(), ok_ty, rbase, 2, -1, 0)
+    } else {
+        snap_restore(p, sp_pre, nv0)
+    }
+    ints_set(p.pst, 9, sp_pre)
+    return out_c
+}
+
+pure fn parse_expr(ir: SSA, src: bytes, p: ParseCtx) int {
+    # Bound parser recursion depth to prevent call-stack overflow on untrusted inputs (Wave 18B H4d)
+    if ir.meta[9] != 0 { return 0 }
+    d = p.pst[12]
+    if d >= 64 {
+        p_err(ir, p, 9009)
+        return 0
+    }
+    ints_set(p.pst, 12, d + 1)
+    lhs = parse_and(ir, src, p)
+    for (p_tk(p, 0) == TK_OR() or p_tk(p, 0) == TK_CATCH()) and ir.meta[9] == 0 {
+        op_k = p_tk(p, 0)
+        lty = ir.ins_ty[lhs]
+        if op_k == TK_OR() and (ty_is_result(ir, lty) == 1 or ty_is_opt(ir, lty) == 1) {
+            lhs = parse_or_unwrap(ir, src, p, lhs, lty)
+            continue
+        }
+        if op_k == TK_CATCH() {
+            lhs = parse_catch_expr(ir, src, p, lhs, lty)
+            continue
+        }
+        p_adv(p)
+        rhs = parse_and(ir, src, p)
+        if reject_non_scalar(ir, p, lhs) == 1 or reject_non_scalar(ir, p, rhs) == 1 { break }
+        lhs = ssa_append_ins(ir, p.pst[2], OP_OR(), TY_BOOL(), lhs, rhs, -1, 0)
+    }
+    ints_set(p.pst, 12, d)
+    return lhs
+}
+
+# ---- Statement Parser -> Direct Structured SSA ----
+pure fn snap_push(ir: SSA, p: ParseCtx, nv: int) int {
+    sp = p.pst[9]
+    if (sp + nv) >= MAX_SNAP() {
+        p_err(ir, p, 9009)
+        return sp
+    }
+    for i in 0..nv {
+        ints_set(p.snap_stk, sp + i, p.var_tbl[(i * 4) + 3])
+    }
+    ints_set(p.pst, 9, sp + nv)
+    return sp
+}
+
+pure fn snap_restore(p: ParseCtx, sp: int, nv: int) {
+    for i in 0..nv {
+        ints_set(p.var_tbl, (i * 4) + 3, p.snap_stk[sp + i])
+    }
+}
+
+pure fn parse_block_stmts(ir: SSA, src: bytes, p: ParseCtx) {
+    if ir.meta[9] != 0 { return }
+    d = p.pst[12]
+    if d >= 64 {
+        p_err(ir, p, 9009)
+        return
+    }
+    ints_set(p.pst, 12, d + 1)
+    if p_tk(p, 0) == TK_LB() { p_adv(p) }
+    for (p_tk(p, 0) != TK_RB() and p_tk(p, 0) != TK_EOF()) and ir.meta[9] == 0 {
+        p_skip_nl(p)
+        if p_tk(p, 0) == TK_RB() or p_tk(p, 0) == TK_EOF() { break }
+        parse_stmt(ir, src, p)
+        p_skip_nl(p)
+    }
+    if p_tk(p, 0) == TK_RB() { p_adv(p) }
+    ints_set(p.pst, 12, d)
+}
+
+pure fn parse_if_stmt(ir: SSA, src: bytes, p: ParseCtx) {
+    fid = p.pst[1]
+    cond = parse_expr(ir, src, p)
+    if reject_non_scalar(ir, p, cond) == 1 { return }
+    # H1: capture `was_dead` AFTER `cond` so expression-induced traps never resurrect dead branches!
+    was_dead = p.pst[11]
+    p_skip_nl(p)
+    nv0 = p.pst[3]
+    sp_pre = snap_push(ir, p, nv0)
+    if ir.meta[9] != 0 { return }
+
+    then_b = ssa_new_blk(ir, fid)
+    else_b = ssa_new_blk(ir, fid)
+    merge_b = ssa_new_blk(ir, fid)
+    if was_dead == 0 {
+        ssa_set_term(ir, p.pst[2], TERM_BR(), cond, then_b, else_b)
+    }
+
+    # Then branch (preserve incoming dead state so dead code after ret/break/cont never resurrects!)
+    ints_set(p.pst, 2, then_b)
+    ints_set(p.pst, 11, was_dead)
+    parse_block_stmts(ir, src, p)
+    then_end = p.pst[2]
+    then_open = 0
+    if p.pst[11] == 0 and ir.blk_term_op[then_end] == TERM_NONE() {
+        ssa_set_term(ir, then_end, TERM_JMP(), -1, merge_b, -1)
+        then_open = 1
+    }
+    sp_then = snap_push(ir, p, nv0)
+    if ir.meta[9] != 0 { ints_set(p.pst, 9, sp_pre); return }
+
+    # Restore pre-if values and parse else/elif branch
+    snap_restore(p, sp_pre, nv0)
+    ints_set(p.pst, 3, nv0)
+    ints_set(p.pst, 2, else_b)
+    ints_set(p.pst, 11, was_dead)
+    p_skip_nl(p)
+    if p_tk(p, 0) == TK_ELIF() {
+        p_adv(p)
+        parse_if_stmt(ir, src, p)
+    } elif p_tk(p, 0) == TK_ELSE() {
+        p_adv(p)
+        p_skip_nl(p)
+        parse_block_stmts(ir, src, p)
+    }
+    else_end = p.pst[2]
+    else_open = 0
+    if p.pst[11] == 0 and ir.blk_term_op[else_end] == TERM_NONE() {
+        ssa_set_term(ir, else_end, TERM_JMP(), -1, merge_b, -1)
+        else_open = 1
+    }
+
+    # Merge phis
+    ints_set(p.pst, 2, merge_b)
+    ints_set(p.pst, 3, nv0)
+    if was_dead == 1 or (then_open == 0 and else_open == 0) {
+        ints_set(p.pst, 11, 1)
+    } else {
+        ints_set(p.pst, 11, 0)
+    }
+    if then_open == 1 and else_open == 1 {
+        for vi in 0..nv0 {
+            tv = p.snap_stk[sp_then + vi]
+            ev = p.var_tbl[(vi * 4) + 3]
+            if tv == ev {
+                ints_set(p.var_tbl, (vi * 4) + 3, tv)
+            } else {
+                ty = p.var_tbl[(vi * 4) + 2]
+                if ty_strict_compat(ir.ins_ty[tv], ty) == 0 or ty_strict_compat(ir.ins_ty[ev], ty) == 0 {
+                    p_err(ir, p, 9006)
+                    break
+                }
+                pbase = ssa_alloc_args(ir, 4)
+                ints_set(ir.arg_pool, pbase, then_end)
+                ints_set(ir.arg_pool, pbase + 1, tv)
+                ints_set(ir.arg_pool, pbase + 2, else_end)
+                ints_set(ir.arg_pool, pbase + 3, ev)
+                phi = ssa_append_ins(ir, merge_b, OP_PHI(), ty, pbase, 2, -1, 0)
+                ints_set(p.var_tbl, (vi * 4) + 3, phi)
+            }
+        }
+    } elif then_open == 1 {
+        snap_restore(p, sp_then, nv0)
+    } elif else_open == 0 {
+        # Both branches terminated (return/break/continue)
+        tln_m = -1
+        if ir.meta[25] != 0 { tln_m = ir.meta[26] }
+        ssa_set_term(ir, merge_b, TERM_TRAP(), 109, -1, tln_m)
+    }
+    ints_set(p.pst, 9, sp_pre)
+}
+
+pure fn parse_loop_common(ir: SSA, src: bytes, p: ParseCtx, is_range: int, iv_pos: int, iv_len: int, lo_val: int, hi_val: int, coll_val: int) {
+    fid = p.pst[1]
+    pre_b = p.pst[2]
+    nv_orig = p.pst[3]
+    iv_vid = -1
+    if is_range == 1 {
+        iv_vid = set_var(ir, p, src, iv_pos, iv_len, TY_I64(), lo_val)
+    } elif is_range >= 2 {
+        # C1: reserve 2 slots (hidden synthetic IV + fresh lexically-shadowing element var -> 100% stage1 parity!)
+        if nv_orig >= (MAX_VARS() - 1) {
+            p_err(ir, p, 9009)
+            return
+        }
+        iv_vid = nv_orig
+        ints_set(p.var_tbl, iv_vid * 4, -1)
+        ints_set(p.var_tbl, (iv_vid * 4) + 1, 0)
+        ints_set(p.var_tbl, (iv_vid * 4) + 2, TY_I64())
+        ints_set(p.var_tbl, (iv_vid * 4) + 3, lo_val)
+        ints_set(p.pst, 3, nv_orig + 1)
+    }
+    nv0 = p.pst[3]
+    sp_pre = snap_push(ir, p, nv0)
+    if ir.meta[9] != 0 { return }
+
+    hdr_b = ssa_new_blk(ir, fid)
+    body_b = ssa_new_blk(ir, fid)
+    step_b = ssa_new_blk(ir, fid)
+    exit_b = ssa_new_blk(ir, fid)
+    # H1: only jump from `pre_b` if `pre_b` is still live!
+    if p.pst[11] == 0 {
+        ssa_set_term(ir, pre_b, TERM_JMP(), -1, hdr_b, -1)
+    }
+
+    # Speculative header phis for every existing local variable
+    sp_phi = p.pst[9]
+    if (sp_phi + nv0) >= MAX_SNAP() {
+        p_err(ir, p, 9009)
+        ints_set(p.pst, 9, sp_pre)
+        return
+    }
+    ints_set(p.pst, 9, sp_phi + nv0)
+    for vi in 0..nv0 {
+        pbase = ssa_alloc_args(ir, 4)
+        ints_set(ir.arg_pool, pbase, pre_b)
+        ints_set(ir.arg_pool, pbase + 1, p.snap_stk[sp_pre + vi])
+        ints_set(ir.arg_pool, pbase + 2, step_b)
+        ints_set(ir.arg_pool, pbase + 3, p.snap_stk[sp_pre + vi])
+        ty = p.var_tbl[(vi * 4) + 2]
+        phi = ssa_append_ins(ir, hdr_b, OP_PHI(), ty, pbase, 2, -1, 0)
+        if ir.meta[23] != 0 and (ty == TY_BYTES() or ty == TY_INTS() or ty_is_rec(ty) == 1 or ty_is_rslice(ty) == 1) {
+            if ir.work2[vi] > ir.work1[phi] {
+                ints_set(ir.work1, phi, ir.work2[vi])
+            }
+        }
+        ints_set(p.snap_stk, sp_phi + vi, phi)
+        ints_set(p.var_tbl, (vi * 4) + 3, phi)
+    }
+
+    # Condition in hdr_b (Red-Team C1: `while` cond may split blocks via `or`/`try`/`catch` -> terminate `cond_end` & snapshot `sp_cond`!)
+    was_dead_lp = p.pst[11]
+    ints_set(p.pst, 2, hdr_b)
+    ints_set(p.pst, 11, was_dead_lp)
+    cond = -1
+    if is_range >= 1 {
+        iv_phi = p.snap_stk[sp_phi + iv_vid]
+        cond = ssa_append_ins(ir, hdr_b, OP_LT(), TY_BOOL(), iv_phi, hi_val, -1, 0)
+    } else {
+        cond = parse_expr(ir, src, p)
+        if ir.meta[9] != 0 { ints_set(p.pst, 9, sp_pre); return }
+        if reject_non_scalar(ir, p, cond) == 1 { ints_set(p.pst, 9, sp_pre); return }
+        p_skip_nl(p)
+    }
+    cond_end = p.pst[2]
+    cond_dead = p.pst[11]
+    sp_cond = snap_push(ir, p, nv0)
+    if ir.meta[9] != 0 { ints_set(p.pst, 9, sp_pre); return }
+    if cond_dead == 0 and ir.blk_term_op[cond_end] == TERM_NONE() {
+        ssa_set_term(ir, cond_end, TERM_BR(), cond, body_b, exit_b)
+    }
+
+    # Save enclosing loop break/continue targets and stack cursors (C3 + 26B-C3: track loop_depth in pst[4]!)
+    old_ld = p.pst[4]
+    old_brk = p.pst[5]
+    old_cnt = p.pst[6]
+    brk_base = p.pst[7]
+    cnt_base = p.pst[10]
+    ints_set(p.pst, 4, old_ld + 1)
+    ints_set(p.pst, 5, exit_b)
+    ints_set(p.pst, 6, step_b)
+
+    # Body (H1: propagate `cond_dead` so trapping `while` cond never resurrects body!)
+    ints_set(p.pst, 2, body_b)
+    ints_set(p.pst, 11, cond_dead)
+    if is_range >= 2 {
+        iv_phi_b = p.snap_stk[sp_phi + iv_vid]
+        elem_v = -1
+        elem_ty = TY_I64()
+        if is_range == 4 {
+            elem_v = ssa_append_ins(ir, body_b, OP_CONST_INTS_GET(), TY_I64(), iv_phi_b, -1, -1, coll_val)
+        } elif is_range == 5 {
+            rid_lp = ty_rslice_rid(ir.ins_ty[coll_val])
+            elem_ty = TY_REC_BASE() + rid_lp
+            elem_v = emit_rslice_load_rec(ir, body_b, coll_val, iv_phi_b, rid_lp)
+        } else {
+            elem_op = OP_INTS_GET()
+            if is_range == 3 { elem_op = OP_BYTES_GET() }
+            elem_v = ssa_append_ins(ir, body_b, elem_op, TY_I64(), coll_val, iv_phi_b, -1, 0)
+        }
+        # C1: append fresh lexical shadowing slot at `nv0` (skip `_` wildcard) -> preserves outer var & outer PHI types!
+        if s2_slice_eq(src, iv_pos, iv_len, "_") == 0 {
+            ev_b = nv0 * 4
+            ints_set(p.var_tbl, ev_b, iv_pos)
+            ints_set(p.var_tbl, ev_b + 1, iv_len)
+            ints_set(p.var_tbl, ev_b + 2, elem_ty)
+            ints_set(p.var_tbl, ev_b + 3, elem_v)
+            ints_set(p.pst, 3, nv0 + 1)
+        }
+    }
+    parse_block_stmts(ir, src, p)
+    body_end = p.pst[2]
+    body_open = 0
+    if p.pst[11] == 0 and ir.blk_term_op[body_end] == TERM_NONE() {
+        ssa_set_term(ir, body_end, TERM_JMP(), -1, step_b, -1)
+        body_open = 1
+    }
+
+    # Merge any `continue` edges + `body_end` (if open) via OP_PHIs at head of `step_b` (C3 fix!)
+    cnt_top = p.pst[10]
+    cnt_n = cnt_top - cnt_base
+    ints_set(p.pst, 2, step_b)
+    ints_set(p.pst, 11, 0)
+    if body_open == 0 and cnt_n == 0 {
+        # Backedge is unreachable (every path broke or returned): collapse all header phis cleanly
+        for vi in 0..nv0 {
+            ints_set(p.var_tbl, (vi * 4) + 3, p.snap_stk[sp_phi + vi])
+        }
+        ints_set(p.pst, 10, cnt_base)
+    } else {
+        if cnt_n > 0 {
+            tot_c = cnt_n + body_open
+            for vi in 0..nv0 {
+                bv_body = p.var_tbl[(vi * 4) + 3]
+                if tot_c == 1 and body_open == 0 {
+                    ints_set(p.var_tbl, (vi * 4) + 3, p.brk_stk[((16 + cnt_base) * BRK_STRIDE()) + 2 + vi])
+                } else {
+                    pbase = ssa_alloc_args(ir, tot_c * 2)
+                    ci = 0
+                    if body_open == 1 {
+                        ints_set(ir.arg_pool, pbase, body_end)
+                        ints_set(ir.arg_pool, pbase + 1, bv_body)
+                        ci = 1
+                    }
+                    for ki in 0..cnt_n {
+                        sbase = (16 + cnt_base + ki) * BRK_STRIDE()
+                        ints_set(ir.arg_pool, pbase + (ci * 2), p.brk_stk[sbase])
+                        ints_set(ir.arg_pool, pbase + (ci * 2) + 1, p.brk_stk[sbase + 2 + vi])
+                        ci += 1
+                    }
+                    ty = p.var_tbl[(vi * 4) + 2]
+                    cphi = ssa_append_ins(ir, step_b, OP_PHI(), ty, pbase, tot_c, -1, 0)
+                    ints_set(p.var_tbl, (vi * 4) + 3, cphi)
+                }
+            }
+        }
+        ints_set(p.pst, 10, cnt_base)
+
+        # Step block (increment range/collection IV + backedge to hdr_b)
+        if is_range >= 1 {
+            iv_cur = p.var_tbl[(iv_vid * 4) + 3]
+            one = emit_i64(ir, step_b, 1)
+            iv_next = ssa_append_ins(ir, step_b, OP_ADD_W(), TY_I64(), iv_cur, one, -1, 0)
+            ints_set(p.var_tbl, (iv_vid * 4) + 3, iv_next)
+        }
+        ssa_set_term(ir, step_b, TERM_JMP(), -1, hdr_b, -1)
+    }
+
+    # Two-pass header phi backpatch & trivial phi elimination (sparmith fix!):
+    # Pass 1: write ALL back_val into arg_pool BEFORE unlinking any trivial phi, so cross-variable
+    #         references (e.g. `acc = p1` where `p1`'s phi is trivial) are rewritten cleanly!
+    brk_top = p.pst[7]
+    brk_n = brk_top - brk_base
+    for vi in 0..nv0 {
+        phi = p.snap_stk[sp_phi + vi]
+        back_val = p.var_tbl[(vi * 4) + 3]
+        pbase = ir.ins_a[phi]
+        ints_set(ir.arg_pool, pbase + 3, back_val)
+    }
+    # Pass 2: unlink trivial phis (`back_val == phi` or `back_val == pre_val`) & rewrite uses + active brk_stk
+    for vi in 0..nv0 {
+        phi = p.snap_stk[sp_phi + vi]
+        pbase = ir.ins_a[phi]
+        back_val = ir.arg_pool[pbase + 3]
+        pre_val = p.snap_stk[sp_pre + vi]
+        phi_fl = ir.ins_flags[phi] & 1
+        ints_set(ir.ins_flags, phi, ir.ins_flags[phi] & (~1))
+        if back_val == phi or back_val == pre_val {
+            ssa_replace_uses_in_fn(ir, fid, phi, pre_val)
+            ssa_unlink(ir, phi)
+            ints_set(p.snap_stk, sp_phi + vi, pre_val)
+            for vc in 0..nv0 {
+                if p.snap_stk[sp_cond + vc] == phi {
+                    ints_set(p.snap_stk, sp_cond + vc, pre_val)
+                }
+            }
+            for bi in 0..brk_n {
+                sbase = (brk_base + bi) * BRK_STRIDE()
+                for vj in 0..nv0 {
+                    if p.brk_stk[sbase + 2 + vj] == phi {
+                        ints_set(p.brk_stk, sbase + 2 + vj, pre_val)
+                    }
+                }
+            }
+        }
+    }
+
+    # Restore exit_b variable state (post-condition values, or merge with break edges if any)
+    ints_set(p.pst, 4, old_ld)
+    ints_set(p.pst, 5, old_brk)
+    ints_set(p.pst, 6, old_cnt)
+    ints_set(p.pst, 7, brk_base)
+    ints_set(p.pst, 2, exit_b)
+    if cond_dead == 1 and brk_n == 0 { ints_set(p.pst, 11, 1) }
+    else { ints_set(p.pst, 11, was_dead_lp) }
+    nv_exit = nv0
+    if is_range >= 2 { nv_exit = nv_orig }
+    ints_set(p.pst, 3, nv_exit)
+    if brk_n == 0 {
+        for vi in 0..nv_exit {
+            ints_set(p.var_tbl, (vi * 4) + 3, p.snap_stk[sp_cond + vi])
+        }
+    } else {
+        for vi in 0..nv_exit {
+            hv = p.snap_stk[sp_cond + vi]
+            all_same = 1
+            for bi in 0..brk_n {
+                bv = p.brk_stk[((brk_base + bi) * BRK_STRIDE()) + 2 + vi]
+                if bv != hv { all_same = 0 }
+            }
+            if all_same == 1 {
+                ints_set(p.var_tbl, (vi * 4) + 3, hv)
+            } else {
+                tot = 1 + brk_n
+                pbase = ssa_alloc_args(ir, tot * 2)
+                ints_set(ir.arg_pool, pbase, cond_end)
+                ints_set(ir.arg_pool, pbase + 1, hv)
+                for bi in 0..brk_n {
+                    sbase = (brk_base + bi) * BRK_STRIDE()
+                    ints_set(ir.arg_pool, pbase + ((bi + 1) * 2), p.brk_stk[sbase])
+                    ints_set(ir.arg_pool, pbase + ((bi + 1) * 2) + 1, p.brk_stk[sbase + 2 + vi])
+                }
+                ty = p.var_tbl[(vi * 4) + 2]
+                ephi = ssa_append_ins(ir, exit_b, OP_PHI(), ty, pbase, tot, -1, 0)
+                ints_set(p.var_tbl, (vi * 4) + 3, ephi)
+            }
+        }
+    }
+    ints_set(p.pst, 9, sp_pre)
+}
+
+pure fn compound_op_for(k: int, is_fp: int) int {
+    if is_fp == 1 {
+        if k == TK_PLUSEQ() { return OP_FADD() }
+        if k == TK_MINUSEQ() { return OP_FSUB() }
+        if k == TK_STAREQ() { return OP_FMUL() }
+    }
+    if k == TK_PLUSEQ() { return OP_ADD() }
+    if k == TK_MINUSEQ() { return OP_SUB() }
+    if k == TK_STAREQ() { return OP_MUL() }
+    if k == TK_PLUSWEQ() { return OP_ADD_W() }
+    if k == TK_MINUSWEQ() { return OP_SUB_W() }
+    if k == TK_STARWEQ() { return OP_MUL_W() }
+    if k == TK_ANDEQ() { return OP_AND() }
+    if k == TK_OREQ() { return OP_OR() }
+    if k == TK_XOREQ() { return OP_XOR() }
+    if k == TK_SHLEQ() { return OP_SHL() }
+    if k == TK_SHREQ() { return OP_ASR() }
+    return OP_ADD()
+}
+
+pure fn parse_match_stmt(ir: SSA, src: bytes, p: ParseCtx) {
+    if ir.meta[9] != 0 { return }
+    d = p.pst[12]
+    if d >= 64 { p_err(ir, p, 9009); return }
+    ints_set(p.pst, 12, d + 1)
+
+    fid = p.pst[1]
+    scrut = parse_expr(ir, src, p)
+    if ir.meta[9] != 0 { ints_set(p.pst, 12, d); return }
+    # H1: capture `was_dead` AFTER `scrut` so expression-induced traps never resurrect match arms!
+    was_dead = p.pst[11]
+    sty = ir.ins_ty[scrut]
+    if ty_is_rec(sty) == 0 or is_choice_rec(ir, ty_rec_id(sty)) == 0 {
+        if ty_is_rec(sty) == 1 and is_synth_rec(ir, ty_rec_id(sty)) == 1 { p_err(ir, p, 9017) }
+        else { p_err(ir, p, 9015) }
+        ints_set(p.pst, 12, d)
+        return
+    }
+    rid = ty_rec_id(sty)
+    n_vars = ir.bwork2[1024 + (rid * 4) + 2]
+    full_mask = (1 << n_vars) - 1
+    fbase = ir.rec_field_base[rid]
+
+    p_skip_nl(p)
+    if p_tk(p, 0) != TK_LB() {
+        p_err(ir, p, 9015)
+        ints_set(p.pst, 12, d)
+        return
+    }
+    p_adv(p)
+
+    # Extract discriminant tag once in entry block so it dominates every arm dispatch test
+    tag_val = ssa_append_ins(ir, p.pst[2], OP_REC_GET(), TY_I64(), scrut, -1, -1, 0)
+    nv0 = p.pst[3]
+    if (p.pst[9] + nv0 + 80) >= MAX_SNAP() {
+        p_err(ir, p, 9009)
+        ints_set(p.pst, 12, d)
+        return
+    }
+    sp_pre = snap_push(ir, p, nv0)
+    if ir.meta[9] != 0 { ints_set(p.pst, 12, d); return }
+    # Reserve 64 ints on snap_stk for up to 32 open arm (end_blk, snap_sp) pairs + 16 ints for arm binding scratch
+    arm_meta_sp = p.pst[9]
+    ints_set(p.pst, 9, arm_meta_sp + 80)
+
+    merge_b = ssa_new_blk(ir, fid)
+    cur_test_b = p.pst[2]
+    seen_mask = 0
+    has_wild = 0
+    open_cnt = 0
+
+    for p_tk(p, 0) != TK_RB() and p_tk(p, 0) != TK_EOF() and ir.meta[9] == 0 {
+        p_skip_nl(p)
+        if p_tk(p, 0) == TK_RB() { break }
+        if has_wild == 1 or cur_test_b < 0 {
+            p_err(ir, p, 9015)
+            break
+        }
+        if p_tk(p, 0) != TK_ID() {
+            p_err(ir, p, 9015)
+            break
+        }
+        ppos = p_pos(p, 0)
+        plen = p_len(p, 0)
+        is_wild = 0
+        vid = -1
+        vtag = 0
+        arity = 0
+        foff = 0
+        nbinds = 0
+
+        if s2_slice_eq(src, ppos, plen, "_") == 1 {
+            p_adv(p)
+            is_wild = 1
+            has_wild = 1
+        } else {
+            p_adv(p)
+            # Support optional `ChoiceName.Variant` pattern syntax
+            if p_tk(p, 0) == TK_DOT() {
+                prid = find_rec(ir, src, ppos, plen)
+                if prid != rid { p_err(ir, p, 9015); break }
+                p_adv(p)
+                if p_tk(p, 0) != TK_ID() { p_err(ir, p, 9015); break }
+                ppos = p_pos(p, 0)
+                plen = p_len(p, 0)
+                p_adv(p)
+            }
+            vid = find_variant(ir, src, p, ppos, plen)
+            if vid < 0 or ir.bwork2[FE_VARIANT_BASE() + (vid * 8)] != rid {
+                p_err(ir, p, 9015)
+                break
+            }
+            vb = FE_VARIANT_BASE() + (vid * 8)
+            vtag = ir.bwork2[vb + 1]
+            arity = ir.bwork2[vb + 4]
+            foff = ir.bwork2[vb + 5]
+            bit = 1 << vtag
+            if (seen_mask & bit) != 0 {
+                p_err(ir, p, 9015)
+                break
+            }
+            seen_mask = seen_mask | bit
+
+            if p_tk(p, 0) == TK_LP() {
+                p_adv(p)
+                if p_tk(p, 0) == TK_RP() { p_err(ir, p, 9015); break }
+                for p_tk(p, 0) != TK_RP() and p_tk(p, 0) != TK_EOF() {
+                    if p_tk(p, 0) != TK_ID() { p_err(ir, p, 9015); break }
+                    if nbinds >= 8 { p_err(ir, p, 9015); break }
+                    bp = p_pos(p, 0)
+                    bl = p_len(p, 0)
+                    p_adv(p)
+                    if s2_slice_eq(src, bp, bl, "_") == 0 {
+                        if find_const(ir, src, p, bp, bl) >= 0 { p_err(ir, p, 9014); break }
+                        if find_variant(ir, src, p, bp, bl) >= 0 or find_rec(ir, src, bp, bl) >= 0 { p_err(ir, p, 9015); break }
+                        # Prevent shadowing outer locals (avoids corrupting outer phi types!)
+                        if find_var(p, src, bp, bl) >= 0 { p_err(ir, p, 9015); break }
+                        # Prevent duplicate binding names within the same arm
+                        for prev_b in 0..nbinds {
+                            pp2 = p.snap_stk[arm_meta_sp + 64 + (prev_b * 2)]
+                            pl2 = p.snap_stk[arm_meta_sp + 64 + (prev_b * 2) + 1]
+                            if pl2 > 0 and s2_slices_eq(src, bp, bl, pp2, pl2) == 1 {
+                                p_err(ir, p, 9015)
+                                break
+                            }
+                        }
+                        if ir.meta[9] != 0 { break }
+                        ints_set(p.snap_stk, arm_meta_sp + 64 + (nbinds * 2), bp)
+                        ints_set(p.snap_stk, arm_meta_sp + 64 + (nbinds * 2) + 1, bl)
+                    } else {
+                        ints_set(p.snap_stk, arm_meta_sp + 64 + (nbinds * 2), -1)
+                        ints_set(p.snap_stk, arm_meta_sp + 64 + (nbinds * 2) + 1, 0)
+                    }
+                    nbinds += 1
+                    if p_tk(p, 0) == TK_COMMA() {
+                        p_adv(p)
+                        if p_tk(p, 0) == TK_RP() { p_err(ir, p, 9015); break }
+                    } else {
+                        break
+                    }
+                }
+                if ir.meta[9] != 0 { break }
+                if p_tk(p, 0) != TK_RP() { p_err(ir, p, 9015); break }
+                p_adv(p)
+            }
+            if nbinds != arity {
+                p_err(ir, p, 9015)
+                break
+            }
+        }
+
+        if p_tk(p, 0) == TK_FATARROW() { p_adv(p) }
+        p_skip_nl(p)
+        if p_tk(p, 0) != TK_LB() {
+            p_err(ir, p, 9015)
+            break
+        }
+
+        # Wire dispatch branch; on final exhaustive/wildcard arm jump unconditionally (0 traps!)
+        is_last = 0
+        if is_wild == 1 or seen_mask == full_mask { is_last = 1 }
+        arm_b = ssa_new_blk(ir, fid)
+        next_test_b = -1
+        if is_last == 1 {
+            if was_dead == 0 {
+                ssa_set_term(ir, cur_test_b, TERM_JMP(), -1, arm_b, -1)
+            }
+        } else {
+            next_test_b = ssa_new_blk(ir, fid)
+            tconst = emit_i64(ir, cur_test_b, vtag)
+            cmp = ssa_append_ins(ir, cur_test_b, OP_EQ(), TY_BOOL(), tag_val, tconst, -1, 0)
+            if was_dead == 0 {
+                ssa_set_term(ir, cur_test_b, TERM_BR(), cmp, arm_b, next_test_b)
+            }
+        }
+
+        # Lower arm body with fresh outer-variable snapshot + payload bindings
+        snap_restore(p, sp_pre, nv0)
+        ints_set(p.pst, 3, nv0)
+        ints_set(p.pst, 2, arm_b)
+        ints_set(p.pst, 11, was_dead)
+        for bi in 0..nbinds {
+            bp = p.snap_stk[arm_meta_sp + 64 + (bi * 2)]
+            bl = p.snap_stk[arm_meta_sp + 64 + (bi * 2) + 1]
+            if bl > 0 {
+                fty = ir.fld_ty[fbase + foff + bi]
+                pval = ssa_append_ins(ir, arm_b, OP_REC_GET(), fty, scrut, -1, -1, foff + bi)
+                set_var(ir, p, src, bp, bl, fty, pval)
+            }
+        }
+        parse_block_stmts(ir, src, p)
+        arm_end = p.pst[2]
+        if p.pst[11] == 0 and ir.blk_term_op[arm_end] == TERM_NONE() {
+            ssa_set_term(ir, arm_end, TERM_JMP(), -1, merge_b, -1)
+            if (p.pst[9] + nv0) >= MAX_SNAP() {
+                p_err(ir, p, 9009)
+                break
+            }
+            sp_arm = snap_push(ir, p, nv0)
+            if ir.meta[9] != 0 { break }
+            if open_cnt < 32 {
+                ints_set(p.snap_stk, arm_meta_sp + (open_cnt * 2), arm_end)
+                ints_set(p.snap_stk, arm_meta_sp + (open_cnt * 2) + 1, sp_arm)
+                open_cnt += 1
+            } else {
+                p_err(ir, p, 9015)
+                break
+            }
+        }
+        ints_set(p.pst, 3, nv0)
+
+        cur_test_b = next_test_b
+        if p_tk(p, 0) == TK_COMMA() { p_adv(p) }
+        p_skip_nl(p)
+    }
+
+    if ir.meta[9] == 0 {
+        if p_tk(p, 0) != TK_RB() {
+            p_err(ir, p, 9015)
+        } else {
+            p_adv(p)
+            if has_wild == 0 and seen_mask != full_mask {
+                p_err(ir, p, 9015)
+            }
+        }
+    }
+
+    # Merge outer variables at `merge_b`
+    ints_set(p.pst, 2, merge_b)
+    ints_set(p.pst, 3, nv0)
+    if ir.meta[9] == 0 {
+        if was_dead == 1 or open_cnt == 0 {
+            ints_set(p.pst, 11, 1)
+        } elif open_cnt == 1 {
+            snap_restore(p, p.snap_stk[arm_meta_sp + 1], nv0)
+            ints_set(p.pst, 11, 0)
+        } else {
+            ints_set(p.pst, 11, 0)
+            for vi in 0..nv0 {
+                sp0_a = p.snap_stk[arm_meta_sp + 1]
+                v0 = p.snap_stk[sp0_a + vi]
+                same = 1
+                for k in 1..open_cnt {
+                    spk = p.snap_stk[arm_meta_sp + (k * 2) + 1]
+                    if p.snap_stk[spk + vi] != v0 { same = 0; break }
+                }
+                if same == 1 {
+                    ints_set(p.var_tbl, (vi * 4) + 3, v0)
+                } else {
+                    vty = p.var_tbl[(vi * 4) + 2]
+                    ty_bad = 0
+                    for k in 0..open_cnt {
+                        spk = p.snap_stk[arm_meta_sp + (k * 2) + 1]
+                        avk = p.snap_stk[spk + vi]
+                        if ty_strict_compat(ir.ins_ty[avk], vty) == 0 { ty_bad = 1; break }
+                    }
+                    if ty_bad == 1 {
+                        p_err(ir, p, 9006)
+                        break
+                    }
+                    pbase = ssa_alloc_args(ir, open_cnt * 2)
+                    for k in 0..open_cnt {
+                        eb = p.snap_stk[arm_meta_sp + (k * 2)]
+                        spk = p.snap_stk[arm_meta_sp + (k * 2) + 1]
+                        ints_set(ir.arg_pool, pbase + (k * 2), eb)
+                        ints_set(ir.arg_pool, pbase + (k * 2) + 1, p.snap_stk[spk + vi])
+                    }
+                    phi = ssa_prepend_ins(ir, merge_b, OP_PHI(), vty, pbase, open_cnt, -1, 0)
+                    ints_set(p.var_tbl, (vi * 4) + 3, phi)
+                }
+            }
+        }
+    }
+    ints_set(p.pst, 9, sp_pre)
+    ints_set(p.pst, 12, d)
+}
+
+pure fn emit_ensure_checks(ir: SSA, src: bytes, p: ParseCtx, fid_r: int, rv: int) {
+    n_ens = p.pst[15]
+    if n_ens <= 0 { return }
+    saved_tok = p.pst[0]
+    nv_pre = p.pst[3]
+    old_exp = p.pst[19]
+    np_e = ir.fn_nparams[fid_r]
+    ints_set(p.pst, 3, np_e)
+    ints_set(p.pst, 16, 1)
+    ints_set(p.pst, 17, rv)
+    ints_set(p.pst, 19, -1)
+    for ei in 0..n_ens {
+        ts = ir.bwork2[3328 + (ei * 2)]
+        te = ir.bwork2[3328 + (ei * 2) + 1]
+        ints_set(p.pst, 0, ts)
+        fe_sync_line(ir, src, p)
+        ens_ln = ir.meta[26]
+        econd = parse_expr(ir, src, p)
+        if ir.meta[9] != 0 { break }
+        if p.pst[0] != te or ir.ins_ty[econd] != TY_BOOL() {
+            p_err(ir, p, 9016)
+            break
+        }
+        if p.pst[11] == 0 {
+            cont_b = ssa_new_blk(ir, fid_r)
+            trap_b = ssa_new_blk(ir, fid_r)
+            ssa_set_term(ir, trap_b, TERM_TRAP(), 106, -1, ens_ln)
+            ssa_set_term(ir, p.pst[2], TERM_BR(), econd, cont_b, trap_b)
+            ints_set(p.pst, 2, cont_b)
+        }
+    }
+    ints_set(p.pst, 0, saved_tok)
+    fe_sync_line(ir, src, p)
+    ints_set(p.pst, 3, nv_pre)
+    ints_set(p.pst, 16, 0)
+    ints_set(p.pst, 17, -1)
+    ints_set(p.pst, 19, old_exp)
+    if ir.meta[9] == 0 {
+        ints_set(p.pst, 18, 1)
+    }
+}
+
+pure fn parse_arena_stmt(ir: SSA, src: bytes, p: ParseCtx) {
+    if p.pst[16] == 1 { p_err(ir, p, 9016); return }
+    if ir.fn_is_pure[p.pst[1]] == 1 { p_err(ir, p, 9013); return }
+    if (p.pst[21] & 2) == 0 { p_err(ir, p, 9012); return }
+    bud = parse_expr(ir, src, p)
+    if ir.meta[9] != 0 { return }
+    if reject_rec(ir, p, bud) == 1 or ir.ins_ty[bud] != TY_I64() { p_err(ir, p, 9006); return }
+    p_skip_nl(p)
+    if p_tk(p, 0) != TK_LB() { p_err(ir, p, 9002); return }
+    p_adv(p)
+    d = p.pst[22]
+    if d >= 8 { p_err(ir, p, 9025); return }
+    ah = -1
+    ints_set(ir.meta, 23, 1)
+    if p.pst[11] == 0 {
+        ints_set(ir.meta, 12, 1)
+        ah = ssa_append_ins(ir, p.pst[2], OP_ARENA_ENTER(), TY_PTR(), bud, -1, -1, 0)
+    }
+    saved_nv = p.pst[3]
+    ints_set(p.pst, 24 + (d * 3), ah)
+    ints_set(p.pst, 24 + (d * 3) + 1, p.pst[4])
+    ints_set(p.pst, 24 + (d * 3) + 2, saved_nv)
+    ints_set(p.pst, 22, d + 1)
+    p_skip_nl(p)
+    for p_tk(p, 0) != TK_RB() and p_tk(p, 0) != TK_EOF() and ir.meta[9] == 0 {
+        parse_stmt(ir, src, p)
+        p_skip_nl(p)
+    }
+    if p_tk(p, 0) == TK_RB() { p_adv(p) } else { p_err(ir, p, 9002) }
+    ints_set(p.pst, 22, d)
+    ints_set(p.pst, 3, saved_nv)
+    if ir.meta[9] == 0 and p.pst[11] == 0 and ah >= 0 {
+        _ = ssa_append_ins(ir, p.pst[2], OP_ARENA_EXIT(), TY_VOID(), ah, -1, -1, 0)
+    }
+}
+
+pure fn parse_stmt(ir: SSA, src: bytes, p: ParseCtx) {
+    fe_sync_line(ir, src, p)
+    k = p_tk(p, 0)
+    if k == TK_ALLOW() { p_err(ir, p, 9010); return }
+    if k == TK_CONST() { p_err(ir, p, 9014); return }
+    if k == TK_CHOICE() { p_err(ir, p, 9015); return }
+    if k == TK_GIVEN() or k == TK_ENSURE() { p_err(ir, p, 9016); return }
+    if k == TK_ARENA() {
+        p_adv(p)
+        parse_arena_stmt(ir, src, p)
+        return
+    }
+    if k == TK_MATCH() {
+        p_adv(p)
+        parse_match_stmt(ir, src, p)
+        return
+    }
+    if k == TK_FAIL() {
+        p_adv(p)
+        fid_f = p.pst[1]
+        exp_rty = ir.fn_ret_ty[fid_f]
+        if ty_is_result(ir, exp_rty) == 0 {
+            p_err(ir, p, 9017)
+            return
+        }
+        if p_tk(p, 0) == TK_NL() or p_tk(p, 0) == TK_RB() or p_tk(p, 0) == TK_SEMI() or p_tk(p, 0) == TK_EOF() {
+            p_err(ir, p, 9017)
+            return
+        }
+        old_ef = p.pst[19]
+        ints_set(p.pst, 19, -1)
+        ev = parse_expr(ir, src, p)
+        ints_set(p.pst, 19, old_ef)
+        if ir.meta[9] != 0 { return }
+        if ir.ins_ty[ev] != res_err_ty(ir, exp_rty) {
+            p_err(ir, p, 9017)
+            return
+        }
+        if fe_arena_depth(ir, ev, 0) > 0 { p_err(ir, p, 9025); return }
+        err_rec = emit_result_err(ir, p.pst[2], exp_rty, ev)
+        emit_ensure_checks(ir, src, p, fid_f, err_rec)
+        if ir.meta[9] != 0 { return }
+        if p.pst[11] == 0 {
+            fe_emit_arena_exits_to_loop(ir, p, 0)
+            ssa_set_term(ir, p.pst[2], TERM_RET(), err_rec, -1, -1)
+        }
+        ints_set(p.pst, 2, ssa_new_blk(ir, fid_f))
+        ints_set(p.pst, 11, 1)
+        return
+    }
+    if k == TK_RETURN() {
+        p_adv(p)
+        fid_r = p.pst[1]
+        exp_rty = ir.fn_ret_ty[fid_r]
+        if p_tk(p, 0) == TK_NL() or p_tk(p, 0) == TK_RB() or p_tk(p, 0) == TK_SEMI() or p_tk(p, 0) == TK_EOF() {
+            if exp_rty != TY_VOID() {
+                if ty_is_rec(exp_rty) == 1 {
+                    if is_synth_rec(ir, ty_rec_id(exp_rty)) == 1 { p_err(ir, p, 9017) }
+                    else { p_err(ir, p, 9015) }
+                } else { p_err(ir, p, 9006) }
+                return
+            }
+            if p.pst[11] == 0 {
+                fe_emit_arena_exits_to_loop(ir, p, 0)
+                ssa_set_term(ir, p.pst[2], TERM_RET(), -1, -1, -1)
+            }
+        } else {
+            old_er = p.pst[19]
+            if ty_is_opt(ir, exp_rty) == 1 {
+                ints_set(p.pst, 19, exp_rty)
+            } elif ty_is_result(ir, exp_rty) == 1 and ty_is_opt(ir, res_ok_ty(ir, exp_rty)) == 1 {
+                ints_set(p.pst, 19, res_ok_ty(ir, exp_rty))
+            } else {
+                ints_set(p.pst, 19, -1)
+            }
+            rv = parse_expr(ir, src, p)
+            ints_set(p.pst, 19, old_er)
+            if ir.meta[9] != 0 { return }
+            if ty_is_result(ir, exp_rty) == 1 {
+                if ir.ins_ty[rv] != exp_rty {
+                    if ir.ins_ty[rv] == res_ok_ty(ir, exp_rty) {
+                        rv = emit_result_ok(ir, p.pst[2], exp_rty, rv)
+                    } else {
+                        p_err(ir, p, 9017)
+                        return
+                    }
+                }
+            } elif ty_is_opt(ir, exp_rty) == 1 {
+                if ir.ins_ty[rv] != exp_rty {
+                    if ir.ins_ty[rv] == opt_inner_ty(ir, exp_rty) {
+                        rv = emit_opt_some(ir, p.pst[2], exp_rty, rv)
+                    } else {
+                        p_err(ir, p, 9017)
+                        return
+                    }
+                }
+            } elif exp_rty == TY_VOID() or ty_strict_compat(ir.ins_ty[rv], exp_rty) == 0 {
+                if ty_is_rec(exp_rty) == 1 or ty_is_rec(ir.ins_ty[rv]) == 1 {
+                    if (ty_is_rec(exp_rty) == 1 and is_synth_rec(ir, ty_rec_id(exp_rty)) == 1) or (ty_is_rec(ir.ins_ty[rv]) == 1 and is_synth_rec(ir, ty_rec_id(ir.ins_ty[rv])) == 1) {
+                        p_err(ir, p, 9017)
+                    } else {
+                        p_err(ir, p, 9015)
+                    }
+                } else { p_err(ir, p, 9006) }
+                return
+            }
+            if fe_arena_depth(ir, rv, 0) > 0 { p_err(ir, p, 9025); return }
+            # Wave 26B: Check all `ensure` postconditions (`it` = `rv`, params = entry values) before `TERM_RET(rv)`!
+            emit_ensure_checks(ir, src, p, fid_r, rv)
+            if ir.meta[9] != 0 { return }
+            if p.pst[11] == 0 {
+                fe_emit_arena_exits_to_loop(ir, p, 0)
+                ssa_set_term(ir, p.pst[2], TERM_RET(), rv, -1, -1)
+            }
+        }
+        # M1+H1 fix: switch to fresh unreachable sink block and mark pst[11] = 1 (dead!)
+        ints_set(p.pst, 2, ssa_new_blk(ir, fid_r))
+        ints_set(p.pst, 11, 1)
+        return
+    }
+    if k == TK_IF() {
+        p_adv(p)
+        parse_if_stmt(ir, src, p)
+        return
+    }
+    if k == TK_WHILE() {
+        p_adv(p)
+        parse_loop_common(ir, src, p, 0, 0, 0, -1, -1, -1)
+        return
+    }
+    if k == TK_FOR() {
+        p_adv(p)
+        if p_tk(p, 0) == TK_ID() and p_tk(p, 1) == TK_IN() {
+            iv_pos = p_pos(p, 0)
+            iv_len = p_len(p, 0)
+            if find_const(ir, src, p, iv_pos, iv_len) >= 0 {
+                p_err(ir, p, 9014)
+                return
+            }
+            if find_variant(ir, src, p, iv_pos, iv_len) >= 0 or find_rec(ir, src, iv_pos, iv_len) >= 0 {
+                p_err(ir, p, 9015)
+                return
+            }
+            p_adv(p)
+            p_adv(p)
+            # Wave 26G: `for x in CONST_INTS { ... }` (zero-alloc, BCE-proved; H2: never hijack `ensure` `it`!)
+            if p_tk(p, 0) == TK_ID() and p_tk(p, 1) != TK_DOTDOT() and p_tk(p, 1) != TK_LS() and p_tk(p, 1) != TK_LP() and not (p.pst[16] == 1 and p.pst[17] >= 0 and s2_slice_eq(src, p_pos(p, 0), p_len(p, 0), "it") == 1) {
+                cf_id = find_const(ir, src, p, p_pos(p, 0), p_len(p, 0))
+                if cf_id >= 0 and ir.bwork2[(cf_id * 4) + 2] == TY_CONST_INTS() {
+                    cint_f = ir.bwork2[(cf_id * 4) + 3]
+                    p_adv(p)
+                    p_skip_nl(p)
+                    if p_tk(p, 0) != TK_LB() {
+                        p_err(ir, p, 9006)
+                        return
+                    }
+                    cur_b = p.pst[2]
+                    z_v = emit_i64(ir, cur_b, 0)
+                    len_v = emit_i64(ir, cur_b, ir.cint_len[cint_f])
+                    parse_loop_common(ir, src, p, 4, iv_pos, iv_len, z_v, len_v, cint_f)
+                    return
+                }
+            }
+            lo_val = parse_expr(ir, src, p)
+            if ir.meta[9] != 0 { return }
+            if p_tk(p, 0) == TK_DOTDOT() {
+                p_adv(p)
+                hi_val = parse_expr(ir, src, p)
+                if ir.meta[9] != 0 { return }
+                if reject_rec(ir, p, lo_val) == 1 or reject_rec(ir, p, hi_val) == 1 { return }
+                if ir.ins_ty[lo_val] != TY_I64() or ir.ins_ty[hi_val] != TY_I64() {
+                    p_err(ir, p, 9006)
+                    return
+                }
+                p_skip_nl(p)
+                if p_tk(p, 0) != TK_LB() {
+                    p_err(ir, p, 9002)
+                    return
+                }
+                parse_loop_common(ir, src, p, 1, iv_pos, iv_len, lo_val, hi_val, -1)
+                return
+            } elif ir.ins_ty[lo_val] == TY_INTS() or ir.ins_ty[lo_val] == TY_BYTES() or ty_is_rslice(ir.ins_ty[lo_val]) == 1 {
+                p_skip_nl(p)
+                if p_tk(p, 0) != TK_LB() {
+                    p_err(ir, p, 9006)
+                    return
+                }
+                cur_b = p.pst[2]
+                z_v = emit_i64(ir, cur_b, 0)
+                if ir.ins_ty[lo_val] == TY_INTS() {
+                    len_v = ssa_append_ins(ir, cur_b, OP_INTS_LEN(), TY_I64(), lo_val, -1, -1, 0)
+                    parse_loop_common(ir, src, p, 2, iv_pos, iv_len, z_v, len_v, lo_val)
+                } elif ty_is_rslice(ir.ins_ty[lo_val]) == 1 {
+                    len_v = emit_rslice_len(ir, cur_b, lo_val, ir.rec_nfields[ty_rslice_rid(ir.ins_ty[lo_val])])
+                    parse_loop_common(ir, src, p, 5, iv_pos, iv_len, z_v, len_v, lo_val)
+                } else {
+                    len_v = ssa_append_ins(ir, cur_b, OP_BYTES_LEN(), TY_I64(), lo_val, -1, -1, 0)
+                    parse_loop_common(ir, src, p, 3, iv_pos, iv_len, z_v, len_v, lo_val)
+                }
+                return
+            } else {
+                p_err(ir, p, 9006)
+                return
+            }
+        }
+        parse_loop_common(ir, src, p, 0, 0, 0, -1, -1, -1)
+        return
+    }
+    if k == TK_BREAK() {
+        if p.pst[4] <= 0 { p_err(ir, p, 9002); return }
+        p_adv(p)
+        if p.pst[11] == 0 {
+            bi = p.pst[7]
+            if bi < 16 {
+                base = bi * BRK_STRIDE()
+                ints_set(p.brk_stk, base, p.pst[2])
+                nv = p.pst[3]
+                ints_set(p.brk_stk, base + 1, nv)
+                for vi in 0..nv {
+                    ints_set(p.brk_stk, base + 2 + vi, p.var_tbl[(vi * 4) + 3])
+                }
+                ints_set(p.pst, 7, bi + 1)
+            } else {
+                p_err(ir, p, 9006)
+            }
+            fe_emit_arena_exits_to_loop(ir, p, p.pst[4])
+            ssa_set_term(ir, p.pst[2], TERM_JMP(), -1, p.pst[5], -1)
+        }
+        ints_set(p.pst, 2, ssa_new_blk(ir, p.pst[1]))
+        ints_set(p.pst, 11, 1)
+        return
+    }
+    if k == TK_CONTINUE() {
+        if p.pst[4] <= 0 { p_err(ir, p, 9002); return }
+        p_adv(p)
+        if p.pst[11] == 0 {
+            ci = p.pst[10]
+            if ci < 16 {
+                base = (16 + ci) * BRK_STRIDE()
+                ints_set(p.brk_stk, base, p.pst[2])
+                nv = p.pst[3]
+                ints_set(p.brk_stk, base + 1, nv)
+                for vi in 0..nv {
+                    ints_set(p.brk_stk, base + 2 + vi, p.var_tbl[(vi * 4) + 3])
+                }
+                ints_set(p.pst, 10, ci + 1)
+            } else {
+                p_err(ir, p, 9007)
+            }
+            fe_emit_arena_exits_to_loop(ir, p, p.pst[4])
+            ssa_set_term(ir, p.pst[2], TERM_JMP(), -1, p.pst[6], -1)
+        }
+        ints_set(p.pst, 2, ssa_new_blk(ir, p.pst[1]))
+        ints_set(p.pst, 11, 1)
+        return
+    }
+
+    # Check assignment: `x: T = expr`, `x = expr`, `x += expr`, `x.f = expr`, `x.f += expr`, `a[i] = expr`
+    if k == TK_ID() {
+        k1 = p_tk(p, 1)
+        if k1 == TK_COLON() {
+            npos = p_pos(p, 0)
+            nlen = p_len(p, 0)
+            is_wild_lhs = s2_slice_eq(src, npos, nlen, "_")
+            if is_wild_lhs == 0 {
+                if find_const(ir, src, p, npos, nlen) >= 0 {
+                    p_err(ir, p, 9014)
+                    return
+                }
+                if find_variant(ir, src, p, npos, nlen) >= 0 or find_rec(ir, src, npos, nlen) >= 0 {
+                    p_err(ir, p, 9015)
+                    return
+                }
+                if is_reserved_name(src, npos, nlen) == 1 or find_var(p, src, npos, nlen) >= 0 {
+                    p_err(ir, p, 9017)
+                    return
+                }
+            }
+            p_adv(p)
+            p_adv(p)
+            ann_ty = parse_type(ir, src, p)
+            if ir.meta[9] != 0 { return }
+            if p_tk(p, 0) != TK_ASSIGN() {
+                p_err(ir, p, 9002)
+                return
+            }
+            p_adv(p)
+            old_ea = p.pst[19]
+            if ty_is_opt(ir, ann_ty) == 1 { ints_set(p.pst, 19, ann_ty) }
+            else { ints_set(p.pst, 19, -1) }
+            rhs = parse_expr(ir, src, p)
+            ints_set(p.pst, 19, old_ea)
+            if ir.meta[9] != 0 { return }
+            if is_wild_lhs == 1 and ty_is_result(ir, ir.ins_ty[rhs]) == 1 {
+                p_err(ir, p, 9023)
+                return
+            }
+            if ty_is_opt(ir, ann_ty) == 1 and ir.ins_ty[rhs] != ann_ty {
+                if ir.ins_ty[rhs] == opt_inner_ty(ir, ann_ty) {
+                    rhs = emit_opt_some(ir, p.pst[2], ann_ty, rhs)
+                } else {
+                    p_err(ir, p, 9017)
+                    return
+                }
+            } elif ir.ins_ty[rhs] != ann_ty {
+                if (ty_is_rec(ann_ty) == 1 and is_synth_rec(ir, ty_rec_id(ann_ty)) == 1) or (ty_is_rec(ir.ins_ty[rhs]) == 1 and is_synth_rec(ir, ty_rec_id(ir.ins_ty[rhs])) == 1) {
+                    p_err(ir, p, 9017)
+                } elif ty_is_rec(ann_ty) == 1 or ty_is_rec(ir.ins_ty[rhs]) == 1 {
+                    p_err(ir, p, 9015)
+                } else {
+                    p_err(ir, p, 9006)
+                }
+                return
+            }
+            if is_wild_lhs == 0 {
+                set_var(ir, p, src, npos, nlen, ann_ty, rhs)
+            }
+            return
+        }
+        if k1 >= TK_ASSIGN() and k1 <= TK_STARWEQ() {
+            npos = p_pos(p, 0)
+            nlen = p_len(p, 0)
+            is_wild_a = s2_slice_eq(src, npos, nlen, "_")
+            if find_const(ir, src, p, npos, nlen) >= 0 {
+                p_err(ir, p, 9014)
+                return
+            }
+            if find_variant(ir, src, p, npos, nlen) >= 0 or find_rec(ir, src, npos, nlen) >= 0 {
+                p_err(ir, p, 9015)
+                return
+            }
+            p_adv(p)
+            p_adv(p)
+            old_ev = p.pst[19]
+            evid0 = find_var(p, src, npos, nlen)
+            if k1 == TK_ASSIGN() and is_wild_a == 0 and evid0 >= 0 and ty_is_opt(ir, p.var_tbl[(evid0 * 4) + 2]) == 1 {
+                ints_set(p.pst, 19, p.var_tbl[(evid0 * 4) + 2])
+            } else {
+                ints_set(p.pst, 19, -1)
+            }
+            rhs = parse_expr(ir, src, p)
+            ints_set(p.pst, 19, old_ev)
+            if ir.meta[9] != 0 { return }
+            blk = p.pst[2]
+            if k1 == TK_ASSIGN() {
+                if is_wild_a == 1 {
+                    # Red-Team H1: `_ = f(0)` MUST NOT silently discard a `T ! E` fallible result!
+                    if ty_is_result(ir, ir.ins_ty[rhs]) == 1 {
+                        p_err(ir, p, 9023)
+                    }
+                    return
+                }
+                if evid0 >= 0 {
+                    old_ty0 = p.var_tbl[(evid0 * 4) + 2]
+                    if ty_is_opt(ir, old_ty0) == 1 and ir.ins_ty[rhs] != old_ty0 and ir.ins_ty[rhs] == opt_inner_ty(ir, old_ty0) {
+                        rhs = emit_opt_some(ir, blk, old_ty0, rhs)
+                    }
+                }
+                set_var(ir, p, src, npos, nlen, ir.ins_ty[rhs], rhs)
+            } else {
+                vid = find_var(p, src, npos, nlen)
+                if vid >= 0 {
+                    cur = p.var_tbl[(vid * 4) + 3]
+                    ty = p.var_tbl[(vid * 4) + 2]
+                    if reject_non_scalar(ir, p, cur) == 1 or reject_non_scalar(ir, p, rhs) == 1 { return }
+                    op = compound_op_for(k1, ty_is_fp(ty))
+                    nv = ssa_append_ins(ir, blk, op, ty, cur, rhs, -1, 0)
+                    ints_set(p.var_tbl, (vid * 4) + 3, nv)
+                }
+            }
+            return
+        }
+        if k1 == TK_DOT() and p_tk(p, 2) == TK_ID() and p_tk(p, 3) >= TK_ASSIGN() and p_tk(p, 3) <= TK_STARWEQ() {
+            npos = p_pos(p, 0)
+            nlen = p_len(p, 0)
+            if find_const(ir, src, p, npos, nlen) >= 0 {
+                p_err(ir, p, 9014)
+                return
+            }
+            if find_variant(ir, src, p, npos, nlen) >= 0 {
+                p_err(ir, p, 9015)
+                return
+            }
+            fpos = p_pos(p, 2)
+            flen = p_len(p, 2)
+            aop = p_tk(p, 3)
+            p_adv(p); p_adv(p); p_adv(p); p_adv(p)
+            rhs = parse_expr(ir, src, p)
+            if ir.meta[9] != 0 { return }
+            blk = p.pst[2]
+            vid = find_var(p, src, npos, nlen)
+            if vid >= 0 {
+                rval = p.var_tbl[(vid * 4) + 3]
+                rty = p.var_tbl[(vid * 4) + 2]
+                if ty_is_rec(rty) == 1 {
+                    rid = ty_rec_id(rty)
+                    if is_choice_rec(ir, rid) == 1 {
+                        p_err(ir, p, 9015)
+                        return
+                    }
+                    if is_synth_rec(ir, rid) == 1 {
+                        p_err(ir, p, 9017)
+                        return
+                    }
+                    fidx = find_rec_field(ir, src, rid, fpos, flen)
+                    if fidx >= 0 {
+                        fty = ir.fld_ty[ir.rec_field_base[rid] + fidx]
+                        if ty_strict_compat(ir.ins_ty[rhs], fty) == 0 {
+                            if ty_is_rec(ir.ins_ty[rhs]) == 1 or ty_is_rec(fty) == 1 { p_err(ir, p, 9015) }
+                            else { p_err(ir, p, 9006) }
+                            return
+                        }
+                        new_f = rhs
+                        if aop != TK_ASSIGN() {
+                            if ty_is_rec(fty) == 1 { p_err(ir, p, 9015); return }
+                            if fty == TY_STR() or fty == TY_BYTES() or fty == TY_INTS() or fty == TY_PTR() or ty_is_rslice(fty) == 1 { p_err(ir, p, 9006); return }
+                            old_f = ssa_append_ins(ir, blk, OP_REC_GET(), fty, rval, -1, -1, fidx)
+                            op = compound_op_for(aop, ty_is_fp(fty))
+                            new_f = ssa_append_ins(ir, blk, op, fty, old_f, rhs, -1, 0)
+                        }
+                        new_rec = ssa_append_ins(ir, blk, OP_REC_SET(), rty, rval, new_f, -1, fidx)
+                        if fe_arena_depth(ir, new_rec, 0) > ir.work2[vid] {
+                            p_err(ir, p, 9025)
+                            return
+                        }
+                        ints_set(p.var_tbl, (vid * 4) + 3, new_rec)
+                    }
+                }
+            }
+            return
+        }
+        if k1 == TK_LS() {
+            # Check if `a[i] = expr`
+            saved = p.pst[0]
+            npos = p_pos(p, 0)
+            nlen = p_len(p, 0)
+            p_adv(p); p_adv(p)
+            # Scan matching ]
+            d = 1
+            for d > 0 and p_tk(p, 0) != TK_EOF() {
+                if p_tk(p, 0) == TK_LS() { d += 1 }
+                elif p_tk(p, 0) == TK_RS() { d -= 1 }
+                p_adv(p)
+            }
+            if p_tk(p, 0) == TK_ASSIGN() {
+                if find_const(ir, src, p, npos, nlen) >= 0 {
+                    p_err(ir, p, 9014)
+                    return
+                }
+                if find_variant(ir, src, p, npos, nlen) >= 0 {
+                    p_err(ir, p, 9015)
+                    return
+                }
+                ints_set(p.pst, 0, saved + 2)
+                idx = parse_expr(ir, src, p)
+                if p_tk(p, 0) == TK_RS() { p_adv(p) }
+                if p_tk(p, 0) == TK_ASSIGN() { p_adv(p) }
+                rhs = parse_expr(ir, src, p)
+                if ir.meta[9] != 0 { return }
+                blk = p.pst[2]
+                vid = find_var(p, src, npos, nlen)
+                if vid >= 0 {
+                    aval = p.var_tbl[(vid * 4) + 3]
+                    aty = p.var_tbl[(vid * 4) + 2]
+                    if reject_rec(ir, p, aval) == 1 or reject_rec(ir, p, idx) == 1 { return }
+                    if ir.ins_ty[idx] != TY_I64() { p_err(ir, p, 9006); return }
+                    if ty_is_rslice(aty) == 1 {
+                        rid_w = ty_rslice_rid(aty)
+                        if ir.ins_ty[rhs] != (TY_REC_BASE() + rid_w) { p_err(ir, p, 9015); return }
+                        nf_w = ir.rec_nfields[rid_w]
+                        fb_w = ir.rec_field_base[rid_w]
+                        lim_w = emit_rslice_len(ir, blk, aval, nf_w)
+                        _ = ssa_append_ins(ir, blk, OP_CHK_IDX(), TY_VOID(), idx, lim_w, -1, 0)
+                        ptr_w = ssa_append_ins(ir, blk, OP_INTS_PTR(), TY_PTR(), aval, -1, -1, 0)
+                        for fi_w in 0..nf_w {
+                            fty_w = ir.fld_ty[fb_w + fi_w]
+                            fv_w = ssa_append_ins(ir, blk, OP_REC_GET(), fty_w, rhs, -1, -1, fi_w)
+                            emit_rslice_store_field(ir, blk, ptr_w, idx, nf_w, fi_w, fty_w, fv_w)
+                        }
+                    } else {
+                        if reject_rec(ir, p, rhs) == 1 or ir.ins_ty[rhs] != TY_I64() {
+                            p_err(ir, p, 9006)
+                            return
+                        }
+                        if aty == TY_INTS() {
+                            ssa_append_ins(ir, blk, OP_INTS_SET(), TY_VOID(), aval, idx, rhs, 0)
+                        } elif aty == TY_BYTES() {
+                            ssa_append_ins(ir, blk, OP_BYTES_SET(), TY_VOID(), aval, idx, rhs, 0)
+                        } else {
+                            p_err(ir, p, 9006)
+                            return
+                        }
+                    }
+                } else {
+                    p_err(ir, p, 301)
+                }
+                return
+            }
+            if p_tk(p, 0) == TK_DOT() and p_tk(p, 1) == TK_ID() and p_tk(p, 2) >= TK_ASSIGN() and p_tk(p, 2) <= TK_STARWEQ() {
+                if find_const(ir, src, p, npos, nlen) >= 0 { p_err(ir, p, 9014); return }
+                if find_variant(ir, src, p, npos, nlen) >= 0 { p_err(ir, p, 9015); return }
+                ints_set(p.pst, 0, saved + 2)
+                idx_f = parse_expr(ir, src, p)
+                if p_tk(p, 0) == TK_RS() { p_adv(p) } else { p_err(ir, p, 9002); return }
+                p_adv(p)  # consume '.'
+                fpos_w = p_pos(p, 0); flen_w = p_len(p, 0)
+                p_adv(p)  # consume field name
+                aop_w = p_tk(p, 0)
+                p_adv(p)  # consume assign op
+                rhs_f = parse_expr(ir, src, p)
+                if ir.meta[9] != 0 { return }
+                blk = p.pst[2]
+                vid = find_var(p, src, npos, nlen)
+                if vid < 0 { p_err(ir, p, 301); return }
+                aval = p.var_tbl[(vid * 4) + 3]
+                aty = p.var_tbl[(vid * 4) + 2]
+                if ty_is_rslice(aty) == 0 { p_err(ir, p, 9006); return }
+                if reject_rec(ir, p, idx_f) == 1 or ir.ins_ty[idx_f] != TY_I64() { p_err(ir, p, 9006); return }
+                rid_fw = ty_rslice_rid(aty)
+                fidx_fw = find_rec_field(ir, src, rid_fw, fpos_w, flen_w)
+                if fidx_fw < 0 { p_err(ir, p, 304); return }
+                fty_fw = ir.fld_ty[ir.rec_field_base[rid_fw] + fidx_fw]
+                if ty_strict_compat(ir.ins_ty[rhs_f], fty_fw) == 0 { p_err(ir, p, 9006); return }
+                nf_fw = ir.rec_nfields[rid_fw]
+                lim_fw = emit_rslice_len(ir, blk, aval, nf_fw)
+                _ = ssa_append_ins(ir, blk, OP_CHK_IDX(), TY_VOID(), idx_f, lim_fw, -1, 0)
+                ptr_fw = ssa_append_ins(ir, blk, OP_INTS_PTR(), TY_PTR(), aval, -1, -1, 0)
+                new_fv = rhs_f
+                if aop_w != TK_ASSIGN() {
+                    if fty_fw == TY_BOOL() { p_err(ir, p, 9006); return }
+                    if ty_is_fp(fty_fw) == 1 and aop_w >= TK_ANDEQ() {
+                        p_err(ir, p, 9006); return
+                    }
+                    old_fv = emit_rslice_load_field(ir, blk, ptr_fw, idx_f, nf_fw, fidx_fw, fty_fw)
+                    cop_fw = compound_op_for(aop_w, ty_is_fp(fty_fw))
+                    new_fv = ssa_append_ins(ir, blk, cop_fw, fty_fw, old_fv, rhs_f, -1, 0)
+                }
+                emit_rslice_store_field(ir, blk, ptr_fw, idx_f, nf_fw, fidx_fw, fty_fw, new_fv)
+                return
+            }
+            ints_set(p.pst, 0, saved)
+        }
+    }
+
+    # Expression statement (Wave 26C E0703 = 9023: reject unhandled fallible `T ! E` value!)
+    ev_stmt = parse_expr(ir, src, p)
+    if ir.meta[9] == 0 and ev_stmt >= 0 and ty_is_result(ir, ir.ins_ty[ev_stmt]) == 1 {
+        p_err(ir, p, 9023)
+    }
+}
+
+# ---- Top-Level Build: Parse All Function Bodies to Flat-Arena Typed SSA ----
+pure fn s2_parse_to_ssa(ir: SSA, src: bytes, p: ParseCtx) int {
+    ntoks = s2_lex(src, p.toks)
+    ints_set(ir.meta, 11, ntoks)
+    ints_set(ir.meta, 8, -1)
+    if ntoks >= (MAX_TOKS() - 1) {
+        ints_set(ir.meta, 9, 9008)
+        return 9008
+    }
+    prescan_decls(ir, src, p)
+    if ir.meta[9] != 0 { return ir.meta[9] }
+
+    # Pass 2: lower each function body directly into SSA
+    ints_set(p.pst, 0, 0)
+    ints_set(p.pst, 12, 0)
+    fid = 0
+    for p_tk(p, 0) != TK_EOF() and ir.meta[9] == 0 {
+        k = p_tk(p, 0)
+        if k == TK_ALLOW() {
+            p_adv(p)
+            for p_tk(p, 0) != TK_NL() and p_tk(p, 0) != TK_EOF() { p_adv(p) }
+            continue
+        }
+        if k == TK_CONST() {
+            p_adv(p)
+            sdepth = 0
+            for p_tk(p, 0) != TK_EOF() {
+                tkc = p_tk(p, 0)
+                if tkc == TK_LS() { sdepth += 1 }
+                elif tkc == TK_RS() and sdepth > 0 { sdepth -= 1 }
+                elif tkc == TK_NL() and sdepth == 0 { break }
+                p_adv(p)
+            }
+            continue
+        }
+        if k == TK_RECORD() or k == TK_CHOICE() {
+            for p_tk(p, 0) != TK_LB() and p_tk(p, 0) != TK_EOF() { p_adv(p) }
+            if p_tk(p, 0) == TK_LB() {
+                d = 1; p_adv(p)
+                for d > 0 and p_tk(p, 0) != TK_EOF() {
+                    if p_tk(p, 0) == TK_LB() { d += 1 }
+                    elif p_tk(p, 0) == TK_RB() { d -= 1 }
+                    p_adv(p)
+                }
+            }
+            continue
+        }
+        if k == TK_RUN() {
+            if fid >= ir.meta[2] { p_err(ir, p, 9005); break }
+            for p_tk(p, 0) != TK_LB() and p_tk(p, 0) != TK_EOF() { p_adv(p) }
+            entry_b = ssa_new_blk(ir, fid)
+            ints_set(ir.fn_entry_blk, fid, entry_b)
+            ints_set(p.pst, 1, fid)
+            ints_set(p.pst, 2, entry_b)
+            ints_set(p.pst, 3, 0)
+            ints_set(p.pst, 4, 0)
+            ints_set(p.pst, 5, -1)
+            ints_set(p.pst, 6, -1)
+            ints_set(p.pst, 9, 0)
+            ints_set(p.pst, 11, 0)
+            ints_set(p.pst, 15, 0)
+            ints_set(p.pst, 16, 0)
+            ints_set(p.pst, 17, -1)
+            ints_set(p.pst, 18, 0)
+            ints_set(p.pst, 19, -1)
+            ints_set(p.pst, 21, s2_mod_caps_for_pos(ir, ir.fn_name_pos[fid]))
+            ints_set(p.pst, 22, 0)
+            parse_block_stmts(ir, src, p)
+            end_b = p.pst[2]
+            if p.pst[11] == 0 and ir.blk_term_op[end_b] == TERM_NONE() {
+                ssa_set_term(ir, end_b, TERM_RET(), -1, -1, -1)
+            }
+            fid += 1
+            continue
+        }
+        if k == TK_PURE() and p_tk(p, 1) == TK_FN() { p_adv(p) }
+        if p_tk(p, 0) == TK_FN() {
+            if fid >= ir.meta[2] { p_err(ir, p, 9005); break }
+            # Skip signature up to '{'
+            for p_tk(p, 0) != TK_LB() and p_tk(p, 0) != TK_EOF() { p_adv(p) }
+            entry_b = ssa_new_blk(ir, fid)
+            ints_set(ir.fn_entry_blk, fid, entry_b)
+            ints_set(p.pst, 1, fid)
+            ints_set(p.pst, 2, entry_b)
+            ints_set(p.pst, 3, 0)
+            ints_set(p.pst, 4, 0)
+            ints_set(p.pst, 5, -1)
+            ints_set(p.pst, 6, -1)
+            ints_set(p.pst, 9, 0)
+            ints_set(p.pst, 11, 0)
+            ints_set(p.pst, 15, 0)
+            ints_set(p.pst, 16, 0)
+            ints_set(p.pst, 17, -1)
+            ints_set(p.pst, 18, 0)
+            ints_set(p.pst, 19, -1)
+            ints_set(p.pst, 21, s2_mod_caps_for_pos(ir, ir.fn_name_pos[fid]))
+            ints_set(p.pst, 22, 0)
+
+            # Emit OP_PARAM instructions in entry block & snapshot entry param values in bwork2[3344..3407]
+            np = ir.fn_nparams[fid]
+            pbase = ir.fn_param_base[fid]
+            has_it_param = 0
+            for pi in 0..np {
+                pt = ir.param_ty[pbase + pi]
+                pp = ir.param_pos[pbase + pi]
+                pl = ir.param_len[pbase + pi]
+                if s2_slice_eq(src, pp, pl, "it") == 1 { has_it_param = 1 }
+                pv = ssa_append_ins(ir, entry_b, OP_PARAM(), pt, -1, -1, -1, pi)
+                set_var(ir, p, src, pp, pl, pt, pv)
+                if pi < 64 { ints_set(ir.bwork2, 3344 + pi, pv) }
+            }
+
+            # Wave 26B: Parse leading `given` / `ensure` function contracts before executable body statements
+            if p_tk(p, 0) == TK_LB() { p_adv(p) }
+            for (p_tk(p, 0) != TK_RB() and p_tk(p, 0) != TK_EOF()) and ir.meta[9] == 0 {
+                p_skip_nl(p)
+                ck = p_tk(p, 0)
+                if ck == TK_GIVEN() {
+                    p_adv(p)
+                    if p_tk(p, 0) == TK_NL() or p_tk(p, 0) == TK_SEMI() or p_tk(p, 0) == TK_RB() or p_tk(p, 0) == TK_EOF() {
+                        p_err(ir, p, 9016)
+                        break
+                    }
+                    fe_sync_line(ir, src, p)
+                    giv_ln = ir.meta[26]
+                    ints_set(p.pst, 16, 1)
+                    gcond = parse_expr(ir, src, p)
+                    ints_set(p.pst, 16, 0)
+                    if ir.meta[9] != 0 { break }
+                    if ir.ins_ty[gcond] != TY_BOOL() {
+                        p_err(ir, p, 9016)
+                        break
+                    }
+                    if p_tk(p, 0) != TK_NL() and p_tk(p, 0) != TK_SEMI() and p_tk(p, 0) != TK_RB() {
+                        p_err(ir, p, 9016)
+                        break
+                    }
+                    if p.pst[11] == 0 {
+                        cont_b = ssa_new_blk(ir, fid)
+                        trap_b = ssa_new_blk(ir, fid)
+                        ssa_set_term(ir, trap_b, TERM_TRAP(), 106, -1, giv_ln)
+                        ssa_set_term(ir, p.pst[2], TERM_BR(), gcond, cont_b, trap_b)
+                        ints_set(p.pst, 2, cont_b)
+                    }
+                    p_skip_nl(p)
+                    continue
+                }
+                if ck == TK_ENSURE() {
+                    if ir.fn_ret_ty[fid] == TY_VOID() or has_it_param == 1 or np >= 64 {
+                        p_err(ir, p, 9016)
+                        break
+                    }
+                    ei = p.pst[15]
+                    if ei >= 8 {
+                        p_err(ir, p, 9016)
+                        break
+                    }
+                    p_adv(p)
+                    ts = p.pst[0]
+                    pd = 0
+                    for p_tk(p, 0) != TK_EOF() {
+                        tk_e = p_tk(p, 0)
+                        if tk_e == TK_LB() { p_err(ir, p, 9016); break }
+                        if pd == 0 and (tk_e == TK_NL() or tk_e == TK_SEMI() or tk_e == TK_RB()) { break }
+                        if tk_e == TK_LP() or tk_e == TK_LS() { pd += 1 }
+                        elif tk_e == TK_RP() or tk_e == TK_RS() {
+                            if pd <= 0 { p_err(ir, p, 9016); break }
+                            pd -= 1
+                        }
+                        p_adv(p)
+                    }
+                    if ir.meta[9] != 0 { break }
+                    te = p.pst[0]
+                    if pd != 0 or te <= ts {
+                        p_err(ir, p, 9016)
+                        break
+                    }
+                    ints_set(ir.bwork2, 3328 + (ei * 2), ts)
+                    ints_set(ir.bwork2, 3328 + (ei * 2) + 1, te)
+                    ints_set(p.pst, 15, ei + 1)
+                    p_skip_nl(p)
+                    continue
+                }
+                break
+            }
+            for (p_tk(p, 0) != TK_RB() and p_tk(p, 0) != TK_EOF()) and ir.meta[9] == 0 {
+                p_skip_nl(p)
+                if p_tk(p, 0) == TK_RB() or p_tk(p, 0) == TK_EOF() { break }
+                parse_stmt(ir, src, p)
+                p_skip_nl(p)
+            }
+            if p_tk(p, 0) == TK_RB() { p_adv(p) }
+            end_b = p.pst[2]
+            if ir.meta[9] == 0 and p.pst[15] > 0 and p.pst[18] == 0 {
+                # Red-Team C3: Every function with `ensure` MUST validate at least one `return`!
+                p_err(ir, p, 9016)
+            } elif ir.meta[9] == 0 and p.pst[11] == 0 and ir.blk_term_op[end_b] == TERM_NONE() {
+                if p.pst[15] > 0 {
+                    # Non-void function with `ensure` MUST NOT fall off end bypassing postconditions!
+                    p_err(ir, p, 9016)
+                } elif ty_is_rec(ir.fn_ret_ty[fid]) == 1 {
+                    # Red-Team C2: `T ! E`, `T?`, `record`, and `choice` fns MUST NOT fall off end with TERM_RET(-1)!
+                    if is_synth_rec(ir, ty_rec_id(ir.fn_ret_ty[fid])) == 1 { p_err(ir, p, 9017) }
+                    else { p_err(ir, p, 9015) }
+                } elif ir.fn_ret_ty[fid] == TY_STR() or ir.fn_ret_ty[fid] == TY_BYTES() or ir.fn_ret_ty[fid] == TY_INTS() or ir.fn_ret_ty[fid] == TY_PTR() or ty_is_rslice(ir.fn_ret_ty[fid]) == 1 {
+                    # Wave 26H Red-Team C2: pointer/ref fns (str/bytes/[int]) MUST NOT fall off end!
+                    p_err(ir, p, 9006)
+                } elif ir.fn_ret_ty[fid] != TY_VOID() {
+                    # Scalar value fns (int/float/bool): emit explicit typed zero return (0/0.0/false — never uninit TERM_RET(-1)!)
+                    zret = emit_typed_zero_d(ir, end_b, ir.fn_ret_ty[fid], 0)
+                    ssa_set_term(ir, end_b, TERM_RET(), zret, -1, -1)
+                } else {
+                    ssa_set_term(ir, end_b, TERM_RET(), -1, -1, -1)
+                }
+            }
+            ints_set(p.pst, 15, 0)
+            ints_set(p.pst, 16, 0)
+            ints_set(p.pst, 17, -1)
+            ints_set(p.pst, 18, 0)
+            fid += 1
+            continue
+        }
+        p_adv(p)
+    }
+    if ir.meta[9] == 0 and fid != ir.meta[2] {
+        p_err(ir, p, 9005)
+    }
+
+    # Pass 3 (Wave 25B): Inductive transitive `pure fn` call-graph verification (`9013`).
+    # A `pure fn` may only call `pure fn`s (combined with builtin guards above -> 100% pure!).
+    if ir.meta[9] == 0 {
+        nblks = ir.meta[1]
+        nfns = ir.meta[2]
+        for b in 0..nblks {
+            cfid = ir.blk_fn[b]
+            if cfid < 0 or cfid >= nfns or ir.fn_is_pure[cfid] == 0 { continue }
+            v = ir.blk_head[b]
+            for v >= 0 {
+                if ir.ins_op[v] == OP_CALL() {
+                    tfid = ir.ins_imm[v]
+                    if tfid < 0 or tfid >= nfns or ir.fn_is_pure[tfid] == 0 {
+                        ints_set(ir.meta, 9, 9013)
+                        return 9013
+                    }
+                }
+                v = ir.ins_next[v]
+            }
+        }
+    }
+    return ir.meta[9]
+}

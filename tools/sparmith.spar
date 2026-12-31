@@ -1,0 +1,504 @@
+# tools/sparmith.spar — Pillar 7 Zero-C Differential Random Program Generator (Csmith-class for SparLang)
+#
+# Deterministically generates semantically identical, trap-free, UB-free SparLang (.spar) and C99 (.c)
+# programs from a non-negative 63-bit integer seed (0..2^63-1) to hunt silent miscompilations across:
+#   - stage1 (`bin/spar` default optimized)
+#   - stage1 (`bin/spar --opt=0` unoptimized)
+#   - stage2_proto (`spar2` Typed-SSA --opt, --no-opt, --target=wasm32, --target=riscv64)
+#   - independent `gcc -O3` C99 reference compiler
+#
+# Usage:
+#   sparmith <seed> spar    -> emits SparLang program to stdout
+#   sparmith <seed> c       -> emits semantically identical C99 program to stdout
+#
+# Security: `allow stdout` + `allow alloc` ONLY (0 fs, 0 net, 0 env, 0 proc; runs under `--sandbox`).
+
+allow stdout
+allow alloc
+
+# ---- Deterministic SplitMix64 PRNG (100% pure, bit-exact across platforms) ----
+pure fn rng_next(st: [int]) int {
+    z = st[0] +% 0x9E3779B97F4A7C15
+    ints_set(st, 0, z)
+    z = (z ^ ((z >> 30) & 0x3FFFFFFFF)) *% 0xBF58476D1CE4E5B9
+    z = (z ^ ((z >> 27) & 0x1FFFFFFFFF)) *% 0x94D049BB133111EB
+    return z ^ ((z >> 31) & 0x1FFFFFFFF)
+}
+
+pure fn rng_u(st: [int], bound: int) int {
+    if bound <= 1 { return 0 }
+    v = rng_next(st) & 0x7FFFFFFFFFFFFFFF
+    return v % bound
+}
+
+# ---- Pure Output Buffer Helpers ----
+pure fn p_str(out: bytes, s: str) {
+    bytes_push_str(out, s)
+}
+
+pure fn p_int(out: bytes, v: int) {
+    bytes_push_int(out, v)
+}
+
+pure fn p_var(out: bytes, idx: int) {
+    p_str(out, "v")
+    p_int(out, idx)
+}
+
+# Emit a safe wrapping expression (`mode`: 0=SparLang, 1=C99)
+# All arithmetic is well-defined in BOTH SparLang and C99 (zero UB, zero runtime traps):
+#   - wrapping +, -, * via +%, -%, *% (Spar) / (int64_t)((uint64_t)a op (uint64_t)b) (C99)
+#   - safe bitwise &, |, ^ on i64 / uint64_t
+#   - safe shifts: (a & 0xFFFF) << (0..15) and (a & 0x7FFFFFFF) >> (0..15)
+#   - safe div/rem: ((a & 0x7FFFFFFF) / ((b & 15) + 1))
+pure fn emit_expr(out: bytes, st: [int], mode: int, nvars: int, depth: int) {
+    if depth <= 0 or rng_u(st, 5) == 0 {
+        if rng_u(st, 4) == 0 {
+            c = rng_u(st, 1024)
+            if mode == 1 {
+                p_str(out, "((int64_t)")
+                p_int(out, c)
+                p_str(out, "LL)")
+            } else {
+                p_int(out, c)
+            }
+        } else {
+            p_var(out, rng_u(st, nvars))
+        }
+        return
+    }
+
+    kind = rng_u(st, 11)
+    if kind <= 2 {
+        # Wrapping +, -, *
+        if mode == 1 {
+            p_str(out, "((int64_t)((uint64_t)(")
+            emit_expr(out, st, mode, nvars, depth - 1)
+            if kind == 0 { p_str(out, ") + (uint64_t)(") }
+            elif kind == 1 { p_str(out, ") - (uint64_t)(") }
+            else { p_str(out, ") * (uint64_t)(") }
+            emit_expr(out, st, mode, nvars, depth - 1)
+            p_str(out, ")))")
+        } else {
+            p_str(out, "(")
+            emit_expr(out, st, mode, nvars, depth - 1)
+            if kind == 0 { p_str(out, " +% ") }
+            elif kind == 1 { p_str(out, " -% ") }
+            else { p_str(out, " *% ") }
+            emit_expr(out, st, mode, nvars, depth - 1)
+            p_str(out, ")")
+        }
+    } elif kind <= 5 {
+        # Bitwise &, |, ^
+        if mode == 1 {
+            p_str(out, "((int64_t)((uint64_t)(")
+            emit_expr(out, st, mode, nvars, depth - 1)
+            if kind == 3 { p_str(out, ") & (uint64_t)(") }
+            elif kind == 4 { p_str(out, ") | (uint64_t)(") }
+            else { p_str(out, ") ^ (uint64_t)(") }
+            emit_expr(out, st, mode, nvars, depth - 1)
+            p_str(out, ")))")
+        } else {
+            p_str(out, "(")
+            emit_expr(out, st, mode, nvars, depth - 1)
+            if kind == 3 { p_str(out, " & ") }
+            elif kind == 4 { p_str(out, " | ") }
+            else { p_str(out, " ^ ") }
+            emit_expr(out, st, mode, nvars, depth - 1)
+            p_str(out, ")")
+        }
+    } elif kind == 6 {
+        # Safe left shift: ((a & 65535) << sh), sh in 0..15 (non-negative, < 2^31 -> zero C99 UB!)
+        sh = rng_u(st, 16)
+        if mode == 1 {
+            p_str(out, "((int64_t)(((uint64_t)(")
+            emit_expr(out, st, mode, nvars, depth - 1)
+            p_str(out, ") & 65535ULL) << ")
+            p_int(out, sh)
+            p_str(out, "))")
+        } else {
+            p_str(out, "((")
+            emit_expr(out, st, mode, nvars, depth - 1)
+            p_str(out, " & 65535) << ")
+            p_int(out, sh)
+            p_str(out, ")")
+        }
+    } elif kind == 7 {
+        # Safe right shift on non-negative value: ((a & 0x7FFFFFFF) >> sh), sh in 0..15
+        sh = rng_u(st, 16)
+        if mode == 1 {
+            p_str(out, "((int64_t)(((uint64_t)(")
+            emit_expr(out, st, mode, nvars, depth - 1)
+            p_str(out, ") & 0x7FFFFFFFULL) >> ")
+            p_int(out, sh)
+            p_str(out, "))")
+        } else {
+            p_str(out, "((")
+            emit_expr(out, st, mode, nvars, depth - 1)
+            p_str(out, " & 0x7FFFFFFF) >> ")
+            p_int(out, sh)
+            p_str(out, ")")
+        }
+    } elif kind == 8 or kind == 9 {
+        # Safe non-negative division / modulo by (1..16): never div-by-zero, never INT64_MIN/-1!
+        if mode == 1 {
+            p_str(out, "(((int64_t)((uint64_t)(")
+            emit_expr(out, st, mode, nvars, depth - 1)
+            if kind == 8 { p_str(out, ") & 0x7FFFFFFFULL)) / ((int64_t)(((uint64_t)(") }
+            else { p_str(out, ") & 0x7FFFFFFFULL)) % ((int64_t)(((uint64_t)(") }
+            emit_expr(out, st, mode, nvars, depth - 1)
+            p_str(out, ") & 15ULL) + 1ULL)))")
+        } else {
+            p_str(out, "((")
+            emit_expr(out, st, mode, nvars, depth - 1)
+            if kind == 8 { p_str(out, " & 0x7FFFFFFF) / ((") }
+            else { p_str(out, " & 0x7FFFFFFF) % ((") }
+            emit_expr(out, st, mode, nvars, depth - 1)
+            p_str(out, " & 15) + 1))")
+        }
+    } else {
+        # Safe signed comparison returning 0 or 1 via helper-free ternary / cond? No, use bitwise mix with const
+        c = rng_u(st, 50000) + 1
+        if mode == 1 {
+            p_str(out, "((int64_t)((uint64_t)(")
+            emit_expr(out, st, mode, nvars, depth - 1)
+            p_str(out, ") ^ ")
+            p_int(out, c)
+            p_str(out, "ULL))")
+        } else {
+            p_str(out, "(")
+            emit_expr(out, st, mode, nvars, depth - 1)
+            p_str(out, " ^ ")
+            p_int(out, c)
+            p_str(out, ")")
+        }
+    }
+}
+
+# Emit a boolean condition comparing two expressions
+pure fn emit_cond(out: bytes, st: [int], mode: int, nvars: int, depth: int) {
+    cmp = rng_u(st, 6)
+    p_str(out, "(")
+    emit_expr(out, st, mode, nvars, depth)
+    if cmp == 0 { p_str(out, " < ") }
+    elif cmp == 1 { p_str(out, " <= ") }
+    elif cmp == 2 { p_str(out, " > ") }
+    elif cmp == 3 { p_str(out, " >= ") }
+    elif cmp == 4 { p_str(out, " == ") }
+    else { p_str(out, " != ") }
+    emit_expr(out, st, mode, nvars, depth)
+    p_str(out, ")")
+    if rng_u(st, 3) == 0 {
+        comb = rng_u(st, 2)
+        if mode == 1 {
+            if comb == 0 { p_str(out, " && ") } else { p_str(out, " || ") }
+        } else {
+            if comb == 0 { p_str(out, " and ") } else { p_str(out, " or ") }
+        }
+        p_str(out, "(")
+        p_var(out, rng_u(st, nvars))
+        if rng_u(st, 2) == 0 { p_str(out, " < ") } else { p_str(out, " != ") }
+        p_var(out, rng_u(st, nvars))
+        p_str(out, ")")
+    }
+}
+
+pure fn emit_indent(out: bytes, ind: int) {
+    for _ in 0..ind {
+        p_str(out, "    ")
+    }
+}
+
+# Emit a sequence of random statements (assignments, if/elif/else, counted loops with break/continue)
+pure fn emit_stmts(out: bytes, st: [int], mode: int, nvars: int, ind: int, count: int, allow_loop: int, loop_id: int) {
+    for si in 0..count {
+        kind = rng_u(st, 10)
+        if kind <= 4 {
+            # Straight-line assignment
+            dst = rng_u(st, nvars)
+            emit_indent(out, ind)
+            p_var(out, dst)
+            p_str(out, " = ")
+            emit_expr(out, st, mode, nvars, 2)
+            if mode == 1 { p_str(out, ";") }
+            p_str(out, "\n")
+        } elif kind <= 7 and ind < 3 {
+            # if / elif / else diamond (bounded nesting ind < 3 guarantees finite tree!)
+            emit_indent(out, ind)
+            if mode == 1 { p_str(out, "if (") } else { p_str(out, "if ") }
+            emit_cond(out, st, mode, nvars, 1)
+            if mode == 1 { p_str(out, ") \{\n") } else { p_str(out, " \{\n") }
+            emit_stmts(out, st, mode, nvars, ind + 1, 2, 0, loop_id)
+            emit_indent(out, ind)
+            if mode == 1 { p_str(out, "\} else if (") } else { p_str(out, "\} elif ") }
+            emit_cond(out, st, mode, nvars, 1)
+            if mode == 1 { p_str(out, ") \{\n") } else { p_str(out, " \{\n") }
+            emit_stmts(out, st, mode, nvars, ind + 1, 2, 0, loop_id)
+            emit_indent(out, ind)
+            p_str(out, "\} else \{\n")
+            emit_stmts(out, st, mode, nvars, ind + 1, 2, 0, loop_id)
+            emit_indent(out, ind)
+            p_str(out, "\}\n")
+        } elif allow_loop == 1 {
+            # Counted loop with optional continue/break (tests loop phis, LICM, BCE, regalloc across back-edges!)
+            lim = rng_u(st, 16) + 5
+            brk_at = rng_u(st, lim) + 3
+            cnt_mod = rng_u(st, 3) + 2
+            emit_indent(out, ind)
+            if mode == 1 {
+                p_str(out, "for (int64_t i")
+                p_int(out, loop_id + si)
+                p_str(out, " = 0; i")
+                p_int(out, loop_id + si)
+                p_str(out, " < ")
+                p_int(out, lim)
+                p_str(out, "; i")
+                p_int(out, loop_id + si)
+                p_str(out, "++) \{\n")
+            } else {
+                p_str(out, "for i")
+                p_int(out, loop_id + si)
+                p_str(out, " in 0..")
+                p_int(out, lim)
+                p_str(out, " \{\n")
+            }
+            if rng_u(st, 2) == 0 {
+                emit_indent(out, ind + 1)
+                if mode == 1 {
+                    p_str(out, "if ((i")
+                    p_int(out, loop_id + si)
+                    p_str(out, " % ")
+                    p_int(out, cnt_mod)
+                    p_str(out, ") == 0) \{ continue; \}\n")
+                } else {
+                    p_str(out, "if (i")
+                    p_int(out, loop_id + si)
+                    p_str(out, " % ")
+                    p_int(out, cnt_mod)
+                    p_str(out, ") == 0 \{ continue \}\n")
+                }
+            }
+            if rng_u(st, 2) == 0 {
+                emit_indent(out, ind + 1)
+                if mode == 1 {
+                    p_str(out, "if (i")
+                    p_int(out, loop_id + si)
+                    p_str(out, " == ")
+                    p_int(out, brk_at)
+                    p_str(out, ") \{ break; \}\n")
+                } else {
+                    p_str(out, "if i")
+                    p_int(out, loop_id + si)
+                    p_str(out, " == ")
+                    p_int(out, brk_at)
+                    p_str(out, " \{ break \}\n")
+                }
+            }
+            # Mix loop index into a variable
+            dst = rng_u(st, nvars)
+            emit_indent(out, ind + 1)
+            p_var(out, dst)
+            if mode == 1 {
+                p_str(out, " = (int64_t)((uint64_t)")
+                p_var(out, dst)
+                p_str(out, " + (uint64_t)i")
+                p_int(out, loop_id + si)
+                p_str(out, ");\n")
+            } else {
+                p_str(out, " = ")
+                p_var(out, dst)
+                p_str(out, " +% i")
+                p_int(out, loop_id + si)
+                p_str(out, "\n")
+            }
+            emit_stmts(out, st, mode, nvars, ind + 1, 2, 0, loop_id + si + 10)
+            emit_indent(out, ind)
+            p_str(out, "\}\n")
+        } else {
+            # Fallback assignment when nested loops disabled
+            dst = rng_u(st, nvars)
+            emit_indent(out, ind)
+            p_var(out, dst)
+            p_str(out, " = ")
+            emit_expr(out, st, mode, nvars, 2)
+            if mode == 1 { p_str(out, ";") }
+            p_str(out, "\n")
+        }
+    }
+}
+
+pure fn generate_program(out: bytes, st: [int], seed: int, mode: int) {
+    ints_set(st, 0, seed ^ 0x517CC1B727220A95)
+    nvars = 6
+
+    if mode == 1 {
+        p_str(out, "#include <stdio.h>\n#include <stdint.h>\n#include <inttypes.h>\n#include <stdlib.h>\n\n")
+        p_str(out, "typedef struct \{ int64_t a; int64_t b; int64_t c; \} Tri;\n\n")
+    } else {
+        p_str(out, "allow stdout\nallow alloc\n\n")
+        p_str(out, "record Tri \{\n    a: int\n    b: int\n    c: int\n\}\n\n")
+    }
+
+    # Helper 1: pure record-transforming function (exercises SROA + inlining + multi-field records!)
+    k1 = rng_u(st, 97) + 3
+    k2 = rng_u(st, 89) + 5
+    if mode == 1 {
+        p_str(out, "static Tri step_tri(Tri t, int64_t x) \{\n")
+        p_str(out, "    int64_t na = (int64_t)((((uint64_t)t.a * ")
+        p_int(out, k1)
+        p_str(out, "ULL) + (uint64_t)t.b) ^ (uint64_t)x);\n")
+        p_str(out, "    int64_t nb = (int64_t)((uint64_t)t.b - (uint64_t)t.c + ")
+        p_int(out, k2)
+        p_str(out, "ULL);\n")
+        p_str(out, "    int64_t nc = (t.a < t.c) ? (int64_t)((uint64_t)t.c ^ (uint64_t)na) : (int64_t)((uint64_t)t.c + (uint64_t)nb);\n")
+        p_str(out, "    Tri r = \{ na, nb, nc \};\n    return r;\n\}\n\n")
+    } else {
+        p_str(out, "pure fn step_tri(t: Tri, x: int) Tri \{\n")
+        p_str(out, "    na = ((t.a *% ")
+        p_int(out, k1)
+        p_str(out, ") +% t.b) ^ x\n")
+        p_str(out, "    nb = (t.b -% t.c) +% ")
+        p_int(out, k2)
+        p_str(out, "\n")
+        p_str(out, "    nc = t.c +% nb\n")
+        p_str(out, "    if t.a < t.c \{ nc = t.c ^ na \}\n")
+        p_str(out, "    return Tri(a: na, b: nb, c: nc)\n\}\n\n")
+    }
+
+    # Helper 2: 4-arg scalar pure function with random CFG & expressions
+    if mode == 1 {
+        p_str(out, "static int64_t mix4(int64_t p0, int64_t p1, int64_t p2, int64_t p3) \{\n")
+        p_str(out, "    int64_t v0 = p0; int64_t v1 = p1; int64_t v2 = p2; int64_t v3 = p3;\n")
+        p_str(out, "    int64_t v4 = (int64_t)((uint64_t)v0 ^ (uint64_t)v2);\n")
+        p_str(out, "    int64_t v5 = (int64_t)((uint64_t)v1 + (uint64_t)v3);\n")
+    } else {
+        p_str(out, "pure fn mix4(p0: int, p1: int, p2: int, p3: int) int \{\n")
+        p_str(out, "    v0 = p0; v1 = p1; v2 = p2; v3 = p3\n")
+        p_str(out, "    v4 = v0 ^ v2\n")
+        p_str(out, "    v5 = v1 +% v3\n")
+    }
+    emit_stmts(out, st, mode, nvars, 1, 5, 1, 100)
+    if mode == 1 {
+        p_str(out, "    return (int64_t)((uint64_t)v0 ^ ((uint64_t)v1 * 3ULL) ^ ((uint64_t)v2 * 7ULL) ^ ((uint64_t)v3 * 13ULL) ^ ((uint64_t)v4 * 17ULL) ^ (uint64_t)v5);\n\}\n\n")
+    } else {
+        p_str(out, "    return (((((v0 ^ (v1 *% 3)) ^ (v2 *% 7)) ^ (v3 *% 13)) ^ (v4 *% 17)) ^ v5)\n\}\n\n")
+    }
+
+    # Main entry: exercises locals, records, bytes + [int] loops, helper calls & final checksum
+    if mode == 1 {
+        p_str(out, "int main(void) \{\n")
+    } else {
+        p_str(out, "run \{\n")
+    }
+    for vi in 0..nvars {
+        init_v = rng_u(st, 65535) + 1
+        if mode == 1 {
+            p_str(out, "    int64_t ")
+            p_var(out, vi)
+            p_str(out, " = ")
+            p_int(out, init_v)
+            p_str(out, "LL;\n")
+        } else {
+            p_str(out, "    ")
+            p_var(out, vi)
+            p_str(out, " = ")
+            p_int(out, init_v)
+            p_str(out, "\n")
+        }
+    }
+
+    # Heap buffers: 64-byte `bytes` and 64-int `[int]` (tests BCE, memory loads/stores & zero OOB)
+    if mode == 1 {
+        p_str(out, "    uint8_t *buf = (uint8_t*)calloc(64, 1);\n")
+        p_str(out, "    int64_t *arr = (int64_t*)calloc(64, sizeof(int64_t));\n")
+        p_str(out, "    if (!buf || !arr) \{ free(buf); free(arr); return 1; \}\n")
+        p_str(out, "    for (int64_t j = 0; j < 64; j++) \{\n")
+        p_str(out, "        buf[j] = (uint8_t)(((uint64_t)v0 + (uint64_t)(j * 7)) & 255ULL);\n")
+        p_str(out, "        arr[j] = (int64_t)(((uint64_t)v1 * (uint64_t)(j + 1)) ^ (uint64_t)v2);\n")
+        p_str(out, "    \}\n")
+    } else {
+        p_str(out, "    buf = bytes_zeroed(64)\n")
+        p_str(out, "    arr = ints_new(64)\n")
+        p_str(out, "    for j in 0..64 \{\n")
+        p_str(out, "        bytes_set(buf, j, (v0 +% (j *% 7)) & 255)\n")
+        p_str(out, "        ints_set(arr, j, (v1 *% (j +% 1)) ^ v2)\n")
+        p_str(out, "    \}\n")
+    }
+
+    # Random main-body statements
+    emit_stmts(out, st, mode, nvars, 1, 7, 1, 200)
+
+    # Record loop + helper call + buffer reduction
+    tri_iters = rng_u(st, 10) + 4
+    if mode == 1 {
+        p_str(out, "    Tri tr = \{ v0, v1, v2 \};\n")
+        p_str(out, "    for (int64_t k = 0; k < ")
+        p_int(out, tri_iters)
+        p_str(out, "; k++) \{\n")
+        p_str(out, "        tr = step_tri(tr, arr[k & 63]);\n")
+        p_str(out, "        int64_t bval = (int64_t)buf[((uint64_t)tr.a + (uint64_t)k) & 63ULL];\n")
+        p_str(out, "        v3 = (int64_t)((uint64_t)v3 + (uint64_t)bval + (uint64_t)tr.b);\n")
+        p_str(out, "    \}\n")
+        p_str(out, "    int64_t hm = mix4(v0, v1, v2, v3);\n")
+        p_str(out, "    int64_t acc = (int64_t)((uint64_t)hm ^ (uint64_t)tr.a ^ (uint64_t)tr.b ^ (uint64_t)tr.c ^ (uint64_t)v4 ^ (uint64_t)v5);\n")
+        p_str(out, "    for (int64_t j = 0; j < 64; j++) \{\n")
+        p_str(out, "        acc = (int64_t)((uint64_t)acc * 1315423911ULL + (uint64_t)arr[j] + (uint64_t)buf[j]);\n")
+        p_str(out, "    \}\n")
+        p_str(out, "    printf(\"%\" PRId64 \"\\n\", acc);\n")
+        p_str(out, "    free(buf); free(arr);\n    return 0;\n\}\n")
+    } else {
+        p_str(out, "    tr = Tri(a: v0, b: v1, c: v2)\n")
+        p_str(out, "    for k in 0..")
+        p_int(out, tri_iters)
+        p_str(out, " \{\n")
+        p_str(out, "        tr = step_tri(tr, arr[k & 63])\n")
+        p_str(out, "        bval = bytes_get(buf, (tr.a +% k) & 63)\n")
+        p_str(out, "        v3 = (v3 +% bval) +% tr.b\n")
+        p_str(out, "    \}\n")
+        p_str(out, "    hm = mix4(v0, v1, v2, v3)\n")
+        p_str(out, "    acc = ((((hm ^ tr.a) ^ tr.b) ^ tr.c) ^ v4) ^ v5\n")
+        p_str(out, "    for j in 0..64 \{\n")
+        p_str(out, "        acc = ((acc *% 1315423911) +% arr[j]) +% bytes_get(buf, j)\n")
+        p_str(out, "    \}\n")
+        p_str(out, "    print(acc)\n\}\n")
+    }
+}
+
+@sanitizer
+pure fn parse_seed(s: Tainted<str>) int {
+    n = len(s)
+    if n == 0 { return -1 }
+    val = 0
+    for i in 0..n {
+        ch = str_byte(s, i)
+        if ch < 48 or ch > 57 { return -1 }
+        d = sanitize(ch) - 48
+        if val > 922337203685477580 or (val == 922337203685477580 and d > 7) { return -1 }
+        val = (val * 10) + d
+    }
+    return val
+}
+
+run {
+    if arg_count() < 3 {
+        print("usage: sparmith <seed> <spar|c>")
+        exit(2)
+    }
+    seed = parse_seed(arg_at(1))
+    if seed < 0 {
+        print("error: seed must be a non-negative integer")
+        exit(2)
+    }
+    mstr = arg_at(2)
+    mode = -1
+    if mstr == "spar" { mode = 0 }
+    elif mstr == "c" { mode = 1 }
+    if mode < 0 {
+        print("error: mode must be 'spar' or 'c'")
+        exit(2)
+    }
+    out = bytes_new(16384)
+    st = ints_new(1)
+    generate_program(out, st, seed, mode)
+    print(bytes_take_str(out))
+}

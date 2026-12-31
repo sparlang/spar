@@ -1,0 +1,478 @@
+# std/vec.spar — Pure Zero-C HNSW (Hierarchical Navigable Small World) Vector Index
+# Backed by contiguous 16B-aligned `Tensor` (`f64`) storage for AI embeddings & RAG.
+# Import with: `use std/vec allow alloc`
+
+allow alloc
+
+# -----------------------------------------------------------------------------
+# 1. Distance Kernels (Cosine Distance & Squared L2 on Flat Tensor Rows)
+# -----------------------------------------------------------------------------
+
+fn vec_l2_sq_row(vecs: Tensor, row_a: int, q: Tensor, dim: int) float {
+    if (tensor_cols(vecs) == dim) and (tensor_cols(q) == dim) {
+        return tensor_l2_sq_row(vecs, row_a, q, 0)
+    }
+    acc = 0.0
+    for d in 0..dim {
+        diff = tensor_get(vecs, row_a, d) - tensor_get(q, 0, d)
+        acc = acc + (diff * diff)
+    }
+    return acc
+}
+
+fn vec_l2_sq_rows(vecs: Tensor, row_a: int, row_b: int, dim: int) float {
+    if tensor_cols(vecs) == dim {
+        return tensor_l2_sq_row(vecs, row_a, vecs, row_b)
+    }
+    acc = 0.0
+    for d in 0..dim {
+        diff = tensor_get(vecs, row_a, d) - tensor_get(vecs, row_b, d)
+        acc = acc + (diff * diff)
+    }
+    return acc
+}
+
+fn _vec_cosine_dist_row_safe(vecs: Tensor, row_a: int, q: Tensor, dim: int) float {
+    ma = 0.0
+    mq = 0.0
+    for d in 0..dim {
+        va = tensor_get(vecs, row_a, d)
+        vq = tensor_get(q, 0, d)
+        if ((va != va) or ((va - va) != 0.0)) or ((vq != vq) or ((vq - vq) != 0.0)) {
+            return 1.0
+        }
+        aa = f64_abs(va)
+        aq = f64_abs(vq)
+        if aa > ma { ma = aa }
+        if aq > mq { mq = aq }
+    }
+    if (ma == 0.0) or (mq == 0.0) { return 1.0 }
+    dot = 0.0
+    na = 0.0
+    nq = 0.0
+    for d in 0..dim {
+        sa = tensor_get(vecs, row_a, d) / ma
+        sq = tensor_get(q, 0, d) / mq
+        dot = dot + (sa * sq)
+        na = na + (sa * sa)
+        nq = nq + (sq * sq)
+    }
+    if (na <= 0.0) or (nq <= 0.0) { return 1.0 }
+    denom = f64_sqrt(na) * f64_sqrt(nq)
+    if (denom <= 0.0) or (denom != denom) { return 1.0 }
+    return 1.0 - (dot / denom)
+}
+
+fn vec_cosine_dist_row(vecs: Tensor, row_a: int, q: Tensor, dim: int) float {
+    if (tensor_cols(vecs) == dim) and (tensor_cols(q) == dim) {
+        dot = tensor_dot_row(vecs, row_a, q, 0)
+        na = tensor_dot_row(vecs, row_a, vecs, row_a)
+        nq = tensor_dot_row(q, 0, q, 0)
+        if ((((dot - dot) == 0.0) and ((na - na) == 0.0)) and ((nq - nq) == 0.0)) and ((na > 0.000000000000001) and (nq > 0.000000000000001)) {
+            denom = f64_sqrt(na) * f64_sqrt(nq)
+            if (denom > 0.0) and ((denom - denom) == 0.0) {
+                return 1.0 - (dot / denom)
+            }
+        }
+        return _vec_cosine_dist_row_safe(vecs, row_a, q, dim)
+    }
+    dot = 0.0
+    na = 0.0
+    nq = 0.0
+    for d in 0..dim {
+        va = tensor_get(vecs, row_a, d)
+        vq = tensor_get(q, 0, d)
+        dot = dot + (va * vq)
+        na = na + (va * va)
+        nq = nq + (vq * vq)
+    }
+    if ((((dot - dot) == 0.0) and ((na - na) == 0.0)) and ((nq - nq) == 0.0)) and ((na > 0.000000000000001) and (nq > 0.000000000000001)) {
+        denom = f64_sqrt(na) * f64_sqrt(nq)
+        if (denom > 0.0) and ((denom - denom) == 0.0) {
+            return 1.0 - (dot / denom)
+        }
+    }
+    return _vec_cosine_dist_row_safe(vecs, row_a, q, dim)
+}
+
+fn _vec_cosine_dist_rows_safe(vecs: Tensor, row_a: int, row_b: int, dim: int) float {
+    ma = 0.0
+    mb = 0.0
+    for d in 0..dim {
+        va = tensor_get(vecs, row_a, d)
+        vb = tensor_get(vecs, row_b, d)
+        if ((va != va) or ((va - va) != 0.0)) or ((vb != vb) or ((vb - vb) != 0.0)) {
+            return 1.0
+        }
+        aa = f64_abs(va)
+        ab = f64_abs(vb)
+        if aa > ma { ma = aa }
+        if ab > mb { mb = ab }
+    }
+    if (ma == 0.0) or (mb == 0.0) { return 1.0 }
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for d in 0..dim {
+        sa = tensor_get(vecs, row_a, d) / ma
+        sb = tensor_get(vecs, row_b, d) / mb
+        dot = dot + (sa * sb)
+        na = na + (sa * sa)
+        nb = nb + (sb * sb)
+    }
+    if (na <= 0.0) or (nb <= 0.0) { return 1.0 }
+    denom = f64_sqrt(na) * f64_sqrt(nb)
+    if (denom <= 0.0) or (denom != denom) { return 1.0 }
+    return 1.0 - (dot / denom)
+}
+
+fn vec_cosine_dist_rows(vecs: Tensor, row_a: int, row_b: int, dim: int) float {
+    if tensor_cols(vecs) == dim {
+        dot = tensor_dot_row(vecs, row_a, vecs, row_b)
+        na = tensor_dot_row(vecs, row_a, vecs, row_a)
+        nb = tensor_dot_row(vecs, row_b, vecs, row_b)
+        if ((((dot - dot) == 0.0) and ((na - na) == 0.0)) and ((nb - nb) == 0.0)) and ((na > 0.000000000000001) and (nb > 0.000000000000001)) {
+            denom = f64_sqrt(na) * f64_sqrt(nb)
+            if (denom > 0.0) and ((denom - denom) == 0.0) {
+                return 1.0 - (dot / denom)
+            }
+        }
+        return _vec_cosine_dist_rows_safe(vecs, row_a, row_b, dim)
+    }
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for d in 0..dim {
+        va = tensor_get(vecs, row_a, d)
+        vb = tensor_get(vecs, row_b, d)
+        dot = dot + (va * vb)
+        na = na + (va * va)
+        nb = nb + (vb * vb)
+    }
+    if ((((dot - dot) == 0.0) and ((na - na) == 0.0)) and ((nb - nb) == 0.0)) and ((na > 0.000000000000001) and (nb > 0.000000000000001)) {
+        denom = f64_sqrt(na) * f64_sqrt(nb)
+        if (denom > 0.0) and ((denom - denom) == 0.0) {
+            return 1.0 - (dot / denom)
+        }
+    }
+    return _vec_cosine_dist_rows_safe(vecs, row_a, row_b, dim)
+}
+
+# -----------------------------------------------------------------------------
+# 2. Multi-Layer HNSW Approximate Nearest-Neighbor Index
+# -----------------------------------------------------------------------------
+# Graph layout (4 layers, fixed-stride flat ints for cache locality & zero GC):
+#   adj[(layer * max_n + node) * m_cap + slot] = neighbor_id
+#   deg[layer * max_n + node]                  = degree
+#   node_lvl[node]                             = highest layer for node (0..3)
+#   metric: 0 = L2 squared, 1 = Cosine distance
+
+record HnswIndex {
+    dim: int
+    max_n: int
+    m_cap: int
+    ef_search: int
+    metric: int
+    count: int
+    entry_node: int
+    top_layer: int
+    rng_state: int
+    vecs: Tensor
+    adj: [int]
+    deg: [int]
+    node_lvl: [int]
+
+    fn init(d: int, cap: int, m: int, ef: int, met: int) {
+        dim = d
+        max_n = cap
+        m_cap = m
+        ef_search = ef
+        metric = met
+        count = 0
+        entry_node = -1
+        top_layer = 0
+        rng_state = 0x123456789ABCDEF
+        vecs = tensor_zeros(cap, d)
+        adj = ints_new((4 * cap) * m)
+        deg = ints_new(4 * cap)
+        node_lvl = ints_new(cap)
+        for i in 0..(4 * cap) { ints_set(deg, i, 0) }
+        for i in 0..cap { ints_set(node_lvl, i, 0) }
+    }
+
+    fn _next_level() int {
+        # Deterministic geometric level distribution (p = 1/4, max layer = 3)
+        x = rng_state
+        x = x ^ (x << 13)
+        x = x ^ ((x >> 17) & 0x00007FFFFFFFFFFF)
+        x = x ^ (x << 5)
+        rng_state = x & 0x7FFFFFFFFFFFFFFF
+        if rng_state == 0 { rng_state = 1 }
+        r = rng_state & 255
+        if r < 4 { return 3 }
+        if r < 16 { return 2 }
+        if r < 64 { return 1 }
+        return 0
+    }
+
+    fn _dist_nodes(a: int, b: int) float {
+        if metric == 1 { return vec_cosine_dist_rows(vecs, a, b, dim) }
+        return vec_l2_sq_rows(vecs, a, b, dim)
+    }
+
+    fn _dist_query(a: int, q: Tensor) float {
+        if metric == 1 { return vec_cosine_dist_row(vecs, a, q, dim) }
+        return vec_l2_sq_row(vecs, a, q, dim)
+    }
+
+    fn _add_edge(layer: int, u: int, v: int) {
+        if u == v { return }
+        idx_d = (layer * max_n) + u
+        d_cur = deg[idx_d]
+        base = idx_d * m_cap
+        for i in 0..d_cur {
+            if adj[base + i] == v { return }
+        }
+        if d_cur < m_cap {
+            ints_set(adj, base + d_cur, v)
+            ints_set(deg, idx_d, d_cur + 1)
+            return
+        }
+        # Replace farthest existing neighbor if v is strictly closer
+        dv = _dist_nodes(u, v)
+        worst_i = -1
+        worst_d = dv
+        for i in 0..m_cap {
+            dn = _dist_nodes(u, adj[base + i])
+            if dn > worst_d {
+                worst_d = dn
+                worst_i = i
+            }
+        }
+        if worst_i >= 0 {
+            ints_set(adj, base + worst_i, v)
+        }
+    }
+
+    fn _greedy_descend_node(start: int, target_id: int, layer: int) int {
+        cur = start
+        cur_d = _dist_nodes(cur, target_id)
+        improved = true
+        for improved {
+            improved = false
+            idx_d = (layer * max_n) + cur
+            d_cur = deg[idx_d]
+            base = idx_d * m_cap
+            for i in 0..d_cur {
+                nb = adj[base + i]
+                dn = _dist_nodes(nb, target_id)
+                if dn < cur_d {
+                    cur = nb
+                    cur_d = dn
+                    improved = true
+                }
+            }
+        }
+        return cur
+    }
+
+    fn _greedy_descend_query(start: int, q: Tensor, layer: int) int {
+        cur = start
+        cur_d = _dist_query(cur, q)
+        improved = true
+        for improved {
+            improved = false
+            idx_d = (layer * max_n) + cur
+            d_cur = deg[idx_d]
+            base = idx_d * m_cap
+            for i in 0..d_cur {
+                nb = adj[base + i]
+                dn = _dist_query(nb, q)
+                if dn < cur_d {
+                    cur = nb
+                    cur_d = dn
+                    improved = true
+                }
+            }
+        }
+        return cur
+    }
+
+    fn insert(q: Tensor) int {
+        if (count >= max_n) or (dim <= 0) { return -1 }
+        if (tensor_rows(q) < 1) or (tensor_cols(q) < dim) { return -1 }
+        for d in 0..dim {
+            v = tensor_get(q, 0, d)
+            if (v != v) or ((v - v) != 0.0) { return -1 }
+        }
+        nid = count
+        count += 1
+        for d in 0..dim {
+            tensor_set(vecs, nid, d, tensor_get(q, 0, d))
+        }
+        lvl = _next_level()
+        ints_set(node_lvl, nid, lvl)
+        if entry_node < 0 {
+            entry_node = nid
+            top_layer = lvl
+            return nid
+        }
+        ep = entry_node
+        l = top_layer
+        for l > lvl {
+            ep = _greedy_descend_node(ep, nid, l)
+            l -= 1
+        }
+        # Connect on layers min(lvl, top_layer) down to 0
+        start_l = lvl
+        if top_layer < start_l { start_l = top_layer }
+        cdist = tensor_zeros(1, 64)
+        arena 4096 {
+            cands = ints_new(64)
+            l = start_l
+            for l >= 0 {
+                ep = _greedy_descend_node(ep, nid, l)
+                # Collect local neighborhood via 1-hop + 2-hop candidates around ep
+                ccnt = 0
+                ints_set(cands, 0, ep)
+                tensor_set(cdist, 0, 0, _dist_nodes(nid, ep))
+                ccnt = 1
+                idx_e = (l * max_n) + ep
+                de = deg[idx_e]
+                be = idx_e * m_cap
+                for i in 0..de {
+                    if ccnt >= 64 { break }
+                    nb = adj[be + i]
+                    ints_set(cands, ccnt, nb)
+                    tensor_set(cdist, 0, ccnt, _dist_nodes(nid, nb))
+                    ccnt += 1
+                }
+                # Sort candidates by distance (insertion sort)
+                for i in 1..ccnt {
+                    ki = cands[i]
+                    kd = tensor_get(cdist, 0, i)
+                    j = i - 1
+                    for (j >= 0) and (tensor_get(cdist, 0, j) > kd) {
+                        ints_set(cands, j + 1, cands[j])
+                        tensor_set(cdist, 0, j + 1, tensor_get(cdist, 0, j))
+                        j -= 1
+                    }
+                    ints_set(cands, j + 1, ki)
+                    tensor_set(cdist, 0, j + 1, kd)
+                }
+                take = m_cap
+                if ccnt < take { take = ccnt }
+                for i in 0..take {
+                    nb = cands[i]
+                    _add_edge(l, nid, nb)
+                    _add_edge(l, nb, nid)
+                }
+                l -= 1
+            }
+        }
+        tensor_free(cdist)
+        if lvl > top_layer {
+            top_layer = lvl
+            entry_node = nid
+        }
+        return nid
+    }
+
+    fn search_topk(q: Tensor, k: int, out_ids: [int], out_dists: Tensor) int {
+        if ((count == 0) or (entry_node < 0)) or ((k <= 0) or (dim <= 0)) { return 0 }
+        if (tensor_rows(q) < 1) or (tensor_cols(q) < dim) { return 0 }
+        if tensor_rows(out_dists) < 1 { return 0 }
+        for d in 0..dim {
+            v = tensor_get(q, 0, d)
+            if (v != v) or ((v - v) != 0.0) { return 0 }
+        }
+        ep = entry_node
+        l = top_layer
+        for l > 0 {
+            ep = _greedy_descend_query(ep, q, l)
+            l -= 1
+        }
+        # Layer-0 beam search with dynamic ef_search budget (zero 128 cap; arena-reclaimed scratch)
+        ef = ef_search
+        if ef <= 0 { ef = 1 }
+        if k > ef { ef = k }
+        if ef > count { ef = count }
+        beam_d = tensor_zeros(1, ef)
+        ret_k = 0
+        ar_bytes = (((count + (ef * 2)) * 8) + 4096)
+        arena ar_bytes {
+            vis = ints_new(count)
+            for i in 0..count { ints_set(vis, i, 0) }
+            beam_id = ints_new(ef)
+            beam_exp = ints_new(ef)
+            bcnt = 1
+            ints_set(beam_id, 0, ep)
+            ints_set(beam_exp, 0, 0)
+            tensor_set(beam_d, 0, 0, _dist_query(ep, q))
+            ints_set(vis, ep, 1)
+
+            steps = 0
+            for steps < (ef * 4) {
+                # Pick closest unexpanded candidate in beam
+                pick = -1
+                for i in 0..bcnt {
+                    if beam_exp[i] == 0 {
+                        pick = i
+                        break
+                    }
+                }
+                if pick < 0 { break }
+                ints_set(beam_exp, pick, 1)
+                u = beam_id[pick]
+                du = deg[u]
+                bu = u * m_cap
+                for i in 0..du {
+                    nb = adj[bu + i]
+                    if vis[nb] == 1 { continue }
+                    ints_set(vis, nb, 1)
+                    dn = _dist_query(nb, q)
+                    if (bcnt < ef) or (dn < tensor_get(beam_d, 0, bcnt - 1)) {
+                        ins = bcnt
+                        if bcnt < ef {
+                            bcnt += 1
+                        } else {
+                            ins = ef - 1
+                        }
+                        ints_set(beam_id, ins, nb)
+                        ints_set(beam_exp, ins, 0)
+                        tensor_set(beam_d, 0, ins, dn)
+                        # Keep beam sorted ascending by distance
+                        j = ins
+                        for (j > 0) and (tensor_get(beam_d, 0, j) < tensor_get(beam_d, 0, j - 1)) {
+                            tid = beam_id[j]
+                            tex = beam_exp[j]
+                            td = tensor_get(beam_d, 0, j)
+                            ints_set(beam_id, j, beam_id[j - 1])
+                            ints_set(beam_exp, j, beam_exp[j - 1])
+                            tensor_set(beam_d, 0, j, tensor_get(beam_d, 0, j - 1))
+                            ints_set(beam_id, j - 1, tid)
+                            ints_set(beam_exp, j - 1, tex)
+                            tensor_set(beam_d, 0, j - 1, td)
+                            j -= 1
+                        }
+                    }
+                }
+                steps += 1
+            }
+            ret_k = k
+            if bcnt < ret_k { ret_k = bcnt }
+            if len(out_ids) < ret_k { ret_k = len(out_ids) }
+            if tensor_cols(out_dists) < ret_k { ret_k = tensor_cols(out_dists) }
+            for i in 0..ret_k {
+                ints_set(out_ids, i, beam_id[i])
+                tensor_set(out_dists, 0, i, tensor_get(beam_d, 0, i))
+            }
+        }
+        tensor_free(beam_d)
+        return ret_k
+    }
+
+    fn destroy() {
+        tensor_free(vecs)
+    }
+}

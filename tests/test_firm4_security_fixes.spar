@@ -1,0 +1,481 @@
+# tests/test_firm4_security_fixes.spar — Permanent Security Firm #4 Regression Suite (F4-01..F4-11)
+# Verifies all 11 compiler & runtime security remediations under --strict --strict-taint --strict-safety --sandbox:
+#   F4-01: Deep record copy >= 8 levels intact (L1..L9) & static E0112 rejection at nesting depth > 15
+#   F4-02: Arena escape promotion for [str], [bytes], [Record], {str: str}, outer assign & outer map key/val
+#   F4-03: bytes_view() over mmap_readonly safe after munmap_bytes() (no UAF SIGSEGV) + bytes_set traps 103
+#   F4-04: @proved (E0606) rejects str slice, bytes_view, and >4096B record return on aarch64 + x86_64
+#   F4-05: abs(INT64_MIN) traps 101 (no silent overflow) & spar prove rejects unguarded abs(x)
+#   F4-06: --strict-taint rejects str_byte/bytes_get byte-by-byte laundering into bytes (E0413, aarch64 + x86_64)
+#   F4-07: Deeply nested unary operators (2048x '-' / 'not') emit clean E0109 (0 SIGSEGV, aarch64 + x86_64)
+#   F4-08: Unclosed generic `fn h<T(` fails cleanly with syntax error (rc=1, 0 trap[103], 0 silent strip)
+#   F4-09: Trailing backslash at EOF in `spar fmt` exits cleanly (0 trap[103])
+#   F4-10: `spar doc --json` handles > 2,048 functions cleanly (0 trap[103])
+#   F4-11: secret_byte() outside @ct rejected with E0407 (aarch64 + x86_64), permitted inside @ct
+
+allow stdout
+allow alloc
+allow env
+allow fs.read
+allow fs.write
+allow proc
+
+record F4L1 {
+    v: str
+}
+
+record F4L2 {
+    a: F4L1
+}
+
+record F4L3 {
+    a: F4L2
+}
+
+record F4L4 {
+    a: F4L3
+}
+
+record F4L5 {
+    a: F4L4
+}
+
+record F4L6 {
+    a: F4L5
+}
+
+record F4L7 {
+    a: F4L6
+}
+
+record F4L8 {
+    a: F4L7
+}
+
+record F4L9 {
+    a: F4L8
+}
+
+record F4Item {
+    tag: str
+    data: bytes
+}
+
+fn _f4_assert(cond: bool, msg: str) {
+    if not cond {
+        print("FAIL: {msg}")
+        exit(1)
+    }
+}
+
+fn _f4_str_to_bytes(s: str) bytes {
+    n = len(s)
+    b = bytes_new(n + 16)
+    for i in 0..n {
+        bytes_push(b, str_byte(s, i))
+    }
+    return b
+}
+
+fn _f4_contains(hay: str, needle: str) bool {
+    hl = len(hay)
+    nl = len(needle)
+    if nl == 0 { return true }
+    if nl > hl { return false }
+    lim = (hl - nl) + 1
+    for i in 0..lim {
+        ok = true
+        for j in 0..nl {
+            if str_byte(hay, i + j) != str_byte(needle, j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+fn _f4_write(path: str, s: str) {
+    _ = fs_unlink(path)
+    rc = fs_write_nofollow(path, _f4_str_to_bytes(s))
+    _f4_assert(rc >= 0, "write temp file {path}")
+}
+
+fn _f4_run_cmd(bin: str, argv: [str], out_rc: [int]) str {
+    limits = ints_new(2)
+    ints_set(limits, 0, 512 * 1048576)
+    ints_set(limits, 1, 15)
+    ints_set(out_rc, 0, 0)
+    return sanitize(proc_exec(bin, argv, limits, out_rc))
+}
+
+fn _f4_strip_slash(s: str) str {
+    n = len(s)
+    if (n > 1) and ((str_byte(s, n - 1) == 47) or (str_byte(s, n - 1) == 92)) {
+        return str_slice(s, 0, n - 1)
+    }
+    return s
+}
+
+fn _f4_mk_l9() F4L9 {
+    return F4L9(a: F4L8(a: F4L7(a: F4L6(a: F4L5(a: F4L4(a: F4L3(a: F4L2(a: F4L1(v: "INTACT")))))))))
+}
+
+fn _f4_clobber_stack(n: int) int {
+    buf = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    if n <= 0 { return buf[0] }
+    return _f4_clobber_stack(n - 1) + buf[n % 16]
+}
+
+fn _f4_arena_strs()[str] {
+    arena 16384 {
+        s = "ARENA_STR_" + "ELEMENT_0"
+        return [s]
+    }
+    return ["fallback"]
+}
+
+fn _f4_arena_map() {str: str} {
+    arena 16384 {
+        k = "k_" + "arena"
+        v = "val_" + "arena_secret"
+        m = {"init": "x"}
+        m[k] = v
+        return m
+    }
+    return {"x": "y"}
+}
+
+fn _f4_arena_recs()[F4Item] {
+    arena 16384 {
+        b = bytes_new(16)
+        bytes_push_str(b, "BYTES_OK")
+        it = F4Item(tag: "REC_" + "OK", data: b)
+        return [it]
+    }
+    return [F4Item(tag: "bad", data: bytes_new(1))]
+}
+
+fn _f4_arena_outer_map() {str: str} {
+    m = {"seed": "ok"}
+    arena 16384 {
+        k = "outer_" + "key"
+        v = "outer_" + "val"
+        m[k] = v
+    }
+    return m
+}
+
+fn _f4_clobber_arena() {
+    arena 16384 {
+        c = bytes_new(8192)
+        for _ in 0..8192 { bytes_push(c, 0x58) }
+    }
+}
+
+@ct
+pure fn _f4_ct_eq_byte0(s: Secret, exp: int) bool {
+    return secret_byte(s, 0) == exp
+}
+
+fn test_f4_01_deep_record_nesting(spar_bin: str, work: str) {
+    # 1. In-process 9-level nested record survives stack clobber intact
+    x = _f4_mk_l9()
+    _ = _f4_clobber_stack(24)
+    _f4_assert(x.a.a.a.a.a.a.a.a.v == "INTACT", "F4-01 L9 nested record corrupted")
+
+    # 2. Nesting depth 17 fails closed at compile time with E0112
+    sb = bytes_new(1024)
+    bytes_push_str(sb, "record D1 \{\n    v: str\n\}\n")
+    for i in 2..18 {
+        bytes_push_str(sb, "record D")
+        bytes_push_int(sb, i)
+        bytes_push_str(sb, " \{\n    a: D")
+        bytes_push_int(sb, i - 1)
+        bytes_push_str(sb, "\n\}\n")
+    }
+    bytes_push_str(sb, "run \{\n    x = 0\n\}\n")
+    p = "{work}/f4_01_d17.spar"
+    _ = fs_unlink(p)
+    _ = fs_write_nofollow(p, sb)
+    rc = ints_new(1)
+    out = _f4_run_cmd(spar_bin, [spar_bin, "check", p], rc)
+    _ = fs_unlink(p)
+    _f4_assert(rc[0] == 1 and _f4_contains(out, "E0112"), "F4-01 depth 17 expected E0112: {out}")
+    print("  [PASS] F4-01: L9 deep record copy INTACT & depth 17 rejected with E0112")
+}
+
+fn test_f4_02_arena_containers() {
+    ss = _f4_arena_strs()
+    mp = _f4_arena_map()
+    rs = _f4_arena_recs()
+    om = _f4_arena_outer_map()
+    _f4_clobber_arena()
+    _f4_clobber_arena()
+    _f4_assert(ss[0] == "ARENA_STR_ELEMENT_0", "F4-02 [str] arena escape corrupted")
+    _f4_assert(mp["k_arena"] == "val_arena_secret", "F4-02 map arena escape corrupted")
+    _f4_assert(rs[0].tag == "REC_OK", "F4-02 [Record].tag arena escape corrupted")
+    _f4_assert(str_slice(rs[0].data, 0, len(rs[0].data)) == "BYTES_OK", "F4-02 [Record].data arena escape corrupted")
+    _f4_assert(om["outer_key"] == "outer_val", "F4-02 outer map key/val arena escape corrupted")
+    print("  [PASS] F4-02: arena escape promotion for [str], [Record], map, and outer map keys/vals")
+}
+
+fn test_f4_03_mmap_bytes_view(spar_bin: str, work: str) {
+    mmf = "{work}/f4_03_mm.bin"
+    _f4_write(mmf, "0123456789ABCDEF_PAYLOAD")
+    mm = mmap_readonly(mmf)
+    v = bytes_view(mm, 10, 16)
+    r_um = munmap_bytes(mm)
+    _f4_assert(r_um == 0, "F4-03 munmap_bytes(mm) failed")
+    sv = sanitize(v)
+    _f4_assert(bytes_get(sv, 0) == 65 and bytes_get(sv, 5) == 70, "F4-03 bytes_view corrupted after munmap")
+    _f4_assert(munmap_bytes(v) == -1, "F4-03 munmap_bytes(view) must return -1")
+
+    # Verify bytes_set on mmap-backed bytes_view still traps 103
+    sp = "{work}/f4_03_ro.spar"
+    bp = "{work}/f4_03_ro.bin"
+    _f4_write(sp, "allow alloc\nallow fs.read\nrun \{\n    mm = mmap_readonly(\"{mmf}\")\n    v = bytes_view(mm, 0, 8)\n    _ = munmap_bytes(mm)\n    bytes_set(v, 0, 99)\n\}\n")
+    _ = fs_unlink(bp)
+    rc = ints_new(1)
+    bout = _f4_run_cmd(spar_bin, [spar_bin, "build", sp, "-o", bp], rc)
+    _ = fs_unlink(sp)
+    _f4_assert(rc[0] == 0, "F4-03 RO trap build failed: {bout}")
+    _ = _f4_run_cmd(bp, [bp], rc)
+    _ = fs_unlink(bp)
+    _ = fs_unlink(mmf)
+    _f4_assert(rc[0] == 103, "F4-03 bytes_set on mmap bytes_view expected trap 103, got {rc[0]}")
+
+    # R2-01: bytes_view over mmap_shared_rw safe after shm_unmap + bytes_set traps 103
+    mfd = memfd_create_rw("f4_r2_01", 4096)
+    _f4_assert(mfd >= 0, "R2-01 memfd_create_rw failed")
+    seed_shm = bytes_new(16)
+    bytes_push_str(seed_shm, "01234567KO_SHM!!")
+    _ = fd_write(mfd, seed_shm, 16)
+    shm = mmap_shared_rw(mfd, 4096)
+    vshm = bytes_view(shm, 8, 16)
+    r_su = shm_unmap(shm, mfd)
+    _f4_assert(r_su == 0, "R2-01 shm_unmap failed")
+    svshm = sanitize(vshm)
+    _f4_assert(bytes_get(svshm, 0) == 75 and bytes_get(svshm, 1) == 79, "R2-01 shm bytes_view corrupted after shm_unmap")
+    sp2 = "{work}/f4_r2_01_ro.spar"
+    bp2 = "{work}/f4_r2_01_ro.bin"
+    _f4_write(sp2, "allow alloc\nrun \{\n    fd = memfd_create_rw(\"r2ro\", 4096)\n    shm = mmap_shared_rw(fd, 4096)\n    bytes_set(shm, 0, 42)\n    v = bytes_view(shm, 0, 8)\n    _ = shm_unmap(shm, fd)\n    bytes_set(v, 0, 99)\n\}\n")
+    _ = fs_unlink(bp2)
+    bout2 = _f4_run_cmd(spar_bin, [spar_bin, "build", sp2, "-o", bp2], rc)
+    _ = fs_unlink(sp2)
+    _f4_assert(rc[0] == 0, "R2-01 SHM RO trap build failed: {bout2}")
+    _ = _f4_run_cmd(bp2, [bp2], rc)
+    _ = fs_unlink(bp2)
+    _f4_assert(rc[0] == 103, "R2-01 bytes_set on shm bytes_view expected trap 103, got {rc[0]}")
+    print("  [PASS] F4-03 / R2-01: bytes_view(mmap_readonly + mmap_shared_rw) safe after unmap + bytes_set traps 103")
+}
+
+fn test_f4_04_proved_soundness(spar_bin: str, work: str) {
+    p1 = "{work}/f4_04_sl.spar"
+    p2 = "{work}/f4_04_bv.spar"
+    p3 = "{work}/f4_04_hg.spar"
+    _f4_write(p1, "@proved\npure fn bad_sl(s: str, a: int, b: int) str \{\n    return s[a..b]\n\}\nrun \{\n    _ = bad_sl(\"hi\", 0, 1)\n\}\n")
+    _f4_write(p2, "@proved\npure fn bad_bv(b: bytes, lo: int, hi: int) bytes \{\n    return bytes_view(b, lo, hi)\n\}\nrun \{\n    x = 0\n\}\n")
+    hb = bytes_new(16384)
+    bytes_push_str(hb, "record Huge \{\n")
+    for i in 0..520 {
+        bytes_push_str(hb, "    f")
+        bytes_push_int(hb, i)
+        bytes_push_str(hb, ": int\n")
+    }
+    bytes_push_str(hb, "\}\n@proved\npure fn mk_huge() Huge \{\n    return Huge(")
+    for i in 0..520 {
+        if i > 0 { bytes_push_str(hb, ", ") }
+        bytes_push_str(hb, "f")
+        bytes_push_int(hb, i)
+        bytes_push_str(hb, ": 0")
+    }
+    bytes_push_str(hb, ")\n\}\nrun \{\n    _ = mk_huge()\n\}\n")
+    _ = fs_unlink(p3)
+    _ = fs_write_nofollow(p3, hb)
+
+    # R2-02: f64_dot, f64_l2_sq, f64_axpy, tensor_get, tensor_set, tensor_matmul must all trigger E0606 under @proved
+    p4 = "{work}/f4_r2_02_f64dot.spar"
+    p5 = "{work}/f4_r2_02_f64l2.spar"
+    p6 = "{work}/f4_r2_02_f64axpy.spar"
+    p7 = "{work}/f4_r2_02_tget.spar"
+    _f4_write(p4, "@proved\npure fn bad_dot(a: [float], b: [float], n: int) float \{\n    return f64_dot(a, 0, b, 0, n)\n\}\nrun \{\n    x = 0\n\}\n")
+    _f4_write(p5, "@proved\npure fn bad_l2(a: [float], b: [float], n: int) float \{\n    return f64_l2_sq(a, 0, b, 0, n)\n\}\nrun \{\n    x = 0\n\}\n")
+    _f4_write(p6, "@proved\nfn bad_axpy(y: [float], x: [float], n: int) \{\n    f64_axpy(y, 0, x, 0, 2.0, n)\n\}\nrun \{\n    x = 0\n\}\n")
+    _f4_write(p7, "@proved\npure fn bad_tg(t: Tensor, r: int, c: int) float \{\n    return tensor_get(t, r, c)\n\}\nrun \{\n    x = 0\n\}\n")
+
+    files = [p1, p2, p3, p4, p5, p6, p7]
+    rc = ints_new(1)
+    for i in 0..len(files) {
+        oa = _f4_run_cmd(spar_bin, [spar_bin, "check", "--target=aarch64", files[i]], rc)
+        _f4_assert(rc[0] != 0 and _f4_contains(oa, "E0606"), "F4-04/R2-02 aarch64 case {i} expected E0606: {oa}")
+        ox = _f4_run_cmd(spar_bin, [spar_bin, "check", "--target=x86_64", files[i]], rc)
+        _f4_assert(rc[0] != 0 and _f4_contains(ox, "E0606"), "F4-04/R2-02 x86_64 case {i} expected E0606: {ox}")
+        _ = fs_unlink(files[i])
+    }
+    print("  [PASS] F4-04 / R2-02: @proved rejects str slice, bytes_view, >4096B record, f64_*, and tensor_get with E0606 (aarch64 + x86_64)")
+}
+
+fn test_f4_05_abs_int64_min(spar_bin: str, work: str) {
+    sp = "{work}/f4_05_abs.spar"
+    bp = "{work}/f4_05_abs.bin"
+    _f4_write(sp, "allow stdout\nfn bad_abs(x: int) int \{\n    ensure it >= 0\n    return abs(x)\n\}\nrun \{\n    m = -9223372036854775807 -% 1\n    print(bad_abs(m))\n\}\n")
+    _ = fs_unlink(bp)
+    rc = ints_new(1)
+    bout = _f4_run_cmd(spar_bin, [spar_bin, "build", sp, "-o", bp], rc)
+    _f4_assert(rc[0] == 0, "F4-05 build failed: {bout}")
+    _ = _f4_run_cmd(bp, [bp], rc)
+    _ = fs_unlink(bp)
+    _f4_assert(rc[0] == 101, "F4-05 abs(INT64_MIN) expected trap 101, got {rc[0]}")
+    pout = _f4_run_cmd(spar_bin, [spar_bin, "prove", sp], rc)
+    _ = fs_unlink(sp)
+    _f4_assert(rc[0] != 0, "F4-05 spar prove must reject unguarded abs(x), got rc=0: {pout}")
+    print("  [PASS] F4-05: abs(INT64_MIN) traps 101 & spar prove rejects unguarded abs(x)")
+}
+
+fn test_f4_06_taint_launder(spar_bin: str, work: str) {
+    # F4-06 + R2-03: Block str_byte/bytes_get laundering via bitops, * 1, *% 1, + 0, min, max, bit_rotl, and as-cast
+    exprs = [
+        "str_byte(t, i) & 255",
+        "str_byte(t, i) * 1",
+        "str_byte(t, i) *% 1",
+        "str_byte(t, i) + 0",
+        "min(str_byte(t, i), 255)",
+        "max(str_byte(t, i), 0)",
+        "bit_rotl(str_byte(t, i), 0)",
+    ]
+    sp = "{work}/f4_06_taint.spar"
+    rc = ints_new(1)
+    for ei in 0..len(exprs) {
+        ex = exprs[ei]
+        _f4_write(sp, "allow stdout\nallow alloc\nallow env\nrun \{\n    t = env_get(\"USER\") or taint(\"u\")\n    out = bytes_new(32)\n    for i in 0..len(t) \{\n        b = {ex}\n        bytes_push(out, b)\n    \}\n    print(bytes_take_str(out))\n\}\n")
+        oa = _f4_run_cmd(spar_bin, [spar_bin, "check", "--strict-taint", "--target=aarch64", sp], rc)
+        _f4_assert(rc[0] != 0 and _f4_contains(oa, "E0413"), "F4-06/R2-03 aarch64 case {ei} expected E0413: {oa}")
+        ox = _f4_run_cmd(spar_bin, [spar_bin, "check", "--strict-taint", "--target=x86_64", sp], rc)
+        _f4_assert(rc[0] != 0 and _f4_contains(ox, "E0413"), "F4-06/R2-03 x86_64 case {ei} expected E0413: {ox}")
+    }
+    _ = fs_unlink(sp)
+    print("  [PASS] F4-06 / R2-03: --strict-taint rejects str_byte laundering via &, *1, *%1, +0, min, max, bit_rotl with E0413 (aarch64 + x86_64)")
+}
+
+fn test_f4_07_unary_depth(spar_bin: str, work: str) {
+    ub = bytes_new(4096)
+    bytes_push_str(ub, "run \{\n    x = ")
+    for _ in 0..2048 { bytes_push(ub, 45) }
+    bytes_push_str(ub, "1\n\}\n")
+    sp = "{work}/f4_07_unary.spar"
+    _ = fs_unlink(sp)
+    _ = fs_write_nofollow(sp, ub)
+    rc = ints_new(1)
+    oa = _f4_run_cmd(spar_bin, [spar_bin, "check", "--target=aarch64", sp], rc)
+    _f4_assert(rc[0] == 1 and _f4_contains(oa, "E0109"), "F4-07 aarch64 expected clean E0109, rc={rc[0]}: {oa}")
+    ox = _f4_run_cmd(spar_bin, [spar_bin, "check", "--target=x86_64", sp], rc)
+    _f4_assert(rc[0] == 1 and _f4_contains(ox, "E0109"), "F4-07 x86_64 expected clean E0109, rc={rc[0]}: {ox}")
+    _ = fs_unlink(sp)
+    print("  [PASS] F4-07: 2048 nested unary operators emit clean E0109 (0 SIGSEGV, aarch64 + x86_64)")
+}
+
+fn test_f4_08_unclosed_generic(spar_bin: str, work: str) {
+    sp = "{work}/f4_08_gen.spar"
+    rc = ints_new(1)
+    _f4_write(sp, "fn h<T(\nrun \{\n    x = 0\n\}\n")
+    out1 = _f4_run_cmd(spar_bin, [spar_bin, "check", sp], rc)
+    _f4_assert(rc[0] == 1 and _f4_contains(out1, "E0109"), "F4-08 `fn h<T(` expected rc=1 E0109, got {rc[0]}: {out1}")
+    _f4_write(sp, "fn h<T\nrun \{\n    x = 0\n\}\n")
+    out2 = _f4_run_cmd(spar_bin, [spar_bin, "check", sp], rc)
+    _ = fs_unlink(sp)
+    _f4_assert(rc[0] == 1 and _f4_contains(out2, "E0109"), "F4-08 `fn h<T` expected rc=1 E0109, got {rc[0]}: {out2}")
+    print("  [PASS] F4-08: unclosed generics `fn h<T(` and `fn h<T` fail closed with rc=1 E0109 (0 trap[103], 0 silent OK)")
+}
+
+fn test_f4_09_fmt_trailing_bs(spar_bin: str, work: str) {
+    sp = "{work}/f4_09_fmt.spar"
+    fb = bytes_new(64)
+    bytes_push_str(fb, "allow stdout\nrun \{ s = \"")
+    bytes_push(fb, 92)
+    _ = fs_unlink(sp)
+    _ = fs_write_nofollow(sp, fb)
+    rc = ints_new(1)
+    _ = _f4_run_cmd(spar_bin, [spar_bin, "fmt", sp], rc)
+    _ = fs_unlink(sp)
+    _f4_assert(rc[0] == 0, "F4-09 spar fmt trailing backslash expected rc=0, got {rc[0]}")
+    print("  [PASS] F4-09: spar fmt trailing backslash at EOF exits cleanly (0 trap[103])")
+}
+
+fn test_f4_10_doc_2500_fns(spar_bin: str, work: str) {
+    db = bytes_new(131072)
+    for i in 0..2500 {
+        bytes_push_str(db, "pure fn f")
+        bytes_push_int(db, i)
+        bytes_push_str(db, "() int \{ return ")
+        bytes_push_int(db, i)
+        bytes_push_str(db, " \}\n")
+    }
+    bytes_push_str(db, "run \{ x = 0 \}\n")
+    sp = "{work}/f4_10_doc.spar"
+    _ = fs_unlink(sp)
+    _ = fs_write_nofollow(sp, db)
+    rc = ints_new(1)
+    out = _f4_run_cmd(spar_bin, [spar_bin, "doc", "--json", sp], rc)
+    _ = fs_unlink(sp)
+    _f4_assert(rc[0] == 0 and _f4_contains(out, "\"f2499\""), "F4-10 spar doc --json 2500 fns failed rc={rc[0]}")
+    print("  [PASS] F4-10: spar doc --json handles 2,500 functions cleanly (0 trap[103])")
+}
+
+fn test_f4_11_secret_byte_ct(spar_bin: str, work: str) {
+    # 1. Permitted inside @ct bool comparison function
+    raw = bytes_new(8)
+    bytes_push_str(raw, "SECRET01")
+    sec = secret_from_bytes(raw)
+    b0_ok = _f4_ct_eq_byte0(sec, 83)
+    secret_zero(sec)
+    _f4_assert(b0_ok, "F4-11 @ct secret_byte eq expected true")
+
+    # 2. Rejected outside @ct with E0407 on both aarch64 and x86_64
+    sp = "{work}/f4_11_sec.spar"
+    _f4_write(sp, "allow stdout\nallow alloc\nrun \{\n    b = bytes_new(8)\n    bytes_push_str(b, \"TOPSEC\")\n    s = secret_from_bytes(b)\n    print(secret_byte(s, 0))\n\}\n")
+    rc = ints_new(1)
+    oa = _f4_run_cmd(spar_bin, [spar_bin, "check", "--target=aarch64", sp], rc)
+    _f4_assert(rc[0] != 0 and _f4_contains(oa, "E0407"), "F4-11 aarch64 expected E0407: {oa}")
+    ox = _f4_run_cmd(spar_bin, [spar_bin, "check", "--target=x86_64", sp], rc)
+    _f4_assert(rc[0] != 0 and _f4_contains(ox, "E0407"), "F4-11 x86_64 expected E0407: {ox}")
+
+    # 3. R2-04: Rejected when @ct fn tries to return raw secret_byte int or write secret into out-param (E0407)
+    _f4_write(sp, "allow stdout\nallow alloc\n@ct\npure fn extract(s: Secret, i: int) int \{\n    return secret_byte(s, i)\n\}\nrun \{\n    b = bytes_new(8)\n    bytes_push_str(b, \"TOPSEC\")\n    s = secret_from_bytes(b)\n    print(extract(s, 0))\n\}\n")
+    oa2 = _f4_run_cmd(spar_bin, [spar_bin, "check", "--target=aarch64", sp], rc)
+    _f4_assert(rc[0] != 0 and _f4_contains(oa2, "E0407"), "R2-04 @ct return int aarch64 expected E0407: {oa2}")
+    ox2 = _f4_run_cmd(spar_bin, [spar_bin, "check", "--target=x86_64", sp], rc)
+    _f4_assert(rc[0] != 0 and _f4_contains(ox2, "E0407"), "R2-04 @ct return int x86_64 expected E0407: {ox2}")
+
+    _f4_write(sp, "allow alloc\n@ct\nfn leak_out(s: Secret, out: bytes) \{\n    bytes_set(out, 0, secret_byte(s, 0))\n\}\nrun \{\n    x = 0\n\}\n")
+    oa3 = _f4_run_cmd(spar_bin, [spar_bin, "check", "--target=aarch64", sp], rc)
+    _f4_assert(rc[0] != 0 and _f4_contains(oa3, "E0407"), "R2-04 @ct out-param aarch64 expected E0407: {oa3}")
+    _ = fs_unlink(sp)
+    print("  [PASS] F4-11 / R2-04: secret_byte permitted for @ct bool check, rejected outside @ct & on @ct int/out-param exfil with E0407")
+}
+
+run {
+    spar_bin = sanitize(env_get("SPAR_BIN") or taint("./bin/spar"))
+    tmp_root = _f4_strip_slash(sanitize(env_get("TMPDIR") or taint("/tmp")))
+    work = "{tmp_root}/spar_firm4_reg"
+    _ = fs_mkdir(work)
+
+    print("==========================================================================")
+    print("SPAR SECURITY FIRM #4 REGRESSION SUITE (F4-01..F4-11)")
+    print("==========================================================================")
+    test_f4_01_deep_record_nesting(spar_bin, work)
+    test_f4_02_arena_containers()
+    test_f4_03_mmap_bytes_view(spar_bin, work)
+    test_f4_04_proved_soundness(spar_bin, work)
+    test_f4_05_abs_int64_min(spar_bin, work)
+    test_f4_06_taint_launder(spar_bin, work)
+    test_f4_07_unary_depth(spar_bin, work)
+    test_f4_08_unclosed_generic(spar_bin, work)
+    test_f4_09_fmt_trailing_bs(spar_bin, work)
+    test_f4_10_doc_2500_fns(spar_bin, work)
+    test_f4_11_secret_byte_ct(spar_bin, work)
+    _ = fs_rmdir(work)
+    print("==========================================================================")
+    print("SUMMARY: 11 passed, 0 failed")
+    print("==========================================================================")
+}

@@ -1,0 +1,1311 @@
+# =============================================================================
+# Spar Self-Hosted Native Compiler (stage1/spar1.spar)
+# Created by Kirtan Desai (@kirtandesai), v0.1-v0.4 (2026)
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+#
+# Written 100% in Spar — compiles Spar directly to standalone AArch64 Linux
+# ELF64, x86_64 Linux ELF64, and Apple Silicon macOS Mach-O 64 executables:
+#   - Declarative `allow` trust boundaries + `pure fn` + `--sandbox` (Landlock + seccomp-bpf)
+#   - Mixed-precedence guards (E0201) & checked arithmetic traps (101..106)
+#   - Deterministic `arena` bump-reclaim, `Secret` (E0407), CBOM & `--strict-pqc` (E0408)
+#   - 8-wide ARM64 NEON SIMD, 32-core `par_map`/`parallel`/`Tensor` `@`, static interval prover
+#   - Unified `{K: V}` maps, `T?` optionals, `choice`/`match`, `T ! E`, generics & traits
+# =============================================================================
+
+allow stdout
+allow env
+allow alloc
+allow fs.read
+allow fs.write
+allow stdin
+allow proc
+
+use common
+use lower allow fs.read, alloc, env
+use prover allow stdout, fs.read, fs.write, alloc
+use macho allow alloc
+use pe64 allow alloc
+use pe64_a64 allow alloc
+use wasm32 allow alloc
+use codegen_a64 allow alloc
+use codegen_x64 allow alloc
+use cli allow stdout, stdin, fs.read, fs.write, alloc, env, proc
+
+# =============================================================================
+# 9. Entry Point: Unified Self-Hosted CLI
+#    (`spar build|run|test|check|inspect|ir|doc|fmt|query|agent-check|repl|explain|guide`)
+# =============================================================================
+
+run {
+    ac = arg_count()
+    if ac >= 2 {
+        a0v = arg_at(1)
+        if (str_eq(a0v, "--version") or str_eq(a0v, "-V")) or str_eq(a0v, "version") {
+            print("spar 0.9.5 — SparLang (self-hosted zero-C, created by Kirtan Desai)")
+            exit(0)
+        }
+    }
+    need_usage = 0
+    if ac < 2 { need_usage = 1 }
+    elif ac < 3 {
+        if (not str_eq(arg_at(1), "repl")) and (not str_eq(arg_at(1), "guide")) { need_usage = 1 }
+    }
+    if need_usage == 1 {
+        print("Spar Self-Hosted Native Compiler (bin/spar — Zero-C Toolchain)")
+        print("Usage:")
+        print("  spar build <file.spar> [-o <out>] [--shared] [--header] [--header-out=<file.h>] [--cert[=<file.cert.export>]] [--embed-proof=<file.sparp>] [--lockfile=<spar.lock>] [--sandbox] [--opt=0] [--strict-safety] [--strict-taint] [--max-allow=<csv>] [--target=aarch64|android-arm64|x86_64|macos-arm64|ios-arm64|ios-sim-arm64|windows-x86_64|windows-arm64|wasm32]")
+        print("  spar run <file.spar> [--sandbox] [--opt=0] [--max-allow=<csv>]")
+        print("  spar test [--cached] <file.spar>")
+        print("  spar prove [--twin] [--samples=N] [--json] <file.spar>")
+        print("  spar check [--prove] [--cert[=<file.cert.export>]] [--diag=json] [--format=agent|--agent-ir] [--compact] [--strict|--release] [--strict-fmt] [--strict-safety] [--strict-taint] [--fix-safe] [--max-allow=<csv>] <file.spar>")
+        print("  spar agent-check [--json] <file.spar>")
+        print("  spar explain <code>")
+        print("  spar guide <list|search|show|export|verify>")
+        print("  spar inspect [--json|--trust|--cbom|--entitlements] <file.spar>")
+        print("  spar ir <file.spar> [--out <file.scir>]")
+        print("  spar doc [--json|--md|--schema] [--symbol <name>] <file.spar>")
+        print("  spar fmt [--check] [--strip-comments] [-w|--write] <file.spar|dir>")
+        print("  spar fix [--check] <file.spar>")
+        print("  spar verify-binary [--json] <binary>")
+        print("  spar query [--deps <symbol>] [--json] <file.spar>")
+        print("  spar repl [-q|--quiet] [--sandbox]")
+        print("  spar sim [--seed=<N>] [--runs=<N>] [--fault-rate=<R>] [--view=<trace>] [--sandbox] <file.spar>")
+        print("  spar view [--tui|--json|--html=<out.html>] <file.spartrace>")
+        print("  spar --version")
+        exit(2)
+    }
+    a1 = arg_at(1)
+    # mode: 0=build, 1=run, 2=test, 3=check, 4=inspect, 5=ir, 6=doc, 7=fmt, 8=query, 9=agent-check, 10=repl, 11=sim, 12=view, 13=explain, 14=guide
+    mode = 0
+    start_i = 2
+    if str_eq(a1, "build") { mode = 0 }
+    elif str_eq(a1, "run") { mode = 1 }
+    elif str_eq(a1, "test") { mode = 2 }
+    elif str_eq(a1, "check") { mode = 3 }
+    elif str_eq(a1, "inspect") { mode = 4 }
+    elif str_eq(a1, "ir") { mode = 5 }
+    elif str_eq(a1, "doc") { mode = 6 }
+    elif str_eq(a1, "fmt") { mode = 7 }
+    elif str_eq(a1, "query") { mode = 8 }
+    elif str_eq(a1, "agent-check") { mode = 9 }
+    elif str_eq(a1, "repl") { mode = 10 }
+    elif str_eq(a1, "sim") { mode = 11 }
+    elif str_eq(a1, "view") { mode = 12 }
+    elif str_eq(a1, "explain") { mode = 13 }
+    elif str_eq(a1, "guide") { mode = 14 }
+    elif str_eq(a1, "prove") { mode = 15 }
+    elif str_eq(a1, "fix") { mode = 16 }
+    elif str_eq(a1, "verify-binary") { mode = 17 }
+    else {
+        # Legacy positional form: `spar <input.spar> -o <output> [--sandbox]`
+        mode = 0
+        start_i = 1
+    }
+
+    if mode == 13 {
+        sh_ex = env_get("SPAR_HOME") or ""
+        rc_ex = run_spar_explain(arg_at(2), sh_ex)
+        exit(rc_ex)
+    }
+    if mode == 14 {
+        rc_gd = run_spar_guide(ac)
+        exit(rc_gd)
+    }
+
+    in_path = ""
+    fmt_paths: [str] = seq_new(8)
+    out_path = "a.out"
+    has_out = 0
+    sandbox = 0
+    json_mode = 0
+    if mode == 9 { json_mode = 1 }
+    target_x86 = host_is_x86_64()
+    target_macos = host_is_macos()
+    target_macho_plat = 1
+    target_windows = host_is_windows()
+    target_wasm32 = 0
+    prove_mode = 0
+    prove_twin = 0
+    twin_samples = 64
+    shared_mode = 0
+    header_mode = 0
+    header_out_path = ""
+    cert_mode = 0
+    cert_out_path = ""
+    embed_proof_path = ""
+    if mode == 15 { prove_mode = 1 }
+    cached_mode = 0
+    doc_json = 0
+    doc_schema = 0
+    fmt_check = 0
+    fmt_strip = 0
+    fmt_write = 0
+    repl_quiet = 0
+    sim_seed_val = 1
+    sim_runs = 1
+    has_sim_runs = 0
+    sim_fault_bps = 0
+    sim_view_path = ""
+    cbom_mode = 0
+    trust_mode = 0
+    entitlements_mode = 0
+    cbom_path = ""
+    strict_pqc = 0
+    strip_view = 0
+    html_path = ""
+    sym_filter = ""
+    query_sym = ""
+    max_allow_enabled = 0
+    max_allow_mask = 0
+    format_agent = 0
+    compact_mode = 0
+    strict_warnings = 0
+    strict_fmt = 0
+    strict_safety = 0
+    strict_taint = 0
+    opt_zero = 0
+    debug_traps = 0
+    fix_safe_mode = 0
+    lockfile_path = ""
+    i = start_i
+    for i < ac {
+        a = arg_at(i)
+        if str_eq(a, "--sandbox") {
+            sandbox = 1
+        } elif str_starts_with(a, "--max-allow=") {
+            parsed_ma = parse_max_allow_csv(str_slice(a, 12, len(a)))
+            if parsed_ma < 0 {
+                print("error: unknown capability in --max-allow flag: {a}")
+                exit(2)
+            }
+            if max_allow_enabled == 0 {
+                max_allow_mask = parsed_ma
+            } else {
+                max_allow_mask = max_allow_mask & parsed_ma
+            }
+            max_allow_enabled = 1
+        } elif str_eq(a, "--format=agent") or str_eq(a, "--agent-ir") {
+            format_agent = 1
+        } elif str_eq(a, "--compact") {
+            compact_mode = 1
+        } elif str_eq(a, "--strict") or str_eq(a, "--release") {
+            strict_warnings = 1
+        } elif str_eq(a, "--strict-fmt") {
+            strict_fmt = 1
+        } elif str_eq(a, "--fix-safe") {
+            fix_safe_mode = 1
+        } elif str_eq(a, "--cbom") {
+            cbom_mode = 1
+        } elif str_eq(a, "--trust") {
+            trust_mode = 1
+        } elif str_eq(a, "--entitlements") {
+            entitlements_mode = 1
+        } elif str_starts_with(a, "--cbom=") {
+            cbom_mode = 1
+            cbom_path = str_slice(a, 7, len(a))
+        } elif str_eq(a, "--strict-pqc") {
+            strict_pqc = 1
+        } elif str_eq(a, "--strict-safety") {
+            strict_safety = 1
+        } elif str_eq(a, "--cert") {
+            cert_mode = 1
+        } elif str_starts_with(a, "--cert=") {
+            cert_mode = 1
+            cert_out_path = str_slice(a, 7, len(a))
+            if len(cert_out_path) == 0 {
+                print("error: --cert= requires a non-empty file path")
+                exit(2)
+            }
+        } elif str_starts_with(a, "--embed-proof=") {
+            embed_proof_path = str_slice(a, 14, len(a))
+            if len(embed_proof_path) == 0 {
+                print("error: --embed-proof= requires a non-empty file path")
+                exit(2)
+            }
+        } elif str_starts_with(a, "--lockfile=") {
+            lockfile_path = str_slice(a, 11, len(a))
+            if len(lockfile_path) == 0 {
+                print("error: --lockfile= requires a non-empty file path")
+                exit(2)
+            }
+        } elif str_eq(a, "--strict-taint") {
+            strict_taint = 1
+        } elif str_eq(a, "--debug-traps") {
+            debug_traps = 1
+        } elif str_eq(a, "--opt=0") {
+            opt_zero = 1
+        } elif str_eq(a, "--opt=1") or str_eq(a, "--opt=2") {
+            opt_zero = 0
+        } elif str_starts_with(a, "--opt=") {
+            print("error: unknown optimization level '{a}' (supported: --opt=0, --opt=1, --opt=2)")
+            exit(2)
+        } elif str_eq(a, "--strip-view") {
+            strip_view = 1
+        } elif str_eq(a, "--tui") {
+            json_mode = 0
+        } elif str_starts_with(a, "--html=") {
+            html_path = str_slice(a, 7, len(a))
+        } elif str_eq(a, "--seed") {
+            if (i + 1) >= ac {
+                print("error: --seed requires a value")
+                exit(2)
+            }
+            i += 1
+            sv_arg = arg_at(i)
+            if not is_valid_signed_int_str(sv_arg) {
+                print("error: invalid integer for --seed: {sv_arg}")
+                exit(2)
+            }
+            sim_seed_val = str_to_int(sv_arg) or 0
+        } elif str_starts_with(a, "--seed=") {
+            sv_arg = str_slice(a, 7, len(a))
+            if not is_valid_signed_int_str(sv_arg) {
+                print("error: invalid integer for --seed: {sv_arg}")
+                exit(2)
+            }
+            sim_seed_val = str_to_int(sv_arg) or 0
+        } elif str_eq(a, "--runs") {
+            if (i + 1) >= ac {
+                print("error: --runs requires a value")
+                exit(2)
+            }
+            i += 1
+            pr_v = parse_nonneg_int_strict(arg_at(i))
+            if pr_v < 1 or pr_v > 100000 {
+                print("error: --runs must be in 1..100000")
+                exit(2)
+            }
+            sim_runs = pr_v
+            has_sim_runs = 1
+        } elif str_starts_with(a, "--runs=") {
+            pr_v = parse_nonneg_int_strict(str_slice(a, 7, len(a)))
+            if pr_v < 1 or pr_v > 100000 {
+                print("error: --runs must be in 1..100000")
+                exit(2)
+            }
+            sim_runs = pr_v
+            has_sim_runs = 1
+        } elif str_eq(a, "--fault-rate") {
+            if (i + 1) >= ac {
+                print("error: --fault-rate requires a value")
+                exit(2)
+            }
+            i += 1
+            fr_v = parse_nonneg_int_strict(arg_at(i))
+            if fr_v < 0 or fr_v > 10000 {
+                print("error: --fault-rate must be in 0..10000 basis points")
+                exit(2)
+            }
+            sim_fault_bps = fr_v
+        } elif str_starts_with(a, "--fault-rate=") {
+            fr_v = parse_nonneg_int_strict(str_slice(a, 13, len(a)))
+            if fr_v < 0 or fr_v > 10000 {
+                print("error: --fault-rate must be in 0..10000 basis points")
+                exit(2)
+            }
+            sim_fault_bps = fr_v
+        } elif str_eq(a, "--view") {
+            if (i + 1) >= ac {
+                print("error: --view requires a trace path")
+                exit(2)
+            }
+            i += 1
+            sim_view_path = arg_at(i)
+            if len(sim_view_path) == 0 {
+                print("error: --view requires a trace path")
+                exit(2)
+            }
+        } elif str_starts_with(a, "--view=") {
+            sim_view_path = str_slice(a, 7, len(a))
+            if len(sim_view_path) == 0 {
+                print("error: --view requires a trace path")
+                exit(2)
+            }
+        } elif str_eq(a, "--json") or str_eq(a, "--diag=json") {
+            json_mode = 1
+            doc_json = 1
+        } elif str_eq(a, "--md") {
+            doc_json = 0
+        } elif str_eq(a, "--schema") {
+            doc_schema = 1
+        } elif str_eq(a, "--prove") {
+            prove_mode = 1
+        } elif str_eq(a, "--twin") {
+            prove_twin = 1
+            prove_mode = 1
+        } elif str_starts_with(a, "--samples=") {
+            twin_samples = str_to_int(str_slice(a, 10, len(a))) or 64
+        } elif str_eq(a, "--shared") {
+            shared_mode = 1
+        } elif str_eq(a, "--header") {
+            header_mode = 1
+        } elif str_starts_with(a, "--header-out=") {
+            header_mode = 1
+            header_out_path = str_slice(a, 13, len(a))
+        } elif str_eq(a, "--cached") {
+            cached_mode = 1
+        } elif str_eq(a, "--graph") or str_eq(a, "--hashes") {
+            json_mode = 1
+        } elif str_eq(a, "--check") {
+            fmt_check = 1
+        } elif str_eq(a, "--strip-comments") {
+            fmt_strip = 1
+        } elif str_eq(a, "-w") or str_eq(a, "--write") {
+            fmt_write = 1
+        } elif str_eq(a, "-q") or str_eq(a, "--quiet") {
+            repl_quiet = 1
+        } elif str_eq(a, "--target=aarch64") or str_eq(a, "--target=android-arm64") {
+            target_x86 = 0
+            target_macos = 0
+            target_macho_plat = 1
+            target_windows = 0
+            target_wasm32 = 0
+        } elif str_eq(a, "--target=x86_64") {
+            target_x86 = 1
+            target_macos = 0
+            target_macho_plat = 1
+            target_windows = 0
+            target_wasm32 = 0
+        } elif str_eq(a, "--target=macos-arm64") {
+            target_x86 = 0
+            target_macos = 1
+            target_macho_plat = 1
+            target_windows = 0
+            target_wasm32 = 0
+        } elif str_eq(a, "--target=ios-arm64") {
+            target_x86 = 0
+            target_macos = 1
+            target_macho_plat = 2
+            target_windows = 0
+            target_wasm32 = 0
+        } elif str_eq(a, "--target=ios-sim-arm64") {
+            target_x86 = 0
+            target_macos = 1
+            target_macho_plat = 7
+            target_windows = 0
+            target_wasm32 = 0
+        } elif str_eq(a, "--target=windows-x86_64") {
+            target_x86 = 1
+            target_macos = 0
+            target_macho_plat = 1
+            target_windows = 1
+            target_wasm32 = 0
+        } elif str_eq(a, "--target=windows-arm64") {
+            target_x86 = 0
+            target_macos = 0
+            target_macho_plat = 1
+            target_windows = 1
+            target_wasm32 = 0
+        } elif str_eq(a, "--target=wasm32") {
+            target_x86 = 0
+            target_macos = 0
+            target_macho_plat = 1
+            target_windows = 0
+            target_wasm32 = 1
+        } elif str_eq(a, "--symbol") and ((i + 1) < ac) {
+            i += 1
+            sym_filter = arg_at(i)
+        } elif str_eq(a, "--deps") and ((i + 1) < ac) {
+            i += 1
+            query_sym = arg_at(i)
+        } elif (str_eq(a, "-o") or str_eq(a, "--out")) and ((i + 1) < ac) {
+            i += 1
+            out_path = arg_at(i)
+            has_out = 1
+        } elif len(in_path) == 0 {
+            in_path = a
+            push(fmt_paths, a)
+        } elif mode == 7 {
+            push(fmt_paths, a)
+        }
+        i += 1
+    }
+
+    if target_wasm32 == 1 and (mode != 0 and mode != 4) {
+        print("error: --target=wasm32 is supported with 'spar build' and 'spar inspect' only")
+        exit(1)
+    }
+    if target_wasm32 == 1 and strict_taint == 1 {
+        print("error[E0411]: --strict-taint is not supported on --target=wasm32")
+        exit(1)
+    }
+    if target_macho_plat == 2 or target_macho_plat == 7 {
+        if sandbox == 1 {
+            print("error[E0411]: --sandbox (macOS Seatbelt) is not supported on --target=ios-arm64/--target=ios-sim-arm64 (iOS enforces mandatory App Container sandboxing)")
+            exit(1)
+        }
+        if (mode != 0 and mode != 3) and mode != 4 {
+            print("error: --target=ios-arm64/--target=ios-sim-arm64 is supported with 'spar build', 'spar check', and 'spar inspect' only")
+            exit(1)
+        }
+    }
+    if cert_mode == 1 and (mode != 0 and mode != 3) {
+        print("error: --cert is supported with 'spar build' and 'spar check' only")
+        exit(2)
+    }
+    if len(embed_proof_path) > 0 {
+        if mode != 0 {
+            print("error: --embed-proof is supported with 'spar build' only")
+            exit(2)
+        }
+        if ((shared_mode == 1 or target_wasm32 == 1) or target_macos == 1) or target_windows == 1 {
+            print("error[E0411]: --embed-proof is currently supported only on Linux ELF64 executables (aarch64/x86_64)")
+            exit(1)
+        }
+    }
+    if cert_mode == 1 and (fix_safe_mode == 1 or prove_twin == 1) {
+        print("error: --cert cannot be combined with --fix-safe or --twin")
+        exit(2)
+    }
+    if debug_traps == 1 {
+        if (mode != 0 and mode != 1) and mode != 2 {
+            print("error: --debug-traps is supported with 'spar build', 'spar run', and 'spar test' only")
+            exit(2)
+        }
+        if (target_wasm32 == 1 or target_windows == 1) or shared_mode == 1 {
+            print("error[E0411]: --debug-traps is currently supported on Linux (aarch64/x86_64) and macOS (macos-arm64) executables only")
+            exit(1)
+        }
+    }
+    if has_out == 0 and target_windows == 1 {
+        out_path = "a.exe"
+    } elif has_out == 0 and target_wasm32 == 1 {
+        out_path = "a.wasm"
+    }
+
+    if mode == 10 {
+        rc_repl = run_spar_repl(repl_quiet, sandbox)
+        exit(rc_repl)
+    }
+
+    if max_allow_enabled == 1 and (((mode == 1 or mode == 2) or mode == 11) or (mode == 3 and prove_mode == 1)) {
+        sandbox = 1
+    }
+    if mode == 3 and (format_agent == 0 and json_mode == 0) {
+        env_ag = env_get("SPAR_AGENT") or ""
+        if str_eq(env_ag, "1") {
+            format_agent = 1
+        }
+    }
+
+    if len(in_path) == 0 {
+        print("error: missing input file")
+        exit(2)
+    }
+    if mode == 17 {
+        rc_vb = run_spar_verify_binary(in_path, json_mode)
+        exit(rc_vb)
+    }
+    if mode == 7 {
+        if len(fmt_paths) > 1 and (fmt_check == 0 and fmt_write == 0) {
+            print("error: formatting multiple files requires --check or -w/--write")
+            exit(2)
+        }
+        fmt_rc = 0
+        for fpi in 0..len(fmt_paths) {
+            fp = fmt_paths[fpi]
+            if fs_is_dir(fp) == 1 {
+                rc_fdir = run_spar_fmt_dir(fp, fmt_check, fmt_strip, fmt_write)
+                if rc_fdir > fmt_rc { fmt_rc = rc_fdir }
+            } else {
+                raw_fp = fs_read(fp)
+                if len(raw_fp) < 0 {
+                    print("error: cannot read input file: {fp}")
+                    if 2 > fmt_rc { fmt_rc = 2 }
+                } else {
+                    rc_f1 = run_spar_fmt(raw_fp, fp, fmt_check, fmt_strip, fmt_write)
+                    if rc_f1 > fmt_rc { fmt_rc = rc_f1 }
+                }
+            }
+        }
+        exit(fmt_rc)
+    }
+    raw_src = fs_read(in_path)
+    if len(raw_src) < 0 {
+        print("error: cannot read input file")
+        exit(2)
+    }
+    if mode == 12 {
+        rc_view = run_spar_view(raw_src, in_path, json_mode, html_path)
+        exit(rc_view)
+    }
+    fix_orig_src = raw_src
+    fix_stats = ints_new(4)
+    if mode == 16 {
+        raw_src = spar_fix_rewrite_else_if(raw_src, fix_stats)
+    }
+    src = init_mod_src(raw_src)
+
+    st = ints_new(1024)
+    ints_set(st, 24, sandbox)
+    ints_set(st, 61, -1)
+    ints_set(st, 62, -1)
+    ints_set(st, 64, json_mode)
+    ints_set(st, 65, mode)
+    ints_set(st, 66, json_mode)
+    ints_set(st, 80, -1)
+    # Analysis-only modes (check/inspect/ir/doc/agent-check) always run the canonical
+    # shared semantic + static interval prover pass (compile_program) identically on all hosts.
+    use_x64_pass = target_x86
+    if ((mode == 3 or mode == 4) or (mode == 5 or mode == 6)) or ((mode == 9 or mode == 15) or mode == 16) {
+        use_x64_pass = 0
+    }
+    ints_set(st, 81, use_x64_pass)
+    if use_x64_pass == 1 {
+        ints_set(st, 453, target_windows)
+    } elif (mode == 3 and prove_mode == 1) and (host_is_windows() == 1 and host_is_x86_64() == 0) {
+        ints_set(st, 479, 1)
+    } elif target_windows == 1 and (not (((mode == 3 or mode == 4) or (mode == 5 or mode == 6)) or ((mode == 9 or mode == 15) or mode == 16))) {
+        ints_set(st, 479, 1)
+    }
+    ints_set(st, 836, target_windows)
+    ints_set(st, 647, target_wasm32)
+    ints_set(st, 720, shared_mode)
+    ints_set(st, 721, header_mode)
+    ints_set(st, 788, cert_mode)
+    ints_set(st, 116, -1)
+    ints_set(st, 186, cached_mode)
+    ints_set(st, 192, prove_mode)
+    ints_set(st, 198, doc_schema)
+    if mode == 11 {
+        ints_set(st, 251, 1)
+    }
+    ints_set(st, 252, sim_seed_val)
+    ints_set(st, 435, sim_fault_bps)
+    ints_set(st, 261, cbom_mode)
+    ints_set(st, 262, strict_pqc)
+    ints_set(st, 273, strip_view)
+    if mode == 3 and prove_mode == 1 {
+        ints_set(st, 373, host_is_macos())
+        ints_set(st, 489, 1)
+    } else {
+        ints_set(st, 373, target_macos)
+        ints_set(st, 489, target_macho_plat)
+    }
+    ints_set(st, 398, max_allow_enabled)
+    ints_set(st, 399, max_allow_mask)
+    ints_set(st, 400, format_agent)
+    ints_set(st, 401, compact_mode)
+    ints_set(st, 402, strict_warnings)
+    ints_set(st, 403, fix_safe_mode)
+    ints_set(st, 681, strict_safety)
+    ints_set(st, 772, strict_taint)
+    ints_set(st, 773, 0)
+    if (mode == 0 or mode == 1) or (mode == 2 or mode == 4) { ints_set(st, 732, opt_zero) }
+    ints_set(st, 799, debug_traps)
+    ints_set(st, 800, 1)
+    ints_set(st, 801, 0)
+    ints_set(st, 802, 0)
+    ints_set(st, 803, 0)
+    ints_set(st, 804, 0)
+    ints_set(st, 805, 0)
+    ints_set(st, 447, -1)
+    toks = ints_new(8388608)
+    tbl = ints_new(1671168)
+    strb = bytes_new(524288)
+    code = bytes_new(16777216)
+    elf = bytes_new(16777216)
+
+    src = load_and_lower_program(st, raw_src, strb, toks, tbl, in_path)
+    if st[23] == 0 {
+        verify_spar_lock(st, src, strb, toks, tbl, in_path, lockfile_path)
+    }
+    if prove_mode == 1 and format_agent == 1 {
+        ints_set(st, 447, add_const_str_lit(st, strb, tbl, in_path))
+    }
+    if mode == 8 {
+        if st[23] > 0 {
+            emit_all_diags(st, src, tbl, in_path)
+            exit(1)
+        }
+        prescan_fns(st, src, strb, toks, tbl)
+        compute_semantic_hashes(st, src, strb, toks, tbl)
+        if len(query_sym) > 0 {
+            qex = print_query_deps_json(st, src, tbl, in_path, query_sym)
+            exit(qex)
+        }
+        print_semgraph_all_json(st, src, tbl, in_path)
+        exit(0)
+    }
+    fix_load_err = st[23]
+    if st[23] == 0 {
+        if st[647] == 1 and mode == 0 {
+            ints_set(st, 771, 0)
+            compile_and_build_wasm32(st, src, strb, toks, tbl, elf)
+            if (st[23] == 0 and st[659] == 0) and ((st[771] != 0 or st[788] == 1) or st[681] == 1) {
+                # ISSUE-107 + Ring 4 RT-C1: Run full canonical interval/V3 prover on wasm32 when `@proved`, `--cert`, or `--strict-safety` is active!
+                sv_m_w = st[65]
+                sv_sh_w = st[720]
+                ints_set(st, 67, 0)
+                ints_set(st, 68, 0)
+                ints_set(st, 65, 1)
+                ints_set(st, 720, 1)
+                ints_set(st, 647, 0)
+                ints_set(st, 0, 0)
+                compile_program(st, src, code, strb, toks, tbl)
+                ints_set(st, 647, 1)
+                ints_set(st, 720, sv_sh_w)
+                ints_set(st, 65, sv_m_w)
+            }
+        } elif st[81] == 1 {
+            emit_x86_64_program(st, src, code, strb, toks, tbl)
+        } else {
+            compile_program(st, src, code, strb, toks, tbl)
+        }
+    }
+    if mode == 16 {
+        rc_fx = run_spar_fix_finalize(st, src, tbl, fix_orig_src, raw_src, in_path, fmt_check, fix_load_err, fix_stats)
+        exit(rc_fx)
+    }
+    if st[647] == 1 and st[659] != 0 {
+        if st[23] == 0 {
+            print("error: --target=wasm32 rejected unsupported capability or feature")
+            exit(1)
+        }
+    }
+    if st[512] == 1 {
+        print("error: call patch table overflow (>= 131072 call sites)")
+        exit(1)
+    }
+    if st[373] == 1 {
+        m_tname = "--target=macos-arm64"
+        if st[489] == 2 { m_tname = "--target=ios-arm64" }
+        elif st[489] == 7 { m_tname = "--target=ios-sim-arm64" }
+        if (st[489] == 2 or st[489] == 7) and st[144] > 0 {
+            print("error[E0411]: scoped allow fs.read/fs.write paths (macOS Seatbelt) are not supported on {m_tname} (iOS enforces mandatory App Container sandboxing)")
+            exit(1)
+        }
+        if st[415] == 1 {
+            print("error: {m_tname} call patch table overflow (>= 32768 libSystem call sites)")
+            exit(1)
+        }
+        if st[416] == 1 {
+            print("error: {m_tname} .bss patch table overflow (>= 16384 .bss address sites)")
+            exit(1)
+        }
+        if st[226] > 0 {
+            print("error: Linux ELF FFI (extern fn) is not supported on {m_tname}")
+            exit(1)
+        }
+    }
+    if st[453] == 1 {
+        if st[457] == 1 {
+            print("error: --target=windows-x86_64 IAT call patch table overflow (>= 24576 Win32 call sites)")
+            exit(1)
+        }
+        if st[458] == 1 {
+            print("error: --target=windows-x86_64 .bss patch table overflow (>= 10069 .bss address sites)")
+            exit(1)
+        }
+        if st[226] > 0 and st[24] == 1 {
+            print("error[E0411]: allow ffi (extern fn) cannot be combined with --sandbox on --target=windows-x86_64")
+            exit(1)
+        }
+        if st[226] > 0 and st[720] == 1 {
+            print("error[E0411]: allow ffi (extern fn) cannot be combined with --shared (.dll) on --target=windows-x86_64")
+            exit(1)
+        }
+    }
+    if st[479] == 1 {
+        if st[457] == 1 {
+            print("error: --target=windows-arm64 IAT call patch table overflow (>= 24576 Win32 call sites)")
+            exit(1)
+        }
+        if st[458] == 1 {
+            print("error: --target=windows-arm64 .bss patch table overflow (>= 10069 .bss address sites)")
+            exit(1)
+        }
+        if st[226] > 0 and st[24] == 1 {
+            print("error[E0411]: allow ffi (extern fn) cannot be combined with --sandbox on --target=windows-arm64")
+            exit(1)
+        }
+        if st[226] > 0 and st[720] == 1 {
+            print("error[E0411]: allow ffi (extern fn) cannot be combined with --shared (.dll) on --target=windows-arm64")
+            exit(1)
+        }
+    }
+    if st[262] == 1 and st[23] == 0 {
+        cmask = cbom_compute_reachable_mask(st, src, tbl)
+        has_cl_kex = ((cmask & 256) != 0) and ((cmask & (1024 | 2048)) == 0)
+        has_cl_sig = (cmask & (512 | 8192 | 32768 | 65536)) != 0
+        if has_cl_kex or has_cl_sig {
+            add_diag(st, tbl, 408, 4, 0, 1)
+        }
+    }
+    if st[23] > 0 {
+        if format_agent == 1 {
+            emit_agent_format_json(st, src, tbl, in_path, 0)
+        } elif compact_mode == 1 {
+            emit_compact_diags(st, src, tbl, in_path)
+        } else {
+            emit_all_diags(st, src, tbl, in_path)
+            if json_mode == 0 {
+                print("Compilation failed with {st[23]} error(s).")
+            }
+        }
+        exit(1)
+    }
+
+    safety_fail = 0
+    if strict_safety == 1 and st[404] > 0 {
+        for wi_sf in 0..st[404] {
+            if tbl[780000 + (wi_sf * 8)] == 1010 {
+                safety_fail = 1
+                break
+            }
+        }
+    }
+    if mode != 3 and safety_fail == 1 {
+        if format_agent == 1 {
+            emit_agent_format_json(st, src, tbl, in_path, 0)
+        } elif compact_mode == 1 {
+            emit_compact_diags(st, src, tbl, in_path)
+        } elif json_mode == 1 {
+            print("\{\"ok\":false,\"warnings\":{st[404]},\"code\":\"W1010\",\"proven_checks\":{st[67]},\"runtime_checks\":{st[68]}\}")
+        } else {
+            emit_human_warns(st, src, tbl, in_path)
+            print("Strict safety check failed with W1010 warning(s).")
+        }
+        exit(1)
+    }
+
+    if (mode == 3 or mode == 15) and prove_twin == 1 {
+        rc_tw = run_prove_twin(st, src, raw_src, tbl, in_path, twin_samples, json_mode)
+        exit(rc_tw)
+    }
+    if mode == 3 or mode == 15 {
+        if fix_safe_mode == 1 {
+            nfix = apply_fix_safe(st, src, raw_src, tbl, in_path)
+            if nfix < 0 {
+                err_fs = "cannot write fixed file"
+                if nfix == -2 {
+                    err_fs = "--fix-safe skipped: generic/trait lowering transformed source offsets"
+                }
+                if format_agent == 1 {
+                    f_out = bytes_new(512)
+                    bytes_push(f_out, 123)
+                    buf_push_str(f_out, "\"ok\":false,\"fixed\":0,\"error\":")
+                    buf_push_json_str(f_out, err_fs)
+                    buf_push_str(f_out, ",\"file\":")
+                    buf_push_json_str(f_out, in_path)
+                    bytes_push(f_out, 125)
+                    bytes_push(f_out, 10)
+                    cli_write_stdout(f_out)
+                } else {
+                    print("error: {err_fs}: {in_path}")
+                }
+                exit(1)
+            }
+            if format_agent == 1 {
+                f_out = bytes_new(512)
+                bytes_push(f_out, 123)
+                buf_push_str(f_out, "\"ok\":true,\"fixed\":")
+                buf_push_int(f_out, nfix)
+                buf_push_str(f_out, ",\"file\":")
+                buf_push_json_str(f_out, in_path)
+                bytes_push(f_out, 125)
+                bytes_push(f_out, 10)
+                cli_write_stdout(f_out)
+            } else {
+                print("Fixed {nfix} safe warning(s) in {in_path}")
+            }
+            exit(0)
+        }
+        strict_fmt_fail = 0
+        if strict_fmt == 1 and (not is_spar_canonical(raw_src)) {
+            add_warn(st, src, tbl, 1008, 1, 0, 1, 0, 0)
+            strict_fmt_fail = 1
+        }
+        if prove_mode == 1 {
+            strict_p_fail = strict_fmt_fail
+            if strict_warnings == 1 and st[404] > 0 { strict_p_fail = 1 }
+            if safety_fail == 1 { strict_p_fail = 1 }
+            if strict_p_fail == 1 {
+                if format_agent == 1 {
+                    emit_agent_format_json(st, src, tbl, in_path, 0)
+                } elif compact_mode == 1 {
+                    emit_compact_diags(st, src, tbl, in_path)
+                } elif json_mode == 1 {
+                    if strict_fmt_fail == 1 {
+                        print("\{\"ok\":false,\"warnings\":{st[404]},\"code\":\"W1008\",\"proven_checks\":{st[67]},\"runtime_checks\":{st[68]}\}")
+                    } elif safety_fail == 1 {
+                        print("\{\"ok\":false,\"warnings\":{st[404]},\"code\":\"W1010\",\"proven_checks\":{st[67]},\"runtime_checks\":{st[68]}\}")
+                    } else {
+                        print("\{\"ok\":false,\"warnings\":{st[404]},\"proven_checks\":{st[67]},\"runtime_checks\":{st[68]}\}")
+                    }
+                } else {
+                    emit_human_warns(st, src, tbl, in_path)
+                    if strict_fmt_fail == 1 {
+                        print("Strict formatting check failed: {in_path}")
+                    } elif safety_fail == 1 {
+                        print("Strict safety check failed: {in_path}")
+                    } else {
+                        print("Strict check failed with {st[404]} warning(s).")
+                    }
+                }
+                exit(1)
+            }
+            if st[193] == 0 {
+                if st[788] == 1 {
+                    ca_p0 = 1
+                    if st[81] == 1 { ca_p0 = 2 }
+                    crc_p0 = emit_proof_cert_file(st, src, code, toks, tbl, in_path, cert_out_path, elf, 0, ca_p0)
+                    if crc_p0 < 0 {
+                        cmsg_p0 = "cannot write proof certificate"
+                        if crc_p0 == -2 { cmsg_p0 = "Ring 5A machine-code translation validation failed [E0607]" }
+                        if format_agent == 1 or json_mode == 1 { print("\{\"ok\":false,\"error\":\"{cmsg_p0}\"\}") }
+                        elif crc_p0 == -2 { print("error[E0607]: Ring 5A machine-code translation validation failed") }
+                        else { print("error: {cmsg_p0}") }
+                        exit(1)
+                    }
+                }
+                sp_c0 = st[444]
+                if format_agent == 1 {
+                    ag_ok0 = bytes_new(512)
+                    bytes_push(ag_ok0, 123)
+                    buf_push_str(ag_ok0, "\"ok\":true,\"file\":")
+                    buf_push_json_str(ag_ok0, in_path)
+                    buf_push_str(ag_ok0, ",\"errors\":0,\"warnings\":0,\"diagnostics\":[],\"proved_fns\":")
+                    buf_push_int(ag_ok0, sp_c0)
+                    buf_push_str(ag_ok0, ",\"statically_proved\":")
+                    buf_push_int(ag_ok0, sp_c0)
+                    buf_push_str(ag_ok0, ",\"bounded_proved\":0")
+                    bytes_push(ag_ok0, 125)
+                    bytes_push(ag_ok0, 10)
+                    cli_write_stdout(ag_ok0)
+                } elif json_mode == 1 {
+                    print("\{\"ok\":true,\"proved_fns\":{sp_c0},\"statically_proved\":{sp_c0},\"bounded_proved\":0\}")
+                } else {
+                    print("OK --prove: verified {sp_c0} contract function(s) ({sp_c0} statically proved, 0 bounded proved)")
+                }
+                exit(0)
+            }
+            if host_is_x86_64() == 1 {
+                pex2 = run_prove_on_x86_64(raw_src, in_path, json_mode, format_agent, sandbox, st, tbl, lockfile_path)
+                if pex2 == 0 and st[788] == 1 {
+                    ca_p2 = 1
+                    if st[81] == 1 { ca_p2 = 2 }
+                    crc_p2 = emit_proof_cert_file(st, src, code, toks, tbl, in_path, cert_out_path, elf, 0, ca_p2)
+                    if crc_p2 < 0 {
+                        cmsg_p2 = "cannot write proof certificate"
+                        if crc_p2 == -2 { cmsg_p2 = "Ring 5A machine-code translation validation failed [E0607]" }
+                        if format_agent == 1 or json_mode == 1 { print("\{\"ok\":false,\"error\":\"{cmsg_p2}\"\}") }
+                        elif crc_p2 == -2 { print("error[E0607]: Ring 5A machine-code translation validation failed") }
+                        else { print("error: {cmsg_p2}") }
+                        exit(1)
+                    }
+                }
+                exit(pex2)
+            }
+            tmp_pbin = make_pid_tmp_path("/tmp/spar_prove_")
+            if st[373] == 1 {
+                build_macho64_arm64(st, code, tbl, elf)
+            } elif st[479] == 1 {
+                build_pe64_arm64(st, code, strb, tbl, elf)
+            } else {
+                build_elf64(st, src, code, tbl, elf)
+            }
+            prc = fs_write_exec(tmp_pbin, elf)
+            if prc < 0 {
+                print("error: cannot write temporary prove binary")
+                exit(1)
+            }
+            pex = sys_run_and_unlink(tmp_pbin)
+            if pex == 0 and st[788] == 1 {
+                ca_p1 = 1
+                if st[81] == 1 { ca_p1 = 2 }
+                crc_p1 = emit_proof_cert_file(st, src, code, toks, tbl, in_path, cert_out_path, elf, 0, ca_p1)
+                if crc_p1 < 0 {
+                    cmsg_p1 = "cannot write proof certificate"
+                    if crc_p1 == -2 { cmsg_p1 = "Ring 5A machine-code translation validation failed [E0607]" }
+                    if format_agent == 1 or json_mode == 1 { print("\{\"ok\":false,\"error\":\"{cmsg_p1}\"\}") }
+                    elif crc_p1 == -2 { print("error[E0607]: Ring 5A machine-code translation validation failed") }
+                    else { print("error: {cmsg_p1}") }
+                    exit(1)
+                }
+            }
+            exit(pex)
+        }
+        strict_fail = strict_fmt_fail
+        if strict_warnings == 1 and st[404] > 0 { strict_fail = 1 }
+        if safety_fail == 1 { strict_fail = 1 }
+        if strict_fail == 0 and st[788] == 1 {
+            ca_chk = 1
+            if st[81] == 1 { ca_chk = 2 }
+            crc_chk = emit_proof_cert_file(st, src, code, toks, tbl, in_path, cert_out_path, elf, 0, ca_chk)
+            if crc_chk < 0 {
+                cmsg_chk = "cannot write proof certificate"
+                if crc_chk == -2 { cmsg_chk = "Ring 5A machine-code translation validation failed [E0607]" }
+                if format_agent == 1 or json_mode == 1 { print("\{\"ok\":false,\"error\":\"{cmsg_chk}\"\}") }
+                elif crc_chk == -2 { print("error[E0607]: Ring 5A machine-code translation validation failed") }
+                else { print("error: {cmsg_chk}") }
+                exit(1)
+            }
+        }
+        if format_agent == 1 {
+            ok_ag = 1
+            if strict_fail == 1 { ok_ag = 0 }
+            emit_agent_format_json(st, src, tbl, in_path, ok_ag)
+            exit(strict_fail)
+        }
+        if compact_mode == 1 {
+            emit_compact_diags(st, src, tbl, in_path)
+            exit(strict_fail)
+        }
+        if json_mode == 1 {
+            if strict_fail == 1 {
+                print("\{\"ok\":false,\"warnings\":{st[404]},\"proven_checks\":{st[67]},\"runtime_checks\":{st[68]}\}")
+            } else {
+                print("\{\"ok\":true,\"proven_checks\":{st[67]},\"runtime_checks\":{st[68]}\}")
+            }
+            exit(strict_fail)
+        }
+        if strict_fail == 1 {
+            emit_human_warns(st, src, tbl, in_path)
+            print("Strict check failed with {st[404]} warning(s).")
+            exit(1)
+        }
+        print("OK {in_path} ({st[67]} proven check(s), {st[68]} runtime guard(s))")
+        if st[404] > 0 {
+            emit_human_warns(st, src, tbl, in_path)
+        }
+        exit(0)
+    }
+    if mode == 4 {
+        if cbom_mode == 1 {
+            cb_buf = build_cbom_json(st, src, tbl, in_path)
+            print(str_slice(cb_buf, 0, len(cb_buf) - 1))
+            exit(0)
+        }
+        if entitlements_mode == 1 {
+            ent_buf = build_entitlements_plist(st, in_path)
+            print(str_slice(ent_buf, 0, len(ent_buf) - 1))
+            exit(0)
+        }
+        if trust_mode == 1 {
+            ints_set(st, 714, 1)
+            trust_tid = 0
+            if target_wasm32 == 1 { trust_tid = 5 }
+            elif target_windows == 1 and target_x86 == 1 { trust_tid = 3 }
+            elif target_windows == 1 { trust_tid = 4 }
+            elif target_macos == 1 and target_macho_plat == 2 { trust_tid = 6 }
+            elif target_macos == 1 and target_macho_plat == 7 { trust_tid = 7 }
+            elif target_macos == 1 { trust_tid = 2 }
+            elif target_x86 == 1 { trust_tid = 1 }
+            print_inspect_trust_json(st, src, tbl, in_path, trust_tid, sandbox)
+            exit(0)
+        }
+        print_inspect_json(st, src, tbl, in_path)
+        exit(0)
+    }
+    if mode == 5 {
+        if has_out == 1 {
+            wrc = write_ncir(st, src, strb, tbl, out_path)
+            if wrc < 0 {
+                print("error: cannot write .scir file")
+                exit(1)
+            }
+            print("Wrote {out_path}")
+        } else {
+            print("SparIR module: {st[3]} function(s), {st[56]} record(s), effects={st[2]}")
+        }
+        exit(0)
+    }
+    if mode == 6 {
+        if st[198] == 1 {
+            print_doc_schema_json(st, src, strb, toks, tbl, in_path)
+            exit(0)
+        }
+        ints_set(st, 176, doc_json)
+        doc_set_symbol(st, strb, sym_filter)
+        if doc_json == 1 {
+            print_doc_json(st, src, strb, toks, tbl, in_path)
+        } else {
+            print_doc_md(st, src, strb, toks, tbl, in_path)
+        }
+        exit(0)
+    }
+    if mode == 9 {
+        compute_semantic_hashes(st, src, strb, toks, tbl)
+        print_agent_check_ok_json(st, src, tbl, in_path)
+        exit(0)
+    }
+
+    if (mode == 1 or mode == 2) or mode == 11 {
+        if mode == 2 and cached_mode == 1 {
+            compute_semantic_hashes(st, src, strb, toks, tbl)
+            if st[498] > 0 and sg_check_test_cache(st) == 1 {
+                exit(0)
+            }
+        }
+        tmp_bin = make_pid_tmp_path("/tmp/spar_run_")
+        if st[81] == 1 and st[453] == 1 {
+            build_pe64_x86_64(st, code, strb, tbl, elf)
+        } elif st[81] == 1 {
+            build_elf64_x86_64(st, code, elf)
+        } elif st[373] == 1 {
+            build_macho64_arm64(st, code, tbl, elf)
+        } elif st[479] == 1 {
+            build_pe64_arm64(st, code, strb, tbl, elf)
+        } else {
+            build_elf64(st, src, code, tbl, elf)
+        }
+        rc = fs_write_exec(tmp_bin, elf)
+        if rc < 0 {
+            print("error: cannot write temporary binary")
+            exit(1)
+        }
+        if mode == 11 and (sim_runs > 1 or has_sim_runs == 1) {
+            lim_s = [0, 0]
+            out_rc_s = [0]
+            failed_seed = -1
+            failed_rc = 0
+            failed_idx = 0
+            failed_out = ""
+            for ri in 0..sim_runs {
+                cseed = sim_seed_val + ri
+                sarg = "--spar-sim-seed={cseed}"
+                sout = proc_exec(tmp_bin, [tmp_bin, sarg], lim_s, out_rc_s)
+                crc = out_rc_s[0]
+                if crc != 0 {
+                    failed_seed = cseed
+                    failed_rc = crc
+                    failed_idx = ri + 1
+                    failed_out = sout
+                    break
+                }
+            }
+            _ul = sys_unlink(tmp_bin)
+            if failed_idx > 0 {
+                if len(failed_out) > 0 {
+                    fout_b = bytes_new(len(failed_out) + 1)
+                    buf_push_str(fout_b, failed_out)
+                    cli_write_stdout(fout_b)
+                }
+                if sim_fault_bps > 0 {
+                    print("FAIL spar sim: failed on seed {failed_seed} (run {failed_idx}/{sim_runs}, exit={failed_rc}) — replay with: spar sim --seed={failed_seed} --fault-rate={sim_fault_bps} {in_path}")
+                } else {
+                    print("FAIL spar sim: failed on seed {failed_seed} (run {failed_idx}/{sim_runs}, exit={failed_rc}) — replay with: spar sim --seed={failed_seed} {in_path}")
+                }
+                if len(sim_view_path) > 0 {
+                    vraw = fs_read(sim_view_path)
+                    if len(vraw) < 0 {
+                        print("error: cannot read --view trace file: {sim_view_path}")
+                    } else {
+                        _rv = run_spar_view(vraw, sim_view_path, json_mode, html_path)
+                    }
+                }
+                exit(failed_rc)
+            }
+            end_seed = (sim_seed_val + sim_runs) - 1
+            print("OK spar sim: {sim_runs}/{sim_runs} runs passed (seeds {sim_seed_val}..{end_seed})")
+            if len(sim_view_path) > 0 {
+                vraw = fs_read(sim_view_path)
+                if len(vraw) < 0 {
+                    print("error: cannot read --view trace file: {sim_view_path}")
+                    exit(1)
+                }
+                rv_m = run_spar_view(vraw, sim_view_path, json_mode, html_path)
+                if rv_m != 0 { exit(rv_m) }
+            }
+            exit(0)
+        }
+        ex = sys_run_and_unlink(tmp_bin)
+        if mode == 11 and len(sim_view_path) > 0 {
+            vraw = fs_read(sim_view_path)
+            if len(vraw) < 0 {
+                print("error: cannot read --view trace file: {sim_view_path}")
+                if ex != 0 { exit(ex) }
+                exit(1)
+            }
+            rv_s = run_spar_view(vraw, sim_view_path, json_mode, html_path)
+            if rv_s != 0 {
+                if ex != 0 { exit(ex) }
+                exit(rv_s)
+            }
+        }
+        if mode == 2 and ex == 0 {
+            if cached_mode == 1 and st[498] > 0 {
+                sg_write_test_cache(st)
+            }
+            print("All {st[498]} example block(s) passed.")
+        }
+        exit(ex)
+    }
+
+    if st[720] == 1 {
+        if (st[24] == 1 or st[144] > 0) or st[238] > 0 {
+            print("error[E0411]: --sandbox and scoped allow fs/proc rules cannot be combined with --shared (libraries have no process entrypoint)")
+            exit(1)
+        }
+        if st[719] == 0 {
+            print("error: --shared requires at least one @export fn")
+            exit(1)
+        }
+        if st[647] == 1 {
+            print("error[E0411]: --shared is not supported on --target=wasm32")
+            exit(1)
+        }
+        # Fail-closed guard: reject process-_start-dependent (env/argv/sim/scope/prove/ffi) or worker-pool features inside --shared
+        # (Linux ELF64 .so & Apple Silicon Mach-O .dylib both support PIC .bss for allow alloc, MT-safe arena,
+        #  B10 ret_copy, std/crypto, std/json, SIMD & io_uring/kqueue!)
+        need_bss_so = 0
+        if (((st[41] == 1 or st[87] == 1) or (st[212] == 1 or st[685] == 1)) or
+            ((st[149] == 1 or st[545] == 1) or (st[244] == 1 or st[251] == 1))) or
+           (((st[192] == 1 or st[226] > 0) or st[458] == 1) or
+            (st[543] == 1 or st[692] == 1)) {
+            need_bss_so = 1
+        }
+        if need_bss_so == 1 {
+            print("error[E0411]: --shared library uses process-entrypoint, FFI, prove, or worker-pool feature not supported in shared libraries")
+            exit(1)
+        }
+        if st[453] == 1 {
+            build_pe64_x86_64_ex(st, src, code, strb, tbl, elf)
+        } elif st[479] == 1 {
+            build_pe64_arm64_ex(st, src, code, strb, tbl, elf)
+        } elif st[373] == 1 {
+            build_macho64_dylib(st, src, code, tbl, elf, out_path)
+        } elif st[81] == 1 {
+            build_elf64_x86_64_so(st, src, strb, code, tbl, elf)
+        } else {
+            build_elf64_so(st, src, strb, code, tbl, elf)
+        }
+        if st[788] == 1 {
+            ca_so = 1
+            if st[81] == 1 { ca_so = 2 }
+            crc_so = emit_proof_cert_file(st, src, code, toks, tbl, out_path, cert_out_path, elf, 1, ca_so)
+            if crc_so < 0 {
+                if crc_so == -2 { print("error[E0607]: Ring 5A machine-code translation validation failed") }
+                else { print("error: cannot write proof certificate") }
+                exit(1)
+            }
+        }
+        _ = fs_unlink(out_path)
+        rc_so = fs_write_exec(out_path, elf)
+        if rc_so < 0 {
+            print("error: cannot write shared library")
+            exit(1)
+        }
+        if st[721] == 1 {
+            hrc = emit_c_header_file(st, src, tbl, out_path, header_out_path)
+            if hrc < 0 {
+                print("error: cannot write C header file")
+                exit(1)
+            }
+        }
+        if st[453] == 1 {
+            print("Built {out_path} ({len(elf)} bytes, standalone x86_64 Windows PE32+ shared library, {st[728]} export(s))")
+        } elif st[479] == 1 {
+            print("Built {out_path} ({len(elf)} bytes, standalone arm64 Windows PE32+ shared library, {st[728]} export(s))")
+        } elif st[373] == 1 {
+            if st[489] == 2 {
+                print("Built {out_path} ({len(elf)} bytes, standalone arm64 iOS Mach-O 64 shared library, ad-hoc signed, {st[728]} export(s))")
+            } elif st[489] == 7 {
+                print("Built {out_path} ({len(elf)} bytes, standalone arm64 iOS Simulator Mach-O 64 shared library, ad-hoc signed, {st[728]} export(s))")
+            } else {
+                print("Built {out_path} ({len(elf)} bytes, standalone arm64 macOS Mach-O 64 shared library, ad-hoc signed, {st[728]} export(s))")
+            }
+        } elif st[81] == 1 {
+            print("Built {out_path} ({len(elf)} bytes, standalone x86_64 Linux ELF64 shared library, {st[728]} export(s))")
+        } else {
+            print("Built {out_path} ({len(elf)} bytes, standalone aarch64 Linux ELF64 shared library, {st[728]} export(s))")
+        }
+        exit(0)
+    }
+    if st[721] == 1 and st[719] > 0 {
+        hrc0 = emit_c_header_file(st, src, tbl, out_path, header_out_path)
+        if hrc0 < 0 {
+            print("error: cannot write C header file")
+            exit(1)
+        }
+    }
+    if st[647] == 1 {
+        if st[788] == 1 {
+            crc_w = emit_proof_cert_file(st, src, code, toks, tbl, out_path, cert_out_path, elf, 0, 0)
+            if crc_w < 0 {
+                if crc_w == -2 { print("error[E0607]: Ring 5A machine-code translation validation failed") }
+                else { print("error: cannot write proof certificate") }
+                exit(1)
+            }
+        }
+        rc_w = fs_write_file(out_path, elf)
+        if rc_w < 0 {
+            print("error: cannot write output wasm binary")
+            exit(1)
+        }
+        if cbom_mode == 1 and len(cbom_path) > 0 {
+            cb_out = build_cbom_json(st, src, tbl, in_path)
+            _cw = fs_write_file(cbom_path, cb_out)
+        }
+        if st[649] == 1 {
+            print("Built {out_path} ({len(elf)} bytes, standalone wasm32 WebAssembly 1.0 MVP + WASI)")
+        } else {
+            print("Built {out_path} ({len(elf)} bytes, standalone wasm32 WebAssembly 1.0 MVP, 0 imports)")
+        }
+        exit(0)
+    }
+    if st[81] == 1 and st[453] == 1 {
+        build_pe64_x86_64(st, code, strb, tbl, elf)
+    } elif st[81] == 1 {
+        build_elf64_x86_64(st, code, elf)
+    } elif st[373] == 1 {
+        build_macho64_arm64(st, code, tbl, elf)
+    } elif st[479] == 1 {
+        build_pe64_arm64(st, code, strb, tbl, elf)
+    } else {
+        build_elf64(st, src, code, tbl, elf)
+    }
+    if st[788] == 1 {
+        ca_b = 1
+        if st[81] == 1 { ca_b = 2 }
+        crc_b = emit_proof_cert_file(st, src, code, toks, tbl, out_path, cert_out_path, elf, 1, ca_b)
+        if crc_b < 0 {
+            if crc_b == -2 { print("error[E0607]: Ring 5A machine-code translation validation failed") }
+            else { print("error: cannot write proof certificate") }
+            exit(1)
+        }
+    }
+    if len(embed_proof_path) > 0 {
+        if (st[453] == 1 or st[479] == 1) or st[373] == 1 {
+            print("error[E0411]: --embed-proof is currently supported only on Linux ELF64 targets (aarch64/x86_64)")
+            exit(1)
+        }
+        erc_p = pce_embed_proof_trailer(elf, embed_proof_path)
+        if erc_p < 0 {
+            if erc_p == -2 {
+                print("error: invalid .sparp proof file (expected SPARP001 v1, 64..1048576 bytes): {embed_proof_path}")
+            } else {
+                print("error: cannot read proof file for --embed-proof: {embed_proof_path}")
+            }
+            exit(1)
+        }
+    }
+    _ = fs_unlink(out_path)
+    rc = fs_write_exec(out_path, elf)
+    if rc < 0 {
+        print("error: cannot write output binary")
+        exit(1)
+    }
+    if cbom_mode == 1 and len(cbom_path) > 0 {
+        cb_out = build_cbom_json(st, src, tbl, in_path)
+        _cw = fs_write_file(cbom_path, cb_out)
+    }
+    if st[81] == 1 and st[453] == 1 {
+        print("Built {out_path} ({len(elf)} bytes, standalone x86_64 Windows PE32+)")
+    } elif st[81] == 1 {
+        print("Built {out_path} ({len(elf)} bytes, standalone x86_64 Linux ELF64)")
+    } elif st[373] == 1 {
+        if st[489] == 2 {
+            print("Built {out_path} ({len(elf)} bytes, standalone arm64 iOS Mach-O 64, ad-hoc signed)")
+        } elif st[489] == 7 {
+            print("Built {out_path} ({len(elf)} bytes, standalone arm64 iOS Simulator Mach-O 64, ad-hoc signed)")
+        } else {
+            print("Built {out_path} ({len(elf)} bytes, standalone arm64 macOS Mach-O 64, ad-hoc signed)")
+        }
+    } elif st[479] == 1 {
+        print("Built {out_path} ({len(elf)} bytes, standalone arm64 Windows PE32+)")
+    } else {
+        print("Built {out_path} ({len(elf)} bytes, standalone aarch64 Linux ELF64)")
+    }
+}

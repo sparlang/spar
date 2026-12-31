@@ -1,0 +1,13 @@
+# Code Owners for SparLang (sparlang/spar)
+# Every pull request touching compiler internals, binaries, workflows, or
+# constitutional security guarantees requires explicit maintainer review.
+
+*                       @kirtandesai
+/stage1/                @kirtandesai
+/bin/                   @kirtandesai
+/std/                   @kirtandesai
+/scripts/               @kirtandesai
+/.github/               @kirtandesai
+/PRINCIPLES.md          @kirtandesai
+/SECURITY.md            @kirtandesai
+/AGENTS.md              @kirtandesai

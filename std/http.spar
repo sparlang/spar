@@ -1,0 +1,1890 @@
+# std/http.spar — Zero-C HTTP/1.1 client over direct Linux TCP sockets
+# Import with: `use std/http allow net.connect, alloc`
+# Importing without explicit `allow net.connect, alloc` is rejected with E0406.
+
+allow net.connect
+allow alloc
+
+use std/tls allow net.connect, alloc
+
+pure fn _http_is_digit(c: int) bool {
+    return (c >= 48) and (c <= 57)
+}
+
+pure fn _http_is_ows(c: int) bool {
+    return (c == 32) or (c == 9)
+}
+
+pure fn _http_is_tchar(c: int) bool {
+    if ((c >= 65) and (c <= 90)) or ((c >= 97) and (c <= 122)) {
+        return true
+    }
+    if (c >= 48) and (c <= 57) {
+        return true
+    }
+    if (c == 33) or ((c == 35) or ((c == 36) or (c == 37))) {
+        return true
+    }
+    if (c == 38) or ((c == 39) or ((c == 42) or (c == 43))) {
+        return true
+    }
+    if (c == 45) or ((c == 46) or ((c == 94) or (c == 95))) {
+        return true
+    }
+    if (c == 96) or ((c == 124) or (c == 126)) {
+        return true
+    }
+    return false
+}
+
+pure fn _http_is_bodyless_status(code: int) bool {
+    if (code >= 100) and (code <= 199) {
+        return true
+    }
+    return (code == 204) or (code == 304)
+}
+
+pure fn _http_is_valid_chunk_ext(s: str, ext: int, le: int) bool {
+    for k in ext..le {
+        c = str_byte(s, k)
+        if ((c < 32) and (c != 9)) or (c == 127) {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn _http_is_valid_trailer_line(s: str, pos: int, tle: int) bool {
+    if pos >= tle {
+        return false
+    }
+    if _http_is_ows(str_byte(s, pos)) {
+        return false
+    }
+    colon = -1
+    for k in pos..tle {
+        if str_byte(s, k) == 58 {
+            colon = k
+            break
+        }
+    }
+    if colon <= pos {
+        return false
+    }
+    for k in pos..colon {
+        if not _http_is_tchar(str_byte(s, k)) {
+            return false
+        }
+    }
+    for k in (colon + 1)..tle {
+        vc = str_byte(s, k)
+        if ((vc < 32) and (vc != 9)) or (vc == 127) {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn _http_ascii_lower(c: int) int {
+    if (c >= 65) and (c <= 90) {
+        return c + 32
+    }
+    return c
+}
+
+pure fn _http_hex_val(c: int) int {
+    if (c >= 48) and (c <= 57) {
+        return c - 48
+    }
+    if (c >= 97) and (c <= 102) {
+        return c - 87
+    }
+    if (c >= 65) and (c <= 70) {
+        return c - 55
+    }
+    return -1
+}
+
+pure fn _http_header_end(raw_resp: str) int {
+    sep_crlf = str_index_of(raw_resp, "\r\n\r\n")
+    sep_lf = str_index_of(raw_resp, "\n\n")
+    if sep_crlf >= 0 {
+        if (sep_lf < 0) or (sep_crlf < sep_lf) {
+            return sep_crlf
+        }
+        return sep_lf
+    }
+    if sep_lf >= 0 {
+        return sep_lf
+    }
+    return -1
+}
+
+pure fn _http_body_start(raw_resp: str) int {
+    sep_crlf = str_index_of(raw_resp, "\r\n\r\n")
+    sep_lf = str_index_of(raw_resp, "\n\n")
+    if sep_crlf >= 0 {
+        if (sep_lf < 0) or (sep_crlf < sep_lf) {
+            return sep_crlf + 4
+        }
+        return sep_lf + 2
+    }
+    if sep_lf >= 0 {
+        return sep_lf + 2
+    }
+    return -1
+}
+
+pure fn _http_slice_eq_ci(s: str, start: int, end: int, target: str) bool {
+    tlen = len(target)
+    if (end - start) != tlen {
+        return false
+    }
+    for i in 0..tlen {
+        if _http_ascii_lower(str_byte(s, start + i)) != _http_ascii_lower(str_byte(target, i)) {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn _http_trim_ows_slice(s: str, start: int, end: int) str {
+    a = start
+    b = end
+    for (a < b) and _http_is_ows(str_byte(s, a)) {
+        a += 1
+    }
+    for (b > a) and _http_is_ows(str_byte(s, b - 1)) {
+        b -= 1
+    }
+    return str_slice(s, a, b)
+}
+
+pure fn _http_skip_status_line(resp: str, hdr_end: int) int {
+    pos = 0
+    for (pos < hdr_end) and (str_byte(resp, pos) != 10) {
+        pos += 1
+    }
+    if pos < hdr_end {
+        return pos + 1
+    }
+    return hdr_end
+}
+
+pure fn _http_find_crlf(s: str, start: int, limit: int) int {
+    i = start
+    for i < limit {
+        c = str_byte(s, i)
+        if c == 13 {
+            if (i + 1) < limit {
+                if str_byte(s, i + 1) == 10 {
+                    return i
+                }
+                return -2
+            }
+            return -1
+        }
+        if c == 10 {
+            return -2
+        }
+        i += 1
+    }
+    return -1
+}
+
+pure fn _http_parse_dec_nonneg(s: str, start: int, end: int) int ! str {
+    a = start
+    b = end
+    for (a < b) and _http_is_ows(str_byte(s, a)) {
+        a += 1
+    }
+    for (b > a) and _http_is_ows(str_byte(s, b - 1)) {
+        b -= 1
+    }
+    if a >= b {
+        fail "http: malformed Content-Length header"
+    }
+    val = 0
+    for i in a..b {
+        c = str_byte(s, i)
+        if not _http_is_digit(c) {
+            fail "http: malformed Content-Length header"
+        }
+        if val > 900000000000000000 {
+            fail "http: Content-Length value overflow"
+        }
+        val = (val * 10) + (c - 48)
+    }
+    return val
+}
+
+pure fn _http_parse_content_length(resp: str) int ! str {
+    hdr_end = _http_header_end(resp)
+    if hdr_end < 0 {
+        return -1
+    }
+    pos = _http_skip_status_line(resp, hdr_end)
+    found = false
+    result = -1
+    for pos < hdr_end {
+        le = pos
+        for (le < hdr_end) and (str_byte(resp, le) != 10) {
+            le += 1
+        }
+        next_pos = le + 1
+        if (le > pos) and (str_byte(resp, le - 1) == 13) {
+            le -= 1
+        }
+        if le == pos {
+            break
+        }
+        colon = -1
+        for k in pos..le {
+            if str_byte(resp, k) == 58 {
+                colon = k
+                break
+            }
+        }
+        if (colon > pos) and _http_slice_eq_ci(resp, pos, colon, "content-length") {
+            seg = colon + 1
+            for j in (colon + 1)..le {
+                if str_byte(resp, j) == 44 {
+                    v = try _http_parse_dec_nonneg(resp, seg, j) with "parsing Content-Length"
+                    if found {
+                        if v != result {
+                            fail "http: conflicting duplicate Content-Length headers"
+                        }
+                    } else {
+                        found = true
+                        result = v
+                    }
+                    seg = j + 1
+                }
+            }
+            v_last = try _http_parse_dec_nonneg(resp, seg, le) with "parsing Content-Length"
+            if found {
+                if v_last != result {
+                    fail "http: conflicting duplicate Content-Length headers"
+                }
+            } else {
+                found = true
+                result = v_last
+            }
+        }
+        pos = next_pos
+    }
+    if found {
+        return result
+    }
+    return -1
+}
+
+pure fn _http_token_list_has_ci(s: str, start: int, end: int, token: str) bool {
+    seg = start
+    for i in start..end {
+        if str_byte(s, i) == 44 {
+            a = seg
+            b = i
+            for (a < b) and _http_is_ows(str_byte(s, a)) { a += 1 }
+            for (b > a) and _http_is_ows(str_byte(s, b - 1)) { b -= 1 }
+            if _http_slice_eq_ci(s, a, b, token) {
+                return true
+            }
+            seg = i + 1
+        }
+    }
+    a2 = seg
+    b2 = end
+    for (a2 < b2) and _http_is_ows(str_byte(s, a2)) { a2 += 1 }
+    for (b2 > a2) and _http_is_ows(str_byte(s, b2 - 1)) { b2 -= 1 }
+    return _http_slice_eq_ci(s, a2, b2, token)
+}
+
+pure fn _http_has_chunked_te(resp: str) bool {
+    hdr_end = _http_header_end(resp)
+    if hdr_end < 0 {
+        return false
+    }
+    pos = _http_skip_status_line(resp, hdr_end)
+    for pos < hdr_end {
+        le = pos
+        for (le < hdr_end) and (str_byte(resp, le) != 10) {
+            le += 1
+        }
+        next_pos = le + 1
+        if (le > pos) and (str_byte(resp, le - 1) == 13) {
+            le -= 1
+        }
+        if le == pos {
+            break
+        }
+        colon = -1
+        for k in pos..le {
+            if str_byte(resp, k) == 58 {
+                colon = k
+                break
+            }
+        }
+        if (colon > pos) and _http_slice_eq_ci(resp, pos, colon, "transfer-encoding") {
+            if _http_token_list_has_ci(resp, colon + 1, le, "chunked") {
+                return true
+            }
+        }
+        pos = next_pos
+    }
+    return false
+}
+
+pure fn _http_validate_headers(resp: str, hdr_end: int) bool ! str {
+    n = len(resp)
+    if (hdr_end < 12) or (hdr_end >= n) {
+        fail "http: malformed HTTP response headers"
+    }
+    # Reject any bare CR (not immediately followed by LF) anywhere in header block
+    for i in 0..hdr_end {
+        if str_byte(resp, i) == 13 {
+            if str_byte(resp, i + 1) != 10 {
+                fail "http: bare CR in HTTP headers"
+            }
+        }
+    }
+    # Validate status line (HTTP/1.0 or HTTP/1.1, 100..599, valid delimiter, no CTL/bare CR)
+    _st = try http_parse_status(resp) with "validating HTTP status line"
+    # Validate every header line
+    pos = _http_skip_status_line(resp, hdr_end)
+    for pos < hdr_end {
+        le = pos
+        for (le < hdr_end) and (str_byte(resp, le) != 10) {
+            le += 1
+        }
+        next_pos = le + 1
+        if (le > pos) and (str_byte(resp, le - 1) == 13) {
+            le -= 1
+        }
+        if le == pos {
+            fail "http: unexpected empty line in HTTP headers"
+        }
+        if _http_is_ows(str_byte(resp, pos)) {
+            fail "http: obsolete header line folding (obs-fold) rejected"
+        }
+        colon = -1
+        for k in pos..le {
+            if str_byte(resp, k) == 58 {
+                colon = k
+                break
+            }
+        }
+        if colon < 0 {
+            fail "http: header line missing colon"
+        }
+        if colon == pos {
+            fail "http: empty header field name"
+        }
+        for k in pos..colon {
+            nc = str_byte(resp, k)
+            if _http_is_ows(nc) {
+                fail "http: whitespace forbidden before colon in header name"
+            }
+            if not _http_is_tchar(nc) {
+                fail "http: invalid character in header field name"
+            }
+        }
+        for k in (colon + 1)..le {
+            vc = str_byte(resp, k)
+            if ((vc < 32) and (vc != 9)) or (vc == 127) {
+                fail "http: disallowed control character in header value"
+            }
+        }
+        pos = next_pos
+    }
+    return true
+}
+
+pure fn _http_parse_framing(resp: str, hdr_end: int) int ! str {
+    # RFC 9112 Sec 6.1 & 6.3 strict framing validation.
+    # Returns:
+    #   -2  => valid exact single Transfer-Encoding: chunked (HTTP/1.1 only, no Content-Length)
+    #   -1  => neither Transfer-Encoding nor Content-Length (close-delimited)
+    #   >=0 => validated Content-Length value (no Transfer-Encoding)
+    pos = _http_skip_status_line(resp, hdr_end)
+    cl_found = false
+    cl_val = -1
+    te_seen = false
+    te_chunked_count = 0
+    te_invalid = false
+    for pos < hdr_end {
+        le = pos
+        for (le < hdr_end) and (str_byte(resp, le) != 10) {
+            le += 1
+        }
+        next_pos = le + 1
+        if (le > pos) and (str_byte(resp, le - 1) == 13) {
+            le -= 1
+        }
+        if le == pos {
+            break
+        }
+        colon = -1
+        for k in pos..le {
+            if str_byte(resp, k) == 58 {
+                colon = k
+                break
+            }
+        }
+        if (colon > pos) and _http_slice_eq_ci(resp, pos, colon, "content-length") {
+            seg = colon + 1
+            for j in (colon + 1)..le {
+                if str_byte(resp, j) == 44 {
+                    v = try _http_parse_dec_nonneg(resp, seg, j) with "parsing Content-Length"
+                    if cl_found {
+                        if v != cl_val {
+                            fail "http: conflicting duplicate Content-Length headers"
+                        }
+                    } else {
+                        cl_found = true
+                        cl_val = v
+                    }
+                    seg = j + 1
+                }
+            }
+            v_last = try _http_parse_dec_nonneg(resp, seg, le) with "parsing Content-Length"
+            if cl_found {
+                if v_last != cl_val {
+                    fail "http: conflicting duplicate Content-Length headers"
+                }
+            } else {
+                cl_found = true
+                cl_val = v_last
+            }
+        } elif (colon > pos) and _http_slice_eq_ci(resp, pos, colon, "transfer-encoding") {
+            te_seen = true
+            seg = colon + 1
+            for j in (colon + 1)..le {
+                if str_byte(resp, j) == 44 {
+                    a = seg
+                    b = j
+                    for (a < b) and _http_is_ows(str_byte(resp, a)) { a += 1 }
+                    for (b > a) and _http_is_ows(str_byte(resp, b - 1)) { b -= 1 }
+                    if (a >= b) or (not _http_slice_eq_ci(resp, a, b, "chunked")) {
+                        te_invalid = true
+                    } else {
+                        te_chunked_count += 1
+                    }
+                    seg = j + 1
+                }
+            }
+            a2 = seg
+            b2 = le
+            for (a2 < b2) and _http_is_ows(str_byte(resp, a2)) { a2 += 1 }
+            for (b2 > a2) and _http_is_ows(str_byte(resp, b2 - 1)) { b2 -= 1 }
+            if (a2 >= b2) or (not _http_slice_eq_ci(resp, a2, b2, "chunked")) {
+                te_invalid = true
+            } else {
+                te_chunked_count += 1
+            }
+        }
+        pos = next_pos
+    }
+    if te_seen {
+        if str_byte(resp, 7) == 48 {
+            fail "http: Transfer-Encoding forbidden in HTTP/1.0"
+        }
+        if cl_found {
+            fail "http: conflicting Transfer-Encoding and Content-Length"
+        }
+        if te_invalid or (te_chunked_count != 1) {
+            fail "http: unsupported or invalid Transfer-Encoding"
+        }
+        return -2
+    }
+    if cl_found {
+        return cl_val
+    }
+    return -1
+}
+
+pure fn _http_chunked_scan_step(buf: str) int {
+    n = len(buf)
+    p = 0
+    for p < n {
+        le = _http_find_crlf(buf, p, n)
+        if le == -2 {
+            return -2
+        }
+        if le < 0 {
+            if (n - p) > 8192 {
+                return -2
+            }
+            return p
+        }
+        ext = le
+        for k in p..le {
+            if str_byte(buf, k) == 59 {
+                ext = k
+                break
+            }
+        }
+        sz_end = le
+        if ext < le {
+            if not _http_is_valid_chunk_ext(buf, ext, le) {
+                return -2
+            }
+            sz_end = ext
+            for (sz_end > p) and _http_is_ows(str_byte(buf, sz_end - 1)) {
+                sz_end -= 1
+            }
+        }
+        if sz_end == p {
+            return -2
+        }
+        csz = 0
+        for j in p..sz_end {
+            hv = _http_hex_val(str_byte(buf, j))
+            if hv < 0 {
+                return -2
+            }
+            csz = (csz * 16) + hv
+            if csz > 16777216 {
+                return -2
+            }
+        }
+        data_start = le + 2
+        if csz == 0 {
+            tpos = data_start
+            for true {
+                tle = _http_find_crlf(buf, tpos, n)
+                if tle == -2 {
+                    return -2
+                }
+                if tle < 0 {
+                    if (n - tpos) > 8192 {
+                        return -2
+                    }
+                    return p
+                }
+                if tle == tpos {
+                    if (tle + 2) != n {
+                        return -3
+                    }
+                    return -1
+                }
+                if not _http_is_valid_trailer_line(buf, tpos, tle) {
+                    return -2
+                }
+                tpos = tle + 2
+            }
+        }
+        need_end = (data_start + csz) + 2
+        if need_end > n {
+            return p
+        }
+        if (str_byte(buf, data_start + csz) != 13) or (str_byte(buf, (data_start + csz) + 1) != 10) {
+            return -2
+        }
+        p = need_end
+    }
+    return p
+}
+
+pure fn _http_has_bad_req_token(s: str) bool {
+    n = len(s)
+    if n == 0 { return true }
+    for i in 0..n {
+        c = str_byte(s, i)
+        if (c <= 32) or (c >= 127) {
+            return true
+        }
+    }
+    return false
+}
+
+pure fn _http_is_bad_path(path: str) bool {
+    if _http_has_bad_req_token(path) { return true }
+    return str_byte(path, 0) != 47
+}
+
+pure fn _http_is_valid_sni(s: str) bool {
+    n = len(s)
+    if (n == 0) or (n > 255) {
+        return false
+    }
+    for i in 0..n {
+        c = str_byte(s, i)
+        if (c <= 32) or (c >= 127) {
+            return false
+        }
+        if ((c == 58) or (c == 47)) or ((c == 63) or ((c == 64) or ((c == 92) or (c == 35)))) {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn _http_safe_path_for_err(path: str) str {
+    q = str_index_of(path, "?")
+    if q >= 0 {
+        return str_slice(path, 0, q)
+    }
+    return path
+}
+
+pure fn _http_has_bad_header_val(s: str) bool {
+    n = len(s)
+    for i in 0..n {
+        c = str_byte(s, i)
+        if ((c < 32) and (c != 9)) or (c >= 127) {
+            return true
+        }
+    }
+    return false
+}
+
+pure fn _http_strip_req_token(s: str) str {
+    n = len(s)
+    out = ""
+    seg = 0
+    for i in 0..n {
+        c = str_byte(s, i)
+        if (c <= 32) or (c >= 127) {
+            if i > seg {
+                out = out + str_slice(s, seg, i)
+            }
+            seg = i + 1
+        }
+    }
+    if seg == 0 { return s }
+    if seg < n {
+        out = out + str_slice(s, seg, n)
+    }
+    return out
+}
+
+pure fn _http_strip_header_val(s: str) str {
+    n = len(s)
+    out = ""
+    seg = 0
+    for i in 0..n {
+        c = str_byte(s, i)
+        if ((c < 32) and (c != 9)) or (c >= 127) {
+            if i > seg {
+                out = out + str_slice(s, seg, i)
+            }
+            seg = i + 1
+        }
+    }
+    if seg == 0 { return s }
+    if seg < n {
+        out = out + str_slice(s, seg, n)
+    }
+    return out
+}
+
+pure fn _http_has_crlf(s: str) bool {
+    n = len(s)
+    for i in 0..n {
+        c = str_byte(s, i)
+        if ((c == 13) or (c == 10)) or (c == 0) {
+            return true
+        }
+    }
+    return false
+}
+
+pure fn _http_strip_crlf(s: str) str {
+    n = len(s)
+    out = ""
+    seg = 0
+    for i in 0..n {
+        c = str_byte(s, i)
+        if ((c == 13) or (c == 10)) or (c == 0) {
+            if i > seg {
+                out = out + str_slice(s, seg, i)
+            }
+            seg = i + 1
+        }
+    }
+    if seg == 0 { return s }
+    if seg < n {
+        out = out + str_slice(s, seg, n)
+    }
+    return out
+}
+
+pure fn http_parse_status(raw_resp: str) int ! str {
+    n = len(raw_resp)
+    if n < 13 {
+        fail "malformed HTTP response: status line too short"
+    }
+    if not str_starts_with(raw_resp, "HTTP/1.") {
+        fail "malformed HTTP response: missing HTTP/1.x prefix"
+    }
+    minor = str_byte(raw_resp, 7)
+    if (minor != 48) and (minor != 49) {
+        fail "malformed HTTP response: unsupported HTTP/1.x minor version"
+    }
+    if str_byte(raw_resp, 8) != 32 {
+        fail "malformed HTTP response: expected space before status code"
+    }
+    d0 = str_byte(raw_resp, 9)
+    d1 = str_byte(raw_resp, 10)
+    d2 = str_byte(raw_resp, 11)
+    if (not _http_is_digit(d0)) or ((not _http_is_digit(d1)) or (not _http_is_digit(d2))) {
+        fail "malformed HTTP response: non-numeric status code"
+    }
+    after = str_byte(raw_resp, 12)
+    if ((after != 32) and (after != 13)) and (after != 10) {
+        fail "malformed HTTP response: invalid status code delimiter"
+    }
+    if after == 13 {
+        if (n < 14) or (str_byte(raw_resp, 13) != 10) {
+            fail "malformed HTTP response: bare CR in status line"
+        }
+    }
+    i = 12
+    for i < n {
+        c = str_byte(raw_resp, i)
+        if c == 10 {
+            break
+        }
+        if c == 13 {
+            if ((i + 1) >= n) or (str_byte(raw_resp, i + 1) != 10) {
+                fail "malformed HTTP response: bare CR in status line"
+            }
+            break
+        }
+        if ((c < 32) and (c != 9)) or (c == 127) {
+            fail "malformed HTTP response: invalid control character in status line"
+        }
+        i += 1
+    }
+    code = (((d0 - 48) * 100) + ((d1 - 48) * 10)) + (d2 - 48)
+    if (code < 100) or (code > 599) {
+        fail "malformed HTTP response: status code out of range"
+    }
+    return code
+}
+
+pure fn http_parse_body(raw_resp: str) str ! str {
+    bstart = _http_body_start(raw_resp)
+    if bstart < 0 {
+        fail "malformed HTTP response: missing header/body separator"
+    }
+    return str_slice(raw_resp, bstart, len(raw_resp))
+}
+
+pure fn http_get_header(resp: str, name_lower: str) str? {
+    hdr_end = _http_header_end(resp)
+    if hdr_end < 0 {
+        return none
+    }
+    pos = _http_skip_status_line(resp, hdr_end)
+    for pos < hdr_end {
+        le = pos
+        for (le < hdr_end) and (str_byte(resp, le) != 10) {
+            le += 1
+        }
+        next_pos = le + 1
+        if (le > pos) and (str_byte(resp, le - 1) == 13) {
+            le -= 1
+        }
+        if le == pos {
+            break
+        }
+        colon = -1
+        for k in pos..le {
+            if str_byte(resp, k) == 58 {
+                colon = k
+                break
+            }
+        }
+        if (colon > pos) and _http_slice_eq_ci(resp, pos, colon, name_lower) {
+            return _http_trim_ows_slice(resp, colon + 1, le)
+        }
+        pos = next_pos
+    }
+    return none
+}
+
+pure fn http_decode_chunked(raw_body: str) str ! str {
+    n = len(raw_body)
+    pos = 0
+    out = ""
+    pending = ""
+    out_total = 0
+    for true {
+        if pos >= n {
+            fail "http: truncated chunked body (missing terminator)"
+        }
+        le = _http_find_crlf(raw_body, pos, n)
+        if le == -2 {
+            fail "http: malformed chunk size line"
+        }
+        if le < 0 {
+            fail "http: truncated chunk size line (missing CRLF)"
+        }
+        ext = le
+        for k in pos..le {
+            if str_byte(raw_body, k) == 59 {
+                ext = k
+                break
+            }
+        }
+        sz_end = le
+        if ext < le {
+            if not _http_is_valid_chunk_ext(raw_body, ext, le) {
+                fail "http: disallowed control character in chunk extension"
+            }
+            sz_end = ext
+            for (sz_end > pos) and _http_is_ows(str_byte(raw_body, sz_end - 1)) {
+                sz_end -= 1
+            }
+        }
+        if sz_end == pos {
+            fail "http: empty chunk size"
+        }
+        chunk_size = 0
+        for j in pos..sz_end {
+            hv = _http_hex_val(str_byte(raw_body, j))
+            if hv < 0 {
+                fail "http: invalid hex digit in chunk size"
+            }
+            chunk_size = (chunk_size * 16) + hv
+            if chunk_size > 16777216 {
+                fail "http: chunk size exceeds maximum (16 MiB)"
+            }
+        }
+        pos = le + 2
+        if chunk_size == 0 {
+            for true {
+                tle = _http_find_crlf(raw_body, pos, n)
+                if tle == -2 {
+                    fail "http: malformed chunked trailer line"
+                }
+                if tle < 0 {
+                    fail "http: truncated chunked trailer (missing CRLF)"
+                }
+                if tle == pos {
+                    if (tle + 2) != n {
+                        fail "http: trailing garbage after chunked body"
+                    }
+                    if len(pending) > 0 {
+                        out = out + pending
+                    }
+                    return out
+                }
+                if not _http_is_valid_trailer_line(raw_body, pos, tle) {
+                    fail "http: malformed chunked trailer header"
+                }
+                pos = tle + 2
+            }
+        }
+        if (out_total + chunk_size) > 16777216 {
+            fail "http: decoded chunked body exceeds maximum (16 MiB)"
+        }
+        if ((pos + chunk_size) + 2) > n {
+            fail "http: truncated chunk data"
+        }
+        if (str_byte(raw_body, pos + chunk_size) != 13) or (str_byte(raw_body, (pos + chunk_size) + 1) != 10) {
+            fail "http: missing CRLF after chunk data"
+        }
+        pending = pending + str_slice(raw_body, pos, pos + chunk_size)
+        out_total += chunk_size
+        if len(pending) >= 65536 {
+            out = out + pending
+            pending = ""
+        }
+        pos = (pos + chunk_size) + 2
+    }
+    return out
+}
+
+pure fn http_extract_decoded_body(resp: str) str ! str {
+    hdr_end = _http_header_end(resp)
+    bstart = _http_body_start(resp)
+    if (hdr_end < 0) or (bstart < 0) {
+        fail "malformed HTTP response: missing header/body separator"
+    }
+    _vh = try _http_validate_headers(resp, hdr_end) with "validating HTTP headers"
+    status = try http_parse_status(resp) with "parsing HTTP status"
+    framing = try _http_parse_framing(resp, hdr_end) with "validating HTTP framing"
+    if _http_is_bodyless_status(status) {
+        return ""
+    }
+    raw_body = str_slice(resp, bstart, len(resp))
+    if framing == -2 {
+        return try http_decode_chunked(raw_body) with "decoding chunked HTTP body"
+    }
+    if framing >= 0 {
+        blen = len(raw_body)
+        if blen < framing {
+            fail "http: truncated response body (premature EOF)"
+        }
+        if blen > framing {
+            fail "http: response body exceeds Content-Length"
+        }
+        return raw_body
+    }
+    return raw_body
+}
+
+pure fn http_extract_decoded_body_tls(resp: str, got_close_notify: bool) str ! str {
+    hdr_end = _http_header_end(resp)
+    bstart = _http_body_start(resp)
+    if (hdr_end < 0) or (bstart < 0) {
+        fail "malformed HTTP response: missing header/body separator"
+    }
+    _vh = try _http_validate_headers(resp, hdr_end) with "validating HTTP headers"
+    status = try http_parse_status(resp) with "parsing HTTP status"
+    framing = try _http_parse_framing(resp, hdr_end) with "validating HTTP framing"
+    if _http_is_bodyless_status(status) {
+        return ""
+    }
+    raw_body = str_slice(resp, bstart, len(resp))
+    if framing == -2 {
+        return try http_decode_chunked(raw_body) with "decoding chunked HTTP body"
+    }
+    if framing >= 0 {
+        blen = len(raw_body)
+        if blen < framing {
+            fail "http: truncated response body (premature EOF)"
+        }
+        if blen > framing {
+            fail "http: response body exceeds Content-Length"
+        }
+        return raw_body
+    }
+    # RFC 8446 §6.1 / F3-04: Close-delimited HTTPS responses MUST receive TLS close_notify
+    if not got_close_notify {
+        fail "https: truncated close-delimited response (missing TLS close_notify)"
+    }
+    return raw_body
+}
+
+pure fn http_build_request(method: str, host: str, path: str, auth_header: str, body: str) str {
+    req_method = _http_strip_req_token(method)
+    req_host = _http_strip_req_token(host)
+    req_path = _http_strip_req_token(path)
+    req_auth = _http_strip_header_val(auth_header)
+    if len(req_path) == 0 {
+        req_path = "/"
+    } elif str_byte(req_path, 0) != 47 {
+        req_path = "/" + req_path
+    }
+    req = req_method + " " + req_path + " HTTP/1.1\r\n"
+    req = req + "Host: " + req_host + "\r\n"
+    req = req + "Connection: close\r\n"
+    if len(req_auth) > 0 {
+        if str_starts_with(req_auth, "Authorization:") {
+            req = req + req_auth + "\r\n"
+        } else {
+            req = req + "Authorization: " + req_auth + "\r\n"
+        }
+    }
+    blen = len(body)
+    if blen > 0 {
+        req = req + "Content-Type: application/json\r\n"
+        req = req + "Content-Length: " + int_to_str(blen) + "\r\n"
+    } elif (req_method == "POST") or (req_method == "PUT") {
+        req = req + "Content-Length: 0\r\n"
+    }
+    req = req + "\r\n" + body
+    return req
+}
+
+pure fn http_build_request_ua(method: str, host: str, path: str, auth_header: str, body: str) str {
+    req_method = _http_strip_req_token(method)
+    req_host = _http_strip_req_token(host)
+    req_path = _http_strip_req_token(path)
+    req_auth = _http_strip_header_val(auth_header)
+    if len(req_path) == 0 {
+        req_path = "/"
+    } elif str_byte(req_path, 0) != 47 {
+        req_path = "/" + req_path
+    }
+    req = req_method + " " + req_path + " HTTP/1.1\r\n"
+    req = req + "Host: " + req_host + "\r\n"
+    req = req + "User-Agent: Spar/1.0\r\n"
+    req = req + "Connection: close\r\n"
+    if len(req_auth) > 0 {
+        if str_starts_with(req_auth, "Authorization:") {
+            req = req + req_auth + "\r\n"
+        } else {
+            req = req + "Authorization: " + req_auth + "\r\n"
+        }
+    }
+    blen = len(body)
+    if blen > 0 {
+        req = req + "Content-Type: application/json\r\n"
+        req = req + "Content-Length: " + int_to_str(blen) + "\r\n"
+    } elif (req_method == "POST") or (req_method == "PUT") {
+        req = req + "Content-Length: 0\r\n"
+    }
+    req = req + "\r\n" + body
+    return req
+}
+
+fn _http_exchange_fd(fd: int, req: str, target_desc: str, timeout_ms: int) str ! str {
+    if timeout_ms <= 0 {
+        fail "http: timeout_ms must be > 0"
+    }
+    rc = tcp_set_timeout(fd, timeout_ms)
+    if rc < 0 {
+        fail "http: tcp_set_timeout failed on " + target_desc
+    }
+    nw = tcp_write(fd, req)
+    if nw < len(req) {
+        fail "tcp_write failed on " + target_desc
+    }
+
+    raw = ""
+    pending = ""
+    tail = ""
+    total = 0
+    max_total = 4194304
+    max_hdr = 65536
+    max_reads = 4096
+    reads = 0
+    hdr_parsed = false
+    body_start = -1
+    bodyless = false
+    is_chunked = false
+    chunked_done = false
+    chunk_rem = 0
+    need_chunk_crlf = false
+    in_trailers = false
+    expected_cl = -1
+    rbuf = taint(bytes_new(262144))
+    for true {
+        if hdr_parsed and ((not is_chunked) and ((not bodyless) and (expected_cl >= 0))) {
+            if total == (body_start + expected_cl) {
+                break
+            }
+            if total > (body_start + expected_cl) {
+                fail "http: response body exceeds Content-Length"
+            }
+        }
+        reads += 1
+        if reads > max_reads {
+            fail "http: response exceeded maximum read iterations"
+        }
+        rem = (max_total - total) + 1
+        want = 32768
+        if rem < want {
+            want = rem
+        }
+        if (len(rbuf) + want) > 262144 {
+            rbuf = taint(bytes_new(262144))
+        }
+        prev_len = len(rbuf)
+        rrc = tcp_read_into(fd, rbuf, want)
+        if rrc == -11 {
+            fail "http: socket read timed out on " + target_desc
+        }
+        if rrc < 0 {
+            fail "http: socket read error on " + target_desc
+        }
+        if rrc == 0 {
+            break
+        }
+        chunk = sanitize(str_slice(rbuf, prev_len, prev_len + rrc))
+        clen = rrc
+        total += clen
+        if total > max_total {
+            fail "http: response exceeds 4 MiB maximum"
+        }
+        incoming = ""
+        if not hdr_parsed {
+            raw = raw + chunk
+            bstart = _http_body_start(raw)
+            if bstart < 0 {
+                if len(raw) > max_hdr {
+                    fail "http: response headers exceed 64 KiB maximum"
+                }
+            } else {
+                if bstart > max_hdr {
+                    fail "http: response headers exceed 64 KiB maximum"
+                }
+                hdr_parsed = true
+                body_start = bstart
+                hdr_end = _http_header_end(raw)
+                _vh = try _http_validate_headers(raw, hdr_end) with "validating HTTP response headers"
+                status = try http_parse_status(raw) with "parsing HTTP response status"
+                framing = try _http_parse_framing(raw, hdr_end) with "validating HTTP response framing"
+                if _http_is_bodyless_status(status) or str_starts_with(req, "HEAD ") {
+                    if total > body_start {
+                        fail "http: unexpected body on bodyless response"
+                    }
+                    bodyless = true
+                    break
+                }
+                if framing == -2 {
+                    is_chunked = true
+                    incoming = str_slice(raw, body_start, len(raw))
+                    raw = str_slice(raw, 0, body_start)
+                } elif framing >= 0 {
+                    expected_cl = framing
+                    if (body_start + expected_cl) > max_total {
+                        fail "http: response exceeds 4 MiB maximum"
+                    }
+                    if total > (body_start + expected_cl) {
+                        fail "http: response body exceeds Content-Length"
+                    }
+                    if total == (body_start + expected_cl) {
+                        break
+                    }
+                }
+            }
+        } elif is_chunked {
+            incoming = chunk
+        } else {
+            pending = pending + chunk
+            if len(pending) >= 131072 {
+                raw = raw + pending
+                pending = ""
+            }
+            if expected_cl >= 0 {
+                if total > (body_start + expected_cl) {
+                    fail "http: response body exceeds Content-Length"
+                }
+                if total == (body_start + expected_cl) {
+                    break
+                }
+            }
+        }
+        if is_chunked and (len(incoming) > 0) {
+            if chunk_rem > 0 {
+                ilen = len(incoming)
+                if ilen <= chunk_rem {
+                    pending = pending + incoming
+                    chunk_rem -= ilen
+                    incoming = ""
+                } else {
+                    pending = pending + str_slice(incoming, 0, chunk_rem)
+                    incoming = str_slice(incoming, chunk_rem, ilen)
+                    chunk_rem = 0
+                }
+                if len(pending) >= 131072 {
+                    raw = raw + pending
+                    pending = ""
+                }
+            }
+            if len(incoming) > 0 {
+                tail = tail + incoming
+            }
+            for len(tail) > 0 {
+                if need_chunk_crlf {
+                    if len(tail) < 2 {
+                        break
+                    }
+                    if (str_byte(tail, 0) != 13) or (str_byte(tail, 1) != 10) {
+                        fail "http: missing CRLF after chunk data"
+                    }
+                    pending = pending + "\r\n"
+                    tail = str_slice(tail, 2, len(tail))
+                    need_chunk_crlf = false
+                    if len(pending) >= 131072 {
+                        raw = raw + pending
+                        pending = ""
+                    }
+                } elif in_trailers {
+                    tle = _http_find_crlf(tail, 0, len(tail))
+                    if tle == -2 {
+                        fail "http: malformed chunked trailer line"
+                    }
+                    if tle < 0 {
+                        if len(tail) > 8192 {
+                            fail "http: chunked trailer line exceeds maximum length"
+                        }
+                        break
+                    }
+                    if tle == 0 {
+                        if len(tail) > 2 {
+                            fail "http: trailing garbage after chunked body"
+                        }
+                        pending = pending + "\r\n"
+                        tail = ""
+                        chunked_done = true
+                        break
+                    }
+                    if not _http_is_valid_trailer_line(tail, 0, tle) {
+                        fail "http: malformed chunked trailer header"
+                    }
+                    pending = pending + str_slice(tail, 0, tle + 2)
+                    tail = str_slice(tail, tle + 2, len(tail))
+                    if len(pending) >= 131072 {
+                        raw = raw + pending
+                        pending = ""
+                    }
+                } else {
+                    le = _http_find_crlf(tail, 0, len(tail))
+                    if le == -2 {
+                        fail "http: malformed chunk size line"
+                    }
+                    if le < 0 {
+                        if len(tail) > 8192 {
+                            fail "http: chunk size line exceeds maximum length"
+                        }
+                        break
+                    }
+                    ext = le
+                    for k in 0..le {
+                        if str_byte(tail, k) == 59 {
+                            ext = k
+                            break
+                        }
+                    }
+                    sz_end = le
+                    if ext < le {
+                        if not _http_is_valid_chunk_ext(tail, ext, le) {
+                            fail "http: disallowed control character in chunk extension"
+                        }
+                        sz_end = ext
+                        for (sz_end > 0) and _http_is_ows(str_byte(tail, sz_end - 1)) {
+                            sz_end -= 1
+                        }
+                    }
+                    if sz_end == 0 {
+                        fail "http: empty chunk size"
+                    }
+                    csz = 0
+                    for j in 0..sz_end {
+                        hv = _http_hex_val(str_byte(tail, j))
+                        if hv < 0 {
+                            fail "http: invalid hex digit in chunk size"
+                        }
+                        csz = (csz * 16) + hv
+                        if csz > 16777216 {
+                            fail "http: chunk size exceeds maximum (16 MiB)"
+                        }
+                    }
+                    pending = pending + str_slice(tail, 0, le + 2)
+                    tail = str_slice(tail, le + 2, len(tail))
+                    if len(pending) >= 131072 {
+                        raw = raw + pending
+                        pending = ""
+                    }
+                    if csz == 0 {
+                        in_trailers = true
+                    } else {
+                        tlen = len(tail)
+                        if tlen >= csz {
+                            pending = pending + str_slice(tail, 0, csz)
+                            tail = str_slice(tail, csz, tlen)
+                            chunk_rem = 0
+                            need_chunk_crlf = true
+                        } else {
+                            if tlen > 0 {
+                                pending = pending + tail
+                                tail = ""
+                            }
+                            chunk_rem = csz - tlen
+                            need_chunk_crlf = true
+                            break
+                        }
+                        if len(pending) >= 131072 {
+                            raw = raw + pending
+                            pending = ""
+                        }
+                    }
+                }
+            }
+            if chunked_done {
+                break
+            }
+        }
+    }
+    if len(pending) > 0 {
+        raw = raw + pending
+    }
+    if len(tail) > 0 {
+        raw = raw + tail
+    }
+    if len(raw) == 0 {
+        fail "empty HTTP response from " + target_desc
+    }
+    if not hdr_parsed {
+        fail "malformed HTTP response: missing header/body separator"
+    }
+    if is_chunked and (not chunked_done) {
+        fail "http: truncated chunked body (missing terminator)"
+    }
+    if (not is_chunked) and ((not bodyless) and (expected_cl >= 0)) {
+        if total < (body_start + expected_cl) {
+            fail "http: truncated response body (premature EOF)"
+        }
+        if total > (body_start + expected_cl) {
+            fail "http: response body exceeds Content-Length"
+        }
+    }
+    return raw
+}
+
+fn http_request_local(port: int, host: str, method: str, path: str, auth: str, body: str) str ! str {
+    if (port < 1) or (port > 65535) {
+        fail "invalid HTTP target port"
+    }
+    if (_http_has_bad_req_token(method) or _http_has_bad_req_token(host)) or _http_is_bad_path(path) {
+        fail "http: invalid token or path in request line"
+    }
+    if _http_has_bad_header_val(auth) {
+        fail "http: invalid control character in request header"
+    }
+    req = http_build_request(method, host, path, auth, body)
+    fd = tcp_connect(port)
+    if fd < 0 {
+        fail "tcp_connect failed on 127.0.0.1:{port}"
+    }
+    defer { tcp_close(fd) }
+    return try _http_exchange_fd(fd, req, "127.0.0.1:{port}", 30000) with "local HTTP exchange"
+}
+
+fn http_request_local_timeout(host_ip: str, port: int, req: str, timeout_ms: int) str ! str {
+    if (port < 1) or (port > 65535) {
+        fail "invalid HTTP target port"
+    }
+    if timeout_ms <= 0 {
+        fail "http: timeout_ms must be > 0"
+    }
+    if len(req) == 0 {
+        fail "http: empty HTTP request"
+    }
+    ip_nbo = try ipv4_parse(host_ip) with "parsing HTTP target IPv4"
+    fd = tcp_connect_ipv4(ip_nbo, port)
+    if fd < 0 {
+        fail "tcp_connect_ipv4 failed on {host_ip}:{port}"
+    }
+    defer { tcp_close(fd) }
+    return try _http_exchange_fd(fd, req, "{host_ip}:{port}", timeout_ms) with "local HTTP exchange with timeout"
+}
+
+fn http_get_local_timeout(host_ip: str, port: int, path: str, timeout_ms: int) str ! str {
+    if (port < 1) or (port > 65535) {
+        fail "invalid HTTP target port"
+    }
+    if timeout_ms <= 0 {
+        fail "http: timeout_ms must be > 0"
+    }
+    if _http_has_bad_req_token(host_ip) or _http_is_bad_path(path) {
+        fail "http: invalid host or path in HTTP GET request"
+    }
+    host = "{host_ip}:{port}"
+    req = http_build_request("GET", host, path, "", "")
+    raw = try http_request_local_timeout(host_ip, port, req, timeout_ms) with "sending HTTP GET request with timeout"
+    status = try http_parse_status(raw) with "parsing HTTP GET status"
+    body = try http_extract_decoded_body(raw) with "parsing HTTP GET body"
+    if (status < 200) or (status >= 300) {
+        safe_p = _http_safe_path_for_err(path)
+        fail "HTTP GET {safe_p} failed with status {status}"
+    }
+    return body
+}
+
+fn http_get_local(port: int, path: str, auth: str) str ! str {
+    host = "127.0.0.1:{port}"
+    raw = try http_request_local(port, host, "GET", path, auth, "") with "sending HTTP GET request"
+    status = try http_parse_status(raw) with "parsing HTTP GET status"
+    body = try http_extract_decoded_body(raw) with "parsing HTTP GET body"
+    if (status < 200) or (status >= 300) {
+        safe_p = _http_safe_path_for_err(path)
+        fail "HTTP GET {safe_p} failed with status {status}"
+    }
+    return body
+}
+
+fn http_post_json_local(port: int, path: str, auth: str, body_json: str) str ! str {
+    host = "127.0.0.1:{port}"
+    raw = try http_request_local(port, host, "POST", path, auth, body_json) with "sending HTTP POST request"
+    status = try http_parse_status(raw) with "parsing HTTP POST status"
+    body = try http_extract_decoded_body(raw) with "parsing HTTP POST body"
+    if (status < 200) or (status >= 300) {
+        safe_p = _http_safe_path_for_err(path)
+        fail "HTTP POST {safe_p} failed with status {status}"
+    }
+    return body
+}
+
+fn https_request_timeout(host_ip: str, port: int, sni: str, cert_pin: str, req_raw: str, timeout_ms: int) str ! str {
+    if (port < 1) or (port > 65535) {
+        fail "invalid HTTPS target port"
+    }
+    if timeout_ms <= 0 {
+        fail "http: timeout_ms must be > 0"
+    }
+    cfg = TlsConfig(
+        port: port,
+        sni: sni,
+        ca_pem: "",
+        cert_pin_sha256: cert_pin,
+        now_unix_s: 0,
+        timeout_ms: timeout_ms,
+        hybrid_pqc: false,
+        require_pqc: false,
+        insecure_skip_verify: false,
+        require_close_notify: false
+    )
+    res = try tls_exchange_config(host_ip, cfg, str_to_bytes(req_raw)) with "HTTPS TLS 1.3 exchange with timeout"
+    raw = str_slice(res.data, 0, len(res.data))
+    _ = try http_extract_decoded_body_tls(raw, res.got_close_notify) with "validating HTTPS response framing"
+    return raw
+}
+
+fn https_request(host_ip: str, port: int, sni: str, cert_pin: str, req_raw: str) str ! str {
+    return try https_request_timeout(host_ip, port, sni, cert_pin, req_raw, 30000) with "HTTPS TLS 1.3 exchange"
+}
+
+fn https_get_timeout(host_ip: str, port: int, sni: str, cert_pin: str, path: str, timeout_ms: int) str ! str {
+    if timeout_ms <= 0 {
+        fail "http: timeout_ms must be > 0"
+    }
+    if (not _http_is_valid_sni(sni)) or _http_is_bad_path(path) {
+        fail "http: invalid host or path in HTTPS GET request"
+    }
+    cfg = TlsConfig(
+        port: port,
+        sni: sni,
+        ca_pem: "",
+        cert_pin_sha256: cert_pin,
+        now_unix_s: 0,
+        timeout_ms: timeout_ms,
+        hybrid_pqc: false,
+        require_pqc: false,
+        insecure_skip_verify: false,
+        require_close_notify: false
+    )
+    req = http_build_request("GET", sni, path, "", "")
+    res = try https_request_config(host_ip, cfg, req) with "sending HTTPS GET request with timeout"
+    raw = str_slice(res.data, 0, len(res.data))
+    status = try http_parse_status(raw) with "parsing HTTPS GET status"
+    body = try http_extract_decoded_body_tls(raw, res.got_close_notify) with "parsing HTTPS GET body"
+    if (status < 200) or (status >= 300) {
+        safe_p = _http_safe_path_for_err(path)
+        fail "HTTPS GET {safe_p} failed with status {status}"
+    }
+    return body
+}
+
+fn https_get(host_ip: str, port: int, sni: str, cert_pin: str, path: str, auth: str) str ! str {
+    if (not _http_is_valid_sni(sni)) or _http_is_bad_path(path) {
+        fail "http: invalid host or path in HTTPS GET request"
+    }
+    if _http_has_bad_header_val(auth) {
+        fail "http: invalid control character in request header"
+    }
+    cfg = TlsConfig(
+        port: port,
+        sni: sni,
+        ca_pem: "",
+        cert_pin_sha256: cert_pin,
+        now_unix_s: 0,
+        timeout_ms: 30000,
+        hybrid_pqc: false,
+        require_pqc: false,
+        insecure_skip_verify: false,
+        require_close_notify: false
+    )
+    req = http_build_request("GET", sni, path, auth, "")
+    res = try https_request_config(host_ip, cfg, req) with "sending HTTPS GET request"
+    raw = str_slice(res.data, 0, len(res.data))
+    status = try http_parse_status(raw) with "parsing HTTPS GET status"
+    body = try http_extract_decoded_body_tls(raw, res.got_close_notify) with "parsing HTTPS GET body"
+    if (status < 200) or (status >= 300) {
+        safe_p = _http_safe_path_for_err(path)
+        fail "HTTPS GET {safe_p} failed with status {status}"
+    }
+    return body
+}
+
+fn https_post_json(host_ip: str, port: int, sni: str, cert_pin: str, path: str, body_json: str) str ! str {
+    if (not _http_is_valid_sni(sni)) or _http_is_bad_path(path) {
+        fail "http: invalid host or path in HTTPS POST request"
+    }
+    cfg = TlsConfig(
+        port: port,
+        sni: sni,
+        ca_pem: "",
+        cert_pin_sha256: cert_pin,
+        now_unix_s: 0,
+        timeout_ms: 30000,
+        hybrid_pqc: false,
+        require_pqc: false,
+        insecure_skip_verify: false,
+        require_close_notify: false
+    )
+    req = http_build_request("POST", sni, path, "", body_json)
+    res = try https_request_config(host_ip, cfg, req) with "sending HTTPS POST request"
+    raw = str_slice(res.data, 0, len(res.data))
+    status = try http_parse_status(raw) with "parsing HTTPS POST status"
+    body = try http_extract_decoded_body_tls(raw, res.got_close_notify) with "parsing HTTPS POST body"
+    if (status < 200) or (status >= 300) {
+        safe_p = _http_safe_path_for_err(path)
+        fail "HTTPS POST {safe_p} failed with status {status}"
+    }
+    return body
+}
+
+fn https_post_pinned(host_ip: str, port: int, sni: str, cert_pin: str, path: str, body_json: str) str ! str {
+    if len(cert_pin) != 64 {
+        fail "http: https_post_pinned requires 64-hex-char SHA-256 cert_pin"
+    }
+    if (not _http_is_valid_sni(sni)) or _http_is_bad_path(path) {
+        fail "http: invalid host or path in HTTPS POST request"
+    }
+    return try https_post_json(host_ip, port, sni, cert_pin, path, body_json) with "sending pinned HTTPS POST request"
+}
+
+fn https_post_json_auth(host_ip: str, port: int, sni: str, path: str, auth: str, body_json: str) str ! str {
+    # F3-01: Refuse unverified HTTPS POST with credentials (no CA bundle or cert_pin provided).
+    # Callers MUST use `https_post_json_config` (with `ca_pem` or `cert_pin_sha256`) or
+    # `std/https`'s `https_fetch_post_json` (which loads the system CA bundle).
+    _ = len(host_ip) + port + len(sni) + len(path) + len(auth) + len(body_json)
+    fail "http: https_post_json_auth refuses unverified TLS (use https_post_json_config with ca_pem/cert_pin_sha256 or std/https https_fetch_post_json)"
+}
+
+priv fn _http_cfg_for_framed_tls(cfg: TlsConfig) TlsConfig {
+    return TlsConfig(
+        port: cfg.port,
+        sni: cfg.sni,
+        ca_pem: cfg.ca_pem,
+        cert_pin_sha256: cfg.cert_pin_sha256,
+        now_unix_s: cfg.now_unix_s,
+        timeout_ms: cfg.timeout_ms,
+        hybrid_pqc: cfg.hybrid_pqc,
+        require_pqc: cfg.require_pqc,
+        insecure_skip_verify: cfg.insecure_skip_verify,
+        policy: cfg.policy,
+        require_close_notify: false
+    )
+}
+
+fn https_request_config(host_ip: str, cfg: TlsConfig, req_raw: str) TlsResult ! str {
+    if (cfg.port < 1) or (cfg.port > 65535) {
+        fail "invalid HTTPS target port"
+    }
+    if cfg.timeout_ms <= 0 {
+        fail "http: timeout_ms must be > 0"
+    }
+    if len(req_raw) == 0 {
+        fail "http: empty HTTPS request"
+    }
+    # R2-F3-04: Allow framed HTTP (Content-Length / chunked) without TLS close_notify,
+    # while ALWAYS enforcing RFC 8446 §6.1 close_notify on close-delimited responses!
+    eff_cfg = _http_cfg_for_framed_tls(cfg)
+    res = try tls_exchange_config(host_ip, eff_cfg, str_to_bytes(req_raw)) with "HTTPS verified TLS 1.3 exchange"
+    raw = str_slice(res.data, 0, len(res.data))
+    _ = try http_extract_decoded_body_tls(raw, res.got_close_notify) with "validating HTTPS response framing"
+    return res
+}
+
+fn https_get_config(host_ip: str, cfg: TlsConfig, path: str, auth: str) str ! str {
+    if (cfg.port < 1) or (cfg.port > 65535) {
+        fail "invalid HTTPS target port"
+    }
+    if cfg.timeout_ms <= 0 {
+        fail "http: timeout_ms must be > 0"
+    }
+    if (not _http_is_valid_sni(cfg.sni)) or _http_is_bad_path(path) {
+        fail "http: invalid host or path in HTTPS GET request"
+    }
+    if _http_has_bad_header_val(auth) {
+        fail "http: invalid control character in request header"
+    }
+    host_hdr = cfg.sni
+    if cfg.port != 443 {
+        host_hdr = cfg.sni + ":" + int_to_str(cfg.port)
+    }
+    req = http_build_request_ua("GET", host_hdr, path, auth, "")
+    res = try https_request_config(host_ip, cfg, req) with "sending verified HTTPS GET request"
+    raw = str_slice(res.data, 0, len(res.data))
+    status = try http_parse_status(raw) with "parsing HTTPS GET status"
+    body = try http_extract_decoded_body_tls(raw, res.got_close_notify) with "parsing HTTPS GET body"
+    if (status < 200) or (status >= 300) {
+        safe_p = _http_safe_path_for_err(path)
+        fail "HTTPS GET {safe_p} failed with status {status}"
+    }
+    return body
+}
+
+fn https_post_json_config(host_ip: str, cfg: TlsConfig, path: str, auth: str, body_json: str) str ! str {
+    if (cfg.port < 1) or (cfg.port > 65535) {
+        fail "invalid HTTPS target port"
+    }
+    if cfg.timeout_ms <= 0 {
+        fail "http: timeout_ms must be > 0"
+    }
+    if (not _http_is_valid_sni(cfg.sni)) or _http_is_bad_path(path) {
+        fail "http: invalid host or path in HTTPS POST request"
+    }
+    if _http_has_bad_header_val(auth) {
+        fail "http: invalid control character in request header"
+    }
+    host_hdr = cfg.sni
+    if cfg.port != 443 {
+        host_hdr = cfg.sni + ":" + int_to_str(cfg.port)
+    }
+    req = http_build_request_ua("POST", host_hdr, path, auth, body_json)
+    res = try https_request_config(host_ip, cfg, req) with "sending verified HTTPS POST request"
+    raw = str_slice(res.data, 0, len(res.data))
+    status = try http_parse_status(raw) with "parsing HTTPS POST status"
+    body = try http_extract_decoded_body_tls(raw, res.got_close_notify) with "parsing HTTPS POST body"
+    if (status < 200) or (status >= 300) {
+        safe_p = _http_safe_path_for_err(path)
+        fail "HTTPS POST {safe_p} failed with status {status}"
+    }
+    return body
+}
+
+# =============================================================================
+# R1 — Multi-Core SO_REUSEPORT HTTP Server Configuration & Zero-Alloc Framing
+# =============================================================================
+# All helpers below are 100% pure (zero new `allow` capabilities in std/http)
+# and pair directly with `tcp_listen_reuseport`, `tcp_set_nodelay`, per-worker
+# `arena(...)`, and `tcp_write_slice` (see examples/reuseport_http.spar).
+
+record HttpReuseportConfig {
+    port: int
+    workers: int
+    max_events: int
+    read_buf_bytes: int
+    arena_bytes: int
+    poll_timeout_ms: int
+    keep_alive: bool
+}
+
+pure fn http_validate_reuseport_config(cfg: HttpReuseportConfig) bool ! str {
+    if (cfg.port < 1) or (cfg.port > 65535) {
+        fail "http: reuseport port must be in 1..65535"
+    }
+    if (cfg.workers < 1) or (cfg.workers > 64) {
+        fail "http: reuseport workers must be in 1..64"
+    }
+    if (cfg.max_events < 1) or (cfg.max_events > 4096) {
+        fail "http: reuseport max_events must be in 1..4096"
+    }
+    if (cfg.read_buf_bytes < 256) or (cfg.read_buf_bytes > 1048576) {
+        fail "http: reuseport read_buf_bytes must be in 256..1048576"
+    }
+    if (cfg.arena_bytes < 4096) or (cfg.arena_bytes > 67108864) {
+        fail "http: reuseport arena_bytes must be in 4096..67108864"
+    }
+    if cfg.poll_timeout_ms < 0 {
+        fail "http: reuseport poll_timeout_ms must be >= 0"
+    }
+    return true
+}
+
+pure fn http_reuseport_config(port: int, workers: int) HttpReuseportConfig ! str {
+    cfg = HttpReuseportConfig(
+        port: port,
+        workers: workers,
+        max_events: 128,
+        read_buf_bytes: 2048,
+        arena_bytes: 262144,
+        poll_timeout_ms: 1000,
+        keep_alive: true
+    )
+    _ok = try http_validate_reuseport_config(cfg) with "validating SO_REUSEPORT HTTP config"
+    return cfg
+}
+
+pure fn _http_status_reason(code: int) str {
+    if code == 200 {
+        return "OK"
+    }
+    if code == 201 {
+        return "Created"
+    }
+    if code == 204 {
+        return "No Content"
+    }
+    if code == 400 {
+        return "Bad Request"
+    }
+    if code == 403 {
+        return "Forbidden"
+    }
+    if code == 404 {
+        return "Not Found"
+    }
+    if code == 405 {
+        return "Method Not Allowed"
+    }
+    if code == 413 {
+        return "Payload Too Large"
+    }
+    if code == 429 {
+        return "Too Many Requests"
+    }
+    if code == 503 {
+        return "Service Unavailable"
+    }
+    return "Internal Server Error"
+}
+
+pure fn http_format_response_into(out: bytes, status_code: int, content_type: str, body: str, keep_alive: bool) int {
+    bytes_clear(out)
+    if (status_code < 100) or (status_code > 599) {
+        return -1
+    }
+    if (len(content_type) == 0) or _http_has_bad_header_val(content_type) {
+        return -1
+    }
+    bytes_push_str(out, "HTTP/1.1 ")
+    bytes_push_int(out, status_code)
+    bytes_push(out, 32)
+    bytes_push_str(out, _http_status_reason(status_code))
+    bytes_push_str(out, "\r\nContent-Type: ")
+    bytes_push_str(out, content_type)
+    bytes_push_str(out, "\r\nContent-Length: ")
+    bytes_push_int(out, len(body))
+    if keep_alive {
+        bytes_push_str(out, "\r\nConnection: keep-alive\r\n\r\n")
+    } else {
+        bytes_push_str(out, "\r\nConnection: close\r\n\r\n")
+    }
+    if len(body) > 0 {
+        bytes_push_str(out, body)
+    }
+    return len(out)
+}
+
+pure fn http_parse_request_target(req: bytes, out_method: bytes, out_path: bytes) bool {
+    bytes_clear(out_method)
+    bytes_clear(out_path)
+    n = len(req)
+    if n < 14 {
+        return false
+    }
+    le = -1
+    for i in 0..(n - 1) {
+        if (bytes_get(req, i) == 13) and (bytes_get(req, i + 1) == 10) {
+            le = i
+            break
+        }
+    }
+    if le < 12 {
+        return false
+    }
+    sp1 = -1
+    for i in 0..le {
+        if bytes_get(req, i) == 32 {
+            sp1 = i
+            break
+        }
+    }
+    if (sp1 <= 0) or (sp1 > 16) {
+        return false
+    }
+    sp2 = -1
+    for i in (sp1 + 1)..le {
+        if bytes_get(req, i) == 32 {
+            sp2 = i
+            break
+        }
+    }
+    if (sp2 <= (sp1 + 1)) or ((le - sp2) != 9) {
+        return false
+    }
+    if (((bytes_get(req, sp2 + 1) != 72) or (bytes_get(req, sp2 + 2) != 84)) or
+        ((bytes_get(req, sp2 + 3) != 84) or (bytes_get(req, sp2 + 4) != 80))) or
+        (((bytes_get(req, sp2 + 5) != 47) or (bytes_get(req, sp2 + 6) != 49)) or
+        (bytes_get(req, sp2 + 7) != 46)) {
+        return false
+    }
+    minor = bytes_get(req, sp2 + 8)
+    if (minor != 48) and (minor != 49) {
+        return false
+    }
+    for i in 0..sp1 {
+        c = bytes_get(req, i)
+        if not _http_is_tchar(c) {
+            bytes_clear(out_method)
+            return false
+        }
+        bytes_push(out_method, c)
+    }
+    for i in (sp1 + 1)..sp2 {
+        c = bytes_get(req, i)
+        if (c <= 32) or (c >= 127) {
+            bytes_clear(out_method)
+            bytes_clear(out_path)
+            return false
+        }
+        bytes_push(out_path, c)
+    }
+    return true
+}
+
+pure fn _http_bytes_is_close_tok(req: bytes, start: int, end: int) bool {
+    a = start
+    b = end
+    for (a < b) and _http_is_ows(bytes_get(req, a)) {
+        a += 1
+    }
+    for (b > a) and _http_is_ows(bytes_get(req, b - 1)) {
+        b -= 1
+    }
+    if (b - a) != 5 {
+        return false
+    }
+    return (((_http_ascii_lower(bytes_get(req, a)) == 99) and (_http_ascii_lower(bytes_get(req, a + 1)) == 108)) and
+        (_http_ascii_lower(bytes_get(req, a + 2)) == 111)) and
+        ((_http_ascii_lower(bytes_get(req, a + 3)) == 115) and (_http_ascii_lower(bytes_get(req, a + 4)) == 101))
+}
+
+pure fn http_request_wants_close(req: bytes) bool {
+    n = len(req)
+    if n < 14 {
+        return true
+    }
+    le = -1
+    for i in 0..(n - 1) {
+        if (bytes_get(req, i) == 13) and (bytes_get(req, i + 1) == 10) {
+            le = i
+            break
+        }
+    }
+    if le < 12 {
+        return true
+    }
+    if ((le >= 8) and (bytes_get(req, le - 3) == 49)) and
+        ((bytes_get(req, le - 2) == 46) and (bytes_get(req, le - 1) == 48)) {
+        return true
+    }
+    pos = le + 2
+    for pos < n {
+        he = -1
+        for i in pos..(n - 1) {
+            if (bytes_get(req, i) == 13) and (bytes_get(req, i + 1) == 10) {
+                he = i
+                break
+            }
+        }
+        if (he < 0) or (he == pos) {
+            break
+        }
+        if (he - pos) >= 16 {
+            if ((((_http_ascii_lower(bytes_get(req, pos)) == 99) and (_http_ascii_lower(bytes_get(req, pos + 1)) == 111)) and
+                ((_http_ascii_lower(bytes_get(req, pos + 2)) == 110) and (_http_ascii_lower(bytes_get(req, pos + 3)) == 110))) and
+                (((_http_ascii_lower(bytes_get(req, pos + 4)) == 101) and (_http_ascii_lower(bytes_get(req, pos + 5)) == 99)) and
+                ((_http_ascii_lower(bytes_get(req, pos + 6)) == 116) and (_http_ascii_lower(bytes_get(req, pos + 7)) == 105)))) and
+                (((_http_ascii_lower(bytes_get(req, pos + 8)) == 111) and (_http_ascii_lower(bytes_get(req, pos + 9)) == 110)) and
+                (bytes_get(req, pos + 10) == 58)) {
+                vp = pos + 11
+                seg = vp
+                for j in vp..he {
+                    if bytes_get(req, j) == 44 {
+                        if _http_bytes_is_close_tok(req, seg, j) {
+                            return true
+                        }
+                        seg = j + 1
+                    }
+                }
+                if _http_bytes_is_close_tok(req, seg, he) {
+                    return true
+                }
+            }
+        }
+        pos = he + 2
+    }
+    return false
+}

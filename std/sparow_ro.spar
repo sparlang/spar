@@ -1,0 +1,2300 @@
+# std/sparow_ro.spar — Read-Only Zero-C `.sparow` v2.0 Binary Weight, Contract & DFA Reader (`0 fs.write`, `0 fs.read`)
+# Strictly read-only subset of `std/sparow` for inference/simulation sandboxes (`allow alloc` ONLY):
+#   - 128-byte File Header ("SPRW" v2.0), 128-byte HyperParams, 64-byte sorted TensorDesc directory
+#   - GGML-exact F32, F16, BF16, Q8_0 (34 B/32), Q4_0 (18 B/32 split-half), Q4_K (144 B/256), F64 codecs
+#   - O(1) flat binary Tokenizer Slab (`sparow_tok_str`), Domain Contract bytes, O(1) 0-alloc SDFA bitmask & transitions
+#   - Post-Quantum BLAKE3 + FIPS 204 ML-DSA-65 / ML-DSA-87 + FIPS 205 SLH-DSA-SHA2-256f Verifier
+#     (`verify_mldsa65`, `verify_mldsa87`, `verify_slhdsa256f`, `verify_cnsa20`, `verify_unsigned`, `verify_tensor`, `verify_all_tensors`)
+#   - Full-Weight LoRA/Draft Pinning (`content_hash()` = BLAKE3(header_meta_blake3 || tensor_digests))
+#   - Passes `--strict-pqc` cleanly (zero classical Ed25519 dependencies)
+#
+# Import with: `use std/sparow_ro allow alloc`
+
+allow alloc
+
+use std/crypto allow alloc
+
+# -----------------------------------------------------------------------------
+# 1. Format Constants (Spec v2.0)
+# -----------------------------------------------------------------------------
+
+# File kinds
+pure fn SPAROW_KIND_BASE() int { return 1 }
+
+pure fn SPAROW_KIND_LORA() int { return 2 }
+
+pure fn SPAROW_KIND_VOCAB() int { return 3 }
+
+pure fn SPAROW_KIND_DRAFT() int { return 4 }
+
+pure fn SPAROW_KIND_ASR_BASE() int { return 5 }
+
+pure fn SPAROW_KIND_ASR_LANG_PACK() int { return 6 }
+
+# Architecture IDs
+pure fn SPAROW_ARCH_DENSE() int { return 1 }
+
+pure fn SPAROW_ARCH_MOE() int { return 2 }
+
+pure fn SPAROW_ARCH_SSM() int { return 3 }
+
+pure fn SPAROW_ARCH_POLICY_MLP() int { return 4 }
+
+pure fn SPAROW_ARCH_VLA_POLICY() int { return 5 }
+
+pure fn SPAROW_ARCH_ZIPFORMER_ASR() int { return 6 }
+
+# Domain kinds (0x0C u16)
+pure fn SPAROW_DOMAIN_GENERIC() int { return 0 }
+
+pure fn SPAROW_DOMAIN_GAME_NPC() int { return 1 }
+
+pure fn SPAROW_DOMAIN_SEC_POLICY() int { return 2 }
+
+pure fn SPAROW_DOMAIN_DATA_EXTRACT() int { return 3 }
+
+pure fn SPAROW_DOMAIN_ROBO_SKILL() int { return 4 }
+
+pure fn SPAROW_DOMAIN_AUDIO_ASR() int { return 5 }
+
+# Domain flags (0x0E u16)
+pure fn SPAROW_DFLAG_FAIL_CLOSED() int { return 1 }
+
+pure fn SPAROW_DFLAG_HAS_DFA() int { return 2 }
+
+pure fn SPAROW_DFLAG_HAS_CONTRACT() int { return 4 }
+
+pure fn SPAROW_DFLAG_TEE_WRAPPED() int { return 8 }
+
+# Header flags (0x10 u32)
+pure fn SPAROW_FLAG_ALIGN_16K() int { return 1 }
+
+pure fn SPAROW_FLAG_MLDSA_65() int { return 2 }
+
+pure fn SPAROW_FLAG_SIGNED() int { return 2 }
+
+pure fn SPAROW_FLAG_MLDSA_87() int { return 4 }
+
+pure fn SPAROW_FLAG_HAS_TOKENIZER() int { return 8 }
+
+pure fn SPAROW_FLAG_HAS_EXT_NAMES() int { return 16 }
+
+pure fn SPAROW_FLAG_SLHDSA_256F() int { return 32 }
+
+# DFA flags
+pure fn SPAROW_DFA_FLAG_HAS_TRANSITIONS() int { return 1 }
+
+# Tensor Role IDs
+pure fn SPAROW_ROLE_TOKEN_EMB() int { return 0x01 }
+
+pure fn SPAROW_ROLE_LM_HEAD() int { return 0x02 }
+
+pure fn SPAROW_ROLE_FINAL_NORM() int { return 0x03 }
+
+pure fn SPAROW_ROLE_ATTN_NORM() int { return 0x10 }
+
+pure fn SPAROW_ROLE_ATTN_Q() int { return 0x11 }
+
+pure fn SPAROW_ROLE_ATTN_K() int { return 0x12 }
+
+pure fn SPAROW_ROLE_ATTN_V() int { return 0x13 }
+
+pure fn SPAROW_ROLE_ATTN_O() int { return 0x14 }
+
+pure fn SPAROW_ROLE_FFN_NORM() int { return 0x20 }
+
+pure fn SPAROW_ROLE_FFN_GATE() int { return 0x21 }
+
+pure fn SPAROW_ROLE_FFN_UP() int { return 0x22 }
+
+pure fn SPAROW_ROLE_FFN_DOWN() int { return 0x23 }
+
+pure fn SPAROW_ROLE_MOE_ROUTER() int { return 0x24 }
+
+pure fn SPAROW_ROLE_LORA_A() int { return 0x30 }
+
+pure fn SPAROW_ROLE_LORA_B() int { return 0x31 }
+
+pure fn SPAROW_ROLE_VISION_PROJ() int { return 0x40 }
+
+pure fn SPAROW_ROLE_ACTION_HEAD() int { return 0x41 }
+
+# TinyASR / Zipformer RNN-T Tensor Role IDs (0x50..0x64)
+pure fn SPAROW_ROLE_ASR_ENC_EMBED() int { return 0x50 }
+
+pure fn SPAROW_ROLE_ASR_ENC_ATTN() int { return 0x51 }
+
+pure fn SPAROW_ROLE_ASR_ENC_CONV() int { return 0x52 }
+
+pure fn SPAROW_ROLE_ASR_ENC_FFN() int { return 0x53 }
+
+pure fn SPAROW_ROLE_ASR_ENC_NORM() int { return 0x54 }
+
+pure fn SPAROW_ROLE_ASR_LANG_EMB() int { return 0x55 }
+
+pure fn SPAROW_ROLE_ASR_DEC_EMB() int { return 0x60 }
+
+pure fn SPAROW_ROLE_ASR_DEC_CONV() int { return 0x61 }
+
+pure fn SPAROW_ROLE_ASR_JOINER_ENC() int { return 0x62 }
+
+pure fn SPAROW_ROLE_ASR_JOINER_DEC() int { return 0x63 }
+
+pure fn SPAROW_ROLE_ASR_JOINER_OUT() int { return 0x64 }
+
+# Extension / Custom Tensor Role ID (v2.1 "SNAM" arbitrary string name table)
+pure fn SPAROW_ROLE_CUSTOM() int { return 0xFF }
+
+# Expert sentinel
+pure fn SPAROW_NO_EXPERT() int { return 0xFFFF }
+
+# Tensor Dtypes
+pure fn SPAROW_DTYPE_F32() int { return 0 }
+
+pure fn SPAROW_DTYPE_F16() int { return 1 }
+
+pure fn SPAROW_DTYPE_BF16() int { return 2 }
+
+pure fn SPAROW_DTYPE_FP8_E4M3() int { return 3 }
+
+pure fn SPAROW_DTYPE_Q8_0() int { return 4 }
+
+pure fn SPAROW_DTYPE_Q4_0() int { return 5 }
+
+pure fn SPAROW_DTYPE_Q4_K() int { return 6 }
+
+pure fn SPAROW_DTYPE_Q2_K() int { return 7 }
+
+pure fn SPAROW_DTYPE_F64() int { return 8 }
+
+pure fn SPAROW_DTYPE_TQ1_58() int { return 9 }
+
+# Post-Quantum Signature Algorithms (Ed25519 removed in v2.0; CNSA 2.0 Level 5 added in PQC-2)
+pure fn SPAROW_SIG_UNSIGNED() int { return 0 }
+
+pure fn SPAROW_SIG_ML_DSA_65() int { return 1 }
+
+pure fn SPAROW_SIG_ML_DSA_87() int { return 2 }
+
+pure fn SPAROW_SIG_SLH_DSA_256F() int { return 3 }
+
+# Mandatory Fail-Closed Policy: Sec_Policy (2), Robo_Skill (4), Audio_ASR (5), or FAIL_CLOSED bit (1)
+pure fn sparow_requires_signature(domain_kind: int, domain_flags: int) bool {
+    if (domain_flags & 1) != 0 { return true }
+    if ((domain_kind == 2) or (domain_kind == 4)) or (domain_kind == 5) { return true }
+    return false
+}
+
+# Overflow-safe expected payload byte length for a 2D tensor; returns -1 on invalid/unsupported dtype or overflow.
+pure fn sparow_tensor_expected_bytes(dtype: int, rows: int, cols: int) int {
+    if (rows <= 0) or (cols <= 0) { return -1 }
+    max_i64 = 9223372036854775807
+    if dtype == 0 {
+        max_e = max_i64 / 4
+        if (rows > max_e) or (cols > (max_e / rows)) { return -1 }
+        return (rows * cols) * 4
+    }
+    if (dtype == 1) or (dtype == 2) {
+        max_e = max_i64 / 2
+        if (rows > max_e) or (cols > (max_e / rows)) { return -1 }
+        return (rows * cols) * 2
+    }
+    if dtype == 8 {
+        max_e = max_i64 / 8
+        if (rows > max_e) or (cols > (max_e / rows)) { return -1 }
+        return (rows * cols) * 8
+    }
+    if dtype == 4 {
+        # GGML Q8_0: 34 bytes per 32 weights
+        if cols > (max_i64 - 31) { return -1 }
+        bpr = (cols + 31) / 32
+        max_b = max_i64 / 34
+        if (rows > max_b) or (bpr > (max_b / rows)) { return -1 }
+        return (rows * bpr) * 34
+    }
+    if dtype == 5 {
+        # GGML Q4_0: 18 bytes per 32 weights
+        if cols > (max_i64 - 31) { return -1 }
+        bpr = (cols + 31) / 32
+        max_b = max_i64 / 18
+        if (rows > max_b) or (bpr > (max_b / rows)) { return -1 }
+        return (rows * bpr) * 18
+    }
+    if dtype == 6 {
+        # GGML Q4_K: 144 bytes per 256 weights
+        if cols > (max_i64 - 255) { return -1 }
+        bpr = (cols + 255) / 256
+        max_b = max_i64 / 144
+        if (rows > max_b) or (bpr > (max_b / rows)) { return -1 }
+        return (rows * bpr) * 144
+    }
+    if dtype == 9 {
+        # BitNet 1.58-bit Ternary TQ1_58: 10 bytes per 32 weights (2B f16 scale + 8B 2-bit packed trits)
+        if cols > (max_i64 - 31) { return -1 }
+        bpr = (cols + 31) / 32
+        max_b = max_i64 / 10
+        if (rows > max_b) or (bpr > (max_b / rows)) { return -1 }
+        return (rows * bpr) * 10
+    }
+    return -1
+}
+
+# -----------------------------------------------------------------------------
+# 2. Pure Little-Endian Integer & IEEE-754 Float Bit Codecs (F16, BF16, F32, F64)
+# -----------------------------------------------------------------------------
+
+pure fn _sw_lsr64(x: int, n: int) int {
+    if n <= 0 { return x }
+    if n >= 64 { return 0 }
+    mask = 0x7FFFFFFFFFFFFFFF >> (n - 1)
+    return (x >> n) & mask
+}
+
+pure fn _sw_align_up(val: int, align: int) int {
+    if align <= 1 { return val }
+    rem = val % align
+    if rem == 0 { return val }
+    return val + (align - rem)
+}
+
+pure fn _sw_ranges_overlap(a0: int, a1: int, b0: int, b1: int) bool {
+    if (a0 >= a1) or (b0 >= b1) { return false }
+    return (a0 < b1) and (b0 < a1)
+}
+
+# Hardware-accelerated fail-closed zero-padding check over `buf[start..end)` (0 allow).
+# Uses chunked `bytes_dot_i8(buf, p, buf, p, chunk)` (sum of squared signed i8s == 0 iff every byte is 0,
+# chunk <= 16384 -> max sum <= 16384 * 128^2 = 268,435,456 << 2^31-1, zero lane overflow on all ISAs).
+pure fn _sw_is_all_zero(buf: bytes, start: int, end: int) bool {
+    if start == end { return true }
+    if (start < 0) or ((start > end) or (end > len(buf))) { return false }
+    p = start
+    for (end - p) >= 16 {
+        chunk = end - p
+        if chunk > 16384 { chunk = 16384 }
+        if bytes_dot_i8(buf, p, buf, p, chunk) != 0 { return false }
+        p += chunk
+    }
+    for zp in p..end {
+        if bytes_get(buf, zp) != 0 { return false }
+    }
+    return true
+}
+
+fn _sw_push_u16(out: bytes, v: int) {
+    bytes_push(out, v & 255)
+    bytes_push(out, (v >> 8) & 255)
+}
+
+fn _sw_push_u32(out: bytes, v: int) {
+    bytes_push(out, v & 255)
+    bytes_push(out, (v >> 8) & 255)
+    bytes_push(out, (v >> 16) & 255)
+    bytes_push(out, (v >> 24) & 255)
+}
+
+fn _sw_push_u64(out: bytes, v: int) {
+    _sw_push_u32(out, v & 0xFFFFFFFF)
+    _sw_push_u32(out, _sw_lsr64(v, 32) & 0xFFFFFFFF)
+}
+
+fn _sw_push_zeros(out: bytes, count: int) {
+    for i in 0..count {
+        bytes_push(out, 0)
+    }
+}
+
+pure fn _sw_load_u16(b: bytes, off: int) int {
+    return bytes_get(b, off) | (bytes_get(b, off + 1) << 8)
+}
+
+pure fn _sw_load_i16(b: bytes, off: int) int {
+    v = _sw_load_u16(b, off)
+    if v >= 32768 { return v - 65536 }
+    return v
+}
+
+pure fn _sw_load_u32(b: bytes, off: int) int {
+    lo = bytes_get(b, off) | (bytes_get(b, off + 1) << 8)
+    hi = (bytes_get(b, off + 2) << 16) | (bytes_get(b, off + 3) << 24)
+    return lo | hi
+}
+
+pure fn _sw_load_u64(b: bytes, off: int) int {
+    lo = _sw_load_u32(b, off) & 0xFFFFFFFF
+    hi = _sw_load_u32(b, off + 4) & 0xFFFFFFFF
+    return (hi << 32) | lo
+}
+
+# Pure IEEE-754 binary16 (F16) codec
+pure fn sparow_f16_to_bits(x: float) int {
+    if x != x { return 0x7E00 }
+    if x == 0.0 {
+        if (1.0 / x) < 0.0 { return 0x8000 }
+        return 0
+    }
+    sign = 0
+    v = x
+    if v < 0.0 {
+        sign = 1
+        v = 0.0 - v
+    }
+    if v >= 65520.0 {
+        return (sign << 15) | 0x7C00
+    }
+    exp = 0
+    m = v
+    for m >= 2.0 {
+        m = m * 0.5
+        exp += 1
+        if exp > 20 { break }
+    }
+    for (m < 1.0) and (exp > -14) {
+        m = m * 2.0
+        exp -= 1
+    }
+    if exp > 15 {
+        return (sign << 15) | 0x7C00
+    }
+    if (exp < -14) or (m < 1.0) {
+        for (exp < -14) and (exp > -32) {
+            m = m * 0.5
+            exp += 1
+        }
+        sfrac = ((m * 1024.0) + 0.5) as int
+        if sfrac < 0 { sfrac = 0 }
+        if sfrac >= 1024 {
+            return (sign << 15) | (1 << 10)
+        }
+        return (sign << 15) | sfrac
+    }
+    biased = exp + 15
+    frac = (((m - 1.0) * 1024.0) + 0.5) as int
+    if frac >= 1024 {
+        frac = 0
+        biased += 1
+    }
+    if biased >= 31 {
+        return (sign << 15) | 0x7C00
+    }
+    return ((sign << 15) | (biased << 10)) | (frac & 0x3FF)
+}
+
+pure fn sparow_bits_to_f16(bits16: int) float {
+    h = bits16 & 0xFFFF
+    sign = (h >> 15) & 1
+    exp = (h >> 10) & 31
+    mant = h & 0x3FF
+    if exp == 0 {
+        if mant == 0 {
+            if sign == 1 { return (0.0 - 1.0) * 0.0 }
+            return 0.0
+        }
+        v = (mant as float) * 0.000000059604644775390625
+        if sign == 1 { return 0.0 - v }
+        return v
+    }
+    if exp == 31 {
+        if mant != 0 { return 0.0 / 0.0 }
+        if sign == 1 { return 0.0 - (1.0 / 0.0) }
+        return 1.0 / 0.0
+    }
+    sig = 1.0 + ((mant as float) * 0.0009765625)
+    e = exp - 15
+    scale = 1.0
+    if e > 0 {
+        for _ in 0..e { scale = scale * 2.0 }
+    } elif e < 0 {
+        ne = 0 - e
+        for _ in 0..ne { scale = scale * 0.5 }
+    }
+    res = sig * scale
+    if sign == 1 { return 0.0 - res }
+    return res
+}
+
+pure fn sparow_f32_to_bits(x: float) int {
+    if x != x { return 0x7FC00000 }
+    if x == 0.0 {
+        if (1.0 / x) < 0.0 { return 0x80000000 }
+        return 0
+    }
+    sign = 0
+    v = x
+    if v < 0.0 {
+        sign = 1
+        v = 0.0 - v
+    }
+    exp = 0
+    m = v
+    for m >= 256.0 {
+        m = m * 0.00390625
+        exp += 8
+        if exp > 140 { break }
+    }
+    for m >= 2.0 {
+        m = m * 0.5
+        exp += 1
+        if exp > 140 { break }
+    }
+    for (m < 0.00390625) and (exp > -126) {
+        m = m * 256.0
+        exp -= 8
+    }
+    for (m < 1.0) and (exp > -126) {
+        m = m * 2.0
+        exp -= 1
+    }
+    if exp > 127 {
+        return (sign << 31) | (255 << 23)
+    }
+    if (exp < -126) or (m < 1.0) {
+        for exp < -126 {
+            m = m * 0.5
+            exp += 1
+        }
+        sfrac = ((m * 8388608.0) + 0.5) as int
+        if sfrac < 0 { sfrac = 0 }
+        if sfrac >= 8388608 {
+            return (sign << 31) | (1 << 23)
+        }
+        return (sign << 31) | sfrac
+    }
+    biased = exp + 127
+    frac = (((m - 1.0) * 8388608.0) + 0.5) as int
+    if frac >= 8388608 {
+        frac = 0
+        biased += 1
+    }
+    if biased >= 255 {
+        return (sign << 31) | (255 << 23)
+    }
+    return ((sign << 31) | (biased << 23)) | (frac & 0x7FFFFF)
+}
+
+pure fn sparow_bits_to_f32(bits: int) float {
+    sign = (bits >> 31) & 1
+    biased = (bits >> 23) & 255
+    frac = bits & 0x7FFFFF
+    if biased == 255 {
+        if frac != 0 { return 0.0 / 0.0 }
+        if sign == 1 { return 0.0 - (1.0 / 0.0) }
+        return 1.0 / 0.0
+    }
+    if (biased == 0) and (frac == 0) {
+        if sign == 1 { return (0.0 - 1.0) * 0.0 }
+        return 0.0
+    }
+    m = 0.0
+    exp = 0
+    if biased == 0 {
+        m = (frac as float) / 8388608.0
+        exp = -126
+    } else {
+        m = 1.0 + ((frac as float) / 8388608.0)
+        exp = biased - 127
+    }
+    for exp >= 8 {
+        m = m * 256.0
+        exp -= 8
+    }
+    for exp > 0 {
+        m = m * 2.0
+        exp -= 1
+    }
+    for exp <= -8 {
+        m = m * 0.00390625
+        exp += 8
+    }
+    for exp < 0 {
+        m = m * 0.5
+        exp += 1
+    }
+    if sign == 1 { return 0.0 - m }
+    return m
+}
+
+# Pure bfloat16 (BF16) codec (upper 16 bits of IEEE-754 F32 with round-to-nearest-even)
+pure fn sparow_bf16_to_bits(x: float) int {
+    if x != x { return 0x7FC0 }
+    b32 = sparow_f32_to_bits(x) & 0xFFFFFFFF
+    if (b32 & 0x7F800000) == 0x7F800000 {
+        return (b32 >> 16) & 0xFFFF
+    }
+    rbias = 0x7FFF + ((b32 >> 16) & 1)
+    return ((b32 + rbias) >> 16) & 0xFFFF
+}
+
+pure fn sparow_bits_to_bf16(bits16: int) float {
+    return sparow_bits_to_f32((bits16 & 0xFFFF) << 16)
+}
+
+pure fn sparow_f64_to_bits(x: float) int {
+    if x != x { return (0x7FF80000 << 32) }
+    if x == 0.0 {
+        if (1.0 / x) < 0.0 { return (0x80000000 << 32) }
+        return 0
+    }
+    sign = 0
+    v = x
+    if v < 0.0 {
+        sign = 1
+        v = 0.0 - v
+    }
+    exp = 0
+    m = v
+    inv2p32 = 1.0 / 4294967296.0
+    for m >= 4294967296.0 {
+        m = m * inv2p32
+        exp += 32
+        if exp > 1030 { break }
+    }
+    for m >= 256.0 {
+        m = m * 0.00390625
+        exp += 8
+        if exp > 1030 { break }
+    }
+    for m >= 2.0 {
+        m = m * 0.5
+        exp += 1
+        if exp > 1030 { break }
+    }
+    for (m < inv2p32) and (exp > -1022) {
+        m = m * 4294967296.0
+        exp -= 32
+    }
+    for (m < 0.00390625) and (exp > -1022) {
+        m = m * 256.0
+        exp -= 8
+    }
+    for (m < 1.0) and (exp > -1022) {
+        m = m * 2.0
+        exp -= 1
+    }
+    if exp > 1023 {
+        return (sign << 63) | (0x7FF << 52)
+    }
+    if (exp < -1022) or (m < 1.0) {
+        for exp < -1022 {
+            m = m * 0.5
+            exp += 1
+        }
+        shi_f = m * 67108864.0
+        shi = shi_f as int
+        srem = shi_f - (shi as float)
+        slo = ((srem * 67108864.0) + 0.5) as int
+        if slo >= 67108864 {
+            slo = 0
+            shi += 1
+        }
+        if shi < 0 {
+            shi = 0
+            slo = 0
+        }
+        if shi >= 67108864 {
+            return (sign << 63) | (1 << 52)
+        }
+        smant = ((shi & 0x3FFFFFF) << 26) | (slo & 0x3FFFFFF)
+        return (sign << 63) | smant
+    }
+    biased = exp + 1023
+    f = m - 1.0
+    hi_f = f * 67108864.0
+    hi = hi_f as int
+    rem = hi_f - (hi as float)
+    lo = ((rem * 67108864.0) + 0.5) as int
+    if lo >= 67108864 {
+        lo = 0
+        hi += 1
+    }
+    if hi >= 67108864 {
+        hi = 0
+        biased += 1
+    }
+    if biased >= 2047 {
+        return (sign << 63) | (0x7FF << 52)
+    }
+    mant = ((hi & 0x3FFFFFF) << 26) | (lo & 0x3FFFFFF)
+    return ((sign << 63) | (biased << 52)) | mant
+}
+
+pure fn sparow_bits_to_f64(bits: int) float {
+    sign = _sw_lsr64(bits, 63) & 1
+    biased = _sw_lsr64(bits, 52) & 0x7FF
+    hi = _sw_lsr64(bits, 26) & 0x3FFFFFF
+    lo = bits & 0x3FFFFFF
+    if biased == 2047 {
+        if (hi != 0) or (lo != 0) { return 0.0 / 0.0 }
+        if sign == 1 { return 0.0 - (1.0 / 0.0) }
+        return 1.0 / 0.0
+    }
+    if (biased == 0) and ((hi == 0) and (lo == 0)) {
+        if sign == 1 { return (0.0 - 1.0) * 0.0 }
+        return 0.0
+    }
+    frac = ((hi as float) + ((lo as float) / 67108864.0)) / 67108864.0
+    m = 0.0
+    exp = 0
+    if biased == 0 {
+        m = frac
+        exp = -1022
+    } else {
+        m = 1.0 + frac
+        exp = biased - 1023
+    }
+    for exp >= 32 {
+        m = m * 4294967296.0
+        exp -= 32
+    }
+    for exp >= 8 {
+        m = m * 256.0
+        exp -= 8
+    }
+    for exp > 0 {
+        m = m * 2.0
+        exp -= 1
+    }
+    inv2p32 = 1.0 / 4294967296.0
+    for exp <= -32 {
+        m = m * inv2p32
+        exp += 32
+    }
+    for exp <= -8 {
+        m = m * 0.00390625
+        exp += 8
+    }
+    for exp < 0 {
+        m = m * 0.5
+        exp += 1
+    }
+    if sign == 1 { return 0.0 - m }
+    return m
+}
+
+# -----------------------------------------------------------------------------
+# 3. GGML-Exact Tensor Payload Decoders (F32, F16, BF16, Q8_0, Q4_0, Q4_K, F64)
+# -----------------------------------------------------------------------------
+
+pure fn _sw_q4k_scale_min(b: bytes, soff: int, j: int, is_min: int) int {
+    if j < 4 {
+        if is_min == 0 { return bytes_get(b, soff + j) & 63 }
+        return bytes_get(b, (soff + 4) + j) & 63
+    }
+    if is_min == 0 {
+        return (bytes_get(b, (soff + 4) + j) & 15) | ((bytes_get(b, soff + (j - 4)) >> 6) << 4)
+    }
+    return (bytes_get(b, (soff + 4) + j) >> 4) | ((bytes_get(b, soff + j) >> 6) << 4)
+}
+
+fn _sw_decode_tensor_f64(buf: bytes, off: int, dtype: int, rows: int, cols: int) Tensor {
+    t = tensor_zeros(rows, cols)
+    if dtype == 8 {
+        pos = off
+        for r in 0..rows {
+            for c in 0..cols {
+                tensor_set(t, r, c, sparow_bits_to_f64(_sw_load_u64(buf, pos)))
+                pos += 8
+            }
+        }
+        return t
+    }
+    if dtype == 0 {
+        pos = off
+        for r in 0..rows {
+            for c in 0..cols {
+                tensor_set(t, r, c, sparow_bits_to_f32(_sw_load_u32(buf, pos)))
+                pos += 4
+            }
+        }
+        return t
+    }
+    if dtype == 1 {
+        pos = off
+        for r in 0..rows {
+            for c in 0..cols {
+                tensor_set(t, r, c, sparow_bits_to_f16(_sw_load_u16(buf, pos)))
+                pos += 2
+            }
+        }
+        return t
+    }
+    if dtype == 2 {
+        pos = off
+        for r in 0..rows {
+            for c in 0..cols {
+                tensor_set(t, r, c, sparow_bits_to_bf16(_sw_load_u16(buf, pos)))
+                pos += 2
+            }
+        }
+        return t
+    }
+    if dtype == 4 {
+        # GGML Q8_0: 2B f16 d + 32B signed i8 = 34 B / 32 weights
+        bpr = (cols + 31) / 32
+        pos = off
+        for r in 0..rows {
+            for b in 0..bpr {
+                scale = sparow_bits_to_f16(_sw_load_u16(buf, pos))
+                pos += 2
+                for j in 0..32 {
+                    c = (b * 32) + j
+                    if c < cols {
+                        q = bytes_get(buf, pos + j)
+                        if q >= 128 { q = q - 256 }
+                        tensor_set(t, r, c, (q as float) * scale)
+                    }
+                }
+                pos += 32
+            }
+        }
+        return t
+    }
+    if dtype == 5 {
+        # GGML Q4_0: 2B f16 d + 16B split-half nibbles (lo=0..15, hi=16..31, biased +8) = 18 B / 32 weights
+        bpr = (cols + 31) / 32
+        pos = off
+        for r in 0..rows {
+            for b in 0..bpr {
+                scale = sparow_bits_to_f16(_sw_load_u16(buf, pos))
+                pos += 2
+                for p in 0..16 {
+                    packed = bytes_get(buf, pos + p)
+                    c0 = (b * 32) + p
+                    c1 = c0 + 16
+                    q0 = (packed & 15) - 8
+                    q1 = ((packed >> 4) & 15) - 8
+                    if c0 < cols {
+                        tensor_set(t, r, c0, (q0 as float) * scale)
+                    }
+                    if c1 < cols {
+                        tensor_set(t, r, c1, (q1 as float) * scale)
+                    }
+                }
+                pos += 16
+            }
+        }
+        return t
+    }
+    if dtype == 6 {
+        # GGML Q4_K: 2B f16 d + 2B f16 dmin + 12B scales + 128B qs = 144 B / 256 weights
+        bpr = (cols + 255) / 256
+        pos = off
+        for r in 0..rows {
+            for b in 0..bpr {
+                d = sparow_bits_to_f16(_sw_load_u16(buf, pos))
+                dmin = sparow_bits_to_f16(_sw_load_u16(buf, pos + 2))
+                soff = pos + 4
+                qoff = pos + 16
+                for g in 0..4 {
+                    s0 = d * (_sw_q4k_scale_min(buf, soff, 2 * g, 0) as float)
+                    m0 = dmin * (_sw_q4k_scale_min(buf, soff, 2 * g, 1) as float)
+                    s1 = d * (_sw_q4k_scale_min(buf, soff, (2 * g) + 1, 0) as float)
+                    m1 = dmin * (_sw_q4k_scale_min(buf, soff, (2 * g) + 1, 1) as float)
+                    for l in 0..32 {
+                        qb = bytes_get(buf, (qoff + (g * 32)) + l)
+                        c0 = ((b * 256) + (g * 64)) + l
+                        c1 = c0 + 32
+                        if c0 < cols {
+                            tensor_set(t, r, c0, (s0 * ((qb & 15) as float)) - m0)
+                        }
+                        if c1 < cols {
+                            tensor_set(t, r, c1, (s1 * (((qb >> 4) & 15) as float)) - m1)
+                        }
+                    }
+                }
+                pos += 144
+            }
+        }
+        return t
+    }
+    if dtype == 9 {
+        # BitNet 1.58-bit Ternary TQ1_58: 2B f16 scale + 8B packed 2-bit trits (00=0, 01=+1, 10=-1, 11=0) = 10 B / 32 weights
+        bpr = (cols + 31) / 32
+        pos = off
+        for r in 0..rows {
+            for b in 0..bpr {
+                scale = sparow_bits_to_f16(_sw_load_u16(buf, pos))
+                qoff = pos + 2
+                for k in 0..8 {
+                    pk = bytes_get(buf, qoff + k)
+                    for sub in 0..4 {
+                        c = ((b * 32) + (k * 4)) + sub
+                        if c < cols {
+                            code2 = (pk >> (sub * 2)) & 3
+                            if code2 == 1 {
+                                tensor_set(t, r, c, scale)
+                            } elif code2 == 2 {
+                                tensor_set(t, r, c, 0.0 - scale)
+                            } else {
+                                tensor_set(t, r, c, 0.0)
+                            }
+                        }
+                    }
+                }
+                pos += 10
+            }
+        }
+        return t
+    }
+    return t
+}
+
+# -----------------------------------------------------------------------------
+# 4. O(1) Flat Binary Tokenizer Slab Lookup & Descriptor Comparator
+# -----------------------------------------------------------------------------
+
+fn sparow_tok_str(buf: bytes, tok_off: int, token_id: int) str {
+    n = len(buf)
+    if (tok_off <= 0) or (tok_off > n) { return "" }
+    if (n - tok_off) < 40 { return "" }
+    vocab_count = _sw_load_u32(buf, tok_off + 4)
+    if (vocab_count < 0) or (vocab_count > 1048576) { return "" }
+    if (token_id < 0) or (token_id >= vocab_count) { return "" }
+    off_base = tok_off + 40
+    tb_base = (off_base + ((vocab_count + 1) * 4)) + (vocab_count * 4)
+    if (tb_base < off_base) or (tb_base > n) { return "" }
+    str_tot = _sw_load_u32(buf, off_base + (vocab_count * 4))
+    if (str_tot < 0) or (str_tot > (n - tb_base)) { return "" }
+    s0 = _sw_load_u32(buf, off_base + (token_id * 4))
+    s1 = _sw_load_u32(buf, off_base + ((token_id + 1) * 4))
+    if (s0 < 0) or ((s1 < s0) or (s1 > str_tot)) { return "" }
+    return str_slice(buf, tb_base + s0, tb_base + s1)
+}
+
+pure fn _sw_desc_cmp(l1: int, r1: int, e1: int, l2: int, r2: int, e2: int) int {
+    if l1 < l2 { return -1 }
+    if l1 > l2 { return 1 }
+    if r1 < r2 { return -1 }
+    if r1 > r2 { return 1 }
+    if e1 < e2 { return -1 }
+    if e1 > e2 { return 1 }
+    return 0
+}
+
+# Validate versioned 24-byte "SDFA" block bounds and layout:
+#   0x00 (4B): "SDFA", 0x04 (2B u16): dfa_version=1, 0x06 (2B u16): dfa_flags (0 or 1),
+#   0x08 (4B u32): num_states (1..65535), 0x0C (4B u32): vocab_size (1..1048576),
+#   0x10 (4B u32): words_per_state, 0x14 (4B u32): start_state (< num_states).
+# Writes [num_states, vocab_size, words_per_state, start_state, dfa_flags, dfa_version] into out6.
+pure fn _sw_parse_sdfa_header(data: bytes, off: int, dlen: int, out6: [int]) bool {
+    if (off < 0) or (dlen < 24) { return false }
+    if (off > len(data)) or (dlen > (len(data) - off)) { return false }
+    if (bytes_get(data, off) != 0x53) or (bytes_get(data, off + 1) != 0x44) { return false }
+    if (bytes_get(data, off + 2) != 0x46) or (bytes_get(data, off + 3) != 0x41) { return false }
+    ver = _sw_load_u16(data, off + 4)
+    df = _sw_load_u16(data, off + 6)
+    if ver != 1 { return false }
+    if (df != 0) and (df != 1) { return false }
+    ns = _sw_load_u32(data, off + 8)
+    vs = _sw_load_u32(data, off + 12)
+    wps = _sw_load_u32(data, off + 16)
+    ss = _sw_load_u32(data, off + 20)
+    if (ns < 1) or (ns > 65535) { return false }
+    if (vs < 1) or (vs > 1048576) { return false }
+    exp_wps = (vs + 63) / 64
+    if wps != exp_wps { return false }
+    if (ss < 0) or (ss >= ns) { return false }
+    rem = dlen - 24
+    max_words = rem / 8
+    if (ns > max_words) or (wps > (max_words / ns)) { return false }
+    mask_bytes = (ns * wps) * 8
+    trans_bytes = 0
+    if (df & 1) != 0 {
+        t_rem = rem - mask_bytes
+        max_t = t_rem / 2
+        if (ns > max_t) or (vs > (max_t / ns)) { return false }
+        trans_bytes = (ns * vs) * 2
+    }
+    if (mask_bytes + trans_bytes) != rem { return false }
+    ints_set(out6, 0, ns)
+    ints_set(out6, 1, vs)
+    ints_set(out6, 2, wps)
+    ints_set(out6, 3, ss)
+    ints_set(out6, 4, df)
+    ints_set(out6, 5, ver)
+    return true
+}
+
+# Validate 24-byte "SCNT" Domain Contract header & binding to header.domain_kind:
+#   0x00 (4B): "SCNT", 0x04 (2B u16): contract_version=1, 0x06 (2B u16): domain_kind,
+#   0x08 (8B u64): policy_epoch (>=0), 0x10 (4B u32): max_arena_bytes (>=0), 0x14 (4B u32): payload_len.
+# Writes [contract_version, policy_epoch, max_arena_bytes, payload_len] into out4.
+pure fn _sw_parse_scnt_header(data: bytes, off: int, clen: int, expected_dkind: int, out4: [int]) bool {
+    if (off < 0) or (clen < 24) { return false }
+    if (off > len(data)) or (clen > (len(data) - off)) { return false }
+    if (bytes_get(data, off) != 0x53) or (bytes_get(data, off + 1) != 0x43) { return false }
+    if (bytes_get(data, off + 2) != 0x4E) or (bytes_get(data, off + 3) != 0x54) { return false }
+    ver = _sw_load_u16(data, off + 4)
+    dk = _sw_load_u16(data, off + 6)
+    if ver != 1 { return false }
+    if (dk < 0) or (dk > 5) { return false }
+    if dk != expected_dkind { return false }
+    epoch = _sw_load_u64(data, off + 8)
+    if epoch < 0 { return false }
+    max_arena = _sw_load_u32(data, off + 16)
+    if max_arena < 0 { return false }
+    plen = _sw_load_u32(data, off + 20)
+    if (plen < 0) or ((24 + plen) != clen) { return false }
+    ints_set(out4, 0, ver)
+    ints_set(out4, 1, epoch)
+    ints_set(out4, 2, max_arena)
+    ints_set(out4, 3, plen)
+    return true
+}
+
+# Fold 1D..4D TensorDesc shape into overflow-safe (rows, cols) matching row-major contiguous layout.
+pure fn _sw_fold_desc_shape(data: bytes, p: int, out2: [int]) bool {
+    ndim = bytes_get(data, p + 0x07)
+    if (ndim < 1) or (ndim > 4) { return false }
+    s0 = _sw_load_u32(data, p + 0x08)
+    s1 = _sw_load_u32(data, p + 0x0C)
+    s2 = _sw_load_u32(data, p + 0x10)
+    s3 = _sw_load_u32(data, p + 0x14)
+    if s0 <= 0 { return false }
+    if ndim == 1 {
+        if ((s1 != 1) or (s2 != 1)) or (s3 != 1) { return false }
+        ints_set(out2, 0, 1)
+        ints_set(out2, 1, s0)
+        return true
+    }
+    if ndim == 2 {
+        if (s1 <= 0) or ((s2 != 1) or (s3 != 1)) { return false }
+        ints_set(out2, 0, s0)
+        ints_set(out2, 1, s1)
+        return true
+    }
+    max_i64 = 9223372036854775807
+    if ndim == 3 {
+        if ((s1 <= 0) or (s2 <= 0)) or (s3 != 1) { return false }
+        if s0 > (max_i64 / s1) { return false }
+        ints_set(out2, 0, s0 * s1)
+        ints_set(out2, 1, s2)
+        return true
+    }
+    if ((s1 <= 0) or (s2 <= 0)) or (s3 <= 0) { return false }
+    if s0 > (max_i64 / s1) { return false }
+    r01 = s0 * s1
+    if r01 > (max_i64 / s2) { return false }
+    ints_set(out2, 0, r01 * s2)
+    ints_set(out2, 1, s3)
+    return true
+}
+
+# Lexicographical byte comparison of two names inside `"SNAM"` string table (`<0`, `0`, `>0`).
+pure fn _sw_snam_cmp(data: bytes, off_base: int, str_base: int, ia: int, ib: int) int {
+    oa0 = _sw_load_u32(data, off_base + (ia * 4))
+    oa1 = _sw_load_u32(data, off_base + ((ia + 1) * 4))
+    ob0 = _sw_load_u32(data, off_base + (ib * 4))
+    ob1 = _sw_load_u32(data, off_base + ((ib + 1) * 4))
+    la = oa1 - oa0
+    lb = ob1 - ob0
+    mlen = la
+    if lb < mlen { mlen = lb }
+    for k in 0..mlen {
+        ba = bytes_get(data, (str_base + oa0) + k)
+        bb = bytes_get(data, (str_base + ob0) + k)
+        if ba < bb { return -1 }
+        if ba > bb { return 1 }
+    }
+    if la < lb { return -1 }
+    if la > lb { return 1 }
+    return 0
+}
+
+# Validate v2.1 "SNAM" Extension Tensor Name Slab at `snam_off` strictly inside [sec_cursor .. data_off):
+#   0x00 (4B): "SNAM", 0x04 (2B u16): version=1, 0x06 (2B u16): flags=0,
+#   0x08 (4B u32): count (== tensor_count), 0x0C (4B u32): str_total_bytes,
+#   0x10 (4*(count+1)B): monotonic u32 offsets[0..count] (offsets[0]==0, offsets[count]==str_total_bytes),
+#   str_base (str_total_bytes B): flat UTF-8 tensor names (each <= 256B, printable/UTF-8, no control chars, unique).
+# Uses worst-case O(N log N) heapsort for duplicate detection (immune to pre-auth hash-flooding DoS!).
+# Writes [str_base, snam_end] into out2.
+fn _sw_validate_snam(data: bytes, snam_off: int, data_off: int, dir_off: int, tensor_count: int, out2: [int]) bool {
+    if (snam_off < 0) or (snam_off >= data_off) { return false }
+    if (snam_off & 7) != 0 { return false }
+    avail = data_off - snam_off
+    if avail < 16 { return false }
+    if (bytes_get(data, snam_off) != 0x53) or (bytes_get(data, snam_off + 1) != 0x4E) { return false }
+    if (bytes_get(data, snam_off + 2) != 0x41) or (bytes_get(data, snam_off + 3) != 0x4D) { return false }
+    ver = _sw_load_u16(data, snam_off + 4)
+    sflags = _sw_load_u16(data, snam_off + 6)
+    if (ver != 1) or (sflags != 0) { return false }
+    cnt = _sw_load_u32(data, snam_off + 8)
+    str_tot = _sw_load_u32(data, snam_off + 12)
+    if cnt != tensor_count { return false }
+    if (str_tot < 0) or (cnt > 1048576) { return false }
+    off_tbl_bytes = (cnt + 1) * 4
+    if (16 + off_tbl_bytes) > avail { return false }
+    if str_tot > (avail - (16 + off_tbl_bytes)) { return false }
+    off_base = snam_off + 16
+    str_base = off_base + off_tbl_bytes
+    snam_end = str_base + str_tot
+    if _sw_load_u32(data, off_base) != 0 { return false }
+    prev_o = 0
+    non_empty = 0
+    for i in 0..cnt {
+        cur_o = _sw_load_u32(data, off_base + ((i + 1) * 4))
+        if (cur_o < prev_o) or (cur_o > str_tot) { return false }
+        nlen = cur_o - prev_o
+        if nlen > 256 { return false }
+        role = _sw_load_u16(data, (dir_off + (i * 64)) + 2)
+        if (role == SPAROW_ROLE_CUSTOM()) and (nlen <= 0) { return false }
+        if nlen > 0 {
+            non_empty += 1
+            for k in 0..nlen {
+                ch = bytes_get(data, (str_base + prev_o) + k)
+                if (ch < 32) or (ch == 127) { return false }
+            }
+        }
+        prev_o = cur_o
+    }
+    if prev_o != str_tot { return false }
+    # Zero-verify trailing padding between snam_end and data_off
+    for zp in snam_end..data_off {
+        if bytes_get(data, zp) != 0 { return false }
+    }
+    # Worst-case O(N log N) heapsort uniqueness check over all non-empty names (0 hash-flood surface)
+    if non_empty > 1 {
+        idxs = ints_new(non_empty)
+        wi = 0
+        for i in 0..cnt {
+            o0 = _sw_load_u32(data, off_base + (i * 4))
+            o1 = _sw_load_u32(data, off_base + ((i + 1) * 4))
+            if o1 > o0 {
+                ints_set(idxs, wi, i)
+                wi += 1
+            }
+        }
+        # Build max-heap
+        start = (non_empty / 2) - 1
+        for start >= 0 {
+            root = start
+            for true {
+                child = (root * 2) + 1
+                if child >= non_empty { break }
+                if ((child + 1) < non_empty) and (_sw_snam_cmp(data, off_base, str_base, idxs[child], idxs[child + 1]) < 0) {
+                    child += 1
+                }
+                if _sw_snam_cmp(data, off_base, str_base, idxs[root], idxs[child]) < 0 {
+                    tmp = idxs[root]
+                    ints_set(idxs, root, idxs[child])
+                    ints_set(idxs, child, tmp)
+                    root = child
+                } else {
+                    break
+                }
+            }
+            start -= 1
+        }
+        # Extract sorted order
+        end = non_empty - 1
+        for end > 0 {
+            tmp = idxs[0]
+            ints_set(idxs, 0, idxs[end])
+            ints_set(idxs, end, tmp)
+            root = 0
+            for true {
+                child = (root * 2) + 1
+                if child >= end { break }
+                if ((child + 1) < end) and (_sw_snam_cmp(data, off_base, str_base, idxs[child], idxs[child + 1]) < 0) {
+                    child += 1
+                }
+                if _sw_snam_cmp(data, off_base, str_base, idxs[root], idxs[child]) < 0 {
+                    t2 = idxs[root]
+                    ints_set(idxs, root, idxs[child])
+                    ints_set(idxs, child, t2)
+                    root = child
+                } else {
+                    break
+                }
+            }
+            end -= 1
+        }
+        for i in 1..non_empty {
+            if _sw_snam_cmp(data, off_base, str_base, idxs[i - 1], idxs[i]) == 0 {
+                return false
+            }
+        }
+    }
+    ints_set(out2, 0, str_base)
+    ints_set(out2, 1, snam_end)
+    return true
+}
+
+# Decode any `.sparow` tensor payload into a packed contiguous little-endian IEEE-754 f32 `bytes` buffer.
+fn _sw_decode_tensor_f32(buf: bytes, abs_off: int, dtype: int, rows: int, cols: int) bytes {
+    if (rows <= 0) or (cols <= 0) { return bytes_new(0) }
+    max_elems = 9223372036854775807 / 4
+    if rows > (max_elems / cols) { return bytes_new(0) }
+    total = rows * cols
+    if total <= 0 { return bytes_new(0) }
+    if dtype == 0 {
+        # F32: direct copy (4 bytes/elem)
+        return bytes_slice(buf, abs_off, abs_off + (total * 4))
+    }
+    out = bytes_new(total * 4)
+    if dtype == 1 {
+        # F16 -> F32
+        pos = abs_off
+        for _i in 0..total {
+            bytes_push_f32(out, sparow_bits_to_f16(_sw_load_u16(buf, pos)))
+            pos += 2
+        }
+        return out
+    }
+    if dtype == 2 {
+        # BF16 -> F32
+        pos = abs_off
+        for _i in 0..total {
+            bytes_push_f32(out, sparow_bits_to_bf16(_sw_load_u16(buf, pos)))
+            pos += 2
+        }
+        return out
+    }
+    if dtype == 8 {
+        # F64 -> F32
+        pos = abs_off
+        for _i in 0..total {
+            bytes_push_f32(out, sparow_bits_to_f64(_sw_load_u64(buf, pos)))
+            pos += 8
+        }
+        return out
+    }
+    # Quantized dtypes (Q8_0, Q4_0, Q4_K, TQ1_58): decode via reference f64 decoder then pack f32
+    t = _sw_decode_tensor_f64(buf, abs_off, dtype, rows, cols)
+    for r in 0..rows {
+        for c in 0..cols {
+            bytes_push_f32(out, tensor_get(t, r, c))
+        }
+    }
+    tensor_free(t)
+    return out
+}
+
+# -----------------------------------------------------------------------------
+# 5. SparowFile — Zero-Deserialization `.sparow` v2.0 / v2.1 Reader & Post-Quantum Verifier
+# -----------------------------------------------------------------------------
+
+record SparowFile {
+    buf: bytes
+    valid: bool
+
+    version_major: int
+    version_minor: int
+    file_kind: int
+    arch_id: int
+    domain_kind: int
+    domain_flags: int
+    flags: int
+    tensor_count: int
+    alignment: int
+    hyperparams_offset: int
+    tensor_dir_offset: int
+    tokenizer_offset: int
+    contract_offset: int
+    contract_len: int
+    dfa_offset: int
+    dfa_len: int
+    tee_offset: int
+    tee_len: int
+    metadata_offset: int
+    data_offset: int
+    integrity_offset: int
+    total_file_size: int
+    base_model_hash: bytes
+
+    vocab_size: int
+    hidden_dim: int
+    ffn_dim: int
+    max_seq_len: int
+    num_layers: int
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    num_experts: int
+    experts_per_tok: int
+    lora_rank: int
+    act_norm_flags: int
+    rope_theta: float
+    norm_eps: float
+    lora_alpha: float
+    rope_scale: float
+
+    contract_version: int
+    contract_policy_epoch: int
+    contract_max_arena_bytes: int
+
+    dfa_version: int
+    dfa_num_states: int
+    dfa_vocab_size: int
+    dfa_words_per_state: int
+    dfa_start_state: int
+    dfa_flags: int
+
+    snam_offset: int
+    snam_str_base: int
+
+    fn open_bytes(data: bytes) bool {
+        valid = false
+        buf = data
+        contract_version = 0
+        contract_policy_epoch = 0
+        contract_max_arena_bytes = 0
+        dfa_version = 0
+        dfa_num_states = 0
+        dfa_vocab_size = 0
+        dfa_words_per_state = 0
+        dfa_start_state = 0
+        dfa_flags = 0
+        snam_offset = 0
+        snam_str_base = 0
+
+        n = len(data)
+        if n < 256 { return false }
+        # Validate magic "SPRW"
+        if (bytes_get(data, 0) != 0x53) or (bytes_get(data, 1) != 0x50) { return false }
+        if (bytes_get(data, 2) != 0x52) or (bytes_get(data, 3) != 0x57) { return false }
+
+        version_major = _sw_load_u16(data, 0x04)
+        version_minor = _sw_load_u16(data, 0x06)
+        if (version_major != 2) or ((version_minor != 0) and (version_minor != 1)) { return false }
+
+        file_kind = _sw_load_u16(data, 0x08)
+        arch_id = _sw_load_u16(data, 0x0A)
+        domain_kind = _sw_load_u16(data, 0x0C)
+        domain_flags = _sw_load_u16(data, 0x0E)
+        flags = _sw_load_u32(data, 0x10)
+        tensor_count = _sw_load_u32(data, 0x14)
+        alignment = _sw_load_u32(data, 0x18)
+        hyperparams_offset = _sw_load_u32(data, 0x1C)
+        tensor_dir_offset = _sw_load_u32(data, 0x20)
+        tokenizer_offset = _sw_load_u32(data, 0x24)
+        contract_offset = _sw_load_u32(data, 0x28)
+        contract_len = _sw_load_u32(data, 0x2C)
+        dfa_offset = _sw_load_u32(data, 0x30)
+        dfa_len = _sw_load_u32(data, 0x34)
+        tee_offset = _sw_load_u32(data, 0x38)
+        metadata_offset = _sw_load_u32(data, 0x3C)
+        data_offset = _sw_load_u64(data, 0x40)
+        integrity_offset = _sw_load_u64(data, 0x48)
+        total_file_size = _sw_load_u64(data, 0x50)
+        tee_len = _sw_load_u32(data, 0x58)
+        reserved = _sw_load_u32(data, 0x5C)
+        base_model_hash = bytes_slice(data, 0x60, 0x80)
+
+        # Fail-closed core header validation
+        if (file_kind < 1) or (file_kind > 6) { return false }
+        if (arch_id < 1) or (arch_id > 6) { return false }
+        if (domain_kind < 0) or (domain_kind > 5) { return false }
+        if (domain_flags < 0) or (domain_flags > 15) { return false }
+        if (domain_flags & 8) != 0 { return false }
+        if (tee_offset != 0) or (tee_len != 0) { return false }
+        if reserved != 0 { return false }
+        if version_minor == 0 {
+            if (flags < 0) or ((flags & 47) != flags) { return false }
+            if metadata_offset != 0 { return false }
+        } else {
+            if (flags < 0) or ((flags & 63) != flags) { return false }
+            if ((flags & 16) != 0) != (metadata_offset != 0) { return false }
+        }
+        if total_file_size != n { return false }
+        if ((alignment < 64) or (alignment > 65536)) or ((alignment & (alignment - 1)) != 0) { return false }
+        if (tensor_count < 0) or (tensor_count > 1048576) { return false }
+        if (hyperparams_offset < 128) or (tensor_dir_offset < 128) { return false }
+        if (data_offset < 128) or (data_offset > n) { return false }
+        if (data_offset % alignment) != 0 { return false }
+        if (integrity_offset < data_offset) or (integrity_offset > n) { return false }
+        if (integrity_offset & 7) != 0 { return false }
+        if (hyperparams_offset > data_offset) or ((data_offset - hyperparams_offset) < 128) { return false }
+        if (hyperparams_offset + 128) > tensor_dir_offset { return false }
+        if (tensor_dir_offset > data_offset) or ((data_offset - tensor_dir_offset) < (tensor_count * 64)) { return false }
+
+        # Validate base_model_blake3 presence rules: all-zero for Base(1)/ASR_Base(5), non-zero for LoRA(2)/Draft(4)/ASR_LangPack(6)
+        base_nonzero = false
+        for bi in 0..32 {
+            if bytes_get(data, 0x60 + bi) != 0 {
+                base_nonzero = true
+                break
+            }
+        }
+        if ((file_kind == 1) or (file_kind == 5)) and base_nonzero { return false }
+        if (((file_kind == 2) or (file_kind == 4)) or (file_kind == 6)) and (not base_nonzero) { return false }
+
+        # Parse HyperParams Block (128 bytes) before validating Tokenizer & DFA vocab sizes
+        hp = hyperparams_offset
+        vocab_size = _sw_load_u32(data, hp + 0x00)
+        hidden_dim = _sw_load_u32(data, hp + 0x04)
+        ffn_dim = _sw_load_u32(data, hp + 0x08)
+        max_seq_len = _sw_load_u32(data, hp + 0x0C)
+        num_layers = _sw_load_u16(data, hp + 0x10)
+        num_heads = _sw_load_u16(data, hp + 0x12)
+        num_kv_heads = _sw_load_u16(data, hp + 0x14)
+        head_dim = _sw_load_u16(data, hp + 0x16)
+        num_experts = _sw_load_u16(data, hp + 0x18)
+        experts_per_tok = _sw_load_u16(data, hp + 0x1A)
+        lora_rank = _sw_load_u16(data, hp + 0x1C)
+        act_norm_flags = _sw_load_u16(data, hp + 0x1E)
+        rope_theta = sparow_bits_to_f32(_sw_load_u32(data, hp + 0x20))
+        norm_eps = sparow_bits_to_f32(_sw_load_u32(data, hp + 0x24))
+        lora_alpha = sparow_bits_to_f32(_sw_load_u32(data, hp + 0x28))
+        rope_scale = sparow_bits_to_f32(_sw_load_u32(data, hp + 0x2C))
+
+        # Two-way presence flag validation
+        if ((flags & 8) != 0) != (tokenizer_offset != 0) { return false }
+        if (contract_offset == 0) != (contract_len == 0) { return false }
+        if ((domain_flags & 4) != 0) != (contract_offset != 0) { return false }
+        if (dfa_offset == 0) != (dfa_len == 0) { return false }
+        if ((domain_flags & 2) != 0) != (dfa_offset != 0) { return false }
+
+        # Strictly ascending, 8B-aligned, non-overlapping pre-data sections with zero-verified padding:
+        # 128 <= hyperparams <= dir <= tokenizer <= contract <= dfa <= metadata < data_offset
+        for zp in 128..hyperparams_offset {
+            if bytes_get(data, zp) != 0 { return false }
+        }
+        for zp in (hyperparams_offset + 128)..tensor_dir_offset {
+            if bytes_get(data, zp) != 0 { return false }
+        }
+        sec_cursor = tensor_dir_offset + (tensor_count * 64)
+
+        # Validate optional Tokenizer Slab
+        if tokenizer_offset != 0 {
+            if (tokenizer_offset & 7) != 0 { return false }
+            if (tokenizer_offset < sec_cursor) or (tokenizer_offset >= data_offset) { return false }
+            for zp in sec_cursor..tokenizer_offset {
+                if bytes_get(data, zp) != 0 { return false }
+            }
+            if (data_offset - tokenizer_offset) < 40 { return false }
+            t_vc = _sw_load_u32(data, tokenizer_offset + 4)
+            if (t_vc < 0) or (t_vc > 1048576) { return false }
+            if (vocab_size > 0) and (t_vc != vocab_size) { return false }
+            t_off_base = tokenizer_offset + 40
+            t_tb_base = (t_off_base + ((t_vc + 1) * 4)) + (t_vc * 4)
+            if (t_tb_base < t_off_base) or (t_tb_base > data_offset) { return false }
+            t_str_tot = _sw_load_u32(data, t_off_base + (t_vc * 4))
+            if (t_str_tot < 0) or (t_str_tot > (data_offset - t_tb_base)) { return false }
+            if _sw_load_u32(data, t_off_base) != 0 { return false }
+            prev_to = 0
+            for ti in 1..(t_vc + 1) {
+                cur_to = _sw_load_u32(data, t_off_base + (ti * 4))
+                if (cur_to < prev_to) or (cur_to > t_str_tot) { return false }
+                prev_to = cur_to
+            }
+            sec_cursor = t_tb_base + t_str_tot
+        }
+
+        # Validate optional "SCNT" Domain Contract Block
+        if contract_offset != 0 {
+            if (contract_offset & 7) != 0 { return false }
+            if (contract_offset < sec_cursor) or (contract_offset > data_offset) { return false }
+            for zp in sec_cursor..contract_offset {
+                if bytes_get(data, zp) != 0 { return false }
+            }
+            if (contract_len < 24) or (contract_len > (data_offset - contract_offset)) { return false }
+            scnt_meta = ints_new(4)
+            if not _sw_parse_scnt_header(data, contract_offset, contract_len, domain_kind, scnt_meta) { return false }
+            contract_version = scnt_meta[0]
+            contract_policy_epoch = scnt_meta[1]
+            contract_max_arena_bytes = scnt_meta[2]
+            sec_cursor = contract_offset + contract_len
+        }
+
+        # Validate optional versioned "SDFA" Bitmask & Transition Table
+        if dfa_offset != 0 {
+            if (dfa_offset & 7) != 0 { return false }
+            if (dfa_offset < sec_cursor) or (dfa_offset > data_offset) { return false }
+            for zp in sec_cursor..dfa_offset {
+                if bytes_get(data, zp) != 0 { return false }
+            }
+            if (dfa_len < 24) or (dfa_len > (data_offset - dfa_offset)) { return false }
+            sdfa_meta = ints_new(6)
+            if not _sw_parse_sdfa_header(data, dfa_offset, dfa_len, sdfa_meta) { return false }
+            dfa_num_states = sdfa_meta[0]
+            dfa_vocab_size = sdfa_meta[1]
+            dfa_words_per_state = sdfa_meta[2]
+            dfa_start_state = sdfa_meta[3]
+            dfa_flags = sdfa_meta[4]
+            dfa_version = sdfa_meta[5]
+            if (vocab_size > 0) and (dfa_vocab_size != vocab_size) { return false }
+            sec_cursor = dfa_offset + dfa_len
+        }
+
+        # Validate optional Metadata / v2.1 "SNAM" Extension Tensor Name Slab
+        if metadata_offset != 0 {
+            if (metadata_offset & 7) != 0 { return false }
+            if (metadata_offset < sec_cursor) or (metadata_offset >= data_offset) { return false }
+            if not _sw_is_all_zero(data, sec_cursor, metadata_offset) { return false }
+            if (flags & 16) != 0 {
+                snam_meta = ints_new(2)
+                if not _sw_validate_snam(data, metadata_offset, data_offset, tensor_dir_offset, tensor_count, snam_meta) {
+                    return false
+                }
+                snam_offset = metadata_offset
+                snam_str_base = snam_meta[0]
+                sec_cursor = snam_meta[1]
+            }
+        }
+        # Zero-verify any trailing pre-data padding between sec_cursor and data_offset
+        if not _sw_is_all_zero(data, sec_cursor, data_offset) { return false }
+
+        # Validate Integrity & Post-Quantum Signature Trailer exact bounds & fail-closed policy
+        digests_len = 32 + (32 * tensor_count)
+        if digests_len > (n - integrity_offset) { return false }
+        sig_hdr_off = integrity_offset + digests_len
+        if 36 > (n - sig_hdr_off) { return false }
+        sig_alg = _sw_load_u16(data, sig_hdr_off)
+        sig_len = _sw_load_u16(data, sig_hdr_off + 2)
+        sig_flag_bits = flags & 38
+        req_sig = sparow_requires_signature(domain_kind, domain_flags)
+        if req_sig {
+            if (sig_alg != 1) and ((sig_alg != 2) and (sig_alg != 3)) { return false }
+        }
+        if sig_alg == 0 {
+            if (sig_len != 0) or (sig_flag_bits != 0) { return false }
+            for k in 0..32 {
+                if bytes_get(data, (sig_hdr_off + 4) + k) != 0 { return false }
+            }
+        } elif sig_alg == 1 {
+            if (sig_len != 3309) or (sig_flag_bits != 2) { return false }
+        } elif sig_alg == 2 {
+            if (sig_len != 4627) or (sig_flag_bits != 4) { return false }
+        } elif sig_alg == 3 {
+            if (sig_len != 49856) or (sig_flag_bits != 32) { return false }
+        } else {
+            return false
+        }
+        trailer_size = (digests_len + 36) + sig_len
+        if (integrity_offset + trailer_size) != total_file_size { return false }
+
+        # Validate TensorDesc directory: strict ascending (layer_id, role_id, expert_id),
+        # dtype/shape/alignment/reserved/byte_length checks, non-overlapping ascending payload ranges,
+        # and zero-verified inter-tensor & trailing padding in [data_offset .. integrity_offset).
+        data_region = integrity_offset - data_offset
+        shape2 = ints_new(2)
+        prev_data_end = data_offset
+        for i in 0..tensor_count {
+            pi = tensor_dir_offset + (i * 64)
+            role_i = _sw_load_u16(data, pi + 2)
+            if (role_i == SPAROW_ROLE_CUSTOM()) and (snam_offset == 0) { return false }
+            dt = bytes_get(data, pi + 0x06)
+            if not _sw_fold_desc_shape(data, pi, shape2) { return false }
+            exp_bl = sparow_tensor_expected_bytes(dt, shape2[0], shape2[1])
+            if exp_bl <= 0 { return false }
+            ro = _sw_load_u64(data, pi + 0x18)
+            bl = _sw_load_u64(data, pi + 0x20)
+            td_flags = _sw_load_u16(data, pi + 0x2E)
+            if (ro < 0) or (bl != exp_bl) { return false }
+            if (ro & 63) != 0 { return false }
+            if ((td_flags & 2) != 0) and ((ro & 16383) != 0) { return false }
+            if (ro > data_region) or (bl > (data_region - ro)) { return false }
+            for rz in 0..12 {
+                if bytes_get(data, (pi + 0x34) + rz) != 0 { return false }
+            }
+            if i > 0 {
+                p0 = tensor_dir_offset + ((i - 1) * 64)
+                cmp = _sw_desc_cmp(
+                    _sw_load_i16(data, p0), _sw_load_u16(data, p0 + 2), _sw_load_u16(data, p0 + 4),
+                    _sw_load_i16(data, pi), _sw_load_u16(data, pi + 2), _sw_load_u16(data, pi + 4)
+                )
+                if cmp >= 0 { return false }
+            }
+            abs_off = data_offset + ro
+            if abs_off < prev_data_end { return false }
+            if not _sw_is_all_zero(data, prev_data_end, abs_off) { return false }
+            prev_data_end = abs_off + bl
+        }
+        if not _sw_is_all_zero(data, prev_data_end, integrity_offset) { return false }
+
+        valid = true
+        return true
+    }
+
+    fn header_meta_hash() bytes {
+        if (not valid) or ((integrity_offset + 32) > len(buf)) {
+            return bytes_new(0)
+        }
+        return bytes_slice(buf, integrity_offset, integrity_offset + 32)
+    }
+
+    fn content_hash() bytes {
+        # Full-weight BLAKE3 commitment over header_meta_blake3 || tensor_digests[0..tensor_count-1].
+        # SECURITY PRECONDITION: Call `verify_mldsa65(pk1952)` AND `verify_all_tensors()`
+        # BEFORE trusting `content_hash()` as a LoRA/Draft `base_model_blake3` pin.
+        if not valid { return bytes_new(0) }
+        n = len(buf)
+        if (tensor_count < 0) or (tensor_count > 1048576) { return bytes_new(0) }
+        digests_len = 32 + (32 * tensor_count)
+        if (integrity_offset < 0) or (integrity_offset > n) { return bytes_new(0) }
+        if digests_len > (n - integrity_offset) { return bytes_new(0) }
+        sign_msg = bytes_slice(buf, integrity_offset, integrity_offset + digests_len)
+        return blake3_bytes(sign_msg)
+    }
+
+    fn signer_key_id() bytes {
+        if not valid { return bytes_new(0) }
+        sig_hdr_off = integrity_offset + (32 + (32 * tensor_count))
+        if (sig_hdr_off + 36) > len(buf) { return bytes_new(0) }
+        return bytes_slice(buf, sig_hdr_off + 4, sig_hdr_off + 36)
+    }
+
+    fn sig_alg() int {
+        if not valid { return -1 }
+        sig_hdr_off = integrity_offset + (32 + (32 * tensor_count))
+        if (sig_hdr_off + 4) > len(buf) { return -1 }
+        return _sw_load_u16(buf, sig_hdr_off)
+    }
+
+    fn verify_mldsa65(expected_pk1952: bytes) bool {
+        if not valid { return false }
+        if len(expected_pk1952) != 1952 { return false }
+        t1_or = 0
+        for i in 32..1952 { t1_or = t1_or | bytes_get(expected_pk1952, i) }
+        if t1_or == 0 { return false }
+        n = len(buf)
+        if (tensor_count < 0) or (tensor_count > 1048576) { return false }
+        digests_len = 32 + (32 * tensor_count)
+        if (integrity_offset < 0) or (integrity_offset > n) { return false }
+        if digests_len > (n - integrity_offset) { return false }
+        sig_hdr_off = integrity_offset + digests_len
+        if 3345 > (n - sig_hdr_off) { return false }
+
+        # Phase 1a: Recompute header_meta_blake3 over [0..data_offset)
+        got_hdr_hash = blake3_bytes(bytes_slice(buf, 0, data_offset))
+        exp_hdr_hash = bytes_slice(buf, integrity_offset, integrity_offset + 32)
+        if not ct_eq_bytes(got_hdr_hash, exp_hdr_hash) { return false }
+
+        # Phase 1b: Verify FIPS 204 ML-DSA-65 signature over header_meta_blake3 || tensor_digests
+        sa = _sw_load_u16(buf, sig_hdr_off)
+        sig_len = _sw_load_u16(buf, sig_hdr_off + 2)
+        if ((sa != 1) or (sig_len != 3309)) or ((flags & 38) != 2) { return false }
+
+        exp_key_id = blake3_bytes(expected_pk1952)
+        got_key_id = bytes_slice(buf, sig_hdr_off + 4, sig_hdr_off + 36)
+        if not ct_eq_bytes(got_key_id, exp_key_id) { return false }
+
+        sig3309 = bytes_slice(buf, sig_hdr_off + 36, sig_hdr_off + 3345)
+        sign_msg = bytes_slice(buf, integrity_offset, integrity_offset + digests_len)
+        ctx = str_to_bytes("spar.sparow/v2")
+        return ml_dsa_65_verify(expected_pk1952, sign_msg, ctx, sig3309)
+    }
+
+    fn verify_mldsa87(expected_pk2592: bytes) bool {
+        if not valid { return false }
+        if len(expected_pk2592) != 2592 { return false }
+        t1_or = 0
+        for i in 32..2592 { t1_or = t1_or | bytes_get(expected_pk2592, i) }
+        if t1_or == 0 { return false }
+        n = len(buf)
+        if (tensor_count < 0) or (tensor_count > 1048576) { return false }
+        digests_len = 32 + (32 * tensor_count)
+        if (integrity_offset < 0) or (integrity_offset > n) { return false }
+        if digests_len > (n - integrity_offset) { return false }
+        sig_hdr_off = integrity_offset + digests_len
+        if 4663 > (n - sig_hdr_off) { return false }
+
+        # Phase 1a: Recompute header_meta_blake3 over [0..data_offset)
+        got_hdr_hash = blake3_bytes(bytes_slice(buf, 0, data_offset))
+        exp_hdr_hash = bytes_slice(buf, integrity_offset, integrity_offset + 32)
+        if not ct_eq_bytes(got_hdr_hash, exp_hdr_hash) { return false }
+
+        # Phase 1b: Verify FIPS 204 ML-DSA-87 signature over header_meta_blake3 || tensor_digests
+        sa = _sw_load_u16(buf, sig_hdr_off)
+        sig_len = _sw_load_u16(buf, sig_hdr_off + 2)
+        if ((sa != 2) or (sig_len != 4627)) or ((flags & 38) != 4) { return false }
+
+        exp_key_id = blake3_bytes(expected_pk2592)
+        got_key_id = bytes_slice(buf, sig_hdr_off + 4, sig_hdr_off + 36)
+        if not ct_eq_bytes(got_key_id, exp_key_id) { return false }
+
+        sig4627 = bytes_slice(buf, sig_hdr_off + 36, sig_hdr_off + 4663)
+        sign_msg = bytes_slice(buf, integrity_offset, integrity_offset + digests_len)
+        ctx = str_to_bytes("spar.sparow/v2")
+        return ml_dsa_87_verify(expected_pk2592, sign_msg, ctx, sig4627)
+    }
+
+    fn verify_slhdsa256f(expected_pk64: bytes) bool {
+        if not valid { return false }
+        if len(expected_pk64) != 64 { return false }
+        if bytes_is_all_zero(expected_pk64) { return false }
+        n = len(buf)
+        if (tensor_count < 0) or (tensor_count > 1048576) { return false }
+        digests_len = 32 + (32 * tensor_count)
+        if (integrity_offset < 0) or (integrity_offset > n) { return false }
+        if digests_len > (n - integrity_offset) { return false }
+        sig_hdr_off = integrity_offset + digests_len
+        if 49892 > (n - sig_hdr_off) { return false }
+
+        # Phase 1a: Recompute header_meta_blake3 over [0..data_offset)
+        got_hdr_hash = blake3_bytes(bytes_slice(buf, 0, data_offset))
+        exp_hdr_hash = bytes_slice(buf, integrity_offset, integrity_offset + 32)
+        if not ct_eq_bytes(got_hdr_hash, exp_hdr_hash) { return false }
+
+        # Phase 1b: Verify FIPS 205 SLH-DSA-SHA2-256f signature over header_meta_blake3 || tensor_digests
+        sa = _sw_load_u16(buf, sig_hdr_off)
+        sig_len = _sw_load_u16(buf, sig_hdr_off + 2)
+        if ((sa != 3) or (sig_len != 49856)) or ((flags & 38) != 32) { return false }
+
+        exp_key_id = blake3_bytes(expected_pk64)
+        got_key_id = bytes_slice(buf, sig_hdr_off + 4, sig_hdr_off + 36)
+        if not ct_eq_bytes(got_key_id, exp_key_id) { return false }
+
+        sig49856 = bytes_slice(buf, sig_hdr_off + 36, sig_hdr_off + 49892)
+        sign_msg = bytes_slice(buf, integrity_offset, integrity_offset + digests_len)
+        ctx = str_to_bytes("spar.sparow/v2")
+        return slh_dsa_sha2_256f_verify(expected_pk64, sign_msg, ctx, sig49856)
+    }
+
+    # CNSA 2.0 Level 5 fail-closed verifier: accepts ONLY ML-DSA-87 (sig_alg=2) or SLH-DSA-SHA2-256f (sig_alg=3).
+    # Rejects unsigned (0) and ML-DSA-65 (1) fail-closed.
+    fn verify_cnsa20(expected_pk: bytes) bool {
+        if not valid { return false }
+        sa = sig_alg()
+        if sa == 2 {
+            if len(expected_pk) != 2592 { return false }
+            return verify_mldsa87(expected_pk)
+        }
+        if sa == 3 {
+            if len(expected_pk) != 64 { return false }
+            return verify_slhdsa256f(expected_pk)
+        }
+        return false
+    }
+
+    fn verify_header_and_sig(expected_pk1952: bytes) bool {
+        return verify_mldsa65(expected_pk1952)
+    }
+
+    fn verify_unsigned() bool {
+        if not valid { return false }
+        if sparow_requires_signature(domain_kind, domain_flags) { return false }
+        n = len(buf)
+        digests_len = 32 + (32 * tensor_count)
+        if (integrity_offset < 0) or (integrity_offset > n) { return false }
+        if digests_len > (n - integrity_offset) { return false }
+        sig_hdr_off = integrity_offset + digests_len
+        if 36 > (n - sig_hdr_off) { return false }
+        sa = _sw_load_u16(buf, sig_hdr_off)
+        sig_len = _sw_load_u16(buf, sig_hdr_off + 2)
+        if ((sa != 0) or (sig_len != 0)) or ((flags & 38) != 0) { return false }
+        for k in 0..32 {
+            if bytes_get(buf, (sig_hdr_off + 4) + k) != 0 { return false }
+        }
+        got_hdr_hash = blake3_bytes(bytes_slice(buf, 0, data_offset))
+        exp_hdr_hash = bytes_slice(buf, integrity_offset, integrity_offset + 32)
+        return ct_eq_bytes(got_hdr_hash, exp_hdr_hash)
+    }
+
+    fn verify_tensor(idx: int) bool {
+        if (not valid) or ((idx < 0) or (idx >= tensor_count)) { return false }
+        doff = tensor_dir_offset + (idx * 64)
+        rel_off = _sw_load_u64(buf, doff + 0x18)
+        blen = _sw_load_u64(buf, doff + 0x20)
+        data_region = integrity_offset - data_offset
+        if (rel_off < 0) or (blen < 0) { return false }
+        if rel_off > data_region { return false }
+        if blen > (data_region - rel_off) { return false }
+        abs_off = data_offset + rel_off
+
+        tdig_off = (integrity_offset + 32) + (idx * 32)
+        if (tdig_off < integrity_offset) or ((tdig_off > len(buf)) or (32 > (len(buf) - tdig_off))) { return false }
+        exp_dig = bytes_slice(buf, tdig_off, tdig_off + 32)
+        got_dig = blake3_bytes(bytes_view(buf, abs_off, abs_off + blen))
+        return ct_eq_bytes(got_dig, exp_dig)
+    }
+
+    fn verify_all_tensors() bool {
+        if not valid { return false }
+        for i in 0..tensor_count {
+            if not verify_tensor(i) { return false }
+        }
+        return true
+    }
+
+    fn verify_lora_pin(base_hash: bytes) bool {
+        if not valid { return false }
+        if file_kind != 2 { return false }
+        if len(base_hash) != 32 { return false }
+        return ct_eq_bytes(base_model_hash, base_hash)
+    }
+
+    fn verify_base_pin(base_hash: bytes) bool {
+        if not valid { return false }
+        if (file_kind != 2) and (file_kind != 4) { return false }
+        if len(base_hash) != 32 { return false }
+        return ct_eq_bytes(base_model_hash, base_hash)
+    }
+
+    fn find_tensor(layer_id: int, role_id: int, expert_id: int) int {
+        if (not valid) or (tensor_count <= 0) { return -1 }
+        lo = 0
+        hi = tensor_count - 1
+        for lo <= hi {
+            mid = lo + ((hi - lo) / 2)
+            p = tensor_dir_offset + (mid * 64)
+            ml = _sw_load_i16(buf, p)
+            mr = _sw_load_u16(buf, p + 2)
+            me = _sw_load_u16(buf, p + 4)
+            cmp = _sw_desc_cmp(ml, mr, me, layer_id, role_id, expert_id)
+            if cmp == 0 { return mid }
+            if cmp < 0 {
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return -1
+    }
+
+    fn tensor_dtype(idx: int) int {
+        if not valid { return -1 }
+        if (idx < 0) or (idx >= tensor_count) { return -1 }
+        return bytes_get(buf, (tensor_dir_offset + (idx * 64)) + 0x06)
+    }
+
+    fn tensor_rows(idx: int) int {
+        if not valid { return -1 }
+        if (idx < 0) or (idx >= tensor_count) { return 0 }
+        p = tensor_dir_offset + (idx * 64)
+        shp = ints_new(2)
+        if not _sw_fold_desc_shape(buf, p, shp) { return 0 }
+        return shp[0]
+    }
+
+    fn tensor_cols(idx: int) int {
+        if not valid { return -1 }
+        if (idx < 0) or (idx >= tensor_count) { return 0 }
+        p = tensor_dir_offset + (idx * 64)
+        shp = ints_new(2)
+        if not _sw_fold_desc_shape(buf, p, shp) { return 0 }
+        return shp[1]
+    }
+
+    fn tensor_abs_offset(idx: int) int {
+        if not valid { return -1 }
+        if (idx < 0) or (idx >= tensor_count) { return -1 }
+        p = tensor_dir_offset + (idx * 64)
+        rel_off = _sw_load_u64(buf, p + 0x18)
+        if (rel_off < 0) or (rel_off > (integrity_offset - data_offset)) { return -1 }
+        return data_offset + rel_off
+    }
+
+    fn tensor_byte_length(idx: int) int {
+        if not valid { return -1 }
+        if (idx < 0) or (idx >= tensor_count) { return 0 }
+        p = tensor_dir_offset + (idx * 64)
+        return _sw_load_u64(buf, p + 0x20)
+    }
+
+    fn read_tensor_f64(idx: int) Tensor {
+        if (not valid) or ((idx < 0) or (idx >= tensor_count)) {
+            return tensor_zeros(1, 1)
+        }
+        p = tensor_dir_offset + (idx * 64)
+        dtype = bytes_get(buf, p + 0x06)
+        shp = ints_new(2)
+        if not _sw_fold_desc_shape(buf, p, shp) {
+            return tensor_zeros(1, 1)
+        }
+        rows = shp[0]
+        cols = shp[1]
+        if (rows <= 0) or (cols <= 0) {
+            return tensor_zeros(1, 1)
+        }
+        rel_off = _sw_load_u64(buf, p + 0x18)
+        blen = _sw_load_u64(buf, p + 0x20)
+        data_region = integrity_offset - data_offset
+        if (rel_off < 0) or (blen < 0) {
+            return tensor_zeros(1, 1)
+        }
+        if (rel_off > data_region) or (blen > (data_region - rel_off)) {
+            return tensor_zeros(1, 1)
+        }
+        abs_off = data_offset + rel_off
+        avail = integrity_offset - abs_off
+        required_bytes = sparow_tensor_expected_bytes(dtype, rows, cols)
+        if (required_bytes <= 0) or ((required_bytes > blen) or (required_bytes > avail)) {
+            return tensor_zeros(1, 1)
+        }
+        return _sw_decode_tensor_f64(buf, abs_off, dtype, rows, cols)
+    }
+
+    fn read_tensor_raw(idx: int) bytes {
+        if (not valid) or ((idx < 0) or (idx >= tensor_count)) {
+            return bytes_new(0)
+        }
+        p = tensor_dir_offset + (idx * 64)
+        rel_off = _sw_load_u64(buf, p + 0x18)
+        blen = _sw_load_u64(buf, p + 0x20)
+        data_region = integrity_offset - data_offset
+        if (rel_off < 0) or (blen < 0) {
+            return bytes_new(0)
+        }
+        if (rel_off > data_region) or (blen > (data_region - rel_off)) {
+            return bytes_new(0)
+        }
+        abs_off = data_offset + rel_off
+        return bytes_slice(buf, abs_off, abs_off + blen)
+    }
+
+    # Zero-copy read-only hardware-protected view into the tensor payload inside `buf` (0 heap copy!).
+    fn read_tensor_view(idx: int) bytes {
+        if (not valid) or ((idx < 0) or (idx >= tensor_count)) {
+            return bytes_new(0)
+        }
+        p = tensor_dir_offset + (idx * 64)
+        rel_off = _sw_load_u64(buf, p + 0x18)
+        blen = _sw_load_u64(buf, p + 0x20)
+        data_region = integrity_offset - data_offset
+        if (rel_off < 0) or (blen < 0) {
+            return bytes_new(0)
+        }
+        if (rel_off > data_region) or (blen > (data_region - rel_off)) {
+            return bytes_new(0)
+        }
+        abs_off = data_offset + rel_off
+        return bytes_view(buf, abs_off, abs_off + blen)
+    }
+
+    # Decode tensor directly into contiguous little-endian IEEE-754 f32 `bytes` (4 bytes/elem) for SIMD f32 kernels.
+    fn read_tensor_f32(idx: int) bytes {
+        if (not valid) or ((idx < 0) or (idx >= tensor_count)) {
+            return bytes_new(0)
+        }
+        p = tensor_dir_offset + (idx * 64)
+        dtype = bytes_get(buf, p + 0x06)
+        shp = ints_new(2)
+        if not _sw_fold_desc_shape(buf, p, shp) {
+            return bytes_new(0)
+        }
+        rows = shp[0]
+        cols = shp[1]
+        if (rows <= 0) or (cols <= 0) {
+            return bytes_new(0)
+        }
+        rel_off = _sw_load_u64(buf, p + 0x18)
+        blen = _sw_load_u64(buf, p + 0x20)
+        data_region = integrity_offset - data_offset
+        if (rel_off < 0) or (blen < 0) {
+            return bytes_new(0)
+        }
+        if (rel_off > data_region) or (blen > (data_region - rel_off)) {
+            return bytes_new(0)
+        }
+        abs_off = data_offset + rel_off
+        avail = integrity_offset - abs_off
+        required_bytes = sparow_tensor_expected_bytes(dtype, rows, cols)
+        if (required_bytes <= 0) or ((required_bytes > blen) or (required_bytes > avail)) {
+            return bytes_new(0)
+        }
+        return _sw_decode_tensor_f32(buf, abs_off, dtype, rows, cols)
+    }
+
+    fn has_ext_names() bool {
+        return valid and ((snam_offset > 0) and ((flags & 16) != 0))
+    }
+
+    # O(1) lookup of extension tensor name from v2.1 "SNAM" slab (returns "" if unnamed or v2.0).
+    fn tensor_name(idx: int) str {
+        if (not has_ext_names()) or ((idx < 0) or (idx >= tensor_count)) { return "" }
+        off_base = snam_offset + 16
+        o0 = _sw_load_u32(buf, off_base + (idx * 4))
+        o1 = _sw_load_u32(buf, off_base + ((idx + 1) * 4))
+        if o1 <= o0 { return "" }
+        return str_slice(buf, snam_str_base + o0, snam_str_base + o1)
+    }
+
+    # Exact string lookup in v2.1 "SNAM" slab; returns sorted tensor index [0..tensor_count-1] or -1.
+    fn find_tensor_by_name(name: str) int {
+        nlen = len(name)
+        if (not has_ext_names()) or (nlen <= 0) { return -1 }
+        off_base = snam_offset + 16
+        for i in 0..tensor_count {
+            o0 = _sw_load_u32(buf, off_base + (i * 4))
+            o1 = _sw_load_u32(buf, off_base + ((i + 1) * 4))
+            if (o1 - o0) != nlen { continue }
+            same = true
+            for k in 0..nlen {
+                if bytes_get(buf, (snam_str_base + o0) + k) != str_byte(name, k) {
+                    same = false
+                    break
+                }
+            }
+            if same { return i }
+        }
+        return -1
+    }
+
+    fn has_contract() bool {
+        return valid and ((contract_offset > 0) and (contract_len >= 24))
+    }
+
+    fn contract_bytes() bytes {
+        if (not valid) or ((contract_offset <= 0) or (contract_len < 24)) {
+            return bytes_new(0)
+        }
+        if (contract_offset > data_offset) or (contract_len > (data_offset - contract_offset)) {
+            return bytes_new(0)
+        }
+        return bytes_slice(buf, contract_offset, contract_offset + contract_len)
+    }
+
+    fn contract_payload() bytes {
+        if (not valid) or ((contract_offset <= 0) or (contract_len < 24)) {
+            return bytes_new(0)
+        }
+        if (contract_offset > data_offset) or (contract_len > (data_offset - contract_offset)) {
+            return bytes_new(0)
+        }
+        return bytes_slice(buf, contract_offset + 24, contract_offset + contract_len)
+    }
+
+    fn has_dfa() bool {
+        return valid and ((dfa_offset > 0) and (dfa_len >= 24))
+    }
+
+    # O(1) zero-allocation DFA bitmask query; fail-closed (false) on invalid file/state/token.
+    pure fn dfa_allows(state: int, token_id: int) bool {
+        if (not valid) or (dfa_offset <= 0) { return false }
+        if (state < 0) or (state >= dfa_num_states) { return false }
+        if (token_id < 0) or (token_id >= dfa_vocab_size) { return false }
+        word_idx = token_id >> 6
+        bit_idx = token_id & 63
+        byte_off = ((dfa_offset + 24) + (((state * dfa_words_per_state) + word_idx) * 8)) + (bit_idx >> 3)
+        if (byte_off < 0) or (byte_off >= len(buf)) { return false }
+        b = bytes_get(buf, byte_off)
+        return ((b >> (bit_idx & 7)) & 1) != 0
+    }
+
+    # O(1) zero-allocation DFA state transition; fail-closed (-1) if disallowed or dead state (0xFFFF).
+    pure fn dfa_next(state: int, token_id: int) int {
+        if not dfa_allows(state, token_id) { return -1 }
+        if (dfa_flags & 1) == 0 { return state }
+        mask_bytes = (dfa_num_states * dfa_words_per_state) * 8
+        trans_base = (dfa_offset + 24) + mask_bytes
+        toff = trans_base + (((state * dfa_vocab_size) + token_id) * 2)
+        if (toff < 0) or ((toff + 1) >= len(buf)) { return -1 }
+        nxt = _sw_load_u16(buf, toff)
+        if nxt >= dfa_num_states { return -1 }
+        return nxt
+    }
+
+    fn tok_str(token_id: int) str {
+        if (not valid) or (tokenizer_offset <= 0) { return "" }
+        return sparow_tok_str(buf, tokenizer_offset, token_id)
+    }
+
+    fn vocab_list()[str] {
+        if (not valid) or (tokenizer_offset <= 0) { return seq_new(1) }
+        if (tokenizer_offset > data_offset) or ((data_offset - tokenizer_offset) < 40) { return seq_new(1) }
+        if (len(buf) - tokenizer_offset) < 40 { return seq_new(1) }
+        vc = _sw_load_u32(buf, tokenizer_offset + 4)
+        if (vc < 0) or (vc > 1048576) { return seq_new(1) }
+        if (vc * 4) > ((data_offset - tokenizer_offset) - 8) { return seq_new(1) }
+        out = seq_new(vc + 1)
+        for i in 0..vc {
+            push(out, sparow_tok_str(buf, tokenizer_offset, i))
+        }
+        return out
+    }
+
+    # Read per-token f32 merge scores from the Tokenizer Slab (returns empty slice if no tokenizer).
+    fn vocab_scores()[float] {
+        if (not valid) or (tokenizer_offset <= 0) { return seq_new(1) }
+        if (tokenizer_offset > data_offset) or ((data_offset - tokenizer_offset) < 40) { return seq_new(1) }
+        vc = _sw_load_u32(buf, tokenizer_offset + 4)
+        if (vc <= 0) or (vc > 1048576) { return seq_new(1) }
+        sc_base = (tokenizer_offset + 40) + ((vc + 1) * 4)
+        if (sc_base < 0) or ((sc_base + (vc * 4)) > data_offset) { return seq_new(1) }
+        out: [float] = seq_new(vc)
+        for i in 0..vc {
+            push(out, sparow_bits_to_f32(_sw_load_u32(buf, sc_base + (i * 4))))
+        }
+        return out
+    }
+}
+
+fn sparow_file_new() SparowFile {
+    return SparowFile(
+        buf: bytes_new(1),
+        valid: false,
+        version_major: 0,
+        version_minor: 0,
+        file_kind: 0,
+        arch_id: 0,
+        domain_kind: 0,
+        domain_flags: 0,
+        flags: 0,
+        tensor_count: 0,
+        alignment: 0,
+        hyperparams_offset: 0,
+        tensor_dir_offset: 0,
+        tokenizer_offset: 0,
+        contract_offset: 0,
+        contract_len: 0,
+        dfa_offset: 0,
+        dfa_len: 0,
+        tee_offset: 0,
+        tee_len: 0,
+        metadata_offset: 0,
+        data_offset: 0,
+        integrity_offset: 0,
+        total_file_size: 0,
+        base_model_hash: bytes_new(1),
+        vocab_size: 0,
+        hidden_dim: 0,
+        ffn_dim: 0,
+        max_seq_len: 0,
+        num_layers: 0,
+        num_heads: 0,
+        num_kv_heads: 0,
+        head_dim: 0,
+        num_experts: 0,
+        experts_per_tok: 0,
+        lora_rank: 0,
+        act_norm_flags: 0,
+        rope_theta: 10000.0,
+        norm_eps: 0.00001,
+        lora_alpha: 0.0,
+        rope_scale: 1.0,
+        contract_version: 0,
+        contract_policy_epoch: 0,
+        contract_max_arena_bytes: 0,
+        dfa_version: 0,
+        dfa_num_states: 0,
+        dfa_vocab_size: 0,
+        dfa_words_per_state: 0,
+        dfa_start_state: 0,
+        dfa_flags: 0,
+        snam_offset: 0,
+        snam_str_base: 0
+    )
+}
+
+# -----------------------------------------------------------------------------
+# 6. SparowLazyVerifier — Sub-Millisecond Cold-Start Verified-On-Demand Reader
+#    Verifies header + TensorDesc + "SNAM" + ML-DSA-65 signature ONCE at open
+#    (0 tensor payloads read!), then cryptographically BLAKE3-verifies each
+#    tensor payload on first touch and caches the proof per tensor index.
+#    SECURITY PRECONDITION: Caller MUST pass immutable `data` (`mmap_readonly`
+#    or read-only `bytes_view`) for the lifetime of `SparowLazyVerifier`.
+# -----------------------------------------------------------------------------
+
+record SparowLazyVerifier {
+    sf: SparowFile
+    header_verified: bool
+    sig_verified: bool
+    verified_bitmap: [int]
+    meta_cnt: [int]
+
+    fn is_tensor_verified(idx: int) bool {
+        if (not header_verified) or ((idx < 0) or ((idx >= sf.tensor_count) or (idx >= len(verified_bitmap)))) {
+            return false
+        }
+        return verified_bitmap[idx] == 1
+    }
+
+    fn verified_count() int {
+        if len(meta_cnt) < 1 { return 0 }
+        return meta_cnt[0]
+    }
+
+    fn ensure_tensor(idx: int) bool {
+        if (not header_verified) or ((idx < 0) or ((idx >= sf.tensor_count) or (idx >= len(verified_bitmap)))) {
+            return false
+        }
+        if verified_bitmap[idx] == 1 { return true }
+        if not sf.verify_tensor(idx) { return false }
+        ints_set(verified_bitmap, idx, 1)
+        if len(meta_cnt) >= 1 {
+            ints_set(meta_cnt, 0, meta_cnt[0] + 1)
+        }
+        return true
+    }
+
+    fn read_tensor_view_verified(idx: int) bytes ! str {
+        if not ensure_tensor(idx) {
+            fail "sparow lazy verifier: BLAKE3 tensor integrity check failed"
+        }
+        return sf.read_tensor_view(idx)
+    }
+
+    fn read_tensor_raw_verified(idx: int) bytes ! str {
+        if not ensure_tensor(idx) {
+            fail "sparow lazy verifier: BLAKE3 tensor integrity check failed"
+        }
+        return sf.read_tensor_raw(idx)
+    }
+
+    fn read_tensor_f32_verified(idx: int) bytes ! str {
+        if not ensure_tensor(idx) {
+            fail "sparow lazy verifier: BLAKE3 tensor integrity check failed"
+        }
+        return sf.read_tensor_f32(idx)
+    }
+
+    fn read_tensor_f64_verified(idx: int) Tensor ! str {
+        if not ensure_tensor(idx) {
+            fail "sparow lazy verifier: BLAKE3 tensor integrity check failed"
+        }
+        return sf.read_tensor_f64(idx)
+    }
+
+    fn find_tensor_by_name(name: str) int {
+        if not header_verified { return -1 }
+        return sf.find_tensor_by_name(name)
+    }
+
+    fn verify_remaining_all() bool {
+        if not header_verified { return false }
+        for i in 0..sf.tensor_count {
+            if not ensure_tensor(i) { return false }
+        }
+        return true
+    }
+
+    # Fail-closed full-weight `content_hash()`: verifies any remaining unverified tensors FIRST
+    # so callers can never trust a LoRA/Draft base pin over unverified `tensor_digests`.
+    fn content_hash_verified() bytes ! str {
+        if not verify_remaining_all() {
+            fail "sparow lazy verifier: cannot trust content_hash() before all tensors verify"
+        }
+        return sf.content_hash()
+    }
+}
+
+fn sparow_lazy_empty() SparowLazyVerifier {
+    mc = ints_new(1)
+    ints_set(mc, 0, 0)
+    return SparowLazyVerifier(
+        sf: sparow_file_new(),
+        header_verified: false,
+        sig_verified: false,
+        verified_bitmap: ints_new(1),
+        meta_cnt: mc
+    )
+}
+
+fn sparow_lazy_open_mldsa65(data: bytes, expected_pk1952: bytes) SparowLazyVerifier ! str {
+    sf = sparow_open_bytes(data)
+    if not sf.valid {
+        fail "sparow_lazy_open_mldsa65: invalid .sparow header or directory"
+    }
+    if not sf.verify_mldsa65(expected_pk1952) {
+        fail "sparow_lazy_open_mldsa65: ML-DSA-65 signature or header BLAKE3 verification failed"
+    }
+    bm = ints_new(sf.tensor_count + 1)
+    for i in 0..sf.tensor_count { ints_set(bm, i, 0) }
+    mc = ints_new(1)
+    ints_set(mc, 0, 0)
+    return SparowLazyVerifier(
+        sf: sf,
+        header_verified: true,
+        sig_verified: true,
+        verified_bitmap: bm,
+        meta_cnt: mc
+    )
+}
+
+fn sparow_lazy_open_mldsa87(data: bytes, expected_pk2592: bytes) SparowLazyVerifier ! str {
+    sf = sparow_open_bytes(data)
+    if not sf.valid {
+        fail "sparow_lazy_open_mldsa87: invalid .sparow header or directory"
+    }
+    if not sf.verify_mldsa87(expected_pk2592) {
+        fail "sparow_lazy_open_mldsa87: ML-DSA-87 signature or header BLAKE3 verification failed"
+    }
+    bm = ints_new(sf.tensor_count + 1)
+    for i in 0..sf.tensor_count { ints_set(bm, i, 0) }
+    mc = ints_new(1)
+    ints_set(mc, 0, 0)
+    return SparowLazyVerifier(
+        sf: sf,
+        header_verified: true,
+        sig_verified: true,
+        verified_bitmap: bm,
+        meta_cnt: mc
+    )
+}
+
+fn sparow_lazy_open_slhdsa256f(data: bytes, expected_pk64: bytes) SparowLazyVerifier ! str {
+    sf = sparow_open_bytes(data)
+    if not sf.valid {
+        fail "sparow_lazy_open_slhdsa256f: invalid .sparow header or directory"
+    }
+    if not sf.verify_slhdsa256f(expected_pk64) {
+        fail "sparow_lazy_open_slhdsa256f: SLH-DSA-SHA2-256f signature or header BLAKE3 verification failed"
+    }
+    bm = ints_new(sf.tensor_count + 1)
+    for i in 0..sf.tensor_count { ints_set(bm, i, 0) }
+    mc = ints_new(1)
+    ints_set(mc, 0, 0)
+    return SparowLazyVerifier(
+        sf: sf,
+        header_verified: true,
+        sig_verified: true,
+        verified_bitmap: bm,
+        meta_cnt: mc
+    )
+}
+
+fn sparow_lazy_open_cnsa20(data: bytes, expected_pk: bytes) SparowLazyVerifier ! str {
+    sf = sparow_open_bytes(data)
+    if not sf.valid {
+        fail "sparow_lazy_open_cnsa20: invalid .sparow header or directory"
+    }
+    if not sf.verify_cnsa20(expected_pk) {
+        fail "sparow_lazy_open_cnsa20: CNSA 2.0 Level 5 signature or header BLAKE3 verification failed"
+    }
+    bm = ints_new(sf.tensor_count + 1)
+    for i in 0..sf.tensor_count { ints_set(bm, i, 0) }
+    mc = ints_new(1)
+    ints_set(mc, 0, 0)
+    return SparowLazyVerifier(
+        sf: sf,
+        header_verified: true,
+        sig_verified: true,
+        verified_bitmap: bm,
+        meta_cnt: mc
+    )
+}
+
+fn sparow_lazy_open_unsigned(data: bytes) SparowLazyVerifier ! str {
+    sf = sparow_open_bytes(data)
+    if not sf.valid {
+        fail "sparow_lazy_open_unsigned: invalid .sparow header or directory"
+    }
+    if not sf.verify_unsigned() {
+        fail "sparow_lazy_open_unsigned: unsigned header verification failed or domain requires signature"
+    }
+    bm = ints_new(sf.tensor_count + 1)
+    for i in 0..sf.tensor_count { ints_set(bm, i, 0) }
+    mc = ints_new(1)
+    ints_set(mc, 0, 0)
+    return SparowLazyVerifier(
+        sf: sf,
+        header_verified: true,
+        sig_verified: false,
+        verified_bitmap: bm,
+        meta_cnt: mc
+    )
+}
+
+fn sparow_open_bytes(data: bytes) SparowFile {
+    sf = sparow_file_new()
+    _ = sf.open_bytes(data)
+    return sf
+}
+
+fn sparow_contract_bytes(sf: SparowFile) bytes {
+    return sf.contract_bytes()
+}
+
+fn sparow_contract_payload(sf: SparowFile) bytes {
+    return sf.contract_payload()
+}
+
+pure fn sparow_dfa_allows(sf: SparowFile, state: int, token_id: int) bool {
+    return sf.dfa_allows(state, token_id)
+}
+
+pure fn sparow_dfa_next(sf: SparowFile, state: int, token_id: int) int {
+    return sf.dfa_next(state, token_id)
+}

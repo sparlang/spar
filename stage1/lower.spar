@@ -1,0 +1,4548 @@
+# stage1/lower.spar — Module loader, generics/traits monomorphizer & json_decode<T> lowering
+# Copyright (c) 2026 Kirtan Desai (@kirtandesai) | SPDX-License-Identifier: Apache-2.0 OR MIT
+
+allow fs.read
+allow alloc
+allow env
+
+use common
+
+# =============================================================================
+# Spar Milestone 5 — Modules (`use <path> [allow <cap>, ...]`) &
+# Zero-Authority Capability Isolation (`E0406`, `E0801`)
+# =============================================================================
+#
+# Reserved Keyword Token:
+#   76 = `use` (in `lookup_kw`)
+#
+# Reserved State Slots (`st[115..121]`):
+#   st[115] = mod_count       (number of loaded modules, max 32)
+#   st[116] = cur_mod_id      (-1 in root file, 0..31 in imported module)
+#   st[117] = root_tok_end    (exclusive end token index of root file)
+#   st[118] = root_src_len    (byte length of root file in combined `src`)
+#   st[119] = scratch0        (scan_start / qualified call mod_id)
+#   st[120] = scratch1        (scan_end   / qualified call fn_pos)
+#   st[121] = scratch2        (parent_grant / qualified call fn_len)
+#
+# Reserved Table Region (`tbl[147456..163839]`):
+#   [147456 .. 147711] Module Table (32 modules * 8 ints)
+#     base = 147456 + (mod_id * 8)
+#       +0: name_pos          (short module name pos in `src`, e.g. "logger")
+#       +1: name_len          (short module name len)
+#       +2: granted_eff_mask  (explicitly granted capability bitmask, default 0)
+#       +3: tok_start         (inclusive start token index in `toks`)
+#       +4: tok_end           (exclusive end token index in `toks`)
+#       +5: fn_start          (first fid owned by module, -1 if none)
+#       +6: fn_end            (exclusive end fid owned by module, -1 if none)
+#       +7: reserved
+#
+#   [147712 .. 147839] Module Path & Source Span Table (32 modules * 4 ints)
+#     base = 147712 + (mod_id * 4)
+#       +0: path_pos          (full import path pos in `src`, e.g. "utils/logger")
+#       +1: path_len          (full import path len)
+#       +2: src_start         (inclusive byte offset in combined `src`)
+#       +3: src_end           (exclusive byte offset in combined `src`)
+#
+#   [147840 .. 147935] Diagnostic origins (32 modules * 3 ints)
+#     +0: word offset, +1: resolved path length, +2: end of verbatim source prefix
+#   [147936 .. 155647] Resolved path bytes, eight per word. Separate from portable
+#     spar.lock keys, whose root / SPAR_HOME prefixes are deliberately removed.
+#   [155648 .. 163839] Function-to-Module Owner Map (up to 8192 functions)
+#     tbl[155648 + fid] = mod_id (-1 for root file, 0..31 for imported module)
+# =============================================================================
+
+fn init_mod_src(raw: bytes) bytes {
+    n = len(raw)
+    buf = bytes_new(n + 8388608)
+    for i in 0..n {
+        bytes_push(buf, bytes_get(raw, i))
+    }
+    return buf
+}
+
+fn normalize_rel_path(p: bytes) bytes {
+    n = len(p)
+    out = bytes_new(n + 8)
+    is_abs = 0
+    if n > 0 and (bytes_get(p, 0) == 47 or bytes_get(p, 0) == 92) {
+        is_abs = 1
+    }
+    seg_s = ints_new(64)
+    seg_l = ints_new(64)
+    sc = 0
+    i = 0
+    for i < n {
+        for i < n and (bytes_get(p, i) == 47 or bytes_get(p, i) == 92) { i += 1 }
+        if i >= n { break }
+        s = i
+        for i < n and (bytes_get(p, i) != 47 and bytes_get(p, i) != 92) { i += 1 }
+        sl = i - s
+        if sl == 1 and bytes_get(p, s) == 46 {
+            continue
+        }
+        if sl == 2 and (bytes_get(p, s) == 46 and bytes_get(p, s + 1) == 46) {
+            if sc > 0 {
+                pl = seg_l[sc - 1]
+                ps = seg_s[sc - 1]
+                if not (pl == 2 and (bytes_get(p, ps) == 46 and bytes_get(p, ps + 1) == 46)) {
+                    sc -= 1
+                    continue
+                }
+            }
+            if is_abs == 1 { continue }
+        }
+        if sc < 64 {
+            ints_set(seg_s, sc, s)
+            ints_set(seg_l, sc, sl)
+            sc += 1
+        }
+    }
+    if is_abs == 1 { bytes_push(out, 47) }
+    for k in 0..sc {
+        if k > 0 { bytes_push(out, 47) }
+        bs = seg_s[k]
+        bl = seg_l[k]
+        for b in 0..bl { bytes_push(out, bytes_get(p, bs + b)) }
+    }
+    return out
+}
+
+fn scan_use_range_pre(st: [int], src: bytes, strb: bytes, toks: [int], tbl: [int], in_path: str, root_path: str, mod_paths: bytes, mod_poff: [int], mod_plen: [int], owner_mid: int, pre_paths: bytes, pre_src: bytes, pre_meta: [int], pre_cnt: int) {
+    scan_start = st[119]
+    scan_end = st[120]
+    parent_grant = st[121]
+
+    in_len = len(in_path)
+    dir_len = 0
+    for k in 0..in_len {
+        if str_byte(in_path, k) == 47 or str_byte(in_path, k) == 92 {
+            dir_len = k + 1
+        }
+    }
+    r_len = len(root_path)
+    rdir_len = 0
+    for rk in 0..r_len {
+        if str_byte(root_path, rk) == 47 or str_byte(root_path, rk) == 92 {
+            rdir_len = rk + 1
+        }
+    }
+
+    ti = scan_start
+    for ti < scan_end {
+        if toks[ti * 4] != 76 {
+            ti += 1
+            continue
+        }
+        use_kw_pos = toks[(ti * 4) + 1]
+        ti += 1
+        if ti >= scan_end {
+            add_diag(st, tbl, 801, 8, use_kw_pos, 3)
+            continue
+        }
+        # ISSUE-088 (v0.7.2): Support leading parent-relative `../` segments (up to 8 hops)
+        # relative to the importing file's directory (never joined onto $SPAR_HOME).
+        has_parent = 0
+        parent_hops = 0
+        path_first_pos = toks[(ti * 4) + 1]
+        pbuf = bytes_new(512)
+        for d in 0..dir_len {
+            bytes_push(pbuf, str_byte(in_path, d))
+        }
+        for (((ti + 1) < scan_end and toks[ti * 4] == 69) and toks[(ti + 1) * 4] == 43) and parent_hops < 8 {
+            has_parent = 1
+            parent_hops += 1
+            bytes_push(pbuf, 46)
+            bytes_push(pbuf, 46)
+            bytes_push(pbuf, 47)
+            ti += 2
+        }
+        if ti >= scan_end or toks[ti * 4] != 2 {
+            err_upos = use_kw_pos
+            err_ulen = 3
+            if ti < scan_end and (toks[ti * 4] != 1 and toks[ti * 4] != 0) {
+                err_upos = toks[(ti * 4) + 1]
+                err_ulen = toks[(ti * 4) + 2]
+            }
+            add_diag(st, tbl, 801, 8, err_upos, err_ulen)
+            for (ti < scan_end and toks[ti * 4] != 1) and toks[ti * 4] != 0 {
+                ti += 1
+            }
+            continue
+        }
+        last_pos = toks[(ti * 4) + 1]
+        last_len = toks[(ti * 4) + 2]
+        for s0 in 0..last_len {
+            bytes_push(pbuf, bytes_get(src, last_pos + s0))
+        }
+        ti += 1
+        # Allow hyphenated directory/file segments (`use ../../spar-tools/tools/spar-svg/src/svg_core`)
+        for ((((ti + 1) < scan_end and toks[ti * 4] == 41) and (toks[(ti + 1) * 4] == 2 or toks[(ti + 1) * 4] == 3)) and toks[(ti * 4) + 1] == (last_pos + last_len)) and toks[((ti + 1) * 4) + 1] == (toks[(ti * 4) + 1] + 1) {
+            bytes_push(pbuf, 45)
+            hp_p = toks[((ti + 1) * 4) + 1]
+            hp_l = toks[((ti + 1) * 4) + 2]
+            for shi in 0..hp_l {
+                bytes_push(pbuf, bytes_get(src, hp_p + shi))
+            }
+            last_len = (hp_p + hp_l) - last_pos
+            ti += 2
+        }
+        bad_use_seg = 0
+        for ti < scan_end and toks[ti * 4] == 43 {
+            ti += 1
+            bytes_push(pbuf, 47)
+            if ti < scan_end and toks[ti * 4] == 2 {
+                last_pos = toks[(ti * 4) + 1]
+                last_len = toks[(ti * 4) + 2]
+                for si in 0..last_len {
+                    bytes_push(pbuf, bytes_get(src, last_pos + si))
+                }
+                ti += 1
+                for ((((ti + 1) < scan_end and toks[ti * 4] == 41) and (toks[(ti + 1) * 4] == 2 or toks[(ti + 1) * 4] == 3)) and toks[(ti * 4) + 1] == (last_pos + last_len)) and toks[((ti + 1) * 4) + 1] == (toks[(ti * 4) + 1] + 1) {
+                    bytes_push(pbuf, 45)
+                    hp2_p = toks[((ti + 1) * 4) + 1]
+                    hp2_l = toks[((ti + 1) * 4) + 2]
+                    for shi2 in 0..hp2_l {
+                        bytes_push(pbuf, bytes_get(src, hp2_p + shi2))
+                    }
+                    last_len = (hp2_p + hp2_l) - last_pos
+                    ti += 2
+                }
+            } else {
+                bad_use_seg = 1
+                break
+            }
+        }
+        if bad_use_seg == 1 {
+            add_diag(st, tbl, 801, 8, path_first_pos, 1)
+            for (ti < scan_end and toks[ti * 4] != 1) and toks[ti * 4] != 0 {
+                ti += 1
+            }
+            continue
+        }
+        # Optional qualified alias: `use path/to/mod as alias [allow ...]`
+        has_alias = 0
+        alias_pos = 0
+        alias_len = 0
+        if ti < scan_end and toks[ti * 4] == 30 {
+            ti += 1
+            if ti >= scan_end or toks[ti * 4] != 2 {
+                add_diag(st, tbl, 801, 8, use_kw_pos, 3)
+                for (ti < scan_end and toks[ti * 4] != 1) and toks[ti * 4] != 0 {
+                    ti += 1
+                }
+                continue
+            }
+            alias_pos = toks[(ti * 4) + 1]
+            alias_len = toks[(ti * 4) + 2]
+            has_alias = 1
+            ti += 1
+        }
+        if ti < scan_end and ((toks[ti * 4] != 1 and toks[ti * 4] != 0) and toks[ti * 4] != 10) {
+            add_diag(st, tbl, 801, 8, toks[(ti * 4) + 1], toks[(ti * 4) + 2])
+            for (ti < scan_end and toks[ti * 4] != 1) and toks[ti * 4] != 0 {
+                ti += 1
+            }
+            continue
+        }
+        path_full_len = (last_pos + last_len) - path_first_pos
+        bytes_push(pbuf, 46)
+        bytes_push(pbuf, 115)
+        bytes_push(pbuf, 112)
+        bytes_push(pbuf, 97)
+        bytes_push(pbuf, 114)
+
+        granted = 0
+        if ti < scan_end and toks[ti * 4] == 10 {
+            ti += 1
+            for (ti < scan_end and toks[ti * 4] != 1) and toks[ti * 4] != 0 {
+                if toks[ti * 4] == 2 {
+                    p1 = toks[(ti * 4) + 1]
+                    l1 = toks[(ti * 4) + 2]
+                    p2 = 0
+                    l2 = 0
+                    ti += 1
+                    if ((ti + 1) < scan_end and toks[ti * 4] == 66) and toks[(ti + 1) * 4] == 2 {
+                        ti += 1
+                        p2 = toks[(ti * 4) + 1]
+                        l2 = toks[(ti * 4) + 2]
+                        ti += 1
+                    }
+                    granted = granted | effect_bit(src, p1, l1, p2, l2)
+                    if ti < scan_end and toks[ti * 4] == 3 {
+                        ti += 1
+                    }
+                } elif toks[ti * 4] == 30 {
+                    add_diag(st, tbl, 801, 8, toks[(ti * 4) + 1], toks[(ti * 4) + 2])
+                    ti += 1
+                } else {
+                    ti += 1
+                }
+                if ti < scan_end and toks[ti * 4] == 67 {
+                    ti += 1
+                }
+            }
+        }
+        if parent_grant >= 0 {
+            granted = granted & parent_grant
+        }
+        if st[398] == 1 and (granted & (~st[399])) != 0 {
+            add_diag(st, tbl, 409, 4, use_kw_pos, 3)
+        }
+
+        msrc = fs_read(pbuf)
+        mlen = len(msrc)
+        mod_path_b = pbuf
+        if mlen < 0 and (rdir_len > 0 and has_parent == 0) {
+            pbuf_r = bytes_new(512)
+            for rd in 0..rdir_len {
+                bytes_push(pbuf_r, str_byte(root_path, rd))
+            }
+            for ri_r in dir_len..len(pbuf) {
+                bytes_push(pbuf_r, bytes_get(pbuf, ri_r))
+            }
+            msrc = fs_read(pbuf_r)
+            mlen = len(msrc)
+            mod_path_b = pbuf_r
+        }
+        if mlen < 0 and (dir_len > 0 and has_parent == 0) {
+            pbuf2 = bytes_new(512)
+            for ri in dir_len..len(pbuf) {
+                bytes_push(pbuf2, bytes_get(pbuf, ri))
+            }
+            msrc = fs_read(pbuf2)
+            mlen = len(msrc)
+            mod_path_b = pbuf2
+        }
+        if mlen < 0 and has_parent == 0 {
+            spar_home = env_get("SPAR_HOME") or ""
+            sh_len = len(spar_home)
+            rel_len = len(pbuf) - dir_len
+            if sh_len > 0 and ((sh_len + rel_len) + 2) <= 512 {
+                pbuf3 = bytes_new(512)
+                for hi in 0..sh_len { bytes_push(pbuf3, str_byte(spar_home, hi)) }
+                if str_byte(spar_home, sh_len - 1) != 47 and str_byte(spar_home, sh_len - 1) != 92 {
+                    bytes_push(pbuf3, 47)
+                }
+                for ri2 in dir_len..len(pbuf) { bytes_push(pbuf3, bytes_get(pbuf, ri2)) }
+                msrc = fs_read(pbuf3)
+                mlen = len(msrc)
+                mod_path_b = pbuf3
+            }
+        }
+        if mlen < 0 {
+            add_diag(st, tbl, 801, 7, path_first_pos, path_full_len)
+            continue
+        }
+        norm_p = normalize_rel_path(mod_path_b)
+        npl = len(norm_p)
+        already_loaded = 0
+        loaded_mid = -1
+        for lm in 0..st[115] {
+            if mod_plen[lm] == npl {
+                eq_m = 1
+                lmo = mod_poff[lm]
+                for lb in 0..npl {
+                    if bytes_get(mod_paths, lmo + lb) != bytes_get(norm_p, lb) {
+                        eq_m = 0
+                        break
+                    }
+                }
+                if eq_m == 1 {
+                    already_loaded = 1
+                    loaded_mid = lm
+                    break
+                }
+            }
+        }
+        target_mid = st[115]
+        if already_loaded == 1 { target_mid = loaded_mid }
+        owner_bit = 0
+        if owner_mid >= -1 and owner_mid < 62 {
+            owner_bit = 1 << (owner_mid + 1)
+        }
+        if already_loaded == 1 {
+            existing_g = tbl[147456 + (loaded_mid * 8) + 2]
+            if granted != existing_g {
+                same_imp = 0
+                if has_alias == 1 { same_imp = 1 }
+                elif owner_mid == -1 and (loaded_mid < 32 and tbl[778064 + loaded_mid] == 1) { same_imp = 1 }
+                elif owner_bit != 0 and (tbl[147456 + (loaded_mid * 8) + 7] & owner_bit) != 0 { same_imp = 1 }
+                if same_imp == 1 {
+                    add_diag(st, tbl, 406, 4, use_kw_pos, 3)
+                }
+            }
+        }
+        if has_alias == 1 {
+            dup_al = 0
+            ac_cur = st[774]
+            for ai in 0..ac_cur {
+                ab = 778256 + (ai * 4)
+                if tbl[ab] == owner_mid and slices_eq(src, tbl[ab + 2], tbl[ab + 3], alias_pos, alias_len) {
+                    dup_al = 1
+                    break
+                }
+            }
+            if dup_al == 0 and owner_bit != 0 {
+                for mc_i in 0..st[115] {
+                    mb_c = 147456 + (mc_i * 8)
+                    if (tbl[mb_c + 7] & owner_bit) != 0 and slices_eq(src, tbl[mb_c], tbl[mb_c + 1], alias_pos, alias_len) {
+                        dup_al = 1
+                        break
+                    }
+                }
+            }
+            if dup_al == 1 {
+                add_diag(st, tbl, 801, 8, alias_pos, alias_len)
+            } elif ac_cur < 64 {
+                ab_new = 778256 + (ac_cur * 4)
+                ints_set(tbl, ab_new, owner_mid)
+                ints_set(tbl, ab_new + 1, target_mid)
+                ints_set(tbl, ab_new + 2, alias_pos)
+                ints_set(tbl, ab_new + 3, alias_len)
+                ints_set(st, 774, ac_cur + 1)
+            } else {
+                add_diag(st, tbl, 801, 8, alias_pos, alias_len)
+            }
+        } else {
+            ac_cur2 = st[774]
+            for ai2 in 0..ac_cur2 {
+                ab2 = 778256 + (ai2 * 4)
+                if tbl[ab2] == owner_mid and slices_eq(src, tbl[ab2 + 2], tbl[ab2 + 3], last_pos, last_len) {
+                    add_diag(st, tbl, 801, 8, last_pos, last_len)
+                    break
+                }
+            }
+        }
+        if already_loaded == 1 {
+            if has_alias == 0 and owner_bit != 0 {
+                mb_ex = 147456 + (loaded_mid * 8)
+                ints_set(tbl, mb_ex + 7, tbl[mb_ex + 7] | owner_bit)
+            }
+            if parent_grant < 0 and loaded_mid < 32 {
+                ints_set(tbl, 778064 + loaded_mid, 1)
+            }
+            continue
+        }
+        if st[115] >= 32 {
+            add_diag(st, tbl, 801, 8, path_first_pos, path_full_len)
+            continue
+        }
+        mod_path_b = norm_p
+        # Wave 16C (spar.lock E0414): Canonicalize lock key & store SHA-256 of exact compiled raw bytes
+        # (uses Read #1's pre-computed hash when pre-lowered to eliminate any TOCTOU double-read window!).
+        lk_mid = st[115]
+        lk_start = 0
+        if rdir_len > 0 {
+            rdir_b = bytes_new(rdir_len + 4)
+            for rdi in 0..rdir_len { bytes_push(rdir_b, str_byte(root_path, rdi)) }
+            rdir_n = normalize_rel_path(rdir_b)
+            rdn_l = len(rdir_n)
+            if rdn_l == 1 and (bytes_get(rdir_n, 0) == 47 and (npl > 1 and bytes_get(norm_p, 0) == 47)) {
+                lk_start = 1
+            } elif rdn_l > 0 and npl > (rdn_l + 1) {
+                if bytes_get(norm_p, rdn_l) == 47 {
+                    pm_ok = 1
+                    for pmi in 0..rdn_l {
+                        if bytes_get(norm_p, pmi) != bytes_get(rdir_n, pmi) {
+                            pm_ok = 0
+                            break
+                        }
+                    }
+                    if pm_ok == 1 { lk_start = rdn_l + 1 }
+                }
+            }
+        }
+        if lk_start == 0 {
+            sh_env = env_get("SPAR_HOME") or ""
+            sh_el = len(sh_env)
+            if sh_el > 0 {
+                sh_b = bytes_new(sh_el + 4)
+                for shi in 0..sh_el { bytes_push(sh_b, str_byte(sh_env, shi)) }
+                sh_n = normalize_rel_path(sh_b)
+                shn_l = len(sh_n)
+                if shn_l == 1 and (bytes_get(sh_n, 0) == 47 and (npl > 1 and bytes_get(norm_p, 0) == 47)) {
+                    lk_start = 1
+                } elif shn_l > 0 and npl > (shn_l + 1) {
+                    if bytes_get(norm_p, shn_l) == 47 {
+                        sh_ok = 1
+                        for shi2 in 0..shn_l {
+                            if bytes_get(norm_p, shi2) != bytes_get(sh_n, shi2) {
+                                sh_ok = 0
+                                break
+                            }
+                        }
+                        if sh_ok == 1 { lk_start = shn_l + 1 }
+                    }
+                }
+            }
+        }
+        lk_poff = len(strb)
+        lk_plen = npl - lk_start
+        for lki in lk_start..npl {
+            bytes_push(strb, bytes_get(norm_p, lki))
+        }
+        ints_set(tbl, 778640 + (lk_mid * 2), lk_poff)
+        ints_set(tbl, 778640 + (lk_mid * 2) + 1, lk_plen)
+        ints_set(tbl, 778704 + lk_mid, use_kw_pos)
+        # If cross-module generic lowering already lowered this module, reuse it directly
+        # AND reuse Read #1's exact raw SHA-256 (stored in pre_meta[pm+5..pm+8]) for zero TOCTOU!
+        raw_module = msrc
+        used_pre = 0
+        pre_was_gt_used = 0
+        if pre_cnt > 0 {
+            for pi in 0..pre_cnt {
+                pm = pi * 9
+                if pre_meta[pm + 1] == npl {
+                    if gt_eq_bytes(pre_paths, pre_meta[pm], npl, norm_p, 0, npl) {
+                        so = pre_meta[pm + 2]
+                        sl = pre_meta[pm + 3]
+                        pre_was_gt_used = pre_meta[pm + 4]
+                        ints_set(tbl, 778512 + (lk_mid * 4), pre_meta[pm + 5])
+                        ints_set(tbl, 778512 + (lk_mid * 4) + 1, pre_meta[pm + 6])
+                        ints_set(tbl, 778512 + (lk_mid * 4) + 2, pre_meta[pm + 7])
+                        ints_set(tbl, 778512 + (lk_mid * 4) + 3, pre_meta[pm + 8])
+                        msrc = bytes_new(sl + 16)
+                        if sl > 0 { bytes_copy_slice(msrc, pre_src, so, so + sl) }
+                        mlen = len(msrc)
+                        used_pre = 1
+                        break
+                    }
+                }
+            }
+        }
+        if used_pre == 0 {
+            lk_k = ints_new(64)
+            lk_w = ints_new(64)
+            sha256_hash_raw_4i64(msrc, 0, mlen, lk_k, lk_w, tbl, 778512 + (lk_mid * 4))
+            msrc = lower_generics_and_traits(st, msrc, tbl, str_slice(mod_path_b, 0, len(mod_path_b)), st[115] + 1)
+            mlen = len(msrc)
+        }
+
+        bytes_push(src, 10)
+        msrc_start = len(src)
+        # Generated text beyond the identical prefix has no reliable raw offset.
+        verbatim = 0
+        for bi in 0..mlen {
+            ch = bytes_get(msrc, bi)
+            if bi == verbatim and bi < len(raw_module) and bytes_get(raw_module, bi) == ch {
+                verbatim += 1
+            }
+            bytes_push(src, ch)
+        }
+        bytes_push(src, 10)
+        msrc_end = len(src)
+
+        tok_start = st[1]
+        lex_mod_range(st, src, strb, toks, tbl, msrc_start)
+        tok_end = st[1]
+
+        mid = st[115]
+        mb = 147456 + (mid * 8)
+        ints_set(tbl, mb, last_pos)
+        ints_set(tbl, mb + 1, last_len)
+        ints_set(tbl, mb + 2, granted)
+        ints_set(tbl, mb + 3, tok_start)
+        ints_set(tbl, mb + 4, tok_end)
+        ints_set(tbl, mb + 5, -1)
+        ints_set(tbl, mb + 6, -1)
+        if has_alias == 0 and owner_bit != 0 {
+            ints_set(tbl, mb + 7, owner_bit)
+        } else {
+            ints_set(tbl, mb + 7, 0)
+        }
+        if pre_was_gt_used == 1 and mid < 60 {
+            ints_set(st, 775, st[775] | (1 << mid))
+        }
+
+        pb = 147712 + (mid * 4)
+        ints_set(tbl, pb, path_first_pos)
+        ints_set(tbl, pb + 1, path_full_len)
+        ints_set(tbl, pb + 2, msrc_start)
+        ints_set(tbl, pb + 3, msrc_end)
+
+        if parent_grant < 0 and mid < 32 {
+            ints_set(tbl, 778064 + mid, 1)
+            ints_set(tbl, 778128 + mid, use_kw_pos)
+            ints_set(tbl, 778192 + mid, (last_pos + last_len) - use_kw_pos)
+        } elif mid < 32 {
+            ints_set(tbl, 778064 + mid, 0)
+        }
+
+        mpo = len(mod_paths)
+        mpl = len(mod_path_b)
+        ints_set(mod_poff, mid, mpo)
+        ints_set(mod_plen, mid, mpl)
+        origin = 147840 + (mid * 3)
+        word = 147936
+        if mid > 0 { word = tbl[origin - 3] + ((tbl[origin - 2] + 7) / 8) }
+        # Never store a partial filename or overlap the owner map.
+        keep_path = mpl
+        if word + ((mpl + 7) / 8) > 155648 { keep_path = 0 }
+        ints_set(tbl, origin, word)
+        ints_set(tbl, origin + 1, keep_path)
+        ints_set(tbl, origin + 2, msrc_start + verbatim)
+        packed = 0
+        for mpi in 0..mpl {
+            octet = bytes_get(mod_path_b, mpi)
+            bytes_push(mod_paths, octet)
+            if mpi < keep_path {
+                packed = packed | (octet << ((mpi & 7) * 8))
+                if (mpi & 7) == 7 or mpi + 1 == mpl {
+                    ints_set(tbl, word + (mpi / 8), packed)
+                    packed = 0
+                }
+            }
+        }
+
+        ints_set(st, 115, mid + 1)
+    }
+}
+
+fn load_use_modules_pre(st: [int], src: bytes, strb: bytes, toks: [int], tbl: [int], in_path: str, pre_paths: bytes, pre_src: bytes, pre_meta: [int], pre_cnt: int) {
+    ints_set(st, 115, 0)
+    ints_set(st, 116, -1)
+    ints_set(st, 774, 0)
+    ints_set(st, 775, 0)
+    if st[1] > 0 and toks[(st[1] - 1) * 4] == 0 {
+        ints_set(st, 1, st[1] - 1)
+    }
+    if st[1] > 0 and toks[(st[1] - 1) * 4] != 1 {
+        push_tok(st, toks, 1, len(src), 1, 0)
+    }
+    root_tok_end = st[1]
+    ints_set(st, 117, root_tok_end)
+    ints_set(st, 118, len(src))
+
+    mod_paths = bytes_new(4096)
+    mod_poff = ints_new(32)
+    mod_plen = ints_new(32)
+
+    ints_set(st, 119, 0)
+    ints_set(st, 120, root_tok_end)
+    ints_set(st, 121, -1)
+    scan_use_range_pre(st, src, strb, toks, tbl, in_path, in_path, mod_paths, mod_poff, mod_plen, -1, pre_paths, pre_src, pre_meta, pre_cnt)
+
+    mi = 0
+    for mi < st[115] {
+        mb = 147456 + (mi * 8)
+        ints_set(st, 119, tbl[mb + 3])
+        ints_set(st, 120, tbl[mb + 4])
+        ints_set(st, 121, tbl[mb + 2])
+        mp_cur = str_slice(mod_paths, mod_poff[mi], mod_poff[mi] + mod_plen[mi])
+        scan_use_range_pre(st, src, strb, toks, tbl, mp_cur, in_path, mod_paths, mod_poff, mod_plen, mi, pre_paths, pre_src, pre_meta, pre_cnt)
+        mi += 1
+    }
+
+    push_tok(st, toks, 0, len(src), 0, 0)
+}
+
+fn load_use_modules(st: [int], src: bytes, strb: bytes, toks: [int], tbl: [int], in_path: str) {
+    empty_b = bytes_new(1)
+    empty_m = ints_new(1)
+    load_use_modules_pre(st, src, strb, toks, tbl, in_path, empty_b, empty_b, empty_m, 0)
+}
+
+# =============================================================================
+# Spar Milestone 13 — Zero-Overhead Monomorphized Generics (`<T>`) &
+# Static-Dispatch `trait` / `impl Trait for Type` Lowering Pass
+# =============================================================================
+# Fast-path: zero cost on non-generic/non-trait programs (~1us scan).
+# Full compile-time verification:
+#   E0802: `impl Trait for Type` missing a required method from `trait Trait`
+#   E0803: generic instantiation `<Type>` violates `<T: Trait>` bound
+# Zero vtables, zero heap boxing: `impl` methods splice directly into `record`
+# bodies and `<T>` functions/records monomorphize into specialized native code.
+
+pure fn gt_is_id_start(c: int) bool {
+    return ((c >= 65) and (c <= 90)) or (((c >= 97) and (c <= 122)) or (c == 95))
+}
+
+pure fn gt_is_id_cont(c: int) bool {
+    return gt_is_id_start(c) or ((c >= 48) and (c <= 57))
+}
+
+pure fn gt_is_ws(c: int) bool {
+    return ((c == 32) or (c == 9)) or ((c == 10) or (c == 13))
+}
+
+pure fn gt_skip_ws(b: bytes, p_in: int, n: int) int {
+    p = p_in
+    for (p < n) and gt_is_ws(bytes_get(b, p)) { p += 1 }
+    return p
+}
+
+pure fn gt_skip_hws(b: bytes, p_in: int, n: int) int {
+    p = p_in
+    for (p < n) and ((bytes_get(b, p) == 32) or (bytes_get(b, p) == 9)) { p += 1 }
+    return p
+}
+
+pure fn gt_skip_str(b: bytes, p_in: int, n: int) int {
+    return jd_skip_str_full(b, p_in, n)
+}
+
+pure fn gt_skip_comment(b: bytes, p_in: int, n: int) int {
+    p = p_in
+    for (p < n) and (bytes_get(b, p) != 10) { p += 1 }
+    return p
+}
+
+pure fn gt_read_id(b: bytes, p_in: int, n: int) int {
+    p = p_in
+    for (p < n) and gt_is_id_cont(bytes_get(b, p)) { p += 1 }
+    return p
+}
+
+pure fn gt_skip_braced(b: bytes, p_in: int, n: int) int {
+    if (p_in >= n) or (bytes_get(b, p_in) != 123) { return p_in }
+    depth = 1
+    p = p_in + 1
+    for (p < n) and (depth > 0) {
+        c = bytes_get(b, p)
+        if c == 34 {
+            p = gt_skip_str(b, p, n)
+            continue
+        }
+        if c == 35 {
+            p = gt_skip_comment(b, p, n)
+            continue
+        }
+        if c == 123 { depth += 1 }
+        elif c == 125 { depth -= 1 }
+        p += 1
+    }
+    return p
+}
+
+pure fn gt_eq_bytes(a: bytes, alo: int, alen: int, b: bytes, blo: int, blen: int) bool {
+    if alen != blen { return false }
+    for i in 0..alen {
+        if bytes_get(a, alo + i) != bytes_get(b, blo + i) { return false }
+    }
+    return true
+}
+
+pure fn gt_push_range(out: bytes, b: bytes, lo: int, hi: int) {
+    for i in lo..hi { bytes_push(out, bytes_get(b, i)) }
+}
+
+pure fn gt_push_newlines(out: bytes, b: bytes, lo: int, hi: int) {
+    for i in lo..hi {
+        if bytes_get(b, i) == 10 { bytes_push(out, 10) }
+    }
+}
+
+pure fn gt_push_mangled_ty(out: bytes, b: bytes, lo: int, hi: int) {
+    prev_id = 0
+    for i in lo..hi {
+        c = bytes_get(b, i)
+        if c == 91 {
+            if prev_id == 1 { buf_push_str(out, "_arr_") }
+            else { buf_push_str(out, "seq_") }
+            prev_id = 0
+        } elif (c == 93) or ((c == 32) or (c == 9)) {
+            continue
+        } elif c == 63 {
+            buf_push_str(out, "_opt")
+            prev_id = 0
+        } elif c == 60 {
+            buf_push_str(out, "__")
+            prev_id = 0
+        } elif c == 62 {
+            prev_id = 0
+        } elif c == 44 {
+            buf_push_str(out, "__")
+            prev_id = 0
+        } elif c == 123 {
+            buf_push_str(out, "map_")
+            prev_id = 0
+        } elif c == 125 {
+            prev_id = 0
+        } elif c == 58 {
+            buf_push_str(out, "_to_")
+            prev_id = 0
+        } else {
+            bytes_push(out, c)
+            if gt_is_id_cont(c) { prev_id = 1 } else { prev_id = 0 }
+        }
+    }
+}
+
+pure fn gt_needs_lowering(src: bytes) bool {
+    n = len(src)
+    p = 0
+    depth = 0
+    for p < n {
+        c = bytes_get(src, p)
+        if c == 34 {
+            p = gt_skip_str(src, p, n)
+            continue
+        }
+        if c == 35 {
+            p = gt_skip_comment(src, p, n)
+            continue
+        }
+        if c == 123 {
+            depth += 1
+            p += 1
+            continue
+        }
+        if c == 125 {
+            if depth > 0 { depth -= 1 }
+            p += 1
+            continue
+        }
+        if (depth == 0) and gt_is_id_start(c) {
+            e = gt_read_id(src, p, n)
+            wlen = e - p
+            if slice_eq_str(src, p, wlen, "trait") or slice_eq_str(src, p, wlen, "impl") {
+                return true
+            }
+            if slice_eq_str(src, p, wlen, "fn") or slice_eq_str(src, p, wlen, "record") {
+                q = gt_skip_hws(src, e, n)
+                if (q < n) and gt_is_id_start(bytes_get(src, q)) {
+                    qe = gt_read_id(src, q, n)
+                    if (qe < n) and (bytes_get(src, qe) == 60) {
+                        return true
+                    }
+                }
+            }
+            p = e
+            continue
+        }
+        p += 1
+    }
+    return false
+}
+
+pure fn gt_body_has_fn(src: bytes, blo: int, bhi: int, mlo: int, mlen: int) bool {
+    p = blo
+    depth = 0
+    for p < bhi {
+        c = bytes_get(src, p)
+        if c == 34 {
+            p = gt_skip_str(src, p, bhi)
+            continue
+        }
+        if c == 35 {
+            p = gt_skip_comment(src, p, bhi)
+            continue
+        }
+        if c == 123 {
+            depth += 1
+            p += 1
+            continue
+        }
+        if c == 125 {
+            if depth > 0 { depth -= 1 }
+            p += 1
+            continue
+        }
+        if (depth == 0) and gt_is_id_start(c) {
+            e = gt_read_id(src, p, bhi)
+            if slice_eq_str(src, p, e - p, "fn") {
+                q = gt_skip_hws(src, e, bhi)
+                if (q < bhi) and gt_is_id_start(bytes_get(src, q)) {
+                    qe = gt_read_id(src, q, bhi)
+                    if gt_eq_bytes(src, q, qe - q, src, mlo, mlen) {
+                        return true
+                    }
+                }
+            }
+            p = e
+            continue
+        }
+        p += 1
+    }
+    return false
+}
+
+pure fn gt_find_trait(src: bytes, traits: [int], tcnt: int, nlo: int, nlen: int) int {
+    for i in 0..tcnt {
+        tb = i * 4
+        if gt_eq_bytes(src, traits[tb], traits[tb + 1], src, nlo, nlen) {
+            return i
+        }
+    }
+    return -1
+}
+
+pure fn gt_has_impl_pair(src: bytes, pairs: [int], pcnt: int, abuf: bytes, alo: int, alen: int) int {
+    # Helper unused directly; see gt_check_trait_bound below
+    return 0
+}
+
+pure fn gt_is_map_type_braced(b: bytes, p_in: int, n: int) int {
+    if p_in >= n or bytes_get(b, p_in) != 123 { return -1 }
+    rbr = gt_skip_braced(b, p_in, n)
+    if (rbr <= (p_in + 1)) or (bytes_get(b, rbr - 1) != 125) { return -1 }
+    lim = rbr - 1
+    for k in (p_in + 1)..lim {
+        ck = bytes_get(b, k)
+        if (ck == 10 or ck == 13) or (ck == 61 or ck == 59) { return -1 }
+    }
+    q = gt_skip_hws(b, p_in + 1, lim)
+    if q >= lim or (not gt_is_id_start(bytes_get(b, q))) { return -1 }
+    qe = gt_read_id(b, q, lim)
+    q2 = gt_skip_hws(b, qe, lim)
+    if q2 >= lim or bytes_get(b, q2) != 58 { return -1 }
+    v = gt_skip_hws(b, q2 + 1, lim)
+    if v >= lim { return -1 }
+    vc = bytes_get(b, v)
+    ve = -1
+    if vc == 91 {
+        bdep = 1
+        vp = v + 1
+        for vp < lim and bdep > 0 {
+            bc = bytes_get(b, vp)
+            if bc == 91 { bdep += 1 }
+            elif bc == 93 { bdep -= 1 }
+            vp += 1
+        }
+        if bdep != 0 { return -1 }
+        vi = gt_skip_hws(b, v + 1, vp - 1)
+        if vi >= (vp - 1) { return -1 }
+        vic = bytes_get(b, vi)
+        if (not gt_is_id_start(vic)) and (vic != 91 and vic != 123) { return -1 }
+        ve = vp
+    } elif vc == 123 {
+        ve = gt_is_map_type_braced(b, v, lim)
+        if ve < 0 { return -1 }
+    } elif gt_is_id_start(vc) {
+        ve = gt_read_id(b, v, lim)
+        if ve < lim and bytes_get(b, ve) == 60 {
+            adep = 1
+            vp = ve + 1
+            for vp < lim and adep > 0 {
+                ac = bytes_get(b, vp)
+                if ac == 60 { adep += 1 }
+                elif ac == 62 { adep -= 1 }
+                vp += 1
+            }
+            if adep != 0 { return -1 }
+            ve = vp
+        }
+    } else {
+        return -1
+    }
+    if gt_skip_hws(b, ve, lim) == lim {
+        return rbr
+    }
+    return -1
+}
+
+pure fn gt_find_trait_method_body(b: bytes, p_in: int, n: int) int {
+    p = p_in
+    for p < n {
+        c = bytes_get(b, p)
+        if c == 32 or c == 9 {
+            p += 1
+            continue
+        }
+        if c == 123 {
+            mr = gt_is_map_type_braced(b, p, n)
+            if mr > p {
+                p = mr
+                continue
+            }
+            return p
+        }
+        if ((c == 10 or c == 13) or (c == 35 or c == 59)) or c == 125 {
+            return -1
+        }
+        if c == 40 {
+            np = lam_skip_parens(b, p, n)
+            if np < 0 { return -1 }
+            p = np
+            continue
+        }
+        if c == 91 {
+            bdep = 1
+            p += 1
+            for p < n and bdep > 0 {
+                bc = bytes_get(b, p)
+                if bc == 91 { bdep += 1 }
+                elif bc == 93 { bdep -= 1 }
+                elif bc == 10 { return -1 }
+                p += 1
+            }
+            continue
+        }
+        p += 1
+    }
+    return -1
+}
+
+pure fn gt_check_trait_bound(src: bytes, pairs: [int], pcnt: int, abuf: bytes, arg_meta: [int]) bool {
+    # arg_meta: [0]=arg_lo, [1]=arg_len, [2]=bound_lo (in src), [3]=bound_len (in src)
+    # Supports single (`T: Ord`) and multi-trait (`T: Ord + Show`) bounds.
+    alo = arg_meta[0]
+    alen = arg_meta[1]
+    blo = arg_meta[2]
+    bhi = blo + arg_meta[3]
+    bp = blo
+    checked = 0
+    for bp < bhi {
+        bp = gt_skip_ws(src, bp, bhi)
+        if bp >= bhi { break }
+        if bytes_get(src, bp) == 43 {
+            bp += 1
+            continue
+        }
+        seg_lo = bp
+        for (bp < bhi) and (bytes_get(src, bp) != 43) {
+            bp += 1
+        }
+        seg_hi = bp
+        for (seg_hi > seg_lo) and gt_is_ws(bytes_get(src, seg_hi - 1)) {
+            seg_hi -= 1
+        }
+        seg_len = seg_hi - seg_lo
+        if seg_len > 0 {
+            checked += 1
+            found = 0
+            for i in 0..pcnt {
+                pb = i * 4
+                if gt_eq_bytes(src, pairs[pb], pairs[pb + 1], abuf, alo, alen) {
+                    if gt_eq_bytes(src, pairs[pb + 2], pairs[pb + 3], src, seg_lo, seg_len) {
+                        found = 1
+                        break
+                    }
+                }
+            }
+            if found == 0 { return false }
+        }
+        if (bp < bhi) and (bytes_get(src, bp) == 43) {
+            bp += 1
+        }
+    }
+    return checked > 0
+}
+
+pure fn gt_find_tpl(src: bytes, tpls: [int], gcnt: int, cur: bytes, ilo: int, ilen: int) int {
+    for i in 0..gcnt {
+        gb = i * 24
+        if gt_eq_bytes(src, tpls[gb + 2], tpls[gb + 3], cur, ilo, ilen) {
+            return i
+        }
+    }
+    return -1
+}
+
+pure fn gt_copy_str_seg(out: bytes, src: bytes, p_in: int, hi: int) int {
+    # Copies string literal bytes until unescaped `"` (returns positive next pos)
+    # or unescaped `{` (returns negative next pos to signal interpolation start).
+    p = p_in
+    for p < hi {
+        c = bytes_get(src, p)
+        if c == 92 {
+            bytes_push(out, c)
+            p += 1
+            if p < hi {
+                bytes_push(out, bytes_get(src, p))
+                p += 1
+            }
+            continue
+        }
+        bytes_push(out, c)
+        p += 1
+        if c == 34 { return p }
+        if c == 123 { return 0 - p }
+    }
+    return hi
+}
+
+pure fn gt_emit_subst(out: bytes, src: bytes, lo: int, hi: int, tpl_info: [int], arg_buf: bytes) {
+    # tpl_info layout:
+    #   [0]=pcnt, [1..4]=p_lo in src, [5..8]=p_len, [9..12]=a_lo in arg_buf, [13..16]=a_len
+    pcnt = tpl_info[0]
+    p = lo
+    interp = 0
+    for p < hi {
+        c = bytes_get(src, p)
+        if c == 34 {
+            is_raw_gs = 0
+            if p > lo and bytes_get(src, p - 1) == 114 {
+                if p == (lo + 1) or (not gt_is_id_cont(bytes_get(src, p - 2))) {
+                    is_raw_gs = 1
+                }
+            }
+            bytes_push(out, 34)
+            if is_raw_gs == 1 {
+                p += 1
+                for p < hi {
+                    rc_gs = bytes_get(src, p)
+                    bytes_push(out, rc_gs)
+                    p += 1
+                    if rc_gs == 34 { break }
+                }
+                continue
+            }
+            res = gt_copy_str_seg(out, src, p + 1, hi)
+            if res < 0 {
+                interp += 1
+                p = 0 - res
+            } else {
+                p = res
+            }
+            continue
+        }
+        if (c == 125) and (interp > 0) {
+            bytes_push(out, 125)
+            interp -= 1
+            res = gt_copy_str_seg(out, src, p + 1, hi)
+            if res < 0 {
+                interp += 1
+                p = 0 - res
+            } else {
+                p = res
+            }
+            continue
+        }
+        if c == 35 {
+            ce = gt_skip_comment(src, p, hi)
+            gt_push_range(out, src, p, ce)
+            p = ce
+            continue
+        }
+        if gt_is_id_start(c) {
+            e = gt_read_id(src, p, hi)
+            wlen = e - p
+            matched = -1
+            for pi in 0..pcnt {
+                if gt_eq_bytes(src, p, wlen, src, tpl_info[1 + pi], tpl_info[5 + pi]) {
+                    matched = pi
+                    break
+                }
+            }
+            if matched >= 0 {
+                alo = tpl_info[9 + matched]
+                alen = tpl_info[13 + matched]
+                gt_push_range(out, arg_buf, alo, alo + alen)
+            } else {
+                gt_push_range(out, src, p, e)
+            }
+            p = e
+            continue
+        }
+        bytes_push(out, c)
+        p += 1
+    }
+}
+
+pure fn jd_skip_str_seg(src: bytes, p_in: int, hi: int) int {
+    p = p_in
+    for p < hi {
+        c = bytes_get(src, p)
+        if c == 92 {
+            p += 1
+            if p < hi { p += 1 }
+            continue
+        }
+        p += 1
+        if c == 34 { return p }
+        if c == 123 { return 0 - p }
+    }
+    return hi
+}
+
+pure fn gt_is_raw_quote(b: bytes, p: int, lo: int) bool {
+    if p > lo and bytes_get(b, p - 1) == 114 {
+        if p == (lo + 1) or (not gt_is_id_cont(bytes_get(b, p - 2))) {
+            return true
+        }
+    }
+    return false
+}
+
+pure fn gt_copy_raw_str(out: bytes, src: bytes, p_in: int, hi: int) int {
+    p = p_in
+    for p < hi {
+        rc = bytes_get(src, p)
+        bytes_push(out, rc)
+        p += 1
+        if rc == 34 { return p }
+    }
+    return hi
+}
+
+pure fn jd_skip_str_full(src: bytes, p_in: int, hi: int) int {
+    if (p_in >= hi) or (bytes_get(src, p_in) != 34) { return p_in }
+    if gt_is_raw_quote(src, p_in, 0) {
+        p_r = p_in + 1
+        for p_r < hi and bytes_get(src, p_r) != 34 { p_r += 1 }
+        if p_r < hi and bytes_get(src, p_r) == 34 { return p_r + 1 }
+        return hi
+    }
+    res = jd_skip_str_seg(src, p_in + 1, hi)
+    if res >= 0 { return res }
+    interp = 1
+    p = 0 - res
+    for (p < hi) and (interp > 0) {
+        c = bytes_get(src, p)
+        if c == 34 {
+            if gt_is_raw_quote(src, p, 0) {
+                p += 1
+                for p < hi and bytes_get(src, p) != 34 { p += 1 }
+                if p < hi and bytes_get(src, p) == 34 { p += 1 }
+                continue
+            }
+            r2 = jd_skip_str_seg(src, p + 1, hi)
+            if r2 < 0 {
+                interp += 1
+                p = 0 - r2
+            } else {
+                p = r2
+            }
+            continue
+        }
+        if c == 35 {
+            p = gt_skip_comment(src, p, hi)
+            continue
+        }
+        if c == 125 {
+            interp -= 1
+            r3 = jd_skip_str_seg(src, p + 1, hi)
+            if r3 < 0 {
+                interp += 1
+                p = 0 - r3
+            } else {
+                p = r3
+            }
+            continue
+        }
+        p += 1
+    }
+    return p
+}
+
+pure fn jd_skip_ws_comments(b: bytes, p_in: int, n: int) int {
+    p = p_in
+    for p < n {
+        p = gt_skip_ws(b, p, n)
+        if (p < n) and (bytes_get(b, p) == 35) {
+            p = gt_skip_comment(b, p, n)
+            continue
+        }
+        break
+    }
+    return p
+}
+
+pure fn jd_skip_braced(b: bytes, p_in: int, n: int) int {
+    if (p_in >= n) or (bytes_get(b, p_in) != 123) { return p_in }
+    depth = 1
+    p = p_in + 1
+    for (p < n) and (depth > 0) {
+        c = bytes_get(b, p)
+        if c == 34 {
+            p = jd_skip_str_full(b, p, n)
+            continue
+        }
+        if c == 35 {
+            p = gt_skip_comment(b, p, n)
+            continue
+        }
+        if c == 123 { depth += 1 }
+        elif c == 125 { depth -= 1 }
+        p += 1
+    }
+    return p
+}
+
+pure fn jd_skip_parens(b: bytes, p_in: int, n: int) int {
+    if (p_in >= n) or (bytes_get(b, p_in) != 40) { return p_in }
+    depth = 1
+    p = p_in + 1
+    for (p < n) and (depth > 0) {
+        c = bytes_get(b, p)
+        if c == 34 {
+            p = jd_skip_str_full(b, p, n)
+            continue
+        }
+        if c == 35 {
+            p = gt_skip_comment(b, p, n)
+            continue
+        }
+        if c == 40 { depth += 1 }
+        elif c == 41 { depth -= 1 }
+        p += 1
+    }
+    return p
+}
+
+pure fn jd_skip_brackets(b: bytes, p_in: int, n: int) int {
+    if (p_in >= n) or (bytes_get(b, p_in) != 91) { return p_in }
+    depth = 1
+    p = p_in + 1
+    for (p < n) and (depth > 0) {
+        c = bytes_get(b, p)
+        if c == 34 {
+            p = jd_skip_str_full(b, p, n)
+            continue
+        }
+        if c == 35 {
+            p = gt_skip_comment(b, p, n)
+            continue
+        }
+        if c == 91 { depth += 1 }
+        elif c == 93 { depth -= 1 }
+        p += 1
+    }
+    return p
+}
+
+pure fn jd_is_digit(c: int) bool {
+    return (c >= 48) and (c <= 57)
+}
+
+pure fn jd_is_digit_or_us(c: int) bool {
+    return ((c >= 48) and (c <= 57)) or (c == 95)
+}
+
+pure fn jd_is_cont_byte(c: int) bool {
+    if ((c == 43) or (c == 45)) or ((c == 42) or (c == 47)) { return true }
+    if ((c == 37) or (c == 61)) or ((c == 60) or (c == 62)) { return true }
+    if ((c == 44) or (c == 38)) or ((c == 124) or (c == 94)) { return true }
+    return false
+}
+
+pure fn jd_needs_lowering(src: bytes) bool {
+    n = len(src)
+    p = 0
+    interp = 0
+    prev_non_ws = 0
+    for p < n {
+        c = bytes_get(src, p)
+        if c == 34 {
+            if gt_is_raw_quote(src, p, 0) {
+                p += 1
+                for p < n and bytes_get(src, p) != 34 { p += 1 }
+                if p < n and bytes_get(src, p) == 34 { p += 1 }
+                prev_non_ws = 34
+                continue
+            }
+            res = jd_skip_str_seg(src, p + 1, n)
+            if res < 0 {
+                interp += 1
+                p = 0 - res
+                prev_non_ws = 123
+            } else {
+                p = res
+                prev_non_ws = 34
+            }
+            continue
+        }
+        if (c == 125) and (interp > 0) {
+            interp -= 1
+            res = jd_skip_str_seg(src, p + 1, n)
+            if res < 0 {
+                interp += 1
+                p = 0 - res
+                prev_non_ws = 123
+            } else {
+                p = res
+                prev_non_ws = 34
+            }
+            continue
+        }
+        if c == 35 {
+            p = gt_skip_comment(src, p, n)
+            continue
+        }
+        if gt_is_id_start(c) {
+            e = gt_read_id(src, p, n)
+            if (prev_non_ws != 46) and (((e - p) == 11) and slice_eq_str(src, p, 11, "json_decode")) {
+                if (e < n) and (bytes_get(src, e) == 60) {
+                    ap = e + 1
+                    for ap < n {
+                        ac = bytes_get(src, ap)
+                        if ac == 62 {
+                            lp = gt_skip_hws(src, ap + 1, n)
+                            if (lp < n) and (bytes_get(src, lp) == 40) {
+                                return true
+                            }
+                            break
+                        }
+                        if (((ac == 10) or (ac == 123)) or ((ac == 125) or ((ac == 34) or (ac == 35)))) or ((ac == 40) or (ac == 41)) {
+                            break
+                        }
+                        ap += 1
+                    }
+                }
+            }
+            prev_non_ws = bytes_get(src, e - 1)
+            p = e
+            continue
+        }
+        if not gt_is_ws(c) {
+            prev_non_ws = c
+        }
+        p += 1
+    }
+    return false
+}
+
+pure fn jd_parse_record_fields(src: bytes, body_lo: int, body_hi: int, fmeta: [int], cmeta: [int]) int {
+    # fmeta[64 * 10]: +0=nlo, +1=nlen, +2=ftype(1=int,2=str,3=bool,4=range),
+    #   +3=has_def, +4=def_lo, +5=def_hi, +6=rlo_lo, +7=rlo_hi, +8=rhi_lo, +9=rhi_hi
+    # cmeta[66]: cmeta[0]=ccnt, cmeta[1 + ci*2]=chk_lo, cmeta[2 + ci*2]=chk_hi
+    ints_set(cmeta, 0, 0)
+    p = body_lo
+    fcnt = 0
+    for p < body_hi {
+        p = gt_skip_ws(src, p, body_hi)
+        if p >= body_hi { break }
+        c = bytes_get(src, p)
+        if c == 35 {
+            p = gt_skip_comment(src, p, body_hi)
+            continue
+        }
+        if not gt_is_id_start(c) { return -1 }
+        id_lo = p
+        id_hi = gt_read_id(src, p, body_hi)
+        id_len = id_hi - id_lo
+
+        # Capture `check <expr>` line (including multi-line continuations)
+        if slice_eq_str(src, id_lo, id_len, "check") {
+            p = gt_skip_hws(src, id_hi, body_hi)
+            chk_lo = p
+            pdepth = 0
+            bdepth = 0
+            cdepth = 0
+            last_tok_end = p
+            last_id_lo = -1
+            last_id_hi = -1
+            last_byte = 0
+            for p < body_hi {
+                cc = bytes_get(src, p)
+                if cc == 34 {
+                    p = jd_skip_str_full(src, p, body_hi)
+                    last_id_lo = -1
+                    last_byte = 34
+                    last_tok_end = p
+                    continue
+                }
+                if cc == 35 {
+                    p = gt_skip_comment(src, p, body_hi)
+                    continue
+                }
+                if (cc == 10) or (cc == 13) {
+                    cont = 0
+                    if ((pdepth > 0) or (bdepth > 0)) or (cdepth > 0) {
+                        cont = 1
+                    } elif last_id_lo >= 0 {
+                        lilen = last_id_hi - last_id_lo
+                        if slice_eq_str(src, last_id_lo, lilen, "and") or slice_eq_str(src, last_id_lo, lilen, "or") {
+                            cont = 1
+                        }
+                    } elif jd_is_cont_byte(last_byte) {
+                        cont = 1
+                    }
+                    p += 1
+                    if cont == 1 { continue }
+                    break
+                }
+                if (cc == 32) or (cc == 9) {
+                    p += 1
+                    continue
+                }
+                if cc == 40 { pdepth += 1 }
+                elif cc == 41 {
+                    if pdepth == 0 { return -1 }
+                    pdepth -= 1
+                } elif cc == 91 { bdepth += 1 }
+                elif cc == 93 {
+                    if bdepth == 0 { return -1 }
+                    bdepth -= 1
+                } elif cc == 123 { cdepth += 1 }
+                elif cc == 125 {
+                    if cdepth == 0 { return -1 }
+                    cdepth -= 1
+                }
+                if gt_is_id_start(cc) {
+                    ie = gt_read_id(src, p, body_hi)
+                    last_id_lo = p
+                    last_id_hi = ie
+                    last_byte = 0
+                    p = ie
+                    last_tok_end = p
+                    continue
+                }
+                last_id_lo = -1
+                last_byte = cc
+                p += 1
+                last_tok_end = p
+            }
+            chk_hi = last_tok_end
+            if ((pdepth != 0) or (bdepth != 0)) or (cdepth != 0) { return -1 }
+            if (chk_hi <= chk_lo) or ((chk_hi - chk_lo) > 4096) { return -1 }
+            ccnt = cmeta[0]
+            if ccnt >= 32 { return -1 }
+            ints_set(cmeta, 1 + (ccnt * 2), chk_lo)
+            ints_set(cmeta, 2 + (ccnt * 2), chk_hi)
+            ints_set(cmeta, 0, ccnt + 1)
+            continue
+        }
+
+        # Skip `[pure] fn name(...) [ret_ty] { ... }` method (handles map params & optional/fallible map return types)
+        is_meth = 0
+        mp = id_hi
+        if slice_eq_str(src, id_lo, id_len, "fn") {
+            is_meth = 1
+        } elif slice_eq_str(src, id_lo, id_len, "pure") {
+            q = gt_skip_hws(src, id_hi, body_hi)
+            qe = gt_read_id(src, q, body_hi)
+            if slice_eq_str(src, q, qe - q, "fn") {
+                is_meth = 1
+                mp = qe
+            } else {
+                return -1
+            }
+        }
+        if is_meth == 1 {
+            mp = jd_skip_ws_comments(src, mp, body_hi)
+            if (mp >= body_hi) or (not gt_is_id_start(bytes_get(src, mp))) { return -1 }
+            mp = gt_read_id(src, mp, body_hi)
+            mp = jd_skip_ws_comments(src, mp, body_hi)
+            if (mp >= body_hi) or (bytes_get(src, mp) != 40) { return -1 }
+            mp = jd_skip_parens(src, mp, body_hi)
+            if (mp <= 0) or (bytes_get(src, mp - 1) != 41) { return -1 }
+            mp = jd_skip_ws_comments(src, mp, body_hi)
+            found_body = 0
+            for mp < body_hi {
+                mc = bytes_get(src, mp)
+                if mc == 123 {
+                    after_b = jd_skip_braced(src, mp, body_hi)
+                    peek = jd_skip_ws_comments(src, after_b, body_hi)
+                    if peek < body_hi {
+                        pc = bytes_get(src, peek)
+                        if (pc == 123) or ((pc == 63) or (pc == 33)) {
+                            mp = peek
+                            continue
+                        }
+                    }
+                    mp = after_b
+                    found_body = 1
+                    break
+                } elif mc == 34 {
+                    mp = jd_skip_str_full(src, mp, body_hi)
+                } elif mc == 35 {
+                    mp = gt_skip_comment(src, mp, body_hi)
+                } elif mc == 91 {
+                    mp = jd_skip_brackets(src, mp, body_hi)
+                } else {
+                    mp += 1
+                }
+            }
+            if found_body == 0 { return -1 }
+            p = mp
+            continue
+        }
+
+        # Field declaration: `name: type [= default]` or `name = default`
+        if fcnt >= 60 { return -1 }
+        p = gt_skip_hws(src, id_hi, body_hi)
+        if p >= body_hi { return -1 }
+
+        ftype = 0
+        rlo_lo = 0
+        rlo_hi = 0
+        rhi_lo = 0
+        rhi_hi = 0
+        tc = bytes_get(src, p)
+        if tc == 58 {
+            p = gt_skip_hws(src, p + 1, body_hi)
+            if p >= body_hi { return -1 }
+            fc = bytes_get(src, p)
+            if (fc == 45) or jd_is_digit(fc) {
+                rlo_lo = p
+                if fc == 45 { p += 1 }
+                if (p >= body_hi) or (not jd_is_digit(bytes_get(src, p))) { return -1 }
+                for (p < body_hi) and jd_is_digit_or_us(bytes_get(src, p)) { p += 1 }
+                rlo_hi = p
+                p = gt_skip_hws(src, p, body_hi)
+                if ((p + 1) >= body_hi) or ((bytes_get(src, p) != 46) or (bytes_get(src, p + 1) != 46)) {
+                    return -1
+                }
+                p = gt_skip_hws(src, p + 2, body_hi)
+                if p >= body_hi { return -1 }
+                rhi_lo = p
+                if bytes_get(src, p) == 45 { p += 1 }
+                if (p >= body_hi) or (not jd_is_digit(bytes_get(src, p))) { return -1 }
+                for (p < body_hi) and jd_is_digit_or_us(bytes_get(src, p)) { p += 1 }
+                rhi_hi = p
+                if p < body_hi {
+                    nc = bytes_get(src, p)
+                    if ((nc == 63) or (nc == 46)) or gt_is_id_cont(nc) { return -1 }
+                }
+                ftype = 4
+            } elif gt_is_id_start(fc) {
+                ty_lo = p
+                ty_hi = gt_read_id(src, p, body_hi)
+                ty_len = ty_hi - ty_lo
+                p = ty_hi
+                p_chk = gt_skip_hws(src, p, body_hi)
+                if p_chk < body_hi {
+                    nc = bytes_get(src, p_chk)
+                    if (nc == 63) or ((nc == 60) or (nc == 91)) { return -1 }
+                }
+                if slice_eq_str(src, ty_lo, ty_len, "int") { ftype = 1 }
+                elif slice_eq_str(src, ty_lo, ty_len, "str") { ftype = 2 }
+                elif slice_eq_str(src, ty_lo, ty_len, "bool") { ftype = 3 }
+                else { return -1 }
+            } else {
+                return -1
+            }
+        } elif tc == 61 {
+            # Inferred type from default literal (`name = literal`); fail closed on compound expressions
+            dp = gt_skip_hws(src, p + 1, body_hi)
+            if dp >= body_hi { return -1 }
+            dc = bytes_get(src, dp)
+            lit_end = -1
+            if dc == 34 {
+                lit_end = jd_skip_str_full(src, dp, body_hi)
+                ftype = 2
+            } elif (dc == 114 and (dp + 1) < body_hi) and bytes_get(src, dp + 1) == 34 {
+                lit_end = jd_skip_str_full(src, dp + 1, body_hi)
+                ftype = 2
+            } elif gt_is_id_start(dc) {
+                de = gt_read_id(src, dp, body_hi)
+                if slice_eq_str(src, dp, de - dp, "true") or slice_eq_str(src, dp, de - dp, "false") {
+                    lit_end = de
+                    ftype = 3
+                } else {
+                    return -1
+                }
+            } elif (dc == 45) or jd_is_digit(dc) {
+                ip = dp
+                if dc == 45 { ip += 1 }
+                if (ip >= body_hi) or (not jd_is_digit(bytes_get(src, ip))) { return -1 }
+                for (ip < body_hi) and jd_is_digit_or_us(bytes_get(src, ip)) { ip += 1 }
+                lit_end = ip
+                ftype = 1
+            } else {
+                return -1
+            }
+            after_lit = gt_skip_hws(src, lit_end, body_hi)
+            if after_lit < body_hi {
+                ac = bytes_get(src, after_lit)
+                if (ac != 10) and ((ac != 13) and (ac != 35)) { return -1 }
+            }
+        } else {
+            return -1
+        }
+
+        has_def = 0
+        def_lo = 0
+        def_hi = 0
+        p = gt_skip_hws(src, p, body_hi)
+        if (p < body_hi) and (bytes_get(src, p) == 61) {
+            p = gt_skip_hws(src, p + 1, body_hi)
+            def_lo = p
+            for p < body_hi {
+                dc = bytes_get(src, p)
+                if ((dc == 10) or (dc == 13)) or (dc == 35) { break }
+                if dc == 34 {
+                    p = jd_skip_str_full(src, p, body_hi)
+                    continue
+                }
+                p += 1
+            }
+            def_hi = p
+            for (def_hi > def_lo) and ((bytes_get(src, def_hi - 1) == 32) or (bytes_get(src, def_hi - 1) == 9)) {
+                def_hi -= 1
+            }
+            if def_hi <= def_lo { return -1 }
+            has_def = 1
+            if (p < body_hi) and (bytes_get(src, p) == 35) {
+                p = gt_skip_comment(src, p, body_hi)
+            }
+        } else {
+            if (p < body_hi) and (bytes_get(src, p) == 35) {
+                p = gt_skip_comment(src, p, body_hi)
+            }
+            if p < body_hi {
+                ec = bytes_get(src, p)
+                if (ec != 10) and (ec != 13) { return -1 }
+            }
+        }
+
+        fb = fcnt * 10
+        ints_set(fmeta, fb, id_lo)
+        ints_set(fmeta, fb + 1, id_len)
+        ints_set(fmeta, fb + 2, ftype)
+        ints_set(fmeta, fb + 3, has_def)
+        ints_set(fmeta, fb + 4, def_lo)
+        ints_set(fmeta, fb + 5, def_hi)
+        ints_set(fmeta, fb + 6, rlo_lo)
+        ints_set(fmeta, fb + 7, rlo_hi)
+        ints_set(fmeta, fb + 8, rhi_lo)
+        ints_set(fmeta, fb + 9, rhi_hi)
+        fcnt += 1
+    }
+    return fcnt
+}
+
+pure fn jd_is_i64_min(src: bytes, lo: int, hi: int) bool {
+    target = "-9223372036854775808"
+    ti = 0
+    for i in lo..hi {
+        c = bytes_get(src, i)
+        if c == 95 { continue }
+        if (ti >= 20) or (c != str_byte(target, ti)) { return false }
+        ti += 1
+    }
+    return ti == 20
+}
+
+pure fn jd_emit_int_bound(out: bytes, src: bytes, lo: int, hi: int) {
+    if jd_is_i64_min(src, lo, hi) {
+        buf_push_str(out, "(-9223372036854775807 - 1)")
+    } else {
+        gt_push_range(out, src, lo, hi)
+    }
+}
+
+pure fn jd_emit_check_expr(out: bytes, src: bytes, lo: int, hi: int, fmeta: [int], fcnt: int) {
+    p = lo
+    interp = 0
+    prev_non_ws = 0
+    for p < hi {
+        c = bytes_get(src, p)
+        if c == 34 {
+            is_raw_gs = 0
+            if p > lo and bytes_get(src, p - 1) == 114 {
+                if p == (lo + 1) or (not gt_is_id_cont(bytes_get(src, p - 2))) {
+                    is_raw_gs = 1
+                }
+            }
+            bytes_push(out, 34)
+            if is_raw_gs == 1 {
+                p += 1
+                for p < hi {
+                    rc_gs = bytes_get(src, p)
+                    bytes_push(out, rc_gs)
+                    p += 1
+                    if rc_gs == 34 { break }
+                }
+                continue
+            }
+            res = gt_copy_str_seg(out, src, p + 1, hi)
+            if res < 0 {
+                interp += 1
+                p = 0 - res
+                prev_non_ws = 123
+            } else {
+                p = res
+                prev_non_ws = 34
+            }
+            continue
+        }
+        if (c == 125) and (interp > 0) {
+            bytes_push(out, 125)
+            interp -= 1
+            res = gt_copy_str_seg(out, src, p + 1, hi)
+            if res < 0 {
+                interp += 1
+                p = 0 - res
+                prev_non_ws = 123
+            } else {
+                p = res
+                prev_non_ws = 34
+            }
+            continue
+        }
+        if c == 35 {
+            p = gt_skip_comment(src, p, hi)
+            bytes_push(out, 32)
+            continue
+        }
+        if gt_is_id_start(c) {
+            ie = gt_read_id(src, p, hi)
+            wlen = ie - p
+            is_field = 0
+            if prev_non_ws != 46 {
+                np = gt_skip_hws(src, ie, hi)
+                is_call = (np < hi) and (bytes_get(src, np) == 40)
+                if not is_call {
+                    for fi in 0..fcnt {
+                        fb = fi * 10
+                        if gt_eq_bytes(src, fmeta[fb], fmeta[fb + 1], src, p, wlen) {
+                            is_field = 1
+                            break
+                        }
+                    }
+                }
+            }
+            if is_field == 1 {
+                buf_push_str(out, "_jd_f_")
+            }
+            gt_push_range(out, src, p, ie)
+            prev_non_ws = bytes_get(src, ie - 1)
+            p = ie
+            continue
+        }
+        bytes_push(out, c)
+        if not gt_is_ws(c) {
+            prev_non_ws = c
+        }
+        p += 1
+    }
+}
+
+pure fn jd_emit_field_read(out: bytes, src: bytes, fmeta: [int], fi: int, ind: str) {
+    fb = fi * 10
+    nlo = fmeta[fb]
+    nlen = fmeta[fb + 1]
+    fty = fmeta[fb + 2]
+    bit = 1 << fi
+
+    buf_push_str(out, ind)
+    buf_push_str(out, "if (_jd_seen & ")
+    buf_push_int(out, bit)
+    buf_push_str(out, ") != 0 \{ fail \"json_decode: duplicate field '")
+    gt_push_range(out, src, nlo, nlo + nlen)
+    buf_push_str(out, "'\" \}\n")
+
+    if (fty == 1) or (fty == 4) {
+        buf_push_str(out, ind)
+        buf_push_str(out, "_jd_ri = try json_read_int(_jd_doc, _jd_k.val_pos)\n")
+        if fty == 4 {
+            buf_push_str(out, ind)
+            buf_push_str(out, "if (_jd_ri.val < ")
+            jd_emit_int_bound(out, src, fmeta[fb + 6], fmeta[fb + 7])
+            buf_push_str(out, ") or (_jd_ri.val > ")
+            jd_emit_int_bound(out, src, fmeta[fb + 8], fmeta[fb + 9])
+            buf_push_str(out, ") \{ fail \"json_decode: field '")
+            gt_push_range(out, src, nlo, nlo + nlen)
+            buf_push_str(out, "' out of range\" \}\n")
+        }
+        buf_push_str(out, ind)
+        buf_push_str(out, "_jd_f_")
+        gt_push_range(out, src, nlo, nlo + nlen)
+        buf_push_str(out, " = _jd_ri.val\n")
+        buf_push_str(out, ind)
+        buf_push_str(out, "_jd_pos = _jd_ri.next_pos\n")
+    } elif fty == 2 {
+        buf_push_str(out, ind)
+        buf_push_str(out, "_jd_rs = try json_read_str(_jd_doc, _jd_k.val_pos)\n")
+        buf_push_str(out, ind)
+        buf_push_str(out, "_jd_f_")
+        gt_push_range(out, src, nlo, nlo + nlen)
+        buf_push_str(out, " = _jd_rs.val\n")
+        buf_push_str(out, ind)
+        buf_push_str(out, "_jd_pos = _jd_rs.next_pos\n")
+    } else {
+        buf_push_str(out, ind)
+        buf_push_str(out, "_jd_rb = try json_read_bool(_jd_doc, _jd_k.val_pos)\n")
+        buf_push_str(out, ind)
+        buf_push_str(out, "_jd_f_")
+        gt_push_range(out, src, nlo, nlo + nlen)
+        buf_push_str(out, " = _jd_rb.val\n")
+        buf_push_str(out, ind)
+        buf_push_str(out, "_jd_pos = _jd_rb.next_pos\n")
+    }
+
+    buf_push_str(out, ind)
+    buf_push_str(out, "_jd_seen = _jd_seen | ")
+    buf_push_int(out, bit)
+    bytes_push(out, 10)
+    buf_push_str(out, ind)
+    buf_push_str(out, "continue\n")
+}
+
+pure fn jd_emit_decoder_fn(out: bytes, src: bytes, rmeta: [int], fmeta: [int], cmeta: [int]) {
+    rname_lo = rmeta[0]
+    rname_len = rmeta[1]
+    fcnt = rmeta[2]
+    prefix_id = rmeta[3]
+
+    buf_push_str(out, "\npure fn _spar_json_decode_")
+    if prefix_id > 0 {
+        bytes_push(out, 109)
+        buf_push_int(out, prefix_id)
+        bytes_push(out, 95)
+    }
+    gt_push_range(out, src, rname_lo, rname_lo + rname_len)
+    buf_push_str(out, "(_jd_doc: str) ")
+    gt_push_range(out, src, rname_lo, rname_lo + rname_len)
+    buf_push_str(out, " ! str \{\n")
+    buf_push_str(out, "    _jd_pos = try json_obj_begin(_jd_doc)\n")
+
+    req_mask = 0
+    if fcnt > 0 {
+        buf_push_str(out, "    _jd_seen = 0\n")
+        for fi in 0..fcnt {
+            fb = fi * 10
+            nlo = fmeta[fb]
+            nlen = fmeta[fb + 1]
+            fty = fmeta[fb + 2]
+            has_def = fmeta[fb + 3]
+            if has_def == 0 {
+                req_mask = req_mask | (1 << fi)
+            }
+            buf_push_str(out, "    _jd_f_")
+            gt_push_range(out, src, nlo, nlo + nlen)
+            buf_push_str(out, " = ")
+            if has_def == 1 {
+                gt_push_range(out, src, fmeta[fb + 4], fmeta[fb + 5])
+            } elif fty == 1 {
+                bytes_push(out, 48)
+            } elif fty == 2 {
+                buf_push_str(out, "\"\"")
+            } elif fty == 3 {
+                buf_push_str(out, "false")
+            } else {
+                jd_emit_int_bound(out, src, fmeta[fb + 6], fmeta[fb + 7])
+            }
+            bytes_push(out, 10)
+        }
+    }
+
+    buf_push_str(out, "    for true \{\n")
+    buf_push_str(out, "        _jd_done = try json_obj_end(_jd_doc, _jd_pos)\n")
+    buf_push_str(out, "        if _jd_done \{ break \}\n")
+    buf_push_str(out, "        _jd_k = try json_obj_next_key(_jd_doc, _jd_pos)\n")
+
+    if fcnt > 0 {
+        buf_push_str(out, "        if not _jd_k.has_esc \{\n")
+        buf_push_str(out, "            _jd_klen = _jd_k.end - _jd_k.start\n")
+        first_len = 1
+        for fi in 0..fcnt {
+            flen = fmeta[(fi * 10) + 1]
+            seen_len = 0
+            for pj in 0..fi {
+                if fmeta[(pj * 10) + 1] == flen {
+                    seen_len = 1
+                    break
+                }
+            }
+            if seen_len == 1 { continue }
+            if first_len == 1 {
+                buf_push_str(out, "            if _jd_klen == ")
+                first_len = 0
+            } else {
+                buf_push_str(out, "            \} elif _jd_klen == ")
+            }
+            buf_push_int(out, flen)
+            buf_push_str(out, " \{\n")
+            for fj in fi..fcnt {
+                if fmeta[(fj * 10) + 1] != flen { continue }
+                fjb = fj * 10
+                buf_push_str(out, "                _jd_m = try json_key_is(_jd_doc, _jd_k, \"")
+                gt_push_range(out, src, fmeta[fjb], fmeta[fjb] + fmeta[fjb + 1])
+                buf_push_str(out, "\")\n")
+                buf_push_str(out, "                if _jd_m \{\n")
+                jd_emit_field_read(out, src, fmeta, fj, "                    ")
+                buf_push_str(out, "                \}\n")
+            }
+        }
+        if first_len == 0 {
+            buf_push_str(out, "            \}\n")
+        }
+        buf_push_str(out, "        \} else \{\n")
+        buf_push_str(out, "            _jd_kstr = try json_key_str(_jd_doc, _jd_k)\n")
+        for fi in 0..fcnt {
+            fb = fi * 10
+            if fi == 0 {
+                buf_push_str(out, "            if _jd_kstr == \"")
+            } else {
+                buf_push_str(out, "            \} elif _jd_kstr == \"")
+            }
+            gt_push_range(out, src, fmeta[fb], fmeta[fb] + fmeta[fb + 1])
+            buf_push_str(out, "\" \{\n")
+            jd_emit_field_read(out, src, fmeta, fi, "                ")
+        }
+        buf_push_str(out, "            \}\n")
+        buf_push_str(out, "        \}\n")
+    }
+
+    buf_push_str(out, "        _jd_pos = try json_skip_field(_jd_doc, _jd_k.val_pos)\n")
+    buf_push_str(out, "    \}\n")
+
+    if req_mask != 0 {
+        buf_push_str(out, "    if (_jd_seen & ")
+        buf_push_int(out, req_mask)
+        buf_push_str(out, ") != ")
+        buf_push_int(out, req_mask)
+        buf_push_str(out, " \{ fail \"json_decode: missing required field\" \}\n")
+    }
+
+    ccnt = cmeta[0]
+    for ci in 0..ccnt {
+        buf_push_str(out, "    if not (")
+        jd_emit_check_expr(out, src, cmeta[1 + (ci * 2)], cmeta[2 + (ci * 2)], fmeta, fcnt)
+        buf_push_str(out, ") \{ fail \"json_decode: check invariant failed\" \}\n")
+    }
+
+    buf_push_str(out, "    return ")
+    gt_push_range(out, src, rname_lo, rname_lo + rname_len)
+    bytes_push(out, 40)
+    for fi in 0..fcnt {
+        if fi > 0 { buf_push_str(out, ", ") }
+        fb = fi * 10
+        gt_push_range(out, src, fmeta[fb], fmeta[fb] + fmeta[fb + 1])
+        buf_push_str(out, ": _jd_f_")
+        gt_push_range(out, src, fmeta[fb], fmeta[fb] + fmeta[fb + 1])
+    }
+    buf_push_str(out, ")\n\}\n")
+}
+
+pure fn jd_collect_records_and_uses(src: bytes, recs: [int], uses: [int], out_counts: [int]) {
+    # out_counts[0]=rcnt (max 2048), out_counts[1]=ucnt (max 64), out_counts[2]=has_std_json
+    n = len(src)
+    rcnt = 0
+    ucnt = 0
+    has_std_json = 0
+    p = 0
+    depth = 0
+    for p < n {
+        c = bytes_get(src, p)
+        if c == 34 {
+            p = jd_skip_str_full(src, p, n)
+            continue
+        }
+        if c == 35 {
+            p = gt_skip_comment(src, p, n)
+            continue
+        }
+        if c == 123 {
+            depth += 1
+            p += 1
+            continue
+        }
+        if c == 125 {
+            if depth > 0 { depth -= 1 }
+            p += 1
+            continue
+        }
+        if (depth == 0) and gt_is_id_start(c) {
+            e = gt_read_id(src, p, n)
+            wlen = e - p
+            if slice_eq_str(src, p, wlen, "use") {
+                u_lo = gt_skip_hws(src, e, n)
+                u_cur = u_lo
+                u_hops = 0
+                for (((u_cur + 2) < n and bytes_get(src, u_cur) == 46) and (bytes_get(src, u_cur + 1) == 46 and bytes_get(src, u_cur + 2) == 47)) and u_hops < 8 {
+                    u_cur += 3
+                    u_hops += 1
+                }
+                if (u_cur < n) and gt_is_id_start(bytes_get(src, u_cur)) {
+                    u_hi = gt_read_id(src, u_cur, n)
+                    for ((u_hi + 1) < n) and (((bytes_get(src, u_hi) == 47 or bytes_get(src, u_hi) == 45) and (gt_is_id_start(bytes_get(src, u_hi + 1)) or is_digit(bytes_get(src, u_hi + 1))))) {
+                        u_hi = gt_read_id(src, u_hi + 1, n)
+                    }
+                    if slice_eq_str(src, u_lo, u_hi - u_lo, "std/json") {
+                        has_std_json = 1
+                    }
+                    if ucnt < 64 {
+                        ints_set(uses, ucnt * 2, u_lo)
+                        ints_set(uses, (ucnt * 2) + 1, u_hi - u_lo)
+                        ucnt += 1
+                    }
+                    p = u_hi
+                    continue
+                }
+            } elif slice_eq_str(src, p, wlen, "record") {
+                nm_lo = gt_skip_hws(src, e, n)
+                if (nm_lo < n) and gt_is_id_start(bytes_get(src, nm_lo)) {
+                    nm_hi = gt_read_id(src, nm_lo, n)
+                    bo = jd_skip_ws_comments(src, nm_hi, n)
+                    if (bo < n) and (bytes_get(src, bo) == 123) {
+                        bend = jd_skip_braced(src, bo, n)
+                        if rcnt < 2048 {
+                            rb = rcnt * 4
+                            ints_set(recs, rb, nm_lo)
+                            ints_set(recs, rb + 1, nm_hi - nm_lo)
+                            ints_set(recs, rb + 2, bo + 1)
+                            ints_set(recs, rb + 3, bend - 1)
+                            rcnt += 1
+                        }
+                        p = bend
+                        continue
+                    }
+                }
+            }
+            p = e
+            continue
+        }
+        p += 1
+    }
+    ints_set(out_counts, 0, rcnt)
+    ints_set(out_counts, 1, ucnt)
+    ints_set(out_counts, 2, has_std_json)
+}
+
+pure fn jd_collect_uses_only(src: bytes, uses: [int], out_cnt: [int]) {
+    n = len(src)
+    ucnt = 0
+    p = 0
+    depth = 0
+    for p < n {
+        c = bytes_get(src, p)
+        if c == 34 {
+            p = jd_skip_str_full(src, p, n)
+            continue
+        }
+        if c == 35 {
+            p = gt_skip_comment(src, p, n)
+            continue
+        }
+        if c == 123 {
+            depth += 1
+            p += 1
+            continue
+        }
+        if c == 125 {
+            if depth > 0 { depth -= 1 }
+            p += 1
+            continue
+        }
+        if (depth == 0) and gt_is_id_start(c) {
+            e = gt_read_id(src, p, n)
+            if slice_eq_str(src, p, e - p, "use") {
+                u_lo = gt_skip_hws(src, e, n)
+                u_cur = u_lo
+                u_hops = 0
+                for (((u_cur + 2) < n and bytes_get(src, u_cur) == 46) and (bytes_get(src, u_cur + 1) == 46 and bytes_get(src, u_cur + 2) == 47)) and u_hops < 8 {
+                    u_cur += 3
+                    u_hops += 1
+                }
+                if (u_cur < n) and gt_is_id_start(bytes_get(src, u_cur)) {
+                    u_hi = gt_read_id(src, u_cur, n)
+                    for ((u_hi + 1) < n) and (((bytes_get(src, u_hi) == 47 or bytes_get(src, u_hi) == 45) and (gt_is_id_start(bytes_get(src, u_hi + 1)) or is_digit(bytes_get(src, u_hi + 1))))) {
+                        u_hi = gt_read_id(src, u_hi + 1, n)
+                    }
+                    if ucnt < 64 {
+                        ints_set(uses, ucnt * 2, u_lo)
+                        ints_set(uses, (ucnt * 2) + 1, u_hi - u_lo)
+                        ucnt += 1
+                    }
+                    p = u_hi
+                    continue
+                }
+            }
+            p = e
+            continue
+        }
+        p += 1
+    }
+    ints_set(out_cnt, 0, ucnt)
+}
+
+fn jd_load_imported_recs(raw: bytes, uses: [int], ucnt: int, in_path: str, imp_buf: bytes, imp_recs: [int]) int {
+    in_len = len(in_path)
+    dir_len = 0
+    for k in 0..in_len {
+        if str_byte(in_path, k) == 47 or str_byte(in_path, k) == 92 {
+            dir_len = k + 1
+        }
+    }
+    q_buf = bytes_new(8192)
+    q_offs = ints_new(64)
+    q_lens = ints_new(64)
+    qcnt = 0
+    for ui in 0..ucnt {
+        ulo = uses[ui * 2]
+        ulen = uses[(ui * 2) + 1]
+        dup = 0
+        for qi in 0..qcnt {
+            if gt_eq_bytes(q_buf, q_offs[qi], q_lens[qi], raw, ulo, ulen) {
+                dup = 1
+                break
+            }
+        }
+        if (dup == 0) and ((qcnt < 64) and ((len(q_buf) + ulen) <= 8192)) {
+            qo = len(q_buf)
+            gt_push_range(q_buf, raw, ulo, ulo + ulen)
+            ints_set(q_offs, qcnt, qo)
+            ints_set(q_lens, qcnt, ulen)
+            qcnt += 1
+        }
+    }
+    tmp_uses = ints_new(128)
+    tmp_cnts = ints_new(4)
+    qi = 0
+    for qi < qcnt {
+        qo = q_offs[qi]
+        ql = q_lens[qi]
+        mlen = -1
+        msrc = bytes_new(1)
+        if ((dir_len + ql) + 5) <= 512 {
+            pbuf = bytes_new(512)
+            for d in 0..dir_len {
+                bytes_push(pbuf, str_byte(in_path, d))
+            }
+            gt_push_range(pbuf, q_buf, qo, qo + ql)
+            buf_push_str(pbuf, ".spar")
+            msrc = fs_read(pbuf)
+            mlen = len(msrc)
+        }
+        q_is_parent = 0
+        if ql > 0 and bytes_get(q_buf, qo) == 46 { q_is_parent = 1 }
+        if ((mlen < 0) and (dir_len > 0 and q_is_parent == 0)) and ((ql + 5) <= 512) {
+            pbuf2 = bytes_new(512)
+            gt_push_range(pbuf2, q_buf, qo, qo + ql)
+            buf_push_str(pbuf2, ".spar")
+            msrc = fs_read(pbuf2)
+            mlen = len(msrc)
+        }
+        if mlen < 0 and q_is_parent == 0 {
+            spar_home_j = env_get("SPAR_HOME") or ""
+            shj_len = len(spar_home_j)
+            if shj_len > 0 and ((shj_len + ql) + 7) <= 512 {
+                pbuf3 = bytes_new(512)
+                for hj in 0..shj_len { bytes_push(pbuf3, str_byte(spar_home_j, hj)) }
+                if str_byte(spar_home_j, shj_len - 1) != 47 and str_byte(spar_home_j, shj_len - 1) != 92 {
+                    bytes_push(pbuf3, 47)
+                }
+                gt_push_range(pbuf3, q_buf, qo, qo + ql)
+                buf_push_str(pbuf3, ".spar")
+                msrc = fs_read(pbuf3)
+                mlen = len(msrc)
+            }
+        }
+        if (mlen >= 0) and (((len(imp_buf) + mlen) + 2) <= 1048576) {
+            gt_push_range(imp_buf, msrc, 0, mlen)
+            bytes_push(imp_buf, 10)
+            jd_collect_uses_only(msrc, tmp_uses, tmp_cnts)
+            mucnt = tmp_cnts[0]
+            for mui in 0..mucnt {
+                mulo = tmp_uses[mui * 2]
+                mulen = tmp_uses[(mui * 2) + 1]
+                mdup = 0
+                for qj in 0..qcnt {
+                    if gt_eq_bytes(q_buf, q_offs[qj], q_lens[qj], msrc, mulo, mulen) {
+                        mdup = 1
+                        break
+                    }
+                }
+                if (mdup == 0) and ((qcnt < 64) and ((len(q_buf) + mulen) <= 8192)) {
+                    nqo = len(q_buf)
+                    gt_push_range(q_buf, msrc, mulo, mulo + mulen)
+                    ints_set(q_offs, qcnt, nqo)
+                    ints_set(q_lens, qcnt, mulen)
+                    qcnt += 1
+                }
+            }
+        }
+        qi += 1
+    }
+    if len(imp_buf) == 0 { return 0 }
+    jd_collect_records_and_uses(imp_buf, imp_recs, tmp_uses, tmp_cnts)
+    return tmp_cnts[0]
+}
+
+fn lower_json_decode(st: [int], raw: bytes, tbl: [int], in_path: str, prefix_id: int) bytes {
+    if not jd_needs_lowering(raw) {
+        return raw
+    }
+    n = len(raw)
+
+    # Pass 1: Collect top-level concrete `record Name { ... }` declarations and `use` paths
+    # recs[2048 * 4]: +0=nm_lo, +1=nm_len, +2=body_lo, +3=body_hi
+    recs = ints_new(8192)
+    rec_status = ints_new(2048)
+    uses = ints_new(128)
+    counts = ints_new(4)
+    fmeta = ints_new(640)
+    cmeta = ints_new(66)
+    rmeta = ints_new(4)
+    jd_collect_records_and_uses(raw, recs, uses, counts)
+    rcnt = counts[0]
+    ucnt = counts[1]
+    has_std_json = counts[2]
+    if str_eq(in_path, "std/json.spar") {
+        has_std_json = 1
+    } elif (len(in_path) >= 14) and str_eq(str_slice(in_path, len(in_path) - 14, len(in_path)), "/std/json.spar") {
+        has_std_json = 1
+    }
+
+    # Lazy storage for records resolved from imported `use <mod>` modules
+    imp_loaded = 0
+    imp_rcnt = 0
+    imp_buf = bytes_new(1)
+    imp_recs = ints_new(1)
+    imp_status = ints_new(1)
+
+    # Pass 2: Rewrite `json_decode<TypeName>(` -> `_spar_json_decode_[m<id>_]<TypeName>(`
+    # and synthesize each decoder once into `gen_defs` (1 MB buffer with capacity check).
+    out = bytes_new((n * 2) + 65536)
+    gen_defs = bytes_new(1048576)
+    cp = 0
+    interp = 0
+    prev_non_ws = 0
+    for cp < n {
+        ch = bytes_get(raw, cp)
+        if ch == 34 {
+            bytes_push(out, 34)
+            if gt_is_raw_quote(raw, cp, 0) {
+                cp = gt_copy_raw_str(out, raw, cp + 1, n)
+                prev_non_ws = 34
+                continue
+            }
+            res = gt_copy_str_seg(out, raw, cp + 1, n)
+            if res < 0 {
+                interp += 1
+                cp = 0 - res
+                prev_non_ws = 123
+            } else {
+                cp = res
+                prev_non_ws = 34
+            }
+            continue
+        }
+        if (ch == 125) and (interp > 0) {
+            bytes_push(out, 125)
+            interp -= 1
+            res = gt_copy_str_seg(out, raw, cp + 1, n)
+            if res < 0 {
+                interp += 1
+                cp = 0 - res
+                prev_non_ws = 123
+            } else {
+                cp = res
+                prev_non_ws = 34
+            }
+            continue
+        }
+        if ch == 35 {
+            ce = gt_skip_comment(raw, cp, n)
+            gt_push_range(out, raw, cp, ce)
+            cp = ce
+            continue
+        }
+        if gt_is_id_start(ch) {
+            ie = gt_read_id(raw, cp, n)
+            ilen = ie - cp
+            if (prev_non_ws != 46) and ((ilen == 11) and slice_eq_str(raw, cp, 11, "json_decode")) {
+                if (ie < n) and (bytes_get(raw, ie) == 60) {
+                    gt_pos = -1
+                    ap = ie + 1
+                    for ap < n {
+                        ac = bytes_get(raw, ap)
+                        if ac == 62 {
+                            gt_pos = ap
+                            break
+                        }
+                        if (((ac == 10) or (ac == 123)) or ((ac == 125) or ((ac == 34) or (ac == 35)))) or ((ac == 40) or (ac == 41)) {
+                            break
+                        }
+                        ap += 1
+                    }
+                    if gt_pos > ie {
+                        lp = gt_skip_hws(raw, gt_pos + 1, n)
+                        if (lp < n) and (bytes_get(raw, lp) == 40) {
+                            if has_std_json == 0 {
+                                add_diag(st, tbl, 310, 3, len(out), 11)
+                                gt_push_range(out, raw, cp, ie)
+                                prev_non_ws = bytes_get(raw, ie - 1)
+                                cp = ie
+                                continue
+                            }
+                            t_lo = gt_skip_ws(raw, ie + 1, gt_pos)
+                            t_hi = gt_pos
+                            for (t_hi > t_lo) and gt_is_ws(bytes_get(raw, t_hi - 1)) {
+                                t_hi -= 1
+                            }
+                            rec_idx = -1
+                            from_imp = 0
+                            if (t_lo < t_hi) and gt_is_id_start(bytes_get(raw, t_lo)) {
+                                if gt_read_id(raw, t_lo, t_hi) == t_hi {
+                                    tlen = t_hi - t_lo
+                                    for ri in 0..rcnt {
+                                        rb = ri * 4
+                                        if gt_eq_bytes(raw, recs[rb], recs[rb + 1], raw, t_lo, tlen) {
+                                            rec_idx = ri
+                                            break
+                                        }
+                                    }
+                                    if (rec_idx < 0) and (ucnt > 0) {
+                                        if imp_loaded == 0 {
+                                            imp_buf = bytes_new(1048576)
+                                            imp_recs = ints_new(8192)
+                                            imp_status = ints_new(2048)
+                                            imp_rcnt = jd_load_imported_recs(raw, uses, ucnt, in_path, imp_buf, imp_recs)
+                                            imp_loaded = 1
+                                        }
+                                        for ri in 0..imp_rcnt {
+                                            rb = ri * 4
+                                            if gt_eq_bytes(imp_buf, imp_recs[rb], imp_recs[rb + 1], raw, t_lo, tlen) {
+                                                rec_idx = ri
+                                                from_imp = 1
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if rec_idx < 0 {
+                                add_diag(st, tbl, 302, 3, len(out), 11)
+                                gt_push_range(out, raw, cp, ie)
+                                prev_non_ws = bytes_get(raw, ie - 1)
+                                cp = ie
+                                continue
+                            }
+                            st_r = 0
+                            if from_imp == 0 { st_r = rec_status[rec_idx] }
+                            else { st_r = imp_status[rec_idx] }
+                            if st_r == 0 {
+                                rb = rec_idx * 4
+                                r_src = raw
+                                r_nlo = recs[rb]
+                                r_nlen = recs[rb + 1]
+                                r_blo = recs[rb + 2]
+                                r_bhi = recs[rb + 3]
+                                if from_imp == 1 {
+                                    r_src = imp_buf
+                                    r_nlo = imp_recs[rb]
+                                    r_nlen = imp_recs[rb + 1]
+                                    r_blo = imp_recs[rb + 2]
+                                    r_bhi = imp_recs[rb + 3]
+                                }
+                                fcnt = jd_parse_record_fields(r_src, r_blo, r_bhi, fmeta, cmeta)
+                                est_sz = 16384
+                                if fcnt >= 0 {
+                                    est_sz += fcnt * 1024
+                                    ccnt_e = cmeta[0]
+                                    for ci in 0..ccnt_e {
+                                        est_sz += ((cmeta[2 + (ci * 2)] - cmeta[1 + (ci * 2)]) * 4) + 128
+                                    }
+                                }
+                                if (fcnt < 0) or ((len(gen_defs) + est_sz) >= 1048576) {
+                                    if from_imp == 0 { ints_set(rec_status, rec_idx, -1) }
+                                    else { ints_set(imp_status, rec_idx, -1) }
+                                    st_r = -1
+                                    add_diag(st, tbl, 301, 3, len(out), 11)
+                                } else {
+                                    if from_imp == 0 { ints_set(rec_status, rec_idx, 1) }
+                                    else { ints_set(imp_status, rec_idx, 1) }
+                                    st_r = 1
+                                    ints_set(rmeta, 0, r_nlo)
+                                    ints_set(rmeta, 1, r_nlen)
+                                    ints_set(rmeta, 2, fcnt)
+                                    ints_set(rmeta, 3, prefix_id)
+                                    jd_emit_decoder_fn(gen_defs, r_src, rmeta, fmeta, cmeta)
+                                }
+                            } elif st_r < 0 {
+                                add_diag(st, tbl, 301, 3, len(out), 11)
+                            }
+                            if st_r == 1 {
+                                buf_push_str(out, "_spar_json_decode_")
+                                if prefix_id > 0 {
+                                    bytes_push(out, 109)
+                                    buf_push_int(out, prefix_id)
+                                    bytes_push(out, 95)
+                                }
+                                gt_push_range(out, raw, t_lo, t_hi)
+                                prev_non_ws = bytes_get(raw, t_hi - 1)
+                                cp = lp
+                                continue
+                            }
+                            gt_push_range(out, raw, cp, ie)
+                            prev_non_ws = bytes_get(raw, ie - 1)
+                            cp = ie
+                            continue
+                        }
+                    }
+                }
+            }
+            gt_push_range(out, raw, cp, ie)
+            prev_non_ws = bytes_get(raw, ie - 1)
+            cp = ie
+            continue
+        }
+        bytes_push(out, ch)
+        if not gt_is_ws(ch) {
+            prev_non_ws = ch
+        }
+        cp += 1
+    }
+
+    if len(gen_defs) > 0 {
+        final_out = bytes_new((len(out) + len(gen_defs)) + 32)
+        gt_push_range(final_out, out, 0, len(out))
+        bytes_push(final_out, 10)
+        gt_push_range(final_out, gen_defs, 0, len(gen_defs))
+        return final_out
+    }
+    return out
+}
+
+# =============================================================================
+# Anonymous Function Literal Lowering (`fn(x: T) R { ... }` / `pure fn(...)`)
+# Hoists anonymous function expressions in expression position (`brace_depth > 0`)
+# to top-level `fn __spar_lam_<prefix>_<id>(...)` declarations so full prover,
+# purity (`E0402`/`E0405`), capability (`E0401`), and 4-target codegen apply.
+# =============================================================================
+
+pure fn lam_has_candidate(b: bytes) bool {
+    n = len(b)
+    p = 0
+    for p < n {
+        c = bytes_get(b, p)
+        if c == 34 {
+            p = gt_skip_str(b, p, n)
+            continue
+        }
+        if c == 35 {
+            p = gt_skip_comment(b, p, n)
+            continue
+        }
+        if gt_is_id_start(c) {
+            ie = gt_read_id(b, p, n)
+            if (ie - p) == 2 and slice_eq_str(b, p, 2, "fn") {
+                p2 = gt_skip_hws(b, ie, n)
+                if p2 < n and bytes_get(b, p2) == 40 {
+                    return true
+                }
+            }
+            p = ie
+            continue
+        }
+        p += 1
+    }
+    return false
+}
+
+pure fn lam_skip_parens(b: bytes, p_in: int, n: int) int {
+    if p_in >= n or bytes_get(b, p_in) != 40 { return -1 }
+    depth = 1
+    p = p_in + 1
+    for p < n and depth > 0 {
+        c = bytes_get(b, p)
+        if c == 34 {
+            p = gt_skip_str(b, p, n)
+            continue
+        }
+        if c == 35 {
+            p = gt_skip_comment(b, p, n)
+            continue
+        }
+        if c == 40 { depth += 1 }
+        elif c == 41 { depth -= 1 }
+        p += 1
+    }
+    if depth != 0 { return -1 }
+    return p
+}
+
+pure fn lam_find_body_lbrace(b: bytes, p_in: int, n: int) int {
+    p = p_in
+    for p < n {
+        c = bytes_get(b, p)
+        if c == 32 or c == 9 {
+            p += 1
+            continue
+        }
+        if c == 123 {
+            # Distinguish map return type `{K: V} {` from lambda body `{`
+            rbr = gt_skip_braced(b, p, n)
+            if rbr < n {
+                q = gt_skip_hws(b, rbr, n)
+                if q < n and bytes_get(b, q) == 123 {
+                    has_nl = 0
+                    for k in p..rbr {
+                        if bytes_get(b, k) == 10 { has_nl = 1 }
+                    }
+                    if has_nl == 0 {
+                        p = rbr
+                        continue
+                    }
+                }
+            }
+            return p
+        }
+        if (((c == 10 or c == 13) or (c == 35 or c == 41)) or
+            ((c == 44 or c == 61) or (c == 59 or c == 93))) or c == 125 {
+            return -1
+        }
+        if c == 40 {
+            np = lam_skip_parens(b, p, n)
+            if np < 0 { return -1 }
+            p = np
+            continue
+        }
+        if c == 91 {
+            bdep = 1
+            p += 1
+            for p < n and bdep > 0 {
+                bc = bytes_get(b, p)
+                if bc == 91 { bdep += 1 }
+                elif bc == 93 { bdep -= 1 }
+                elif bc == 10 { return -1 }
+                p += 1
+            }
+            continue
+        }
+        p += 1
+    }
+    return -1
+}
+
+fn lower_lambdas(src: bytes, prefix_id: int) bytes {
+    if not lam_has_candidate(src) {
+        return src
+    }
+    cur = src
+    lam_id = 0
+    for _pass in 0..16 {
+        clen = len(cur)
+        next_b = bytes_new((clen * 3) + 4096)
+        hoisted = bytes_new((clen * 2) + 4096)
+        did_any = 0
+        brace_depth = 0
+        in_decl_hdr = 0
+        hdr_paren_depth = 0
+        cp = 0
+        for cp < clen {
+            ch = bytes_get(cur, cp)
+            if ch == 34 {
+                ce = gt_skip_str(cur, cp, clen)
+                gt_push_range(next_b, cur, cp, ce)
+                cp = ce
+                continue
+            }
+            if ch == 35 {
+                ce = gt_skip_comment(cur, cp, clen)
+                gt_push_range(next_b, cur, cp, ce)
+                cp = ce
+                continue
+            }
+            if ch == 40 {
+                if in_decl_hdr == 1 { hdr_paren_depth += 1 }
+                bytes_push(next_b, ch)
+                cp += 1
+                continue
+            }
+            if ch == 41 {
+                if in_decl_hdr == 1 and hdr_paren_depth > 0 { hdr_paren_depth -= 1 }
+                bytes_push(next_b, ch)
+                cp += 1
+                continue
+            }
+            if ch == 10 {
+                if in_decl_hdr == 1 and hdr_paren_depth == 0 { in_decl_hdr = 0 }
+                bytes_push(next_b, ch)
+                cp += 1
+                continue
+            }
+            if ch == 123 {
+                if in_decl_hdr == 1 and hdr_paren_depth == 0 {
+                    is_map_ret = 0
+                    rbr_h = gt_skip_braced(cur, cp, clen)
+                    if rbr_h < clen {
+                        qh = gt_skip_hws(cur, rbr_h, clen)
+                        if qh < clen and bytes_get(cur, qh) == 123 {
+                            has_nl_h = 0
+                            for kh in cp..rbr_h {
+                                if bytes_get(cur, kh) == 10 { has_nl_h = 1 }
+                            }
+                            if has_nl_h == 0 { is_map_ret = 1 }
+                        }
+                    }
+                    if is_map_ret == 0 { in_decl_hdr = 0 }
+                }
+                brace_depth += 1
+                bytes_push(next_b, ch)
+                cp += 1
+                continue
+            }
+            if ch == 125 {
+                if brace_depth > 0 { brace_depth -= 1 }
+                bytes_push(next_b, ch)
+                cp += 1
+                continue
+            }
+            if gt_is_id_start(ch) {
+                ie = gt_read_id(cur, cp, clen)
+                ilen = ie - cp
+                if in_decl_hdr == 0 and (ilen == 2 and slice_eq_str(cur, cp, 2, "fn")) {
+                    p_decl = gt_skip_hws(cur, ie, clen)
+                    if p_decl < clen and gt_is_id_start(bytes_get(cur, p_decl)) {
+                        in_decl_hdr = 1
+                        hdr_paren_depth = 0
+                        gt_push_range(next_b, cur, cp, ie)
+                        cp = ie
+                        continue
+                    }
+                }
+                if brace_depth > 0 and in_decl_hdr == 0 {
+                    is_pure_lam = 0
+                    p_lpar = -1
+                    if ilen == 4 and slice_eq_str(cur, cp, 4, "pure") {
+                        p1 = gt_skip_hws(cur, ie, clen)
+                        if p1 < clen and gt_is_id_start(bytes_get(cur, p1)) {
+                            p1e = gt_read_id(cur, p1, clen)
+                            if (p1e - p1) == 2 and slice_eq_str(cur, p1, 2, "fn") {
+                                p2 = gt_skip_hws(cur, p1e, clen)
+                                if p2 < clen and bytes_get(cur, p2) == 40 {
+                                    is_pure_lam = 1
+                                    p_lpar = p2
+                                }
+                            }
+                        }
+                    } elif ilen == 2 and slice_eq_str(cur, cp, 2, "fn") {
+                        p2 = gt_skip_hws(cur, ie, clen)
+                        if p2 < clen and bytes_get(cur, p2) == 40 {
+                            p_lpar = p2
+                        }
+                    }
+                    if p_lpar >= 0 {
+                        p_after = lam_skip_parens(cur, p_lpar, clen)
+                        if p_after > p_lpar {
+                            lbrace = lam_find_body_lbrace(cur, p_after, clen)
+                            if lbrace >= p_after {
+                                body_end = gt_skip_braced(cur, lbrace, clen)
+                                lname = bytes_new(48)
+                                buf_push_str(lname, "__spar_lam_")
+                                buf_push_int(lname, prefix_id)
+                                bytes_push(lname, 95)
+                                buf_push_int(lname, lam_id)
+                                gt_push_range(next_b, lname, 0, len(lname))
+                                # Preserve line numbers when lambda terminates a line/statement
+                                nl_cnt = 0
+                                for nli in cp..body_end {
+                                    if bytes_get(cur, nli) == 10 { nl_cnt += 1 }
+                                }
+                                if nl_cnt > 0 {
+                                    qa = gt_skip_hws(cur, body_end, clen)
+                                    if qa >= clen {
+                                        for _k in 0..nl_cnt { bytes_push(next_b, 10) }
+                                    } else {
+                                        qac = bytes_get(cur, qa)
+                                        if ((qac == 10 or qac == 13) or qac == 35) or qac == 125 {
+                                            for _k in 0..nl_cnt { bytes_push(next_b, 10) }
+                                        }
+                                    }
+                                }
+                                bytes_push(hoisted, 10)
+                                if is_pure_lam == 1 { buf_push_str(hoisted, "pure ") }
+                                buf_push_str(hoisted, "fn ")
+                                gt_push_range(hoisted, lname, 0, len(lname))
+                                gt_push_range(hoisted, cur, p_lpar, body_end)
+                                bytes_push(hoisted, 10)
+                                lam_id += 1
+                                did_any = 1
+                                cp = body_end
+                                continue
+                            }
+                        }
+                    }
+                }
+                gt_push_range(next_b, cur, cp, ie)
+                cp = ie
+                continue
+            }
+            bytes_push(next_b, ch)
+            cp += 1
+        }
+        if did_any == 0 { break }
+        bytes_push(next_b, 10)
+        gt_push_range(next_b, hoisted, 0, len(hoisted))
+        cur = next_b
+    }
+    return cur
+}
+
+fn lower_generics_and_traits(st: [int], raw: bytes, tbl: [int], in_path: str, prefix_id: int) bytes {
+    if not gt_needs_lowering(raw) {
+        return lower_lambdas(lower_json_decode(st, raw, tbl, in_path, prefix_id), prefix_id)
+    }
+    n = len(raw)
+
+    # Tables (allocated locally only when generics/traits are present):
+    # traits[32 * 4]: +0=name_lo, +1=name_len, +2=m_start, +3=m_cnt
+    # t_meths[256 * 4]: +0=mlo, +1=mlen, +2=def_lo (-1 if required), +3=def_hi
+    # impl_pairs[128 * 4]: +0=type_lo, +1=type_len, +2=trait_lo, +3=trait_len
+    # impl_bodies[256 * 4]: +0=type_lo, +1=type_len, +2=body_lo, +3=body_hi
+    # tpls[64 * 24]:
+    #   +0=is_rec, +1=is_pure, +2=name_lo, +3=name_len, +4=pcnt, +5=after_gt, +6=decl_end
+    #   +8..11=p_lo[0..3], +12..15=p_len[0..3], +16..19=b_lo[0..3], +20..23=b_len[0..3]
+    # strips[128 * 2]: +0=lo, +1=hi (sorted byte ranges stripped from base source)
+    # recs[64 * 4]: +0=name_lo, +1=name_len, +2=close_brace_pos
+    traits = ints_new(128)
+    t_meths = ints_new(1024)
+    impl_pairs = ints_new(512)
+    impl_bodies = ints_new(1024)
+    tpls = ints_new(1536)
+    strips = ints_new(256)
+    recs = ints_new(256)
+    tcnt = 0
+    tmcnt = 0
+    ipcnt = 0
+    ibcnt = 0
+    gcnt = 0
+    scnt = 0
+    rcnt = 0
+
+    # Pass 1: Scan top-level trait, impl, generic fn/record, and concrete record declarations
+    p = 0
+    depth = 0
+    for p < n {
+        c = bytes_get(raw, p)
+        if c == 34 {
+            p = gt_skip_str(raw, p, n)
+            continue
+        }
+        if c == 35 {
+            p = gt_skip_comment(raw, p, n)
+            continue
+        }
+        if c == 123 {
+            depth += 1
+            p += 1
+            continue
+        }
+        if c == 125 {
+            if depth > 0 { depth -= 1 }
+            p += 1
+            continue
+        }
+        if (depth == 0) and gt_is_id_start(c) {
+            dstart = p
+            e = gt_read_id(raw, p, n)
+            wlen = e - p
+
+            # 1a. `trait Name { ... }`
+            if slice_eq_str(raw, p, wlen, "trait") {
+                q = gt_skip_hws(raw, e, n)
+                qe = gt_read_id(raw, q, n)
+                q2 = gt_skip_ws(raw, qe, n)
+                if (q2 < n) and (bytes_get(raw, q2) == 123) {
+                    bend = gt_skip_braced(raw, q2, n)
+                    if tcnt < 32 {
+                        mstart = tmcnt
+                        # Collect required and default methods inside trait body
+                        mp = q2 + 1
+                        bhi = bend - 1
+                        for mp < bhi {
+                            mc = bytes_get(raw, mp)
+                            if mc == 34 {
+                                mp = gt_skip_str(raw, mp, bhi)
+                                continue
+                            }
+                            if mc == 35 {
+                                mp = gt_skip_comment(raw, mp, bhi)
+                                continue
+                            }
+                            if gt_is_id_start(mc) {
+                                me = gt_read_id(raw, mp, bhi)
+                                m_decl_start = -1
+                                fn_after = -1
+                                if slice_eq_str(raw, mp, me - mp, "pure") {
+                                    p_fn = gt_skip_hws(raw, me, bhi)
+                                    if (p_fn < bhi) and gt_is_id_start(bytes_get(raw, p_fn)) {
+                                        p_fne = gt_read_id(raw, p_fn, bhi)
+                                        if slice_eq_str(raw, p_fn, p_fne - p_fn, "fn") {
+                                            m_decl_start = mp
+                                            fn_after = p_fne
+                                        }
+                                    }
+                                } elif slice_eq_str(raw, mp, me - mp, "fn") {
+                                    m_decl_start = mp
+                                    fn_after = me
+                                }
+                                if fn_after >= 0 {
+                                    mq = gt_skip_hws(raw, fn_after, bhi)
+                                    if (mq < bhi) and gt_is_id_start(bytes_get(raw, mq)) {
+                                        mqe = gt_read_id(raw, mq, bhi)
+                                        sp = gt_skip_hws(raw, mqe, bhi)
+                                        if (sp < bhi) and (bytes_get(raw, sp) == 40) {
+                                            sp2 = lam_skip_parens(raw, sp, bhi)
+                                            if sp2 > sp { sp = sp2 }
+                                        }
+                                        body_lb = gt_find_trait_method_body(raw, sp, bhi)
+                                        def_lo = -1
+                                        def_hi = 0
+                                        next_mp = sp
+                                        if body_lb >= 0 {
+                                            m_body_end = gt_skip_braced(raw, body_lb, bhi)
+                                            def_lo = m_decl_start
+                                            def_hi = m_body_end
+                                            next_mp = m_body_end
+                                        }
+                                        if tmcnt < 256 {
+                                            tmb = tmcnt * 4
+                                            ints_set(t_meths, tmb, mq)
+                                            ints_set(t_meths, tmb + 1, mqe - mq)
+                                            ints_set(t_meths, tmb + 2, def_lo)
+                                            ints_set(t_meths, tmb + 3, def_hi)
+                                            tmcnt += 1
+                                        }
+                                        mp = next_mp
+                                        continue
+                                    }
+                                }
+                                mp = me
+                                continue
+                            }
+                            mp += 1
+                        }
+                        tb = tcnt * 4
+                        ints_set(traits, tb, q)
+                        ints_set(traits, tb + 1, qe - q)
+                        ints_set(traits, tb + 2, mstart)
+                        ints_set(traits, tb + 3, tmcnt - mstart)
+                        tcnt += 1
+                    }
+                    if scnt < 128 {
+                        ints_set(strips, scnt * 2, dstart)
+                        ints_set(strips, (scnt * 2) + 1, bend)
+                        scnt += 1
+                    }
+                    p = bend
+                    continue
+                }
+            }
+
+            # 1b. `impl Trait for Record { ... }`
+            if slice_eq_str(raw, p, wlen, "impl") {
+                tr_lo = gt_skip_hws(raw, e, n)
+                tr_hi = gt_read_id(raw, tr_lo, n)
+                fk_lo = gt_skip_hws(raw, tr_hi, n)
+                fk_hi = gt_read_id(raw, fk_lo, n)
+                if slice_eq_str(raw, fk_lo, fk_hi - fk_lo, "for") {
+                    ty_lo = gt_skip_hws(raw, fk_hi, n)
+                    ty_hi = gt_read_id(raw, ty_lo, n)
+                    bo = gt_skip_ws(raw, ty_hi, n)
+                    if (bo < n) and (bytes_get(raw, bo) == 123) {
+                        bend = gt_skip_braced(raw, bo, n)
+                        # Verify completeness against trait declaration (E0802) and splice unoverridden defaults
+                        tid = gt_find_trait(raw, traits, tcnt, tr_lo, tr_hi - tr_lo)
+                        if tid >= 0 {
+                            ms = traits[(tid * 4) + 2]
+                            mc = traits[(tid * 4) + 3]
+                            for mi in 0..mc {
+                                tmb = (ms + mi) * 4
+                                mlo = t_meths[tmb]
+                                mlen = t_meths[tmb + 1]
+                                def_lo = t_meths[tmb + 2]
+                                def_hi = t_meths[tmb + 3]
+                                if not gt_body_has_fn(raw, bo + 1, bend - 1, mlo, mlen) {
+                                    if def_lo >= 0 {
+                                        if ibcnt < 256 {
+                                            bb_d = ibcnt * 4
+                                            ints_set(impl_bodies, bb_d, ty_lo)
+                                            ints_set(impl_bodies, bb_d + 1, ty_hi - ty_lo)
+                                            ints_set(impl_bodies, bb_d + 2, def_lo)
+                                            ints_set(impl_bodies, bb_d + 3, def_hi)
+                                            ibcnt += 1
+                                        }
+                                    } else {
+                                        add_diag(st, tbl, 802, 3, dstart, 4)
+                                    }
+                                }
+                            }
+                        }
+                        if ipcnt < 128 {
+                            pb = ipcnt * 4
+                            ints_set(impl_pairs, pb, ty_lo)
+                            ints_set(impl_pairs, pb + 1, ty_hi - ty_lo)
+                            ints_set(impl_pairs, pb + 2, tr_lo)
+                            ints_set(impl_pairs, pb + 3, tr_hi - tr_lo)
+                            ipcnt += 1
+                        }
+                        if ibcnt < 256 {
+                            bb = ibcnt * 4
+                            ints_set(impl_bodies, bb, ty_lo)
+                            ints_set(impl_bodies, bb + 1, ty_hi - ty_lo)
+                            ints_set(impl_bodies, bb + 2, bo + 1)
+                            ints_set(impl_bodies, bb + 3, bend - 1)
+                            ibcnt += 1
+                        }
+                        if scnt < 128 {
+                            ints_set(strips, scnt * 2, dstart)
+                            ints_set(strips, (scnt * 2) + 1, bend)
+                            scnt += 1
+                        }
+                        p = bend
+                        continue
+                    }
+                }
+            }
+
+            # 1c. `[priv] [pure] fn Name<T[: Bound], ...>(...) ... { ... }` or `record Name<T...> { ... }`
+            is_priv = 0
+            is_pure = 0
+            is_rec = -1
+            cur_kw_e = e
+            kw_p = p
+            kw_l = wlen
+            if slice_eq_str(raw, kw_p, kw_l, "priv") {
+                q_pr = gt_skip_hws(raw, cur_kw_e, n)
+                q_pre = gt_read_id(raw, q_pr, n)
+                if slice_eq_str(raw, q_pr, q_pre - q_pr, "pure") or slice_eq_str(raw, q_pr, q_pre - q_pr, "fn") {
+                    is_priv = 1
+                    kw_p = q_pr
+                    kw_l = q_pre - q_pr
+                    cur_kw_e = q_pre
+                }
+            }
+            if slice_eq_str(raw, kw_p, kw_l, "pure") {
+                q = gt_skip_hws(raw, cur_kw_e, n)
+                qe = gt_read_id(raw, q, n)
+                if slice_eq_str(raw, q, qe - q, "fn") {
+                    is_pure = 1
+                    is_rec = 0
+                    cur_kw_e = qe
+                }
+            } elif slice_eq_str(raw, kw_p, kw_l, "fn") {
+                is_rec = 0
+            } elif is_priv == 0 and slice_eq_str(raw, kw_p, kw_l, "record") {
+                is_rec = 1
+            }
+
+            if is_rec >= 0 {
+                nm_lo = gt_skip_hws(raw, cur_kw_e, n)
+                nm_hi = gt_read_id(raw, nm_lo, n)
+                if (nm_hi < n) and (bytes_get(raw, nm_hi) == 60) {
+                    # Generic template declaration! Parse `<T[: Bound], U[: Bound]>`
+                    gp = nm_hi + 1
+                    pcnt = 0
+                    gb = gcnt * 24
+                    if gcnt < 64 {
+                        ints_set(tpls, gb, is_rec)
+                        ints_set(tpls, gb + 1, is_pure | (is_priv << 1))
+                        ints_set(tpls, gb + 2, nm_lo)
+                        ints_set(tpls, gb + 3, nm_hi - nm_lo)
+                        for zi in 8..24 { ints_set(tpls, gb + zi, 0) }
+                    }
+                    for (gp < n) and (bytes_get(raw, gp) != 62) {
+                        gp = gt_skip_ws(raw, gp, n)
+                        if gp >= n { break }
+                        if gt_is_id_start(bytes_get(raw, gp)) {
+                            tpe = gt_read_id(raw, gp, n)
+                            blo = 0
+                            blen = 0
+                            gp2 = gt_skip_hws(raw, tpe, n)
+                            if (gp2 < n) and (bytes_get(raw, gp2) == 58) {
+                                gp2 = gt_skip_ws(raw, gp2 + 1, n)
+                                blo = gp2
+                                be = gp2
+                                for gp2 < n {
+                                    bc_g = bytes_get(raw, gp2)
+                                    if (bc_g == 44) or (bc_g == 62) { break }
+                                    if gt_is_id_start(bc_g) {
+                                        gp2 = gt_read_id(raw, gp2, n)
+                                        be = gp2
+                                        gp2 = gt_skip_ws(raw, gp2, n)
+                                        if (gp2 < n) and (bytes_get(raw, gp2) == 43) {
+                                            gp2 = gt_skip_ws(raw, gp2 + 1, n)
+                                            continue
+                                        }
+                                        break
+                                    }
+                                    break
+                                }
+                                blen = be - blo
+                            }
+                            if (gcnt < 64) and (pcnt < 4) {
+                                ints_set(tpls, gb + 8 + pcnt, gp)
+                                ints_set(tpls, gb + 12 + pcnt, tpe - gp)
+                                ints_set(tpls, gb + 16 + pcnt, blo)
+                                ints_set(tpls, gb + 20 + pcnt, blen)
+                            }
+                            pcnt += 1
+                            gp = gt_skip_ws(raw, gp2, n)
+                            if (gp < n) and (bytes_get(raw, gp) == 44) { gp += 1 }
+                        } else {
+                            bad_g = bytes_get(raw, gp)
+                            if (bad_g == 40 or bad_g == 123) or bad_g == 125 { break }
+                            gp += 1
+                        }
+                    }
+                    if (gp < n) and (bytes_get(raw, gp) == 62) {
+                        gp += 1
+                        after_gt = gp
+                        # Find opening `{` of fn/record body (skipping parens, comments, and map types `{K: V}`)
+                        bp = gt_find_body_brace(raw, after_gt, n)
+                        if bp < n {
+                            bend = gt_skip_braced(raw, bp, n)
+                            if bend > n { bend = n }
+                            dstart_at = gt_walk_back_attrs(raw, 0, dstart)
+                            if gcnt < 64 {
+                                ints_set(tpls, gb + 4, pcnt)
+                                ints_set(tpls, gb + 5, after_gt)
+                                ints_set(tpls, gb + 6, bend)
+                                gcnt += 1
+                            }
+                            if scnt < 128 {
+                                ints_set(strips, scnt * 2, dstart_at)
+                                ints_set(strips, (scnt * 2) + 1, bend)
+                                scnt += 1
+                            }
+                            p = bend
+                            continue
+                        } else {
+                            # F4-08: generic declaration missing body `{` -> fail closed with E0109
+                            add_diag(st, tbl, 109, 1, dstart, nm_hi - dstart)
+                        }
+                    } else {
+                        # F4-08: unclosed generic parameter list `fn h<T(` or `fn h<T` -> fail closed with E0109
+                        add_diag(st, tbl, 109, 1, dstart, nm_hi - dstart)
+                    }
+                } elif is_rec == 1 {
+                    # Non-generic `record Name { ... }` — remember closing `}` for `impl` splicing
+                    bo = gt_skip_ws(raw, nm_hi, n)
+                    if (bo < n) and (bytes_get(raw, bo) == 123) {
+                        bend = gt_skip_braced(raw, bo, n)
+                        if rcnt < 64 {
+                            rb = rcnt * 4
+                            ints_set(recs, rb, nm_lo)
+                            ints_set(recs, rb + 1, nm_hi - nm_lo)
+                            ints_set(recs, rb + 2, bend - 1)
+                            rcnt += 1
+                        }
+                        p = bend
+                        continue
+                    }
+                }
+            }
+            p = e
+            continue
+        }
+        p += 1
+    }
+
+    # Pass 2: Emit base source with stripped trait/impl/template blocks and spliced impl methods
+    cur = bytes_new((n * 2) + 16384)
+    si = 0
+    ri = 0
+    pos = 0
+    for pos < n {
+        if (si < scnt) and (pos == strips[si * 2]) {
+            s_end = strips[(si * 2) + 1]
+            gt_push_newlines(cur, raw, pos, s_end)
+            pos = s_end
+            si += 1
+            continue
+        }
+        if (ri < rcnt) and (pos == recs[(ri * 4) + 2]) {
+            rlo = recs[ri * 4]
+            rlen = recs[(ri * 4) + 1]
+            for bi in 0..ibcnt {
+                bb = bi * 4
+                if gt_eq_bytes(raw, impl_bodies[bb], impl_bodies[bb + 1], raw, rlo, rlen) {
+                    bytes_push(cur, 10)
+                    gt_push_range(cur, raw, impl_bodies[bb + 2], impl_bodies[bb + 3])
+                    bytes_push(cur, 10)
+                }
+            }
+            ri += 1
+        }
+        bytes_push(cur, bytes_get(raw, pos))
+        pos += 1
+    }
+
+    if gcnt == 0 {
+        return lower_lambdas(lower_json_decode(st, cur, tbl, in_path, prefix_id), prefix_id)
+    }
+
+    # Pass 3: Fixpoint monomorphization (up to 3 passes for nested generic calls)
+    em_names = bytes_new(16384)
+    em_offs = ints_new(512)
+    em_cnt = 0
+    tinfo = ints_new(20)
+    ameta = ints_new(4)
+    alo_arr = ints_new(4)
+    alen_arr = ints_new(4)
+
+    for pass_i in 0..16 {
+        clen = len(cur)
+        next_b = bytes_new((clen * 2) + 16384)
+        gen_defs = bytes_new(32768)
+        did_any = 0
+        cp = 0
+        interp = 0
+        for cp < clen {
+            ch = bytes_get(cur, cp)
+            if ch == 34 {
+                bytes_push(next_b, 34)
+                if gt_is_raw_quote(cur, cp, 0) {
+                    cp = gt_copy_raw_str(next_b, cur, cp + 1, clen)
+                    continue
+                }
+                res = gt_copy_str_seg(next_b, cur, cp + 1, clen)
+                if res < 0 {
+                    interp += 1
+                    cp = 0 - res
+                } else {
+                    cp = res
+                }
+                continue
+            }
+            if (ch == 125) and (interp > 0) {
+                bytes_push(next_b, 125)
+                interp -= 1
+                res = gt_copy_str_seg(next_b, cur, cp + 1, clen)
+                if res < 0 {
+                    interp += 1
+                    cp = 0 - res
+                } else {
+                    cp = res
+                }
+                continue
+            }
+            if ch == 35 {
+                ce = gt_skip_comment(cur, cp, clen)
+                gt_push_range(next_b, cur, cp, ce)
+                cp = ce
+                continue
+            }
+            if gt_is_id_start(ch) {
+                ie = gt_read_id(cur, cp, clen)
+                ilen = ie - cp
+                if (ie < clen) and (bytes_get(cur, ie) == 60) {
+                    tid = gt_find_tpl(raw, tpls, gcnt, cur, cp, ilen)
+                    if tid >= 0 {
+                        gb = tid * 24
+                        want_pc = tpls[gb + 4]
+                        # Parse concrete type arguments inside `<...>`
+                        ap = ie + 1
+                        acnt = 0
+                        adepth = 1
+                        arg_start = ap
+                        ok_args = 1
+                        for (ap < clen) and (adepth > 0) {
+                            ac = bytes_get(cur, ap)
+                            if ac == 60 { adepth += 1 }
+                            elif ac == 62 {
+                                adepth -= 1
+                                if adepth == 0 {
+                                    a0 = gt_skip_ws(cur, arg_start, ap)
+                                    a1 = ap
+                                    for (a1 > a0) and gt_is_ws(bytes_get(cur, a1 - 1)) { a1 -= 1 }
+                                    if (a1 > a0) and (acnt < 4) {
+                                        ints_set(alo_arr, acnt, a0)
+                                        ints_set(alen_arr, acnt, a1 - a0)
+                                        acnt += 1
+                                    }
+                                    break
+                                }
+                            } elif (ac == 44) and (adepth == 1) {
+                                a0 = gt_skip_ws(cur, arg_start, ap)
+                                a1 = ap
+                                for (a1 > a0) and gt_is_ws(bytes_get(cur, a1 - 1)) { a1 -= 1 }
+                                if (a1 > a0) and (acnt < 4) {
+                                    ints_set(alo_arr, acnt, a0)
+                                    ints_set(alen_arr, acnt, a1 - a0)
+                                    acnt += 1
+                                }
+                                arg_start = ap + 1
+                            } elif ac == 123 {
+                                mr_s = gt_is_map_type_braced(cur, ap, clen)
+                                if mr_s > ap {
+                                    ap = mr_s
+                                    continue
+                                }
+                                ok_args = 0
+                                break
+                            } elif ac == 10 {
+                                ok_args = 0
+                                break
+                            }
+                            ap += 1
+                        }
+                        if (ok_args == 1) and ((adepth == 0) and (acnt == want_pc)) {
+                            # Build mangled name: Name__Arg0[__Arg1...]
+                            mname = bytes_new(128)
+                            gt_push_range(mname, cur, cp, ie)
+                            for ai in 0..acnt {
+                                buf_push_str(mname, "__")
+                                gt_push_mangled_ty(mname, cur, alo_arr[ai], alo_arr[ai] + alen_arr[ai])
+                            }
+                            # Verify trait bounds `<T: Trait>` (E0803)
+                            for ai in 0..acnt {
+                                b_lo = tpls[gb + 16 + ai]
+                                b_len = tpls[gb + 20 + ai]
+                                if b_len > 0 {
+                                    ints_set(ameta, 0, alo_arr[ai])
+                                    ints_set(ameta, 1, alen_arr[ai])
+                                    ints_set(ameta, 2, b_lo)
+                                    ints_set(ameta, 3, b_len)
+                                    if not gt_check_trait_bound(raw, impl_pairs, ipcnt, cur, ameta) {
+                                        add_diag(st, tbl, 803, 3, 0, ilen)
+                                    }
+                                }
+                            }
+                            # Rewrite call/type site to mangled name
+                            gt_push_range(next_b, mname, 0, len(mname))
+                            # Check if specialization already emitted
+                            already = 0
+                            for ei in 0..em_cnt {
+                                elo = em_offs[ei * 2]
+                                elen = em_offs[(ei * 2) + 1]
+                                if gt_eq_bytes(em_names, elo, elen, mname, 0, len(mname)) {
+                                    already = 1
+                                    break
+                                }
+                            }
+                            if already == 0 {
+                                if em_cnt < 256 {
+                                    elo_new = len(em_names)
+                                    gt_push_range(em_names, mname, 0, len(mname))
+                                    ints_set(em_offs, em_cnt * 2, elo_new)
+                                    ints_set(em_offs, (em_cnt * 2) + 1, len(mname))
+                                    em_cnt += 1
+                                }
+                                did_any = 1
+                                bytes_push(gen_defs, 10)
+                                if tpls[gb] == 1 {
+                                    buf_push_str(gen_defs, "record ")
+                                } else {
+                                    if (tpls[gb + 1] & 2) != 0 { buf_push_str(gen_defs, "priv ") }
+                                    if (tpls[gb + 1] & 1) != 0 { buf_push_str(gen_defs, "pure ") }
+                                    buf_push_str(gen_defs, "fn ")
+                                }
+                                gt_push_range(gen_defs, mname, 0, len(mname))
+                                ints_set(tinfo, 0, acnt)
+                                for ai in 0..acnt {
+                                    ints_set(tinfo, 1 + ai, tpls[gb + 8 + ai])
+                                    ints_set(tinfo, 5 + ai, tpls[gb + 12 + ai])
+                                    ints_set(tinfo, 9 + ai, alo_arr[ai])
+                                    ints_set(tinfo, 13 + ai, alen_arr[ai])
+                                }
+                                gt_emit_subst(gen_defs, raw, tpls[gb + 5], tpls[gb + 6], tinfo, cur)
+                                bytes_push(gen_defs, 10)
+                            }
+                            cp = ap + 1
+                            continue
+                        }
+                    }
+                }
+                gt_push_range(next_b, cur, cp, ie)
+                cp = ie
+                continue
+            }
+            bytes_push(next_b, ch)
+            cp += 1
+        }
+        if len(gen_defs) > 0 {
+            bytes_push(next_b, 10)
+            gt_push_range(next_b, gen_defs, 0, len(gen_defs))
+        }
+        cur = next_b
+        if did_any == 0 { break }
+    }
+    return lower_lambdas(lower_json_decode(st, cur, tbl, in_path, prefix_id), prefix_id)
+}
+
+# =============================================================================
+# v0.9.2 Cross-Module Generics & Traits Lowering (`load_and_lower_program`)
+# =============================================================================
+# Fast-path: 0 overhead when root has no `use` or no module uses `<`/`trait`/`impl`.
+# Cross-module: emits every monomorphized `record`/`fn` specialization directly into
+# its template's OWNING module, preserving 100% L1 `priv` (E0504) & `E0406` isolation.
+
+pure fn gt_scan_uses_in_range(raw: bytes, rlo: int, rhi: int, out_uses: [int], out_cnt: [int]) {
+    # out_uses[i * 6]: +0=u_lo, +1=u_len, +2=has_parent, +3=al_lo, +4=al_len, +5=base_lo_rel
+    ucnt = 0
+    p = rlo
+    depth = 0
+    for p < rhi {
+        c = bytes_get(raw, p)
+        if c == 34 { p = jd_skip_str_full(raw, p, rhi); continue }
+        if c == 35 { p = gt_skip_comment(raw, p, rhi); continue }
+        if c == 123 { depth += 1; p += 1; continue }
+        if c == 125 {
+            if depth > 0 { depth -= 1 }
+            p += 1
+            continue
+        }
+        if (depth == 0) and gt_is_id_start(c) {
+            e = gt_read_id(raw, p, rhi)
+            if slice_eq_str(raw, p, e - p, "use") {
+                u_lo = gt_skip_hws(raw, e, rhi)
+                u_cur = u_lo
+                u_hops = 0
+                has_par = 0
+                for (((u_cur + 2) < rhi and bytes_get(raw, u_cur) == 46) and (bytes_get(raw, u_cur + 1) == 46 and bytes_get(raw, u_cur + 2) == 47)) and u_hops < 8 {
+                    has_par = 1
+                    u_cur += 3
+                    u_hops += 1
+                }
+                if (u_cur < rhi) and gt_is_id_start(bytes_get(raw, u_cur)) {
+                    base_lo = u_cur
+                    u_hi = gt_read_id(raw, u_cur, rhi)
+                    for (u_hi + 1) < rhi {
+                        sep = bytes_get(raw, u_hi)
+                        nxt = bytes_get(raw, u_hi + 1)
+                        if sep == 47 and gt_is_id_start(nxt) {
+                            base_lo = u_hi + 1
+                            u_hi = gt_read_id(raw, u_hi + 1, rhi)
+                        } elif sep == 45 and (gt_is_id_start(nxt) or is_digit(nxt)) {
+                            u_hi = gt_read_id(raw, u_hi + 1, rhi)
+                        } else {
+                            break
+                        }
+                    }
+                    al_lo = base_lo
+                    al_len = u_hi - base_lo
+                    ap = gt_skip_hws(raw, u_hi, rhi)
+                    if (ap < rhi) and gt_is_id_start(bytes_get(raw, ap)) {
+                        ae = gt_read_id(raw, ap, rhi)
+                        if slice_eq_str(raw, ap, ae - ap, "as") {
+                            ap2 = gt_skip_hws(raw, ae, rhi)
+                            if (ap2 < rhi) and gt_is_id_start(bytes_get(raw, ap2)) {
+                                ae2 = gt_read_id(raw, ap2, rhi)
+                                al_lo = ap2
+                                al_len = ae2 - ap2
+                                ap = ae2
+                            }
+                        }
+                    }
+                    if ucnt < 64 {
+                        ub = ucnt * 6
+                        ints_set(out_uses, ub, u_lo)
+                        ints_set(out_uses, ub + 1, u_hi - u_lo)
+                        ints_set(out_uses, ub + 2, has_par)
+                        ints_set(out_uses, ub + 3, al_lo)
+                        ints_set(out_uses, ub + 4, al_len)
+                        ints_set(out_uses, ub + 5, base_lo)
+                        ucnt += 1
+                    }
+                    p = ap
+                    continue
+                }
+            }
+            p = e
+            continue
+        }
+        p += 1
+    }
+    ints_set(out_cnt, 0, ucnt)
+}
+
+pure fn gt_needs_lowering_range(src: bytes, lo: int, hi: int) bool {
+    p = lo
+    for p < hi {
+        c = bytes_get(src, p)
+        if c == 34 { p = gt_skip_str(src, p, hi); continue }
+        if c == 35 { p = gt_skip_comment(src, p, hi); continue }
+        if gt_is_id_start(c) {
+            e = gt_read_id(src, p, hi)
+            wlen = e - p
+            if slice_eq_str(src, p, wlen, "trait") or slice_eq_str(src, p, wlen, "impl") {
+                return true
+            }
+            if (e < hi) and (bytes_get(src, e) == 60) {
+                if not ((slice_eq_str(src, p, wlen, "Secret") or slice_eq_str(src, p, wlen, "Tainted")) or domain_type_from_name(src, p, wlen) > 0) {
+                    return true
+                }
+            }
+            p = e
+            continue
+        }
+        p += 1
+    }
+    return false
+}
+
+fn gt_resolve_and_read_mod(in_path: str, root_path: str, raw: bytes, u_lo: int, u_len: int, has_parent: int, out_norm: bytes) bytes {
+    bytes_clear(out_norm)
+    in_len = len(in_path)
+    dir_len = 0
+    for k in 0..in_len {
+        if str_byte(in_path, k) == 47 or str_byte(in_path, k) == 92 { dir_len = k + 1 }
+    }
+    r_len = len(root_path)
+    rdir_len = 0
+    for rk in 0..r_len {
+        if str_byte(root_path, rk) == 47 or str_byte(root_path, rk) == 92 { rdir_len = rk + 1 }
+    }
+    pbuf = bytes_new(512)
+    for d in 0..dir_len { bytes_push(pbuf, str_byte(in_path, d)) }
+    for ui in 0..u_len { bytes_push(pbuf, bytes_get(raw, u_lo + ui)) }
+    bytes_push(pbuf, 46); bytes_push(pbuf, 115); bytes_push(pbuf, 112); bytes_push(pbuf, 97); bytes_push(pbuf, 114)
+
+    msrc = fs_read(pbuf)
+    mlen = len(msrc)
+    mod_p = pbuf
+    if mlen < 0 and (rdir_len > 0 and has_parent == 0) {
+        pbuf_r = bytes_new(512)
+        for rd in 0..rdir_len { bytes_push(pbuf_r, str_byte(root_path, rd)) }
+        for ri_r in dir_len..len(pbuf) { bytes_push(pbuf_r, bytes_get(pbuf, ri_r)) }
+        msrc = fs_read(pbuf_r)
+        mlen = len(msrc)
+        mod_p = pbuf_r
+    }
+    if mlen < 0 and (dir_len > 0 and has_parent == 0) {
+        pbuf2 = bytes_new(512)
+        for ri in dir_len..len(pbuf) { bytes_push(pbuf2, bytes_get(pbuf, ri)) }
+        msrc = fs_read(pbuf2)
+        mlen = len(msrc)
+        mod_p = pbuf2
+    }
+    if mlen < 0 and has_parent == 0 {
+        spar_home = env_get("SPAR_HOME") or ""
+        sh_len = len(spar_home)
+        rel_len = len(pbuf) - dir_len
+        if sh_len > 0 and ((sh_len + rel_len) + 2) <= 512 {
+            pbuf3 = bytes_new(512)
+            for hi in 0..sh_len { bytes_push(pbuf3, str_byte(spar_home, hi)) }
+            if str_byte(spar_home, sh_len - 1) != 47 and str_byte(spar_home, sh_len - 1) != 92 {
+                bytes_push(pbuf3, 47)
+            }
+            for ri2 in dir_len..len(pbuf) { bytes_push(pbuf3, bytes_get(pbuf, ri2)) }
+            msrc = fs_read(pbuf3)
+            mlen = len(msrc)
+            mod_p = pbuf3
+        }
+    }
+    if mlen < 0 { return msrc }
+    np = normalize_rel_path(mod_p)
+    if len(np) > 0 { bytes_copy_slice(out_norm, np, 0, len(np)) }
+    return msrc
+}
+
+pure fn gt_find_body_brace(b: bytes, p_in: int, hi: int) int {
+    bp = p_in
+    for bp < hi {
+        bc = bytes_get(b, bp)
+        if bc == 34 { bp = gt_skip_str(b, bp, hi); continue }
+        if bc == 35 { bp = gt_skip_comment(b, bp, hi); continue }
+        if bc == 40 {
+            pe = jd_skip_parens(b, bp, hi)
+            if pe > bp { bp = pe; continue }
+        }
+        if bc == 123 {
+            mr = gt_is_map_type_braced(b, bp, hi)
+            if mr > bp { bp = mr; continue }
+            return bp
+        }
+        bp += 1
+    }
+    return bp
+}
+
+pure fn gt_walk_back_attrs(b: bytes, mlo: int, dstart: int) int {
+    # Walk backwards over contiguous preceding `@attr` lines (e.g. `@must_use`, `@proved`, `@schema`)
+    cur = dstart
+    for cur > mlo {
+        ls = cur
+        for ls > mlo and bytes_get(b, ls - 1) != 10 { ls -= 1 }
+        if ls <= mlo { break }
+        # Check line immediately before `ls`
+        prev_end = ls - 1
+        if prev_end > mlo and bytes_get(b, prev_end - 1) == 13 { prev_end -= 1 }
+        prev_start = prev_end
+        for prev_start > mlo and bytes_get(b, prev_start - 1) != 10 { prev_start -= 1 }
+        q = gt_skip_hws(b, prev_start, prev_end)
+        if q < prev_end and bytes_get(b, q) == 64 {
+            cur = prev_start
+            continue
+        }
+        break
+    }
+    return cur
+}
+
+pure fn gt_mod_defines_record(b: bytes, mlo: int, mhi: int, rlo: int, rlen: int) int {
+    p = mlo
+    depth = 0
+    for p < mhi {
+        c = bytes_get(b, p)
+        if c == 34 { p = gt_skip_str(b, p, mhi); continue }
+        if c == 35 { p = gt_skip_comment(b, p, mhi); continue }
+        if c == 123 { depth += 1; p += 1; continue }
+        if c == 125 {
+            if depth > 0 { depth -= 1 }
+            p += 1
+            continue
+        }
+        if depth == 0 and gt_is_id_start(c) {
+            e = gt_read_id(b, p, mhi)
+            if slice_eq_str(b, p, e - p, "record") {
+                q = gt_skip_hws(b, e, mhi)
+                if q < mhi and gt_is_id_start(bytes_get(b, q)) {
+                    qe = gt_read_id(b, q, mhi)
+                    if gt_eq_bytes(b, q, qe - q, b, rlo, rlen) {
+                        return 1
+                    }
+                }
+            }
+            p = e
+            continue
+        }
+        p += 1
+    }
+    return 0
+}
+
+pure fn gt_is_pure_fn_decl(b: bytes, lo: int, hi: int) int {
+    p = gt_skip_ws(b, lo, hi)
+    if p >= hi or (not gt_is_id_start(bytes_get(b, p))) { return 0 }
+    e = gt_read_id(b, p, hi)
+    if not slice_eq_str(b, p, e - p, "pure") { return 0 }
+    q = gt_skip_hws(b, e, hi)
+    if q >= hi or (not gt_is_id_start(bytes_get(b, q))) { return 0 }
+    qe = gt_read_id(b, q, hi)
+    if slice_eq_str(b, q, qe - q, "fn") { return 1 }
+    return 0
+}
+
+pure fn gt_range_mentions_ident(b: bytes, lo: int, hi: int, ilo: int, ilen: int) int {
+    p = lo
+    for p < hi {
+        c = bytes_get(b, p)
+        if c == 34 { p = gt_skip_str(b, p, hi); continue }
+        if c == 35 { p = gt_skip_comment(b, p, hi); continue }
+        if gt_is_id_start(c) {
+            e = gt_read_id(b, p, hi)
+            if gt_eq_bytes(b, p, e - p, b, ilo, ilen) { return 1 }
+            p = e
+            continue
+        }
+        p += 1
+    }
+    return 0
+}
+
+pure fn gt_default_uses_mod_priv(b: bytes, def_lo: int, def_hi: int, mlo: int, mhi: int) int {
+    # Scan target module `mlo..mhi` for ANY `priv` field or `priv [pure] fn` name and reject if referenced in default method
+    p = mlo
+    for p < mhi {
+        c = bytes_get(b, p)
+        if c == 34 { p = gt_skip_str(b, p, mhi); continue }
+        if c == 35 { p = gt_skip_comment(b, p, mhi); continue }
+        if gt_is_id_start(c) {
+            e = gt_read_id(b, p, mhi)
+            if slice_eq_str(b, p, e - p, "priv") {
+                q = gt_skip_hws(b, e, mhi)
+                if q < mhi and gt_is_id_start(bytes_get(b, q)) {
+                    qe = gt_read_id(b, q, mhi)
+                    if slice_eq_str(b, q, qe - q, "pure") {
+                        q2 = gt_skip_hws(b, qe, mhi)
+                        if q2 < mhi and gt_is_id_start(bytes_get(b, q2)) {
+                            q2e = gt_read_id(b, q2, mhi)
+                            if slice_eq_str(b, q2, q2e - q2, "fn") {
+                                q = gt_skip_hws(b, q2e, mhi)
+                                qe = gt_read_id(b, q, mhi)
+                            }
+                        }
+                    } elif slice_eq_str(b, q, qe - q, "fn") {
+                        q = gt_skip_hws(b, qe, mhi)
+                        qe = gt_read_id(b, q, mhi)
+                    }
+                    if qe > q and gt_range_mentions_ident(b, def_lo, def_hi, q, qe - q) == 1 {
+                        return 1
+                    }
+                }
+            }
+            p = e
+            continue
+        }
+        p += 1
+    }
+    return 0
+}
+
+pure fn gt_rec_tpl_collides(all_raw: bytes, tpls: [int], tpl_owner: [int], gcnt: int, tid: int) int {
+    gb0 = tid * 24
+    if tpls[gb0] != 1 { return 0 }
+    own0 = tpl_owner[tid]
+    for i in 0..gcnt {
+        if i != tid and tpl_owner[i] != own0 {
+            gbi = i * 24
+            if tpls[gbi] == 1 and gt_eq_bytes(all_raw, tpls[gbi + 2], tpls[gbi + 3], all_raw, tpls[gb0 + 2], tpls[gb0 + 3]) {
+                return 1
+            }
+        }
+    }
+    return 0
+}
+
+pure fn gt_find_tpl_multi(all_raw: bytes, tpls: [int], tpl_owner: [int], gcnt: int, cur: bytes, ilo: int, ilen: int, cur_k: int, want_k: int) int {
+    if want_k >= 0 {
+        for i in 0..gcnt {
+            if tpl_owner[i] == want_k {
+                gb = i * 24
+                if gt_eq_bytes(all_raw, tpls[gb + 2], tpls[gb + 3], cur, ilo, ilen) {
+                    return i
+                }
+            }
+        }
+        return -1
+    }
+    # Prefer local module template first, then public imported templates, then priv fallback (for E0504)
+    for i in 0..gcnt {
+        if tpl_owner[i] == cur_k {
+            gb = i * 24
+            if gt_eq_bytes(all_raw, tpls[gb + 2], tpls[gb + 3], cur, ilo, ilen) {
+                return i
+            }
+        }
+    }
+    for i in 0..gcnt {
+        if tpl_owner[i] != cur_k {
+            gb = i * 24
+            if (tpls[gb + 1] & 2) == 0 and gt_eq_bytes(all_raw, tpls[gb + 2], tpls[gb + 3], cur, ilo, ilen) {
+                return i
+            }
+        }
+    }
+    for i in 0..gcnt {
+        if tpl_owner[i] != cur_k {
+            gb = i * 24
+            if gt_eq_bytes(all_raw, tpls[gb + 2], tpls[gb + 3], cur, ilo, ilen) {
+                return i
+            }
+        }
+    }
+    return -1
+}
+
+pure fn gt_resolve_mod_alias_multi(all_raw: bytes, al_tbl: [int], al_cnt: int, cur_k: int, cur: bytes, mlo: int, mlen: int) int {
+    # al_tbl[i * 4]: +0=owner_k, +1=target_k, +2=name_lo_in_all_raw, +3=name_len
+    for i in 0..al_cnt {
+        ab = i * 4
+        if al_tbl[ab] == cur_k and gt_eq_bytes(all_raw, al_tbl[ab + 2], al_tbl[ab + 3], cur, mlo, mlen) {
+            return al_tbl[ab + 1]
+        }
+    }
+    return -1
+}
+
+fn load_and_lower_program(st: [int], raw_src: bytes, strb: bytes, toks: [int], tbl: [int], in_path: str) bytes {
+    # Fast-path 1: no `use` statements in root file -> exact existing single-file pipeline
+    u_arr = ints_new(384)
+    u_cnt_arr = ints_new(1)
+    gt_scan_uses_in_range(raw_src, 0, len(raw_src), u_arr, u_cnt_arr)
+    if u_cnt_arr[0] == 0 {
+        lowered_fast = lower_generics_and_traits(st, raw_src, tbl, in_path, 0)
+        src_fast = init_mod_src(lowered_fast)
+        if st[23] == 0 {
+            lex_all(st, src_fast, strb, toks, tbl)
+            load_use_modules(st, src_fast, strb, toks, tbl, in_path)
+        }
+        return src_fast
+    }
+
+    # BFS pre-discovery of transitive `use` graph (k=0 is root, k=1..total-1 are imported modules)
+    all_raw = bytes_new((len(raw_src) * 2) + 32768)
+    m_lo = ints_new(34)
+    m_hi = ints_new(34)
+    p_buf = bytes_new(4096)
+    p_off = ints_new(34)
+    p_len = ints_new(34)
+    al_tbl = ints_new(512)
+    al_cnt = 0
+
+    ints_set(m_lo, 0, 0)
+    if len(raw_src) > 0 { bytes_copy_slice(all_raw, raw_src, 0, len(raw_src)) }
+    ints_set(m_hi, 0, len(all_raw))
+    ints_set(p_off, 0, 0)
+    for ii in 0..len(in_path) { bytes_push(p_buf, str_byte(in_path, ii)) }
+    ints_set(p_len, 0, len(in_path))
+    total = 1
+
+    norm_tmp = bytes_new(512)
+    ki = 0
+    for ki < total {
+        gt_scan_uses_in_range(all_raw, m_lo[ki], m_hi[ki], u_arr, u_cnt_arr)
+        cur_p = str_slice(p_buf, p_off[ki], p_off[ki] + p_len[ki])
+        for ui in 0..u_cnt_arr[0] {
+            ub = ui * 6
+            msrc = gt_resolve_and_read_mod(cur_p, in_path, all_raw, u_arr[ub], u_arr[ub + 1], u_arr[ub + 2], norm_tmp)
+            if len(msrc) < 0 { continue }
+            npl = len(norm_tmp)
+            found_k = -1
+            for fk in 1..total {
+                if p_len[fk] == npl and gt_eq_bytes(p_buf, p_off[fk], npl, norm_tmp, 0, npl) {
+                    found_k = fk
+                    break
+                }
+            }
+            if found_k < 0 {
+                if total >= 33 { continue }
+                found_k = total
+                bytes_push(all_raw, 10)
+                ints_set(m_lo, found_k, len(all_raw))
+                if len(msrc) > 0 { bytes_copy_slice(all_raw, msrc, 0, len(msrc)) }
+                ints_set(m_hi, found_k, len(all_raw))
+                ints_set(p_off, found_k, len(p_buf))
+                if npl > 0 { bytes_copy_slice(p_buf, norm_tmp, 0, npl) }
+                ints_set(p_len, found_k, npl)
+                total += 1
+            }
+            if al_cnt < 128 {
+                ab = al_cnt * 4
+                ints_set(al_tbl, ab, ki)
+                ints_set(al_tbl, ab + 1, found_k)
+                ints_set(al_tbl, ab + 2, u_arr[ub + 3])
+                ints_set(al_tbl, ab + 3, u_arr[ub + 4])
+                al_cnt += 1
+            } else {
+                add_diag(st, tbl, 801, 8, 0, 1)
+            }
+        }
+        ki += 1
+    }
+
+    # Fast-path 2: check if ANY module in the graph has generics or traits
+    any_gt = 0
+    for ck in 0..total {
+        if gt_needs_lowering_range(all_raw, m_lo[ck], m_hi[ck]) {
+            any_gt = 1
+            break
+        }
+    }
+    if any_gt == 0 {
+        lowered_fast2 = lower_lambdas(lower_json_decode(st, raw_src, tbl, in_path, 0), 0)
+        src_fast2 = init_mod_src(lowered_fast2)
+        if st[23] == 0 {
+            lex_all(st, src_fast2, strb, toks, tbl)
+            load_use_modules(st, src_fast2, strb, toks, tbl, in_path)
+        }
+        return src_fast2
+    }
+
+    # Cross-module generics/traits lowering across all `0..total-1` modules!
+    traits = ints_new(256)
+    trait_owner = ints_new(64)
+    t_meths = ints_new(1024)
+    impl_pairs = ints_new(512)
+    impl_bodies = ints_new(1024)
+    impl_body_owner = ints_new(256)
+    tpls = ints_new(3072)
+    tpl_owner = ints_new(128)
+    tpl_attr_lo = ints_new(128)
+    tpl_attr_hi = ints_new(128)
+    strips = ints_new(512)
+    strip_owner = ints_new(256)
+    recs = ints_new(512)
+    rec_owner = ints_new(128)
+    mod_gt_used = ints_new(34)
+    tcnt = 0
+    tmcnt = 0
+    ipcnt = 0
+    ibcnt = 0
+    gcnt = 0
+    scnt = 0
+    rcnt = 0
+
+    # Pass 1a: Collect all `trait Name { ... }` declarations across ALL modules first
+    for ck in 0..total {
+        p = m_lo[ck]
+        nhi = m_hi[ck]
+        depth = 0
+        for p < nhi {
+            c = bytes_get(all_raw, p)
+            if c == 34 { p = gt_skip_str(all_raw, p, nhi); continue }
+            if c == 35 { p = gt_skip_comment(all_raw, p, nhi); continue }
+            if c == 123 { depth += 1; p += 1; continue }
+            if c == 125 {
+                if depth > 0 { depth -= 1 }
+                p += 1
+                continue
+            }
+            if (depth == 0) and gt_is_id_start(c) {
+                e = gt_read_id(all_raw, p, nhi)
+                if slice_eq_str(all_raw, p, e - p, "trait") {
+                    q = gt_skip_hws(all_raw, e, nhi)
+                    qe = gt_read_id(all_raw, q, nhi)
+                    q2 = gt_skip_ws(all_raw, qe, nhi)
+                    if (q2 < nhi) and (bytes_get(all_raw, q2) == 123) {
+                        bend = gt_skip_braced(all_raw, q2, nhi)
+                        if tcnt < 64 {
+                            mstart = tmcnt
+                            mp = q2 + 1
+                            bhi = bend - 1
+                            for mp < bhi {
+                                mc = bytes_get(all_raw, mp)
+                                if mc == 34 { mp = gt_skip_str(all_raw, mp, bhi); continue }
+                                if mc == 35 { mp = gt_skip_comment(all_raw, mp, bhi); continue }
+                                if gt_is_id_start(mc) {
+                                    me = gt_read_id(all_raw, mp, bhi)
+                                    m_decl_start = -1
+                                    fn_after = -1
+                                    if slice_eq_str(all_raw, mp, me - mp, "pure") {
+                                        p_fn = gt_skip_hws(all_raw, me, bhi)
+                                        if (p_fn < bhi) and gt_is_id_start(bytes_get(all_raw, p_fn)) {
+                                            p_fne = gt_read_id(all_raw, p_fn, bhi)
+                                            if slice_eq_str(all_raw, p_fn, p_fne - p_fn, "fn") {
+                                                m_decl_start = mp
+                                                fn_after = p_fne
+                                            }
+                                        }
+                                    } elif slice_eq_str(all_raw, mp, me - mp, "fn") {
+                                        m_decl_start = mp
+                                        fn_after = me
+                                    }
+                                    if fn_after >= 0 {
+                                        mq = gt_skip_hws(all_raw, fn_after, bhi)
+                                        if (mq < bhi) and gt_is_id_start(bytes_get(all_raw, mq)) {
+                                            mqe = gt_read_id(all_raw, mq, bhi)
+                                            sp = gt_skip_hws(all_raw, mqe, bhi)
+                                            if (sp < bhi) and (bytes_get(all_raw, sp) == 40) {
+                                                sp2 = lam_skip_parens(all_raw, sp, bhi)
+                                                if sp2 > sp { sp = sp2 }
+                                            }
+                                            body_lb = gt_find_trait_method_body(all_raw, sp, bhi)
+                                            def_lo = -1
+                                            def_hi = 0
+                                            next_mp = sp
+                                            if body_lb >= 0 {
+                                                m_body_end = gt_skip_braced(all_raw, body_lb, bhi)
+                                                def_lo = m_decl_start
+                                                def_hi = m_body_end
+                                                next_mp = m_body_end
+                                            }
+                                            if tmcnt < 256 {
+                                                tmb = tmcnt * 4
+                                                ints_set(t_meths, tmb, mq)
+                                                ints_set(t_meths, tmb + 1, mqe - mq)
+                                                ints_set(t_meths, tmb + 2, def_lo)
+                                                ints_set(t_meths, tmb + 3, def_hi)
+                                                tmcnt += 1
+                                            }
+                                            mp = next_mp
+                                            continue
+                                        }
+                                    }
+                                    mp = me
+                                    continue
+                                }
+                                mp += 1
+                            }
+                            tb = tcnt * 4
+                            ints_set(traits, tb, q)
+                            ints_set(traits, tb + 1, qe - q)
+                            ints_set(traits, tb + 2, mstart)
+                            ints_set(traits, tb + 3, tmcnt - mstart)
+                            ints_set(trait_owner, tcnt, ck)
+                            tcnt += 1
+                        } else {
+                            add_diag(st, tbl, 801, 8, 0, 1)
+                        }
+                        p = bend
+                        continue
+                    }
+                }
+                p = e
+                continue
+            }
+            p += 1
+        }
+    }
+
+    # Pass 1b: Monotonic per-module scan for trait strips, impl, generic templates, and concrete records
+    for ck in 0..total {
+        p = m_lo[ck]
+        nhi = m_hi[ck]
+        depth = 0
+        for p < nhi {
+            c = bytes_get(all_raw, p)
+            if c == 34 { p = gt_skip_str(all_raw, p, nhi); continue }
+            if c == 35 { p = gt_skip_comment(all_raw, p, nhi); continue }
+            if c == 123 { depth += 1; p += 1; continue }
+            if c == 125 {
+                if depth > 0 { depth -= 1 }
+                p += 1
+                continue
+            }
+            if (depth == 0) and gt_is_id_start(c) {
+                dstart = p
+                e = gt_read_id(all_raw, p, nhi)
+                wlen = e - p
+
+                # Strip `trait Name { ... }`
+                if slice_eq_str(all_raw, p, wlen, "trait") {
+                    q = gt_skip_hws(all_raw, e, nhi)
+                    qe = gt_read_id(all_raw, q, nhi)
+                    q2 = gt_skip_ws(all_raw, qe, nhi)
+                    if (q2 < nhi) and (bytes_get(all_raw, q2) == 123) {
+                        bend = gt_skip_braced(all_raw, q2, nhi)
+                        if scnt < 256 {
+                            ints_set(strips, scnt * 2, dstart)
+                            ints_set(strips, (scnt * 2) + 1, bend)
+                            ints_set(strip_owner, scnt, ck)
+                            scnt += 1
+                        }
+                        p = bend
+                        continue
+                    }
+                }
+
+                # `impl Trait for Record { ... }`
+                if slice_eq_str(all_raw, p, wlen, "impl") {
+                    tr_lo = gt_skip_hws(all_raw, e, nhi)
+                    tr_hi = gt_read_id(all_raw, tr_lo, nhi)
+                    fk_lo = gt_skip_hws(all_raw, tr_hi, nhi)
+                    fk_hi = gt_read_id(all_raw, fk_lo, nhi)
+                    if slice_eq_str(all_raw, fk_lo, fk_hi - fk_lo, "for") {
+                        ty_lo = gt_skip_hws(all_raw, fk_hi, nhi)
+                        ty_hi = gt_read_id(all_raw, ty_lo, nhi)
+                        bo = gt_skip_ws(all_raw, ty_hi, nhi)
+                        if (bo < nhi) and (bytes_get(all_raw, bo) == 123) {
+                            bend = gt_skip_braced(all_raw, bo, nhi)
+                            diag_off = 0
+                            if ck == 0 { diag_off = dstart - m_lo[0] }
+                            tid = gt_find_trait(all_raw, traits, tcnt, tr_lo, tr_hi - tr_lo)
+                            local_rec_ok = gt_mod_defines_record(all_raw, m_lo[ck], m_hi[ck], ty_lo, ty_hi - ty_lo)
+                            if tid < 0 {
+                                add_diag(st, tbl, 802, 3, diag_off, 4)
+                            } elif local_rec_ok == 0 {
+                                # Coherence / L1 priv + E0406 isolation: impl MUST reside in the record's owning module
+                                add_diag(st, tbl, 504, 5, diag_off, 4)
+                            } else {
+                                t_own = trait_owner[tid]
+                                if t_own >= 0 and t_own < 34 { ints_set(mod_gt_used, t_own, 1) }
+                                ms = traits[(tid * 4) + 2]
+                                mc = traits[(tid * 4) + 3]
+                                for mi in 0..mc {
+                                    tmb = (ms + mi) * 4
+                                    mlo = t_meths[tmb]
+                                    mlen = t_meths[tmb + 1]
+                                    def_lo = t_meths[tmb + 2]
+                                    def_hi = t_meths[tmb + 3]
+                                    if not gt_body_has_fn(all_raw, bo + 1, bend - 1, mlo, mlen) {
+                                        if def_lo >= 0 {
+                                            def_ok = 1
+                                            if t_own != ck {
+                                                # Cross-module trait default methods must be `pure fn` (0 capabilities)
+                                                # and must never reference any `priv` field or `priv fn` of target module `ck`
+                                                if gt_is_pure_fn_decl(all_raw, def_lo, def_hi) == 0 {
+                                                    add_diag(st, tbl, 406, 4, diag_off, 4)
+                                                    def_ok = 0
+                                                } elif gt_default_uses_mod_priv(all_raw, def_lo, def_hi, m_lo[ck], m_hi[ck]) == 1 {
+                                                    add_diag(st, tbl, 504, 5, diag_off, 4)
+                                                    def_ok = 0
+                                                }
+                                            }
+                                            if def_ok == 1 {
+                                                if ibcnt < 256 {
+                                                    bb_d = ibcnt * 4
+                                                    ints_set(impl_bodies, bb_d, ty_lo)
+                                                    ints_set(impl_bodies, bb_d + 1, ty_hi - ty_lo)
+                                                    ints_set(impl_bodies, bb_d + 2, def_lo)
+                                                    ints_set(impl_bodies, bb_d + 3, def_hi)
+                                                    ints_set(impl_body_owner, ibcnt, ck)
+                                                    ibcnt += 1
+                                                } else {
+                                                    add_diag(st, tbl, 801, 8, diag_off, 4)
+                                                }
+                                            }
+                                        } else {
+                                            add_diag(st, tbl, 802, 3, diag_off, 4)
+                                        }
+                                    }
+                                }
+                                if ipcnt < 128 {
+                                    pb = ipcnt * 4
+                                    ints_set(impl_pairs, pb, ty_lo)
+                                    ints_set(impl_pairs, pb + 1, ty_hi - ty_lo)
+                                    ints_set(impl_pairs, pb + 2, tr_lo)
+                                    ints_set(impl_pairs, pb + 3, tr_hi - tr_lo)
+                                    ipcnt += 1
+                                }
+                                if ibcnt < 256 {
+                                    bb = ibcnt * 4
+                                    ints_set(impl_bodies, bb, ty_lo)
+                                    ints_set(impl_bodies, bb + 1, ty_hi - ty_lo)
+                                    ints_set(impl_bodies, bb + 2, bo + 1)
+                                    ints_set(impl_bodies, bb + 3, bend - 1)
+                                    ints_set(impl_body_owner, ibcnt, ck)
+                                    ibcnt += 1
+                                } else {
+                                    add_diag(st, tbl, 801, 8, diag_off, 4)
+                                }
+                            }
+                            if scnt < 256 {
+                                ints_set(strips, scnt * 2, dstart)
+                                ints_set(strips, (scnt * 2) + 1, bend)
+                                ints_set(strip_owner, scnt, ck)
+                                scnt += 1
+                            } else {
+                                add_diag(st, tbl, 801, 8, diag_off, 4)
+                            }
+                            p = bend
+                            continue
+                        }
+                    }
+                }
+
+                # `[priv] [pure] fn Name<T...>` or `record Name<T...>` / concrete `record Name`
+                is_priv = 0
+                is_pure = 0
+                is_rec = -1
+                cur_kw_e = e
+                kw_p = p
+                kw_l = wlen
+                if slice_eq_str(all_raw, kw_p, kw_l, "priv") {
+                    q_pr = gt_skip_hws(all_raw, cur_kw_e, nhi)
+                    q_pre = gt_read_id(all_raw, q_pr, nhi)
+                    if slice_eq_str(all_raw, q_pr, q_pre - q_pr, "pure") or slice_eq_str(all_raw, q_pr, q_pre - q_pr, "fn") {
+                        is_priv = 1
+                        kw_p = q_pr
+                        kw_l = q_pre - q_pr
+                        cur_kw_e = q_pre
+                    }
+                }
+                if slice_eq_str(all_raw, kw_p, kw_l, "pure") {
+                    q = gt_skip_hws(all_raw, cur_kw_e, nhi)
+                    qe = gt_read_id(all_raw, q, nhi)
+                    if slice_eq_str(all_raw, q, qe - q, "fn") {
+                        is_pure = 1
+                        is_rec = 0
+                        cur_kw_e = qe
+                    }
+                } elif slice_eq_str(all_raw, kw_p, kw_l, "fn") {
+                    is_rec = 0
+                } elif is_priv == 0 and slice_eq_str(all_raw, kw_p, kw_l, "record") {
+                    is_rec = 1
+                }
+
+                if is_rec >= 0 {
+                    nm_lo = gt_skip_hws(all_raw, cur_kw_e, nhi)
+                    nm_hi = gt_read_id(all_raw, nm_lo, nhi)
+                    if (nm_hi < nhi) and (bytes_get(all_raw, nm_hi) == 60) {
+                        gp = nm_hi + 1
+                        pcnt = 0
+                        gb = gcnt * 24
+                        if gcnt < 128 {
+                            ints_set(tpls, gb, is_rec)
+                            ints_set(tpls, gb + 1, is_pure | (is_priv << 1))
+                            ints_set(tpls, gb + 2, nm_lo)
+                            ints_set(tpls, gb + 3, nm_hi - nm_lo)
+                            for zi in 8..24 { ints_set(tpls, gb + zi, 0) }
+                        }
+                        for (gp < nhi) and (bytes_get(all_raw, gp) != 62) {
+                            gp = gt_skip_ws(all_raw, gp, nhi)
+                            if (gp < nhi) and gt_is_id_start(bytes_get(all_raw, gp)) {
+                                tpe = gt_read_id(all_raw, gp, nhi)
+                                blo = 0
+                                blen = 0
+                                gp2 = gt_skip_hws(all_raw, tpe, nhi)
+                                if (gp2 < nhi) and (bytes_get(all_raw, gp2) == 58) {
+                                    gp2 = gt_skip_ws(all_raw, gp2 + 1, nhi)
+                                    blo = gp2
+                                    be = gp2
+                                    for gp2 < nhi {
+                                        bc_g = bytes_get(all_raw, gp2)
+                                        if (bc_g == 44) or (bc_g == 62) { break }
+                                        if gt_is_id_start(bc_g) {
+                                            gp2 = gt_read_id(all_raw, gp2, nhi)
+                                            be = gp2
+                                            gp2 = gt_skip_ws(all_raw, gp2, nhi)
+                                            if (gp2 < nhi) and (bytes_get(all_raw, gp2) == 43) {
+                                                gp2 = gt_skip_ws(all_raw, gp2 + 1, nhi)
+                                                continue
+                                            }
+                                            break
+                                        }
+                                        break
+                                    }
+                                    blen = be - blo
+                                }
+                                if (gcnt < 128) and (pcnt < 4) {
+                                    ints_set(tpls, gb + 8 + pcnt, gp)
+                                    ints_set(tpls, gb + 12 + pcnt, tpe - gp)
+                                    ints_set(tpls, gb + 16 + pcnt, blo)
+                                    ints_set(tpls, gb + 20 + pcnt, blen)
+                                }
+                                pcnt += 1
+                                gp = gt_skip_ws(all_raw, gp2, nhi)
+                                if (gp < nhi) and (bytes_get(all_raw, gp) == 44) { gp += 1 }
+                            } else {
+                                gp += 1
+                            }
+                        }
+                        if (gp < nhi) and (bytes_get(all_raw, gp) == 62) { gp += 1 }
+                        after_gt = gp
+                        bp = gt_find_body_brace(all_raw, after_gt, nhi)
+                        bend = gt_skip_braced(all_raw, bp, nhi)
+                        dstart_attr = gt_walk_back_attrs(all_raw, m_lo[ck], dstart)
+                        if gcnt < 128 {
+                            ints_set(tpls, gb + 4, pcnt)
+                            ints_set(tpls, gb + 5, after_gt)
+                            ints_set(tpls, gb + 6, bend)
+                            ints_set(tpl_owner, gcnt, ck)
+                            ints_set(tpl_attr_lo, gcnt, dstart_attr)
+                            ints_set(tpl_attr_hi, gcnt, dstart)
+                            gcnt += 1
+                        } else {
+                            add_diag(st, tbl, 801, 8, 0, 1)
+                        }
+                        if scnt < 256 {
+                            ints_set(strips, scnt * 2, dstart_attr)
+                            ints_set(strips, (scnt * 2) + 1, bend)
+                            ints_set(strip_owner, scnt, ck)
+                            scnt += 1
+                        } else {
+                            add_diag(st, tbl, 801, 8, 0, 1)
+                        }
+                        p = bend
+                        continue
+                    } elif is_rec == 1 {
+                        bo = gt_skip_ws(all_raw, nm_hi, nhi)
+                        if (bo < nhi) and (bytes_get(all_raw, bo) == 123) {
+                            bend = gt_skip_braced(all_raw, bo, nhi)
+                            if rcnt < 128 {
+                                rb = rcnt * 4
+                                ints_set(recs, rb, nm_lo)
+                                ints_set(recs, rb + 1, nm_hi - nm_lo)
+                                ints_set(recs, rb + 2, bend - 1)
+                                ints_set(rec_owner, rcnt, ck)
+                                rcnt += 1
+                            }
+                            p = bend
+                            continue
+                        }
+                    }
+                }
+                p = e
+                continue
+            }
+            p += 1
+        }
+    }
+
+    # Pass 2: Emit base per-module sources (`cur_buf` + `cur_off`/`cur_len`) with stripped traits/impls/templates & spliced impl bodies
+    cur_buf = bytes_new((len(all_raw) * 2) + 16384)
+    cur_off = ints_new(34)
+    cur_len = ints_new(34)
+    for ck in 0..total {
+        mlo = m_lo[ck]
+        mhi = m_hi[ck]
+        ints_set(cur_off, ck, len(cur_buf))
+        si = 0
+        for (si < scnt) and (strip_owner[si] != ck) { si += 1 }
+        ri = 0
+        for (ri < rcnt) and (rec_owner[ri] != ck) { ri += 1 }
+        pos = mlo
+        for pos < mhi {
+            if (si < scnt) and ((strip_owner[si] == ck) and (pos == strips[si * 2])) {
+                s_end = strips[(si * 2) + 1]
+                gt_push_newlines(cur_buf, all_raw, pos, s_end)
+                pos = s_end
+                si += 1
+                for (si < scnt) and (strip_owner[si] != ck) { si += 1 }
+                continue
+            }
+            if (ri < rcnt) and ((rec_owner[ri] == ck) and (pos == recs[(ri * 4) + 2])) {
+                rlo = recs[ri * 4]
+                rlen = recs[(ri * 4) + 1]
+                for bi in 0..ibcnt {
+                    bb = bi * 4
+                    if impl_body_owner[bi] == ck and gt_eq_bytes(all_raw, impl_bodies[bb], impl_bodies[bb + 1], all_raw, rlo, rlen) {
+                        bytes_push(cur_buf, 10)
+                        gt_push_range(cur_buf, all_raw, impl_bodies[bb + 2], impl_bodies[bb + 3])
+                        bytes_push(cur_buf, 10)
+                    }
+                }
+                ri += 1
+                for (ri < rcnt) and (rec_owner[ri] != ck) { ri += 1 }
+            }
+            bytes_push(cur_buf, bytes_get(all_raw, pos))
+            pos += 1
+        }
+        ints_set(cur_len, ck, len(cur_buf) - cur_off[ck])
+        bytes_push(cur_buf, 10)
+    }
+
+    # Pass 3: Cross-module fixpoint monomorphization (up to 4 passes for nested & cross-module generic chains)
+    if gcnt > 0 {
+        em_names = bytes_new(32768)
+        em_offs = ints_new(1024)
+        em_owners = ints_new(512)
+        em_cnt = 0
+        tinfo = ints_new(20)
+        ameta = ints_new(4)
+        alo_arr = ints_new(4)
+        alen_arr = ints_new(4)
+        gd_off = ints_new(512)
+        gd_len = ints_new(512)
+        gd_own = ints_new(512)
+        next_off = ints_new(34)
+        next_len = ints_new(34)
+
+        for pass_i in 0..16 {
+            next_buf = bytes_new((len(cur_buf) * 2) + 16384)
+            gd_buf = bytes_new(32768)
+            gd_cnt = 0
+            did_any = 0
+
+            for ck in 0..total {
+                c_lo = cur_off[ck]
+                c_hi = c_lo + cur_len[ck]
+                ints_set(next_off, ck, len(next_buf))
+                cp = c_lo
+                interp = 0
+                prev_id_lo = -1
+                prev_id_len = 0
+                prev_was_dot = 0
+                for cp < c_hi {
+                    ch = bytes_get(cur_buf, cp)
+                    if ch == 34 {
+                        prev_was_dot = 0
+                        bytes_push(next_buf, 34)
+                        if gt_is_raw_quote(cur_buf, cp, c_lo) {
+                            cp = gt_copy_raw_str(next_buf, cur_buf, cp + 1, c_hi)
+                            continue
+                        }
+                        res = gt_copy_str_seg(next_buf, cur_buf, cp + 1, c_hi)
+                        if res < 0 { interp += 1; cp = 0 - res }
+                        else { cp = res }
+                        continue
+                    }
+                    if (ch == 125) and (interp > 0) {
+                        prev_was_dot = 0
+                        bytes_push(next_buf, 125)
+                        interp -= 1
+                        res = gt_copy_str_seg(next_buf, cur_buf, cp + 1, c_hi)
+                        if res < 0 { interp += 1; cp = 0 - res }
+                        else { cp = res }
+                        continue
+                    }
+                    if ch == 35 {
+                        prev_was_dot = 0
+                        ce = gt_skip_comment(cur_buf, cp, c_hi)
+                        gt_push_range(next_buf, cur_buf, cp, ce)
+                        cp = ce
+                        continue
+                    }
+                    if gt_is_id_start(ch) {
+                        ie = gt_read_id(cur_buf, cp, c_hi)
+                        ilen = ie - cp
+                        if (ie < c_hi) and (bytes_get(cur_buf, ie) == 60) {
+                            want_k = -1
+                            tid = -1
+                            if prev_was_dot == 1 {
+                                if prev_id_lo >= 0 {
+                                    want_k = gt_resolve_mod_alias_multi(all_raw, al_tbl, al_cnt, ck, cur_buf, prev_id_lo, prev_id_len)
+                                }
+                                if want_k >= 0 {
+                                    tid = gt_find_tpl_multi(all_raw, tpls, tpl_owner, gcnt, cur_buf, cp, ilen, ck, want_k)
+                                }
+                            } else {
+                                tid = gt_find_tpl_multi(all_raw, tpls, tpl_owner, gcnt, cur_buf, cp, ilen, ck, -1)
+                            }
+                            if tid >= 0 {
+                                gb = tid * 24
+                                want_pc = tpls[gb + 4]
+                                ap = ie + 1
+                                acnt = 0
+                                adepth = 1
+                                arg_start = ap
+                                ok_args = 1
+                                for (ap < c_hi) and (adepth > 0) {
+                                    ac = bytes_get(cur_buf, ap)
+                                    if ac == 60 { adepth += 1 }
+                                    elif ac == 62 {
+                                        adepth -= 1
+                                        if adepth == 0 {
+                                            a0 = gt_skip_ws(cur_buf, arg_start, ap)
+                                            a1 = ap
+                                            for (a1 > a0) and gt_is_ws(bytes_get(cur_buf, a1 - 1)) { a1 -= 1 }
+                                            if (a1 > a0) and (acnt < 4) {
+                                                ints_set(alo_arr, acnt, a0)
+                                                ints_set(alen_arr, acnt, a1 - a0)
+                                                acnt += 1
+                                            }
+                                            break
+                                        }
+                                    } elif (ac == 44) and (adepth == 1) {
+                                        a0 = gt_skip_ws(cur_buf, arg_start, ap)
+                                        a1 = ap
+                                        for (a1 > a0) and gt_is_ws(bytes_get(cur_buf, a1 - 1)) { a1 -= 1 }
+                                        if (a1 > a0) and (acnt < 4) {
+                                            ints_set(alo_arr, acnt, a0)
+                                            ints_set(alen_arr, acnt, a1 - a0)
+                                            acnt += 1
+                                        }
+                                        arg_start = ap + 1
+                                    } elif ac == 123 {
+                                        mr_m = gt_is_map_type_braced(cur_buf, ap, c_hi)
+                                        if mr_m > ap {
+                                            ap = mr_m
+                                            continue
+                                        }
+                                        ok_args = 0
+                                        break
+                                    } elif ac == 10 {
+                                        ok_args = 0
+                                        break
+                                    }
+                                    ap += 1
+                                }
+                                if (ok_args == 1) and ((adepth == 0) and (acnt == want_pc)) {
+                                    own_k = tpl_owner[tid]
+                                    if own_k >= 0 and own_k < 34 { ints_set(mod_gt_used, own_k, 1) }
+                                    mname = bytes_new(128)
+                                    gt_push_range(mname, cur_buf, cp, ie)
+                                    if gt_rec_tpl_collides(all_raw, tpls, tpl_owner, gcnt, tid) == 1 {
+                                        buf_push_str(mname, "__m")
+                                        bytes_push_int(mname, own_k)
+                                    }
+                                    for ai in 0..acnt {
+                                        buf_push_str(mname, "__")
+                                        gt_push_mangled_ty(mname, cur_buf, alo_arr[ai], alo_arr[ai] + alen_arr[ai])
+                                    }
+                                    for ai in 0..acnt {
+                                        b_lo = tpls[gb + 16 + ai]
+                                        b_len = tpls[gb + 20 + ai]
+                                        if b_len > 0 {
+                                            ints_set(ameta, 0, alo_arr[ai])
+                                            ints_set(ameta, 1, alen_arr[ai])
+                                            ints_set(ameta, 2, b_lo)
+                                            ints_set(ameta, 3, b_len)
+                                            if not gt_check_trait_bound(all_raw, impl_pairs, ipcnt, cur_buf, ameta) {
+                                                d_off_803 = 0
+                                                if ck == 0 { d_off_803 = cp - c_lo }
+                                                add_diag(st, tbl, 803, 3, d_off_803, ilen)
+                                            }
+                                        }
+                                    }
+                                    # If qualified generic record `alias.Box<int>`, strip `alias.` from next_buf before emitting mangled record name
+                                    if (prev_was_dot == 1 and tpls[gb] == 1) and (prev_id_len > 0 and len(next_buf) >= (prev_id_len + 1)) {
+                                        nb_trim = bytes_new(len(next_buf) + len(mname) + 64)
+                                        bytes_copy_slice(nb_trim, next_buf, 0, len(next_buf) - (prev_id_len + 1))
+                                        next_buf = nb_trim
+                                    }
+                                    gt_push_range(next_buf, mname, 0, len(mname))
+                                    already = 0
+                                    for ei in 0..em_cnt {
+                                        if em_owners[ei] == own_k {
+                                            elo = em_offs[ei * 2]
+                                            elen = em_offs[(ei * 2) + 1]
+                                            if gt_eq_bytes(em_names, elo, elen, mname, 0, len(mname)) {
+                                                already = 1
+                                                break
+                                            }
+                                        }
+                                    }
+                                    if already == 0 {
+                                        if em_cnt < 512 {
+                                            elo_new = len(em_names)
+                                            gt_push_range(em_names, mname, 0, len(mname))
+                                            ints_set(em_offs, em_cnt * 2, elo_new)
+                                            ints_set(em_offs, (em_cnt * 2) + 1, len(mname))
+                                            ints_set(em_owners, em_cnt, own_k)
+                                            em_cnt += 1
+                                        } else {
+                                            add_diag(st, tbl, 801, 8, 0, 1)
+                                        }
+                                        did_any = 1
+                                        g_start = len(gd_buf)
+                                        bytes_push(gd_buf, 10)
+                                        if tpl_attr_hi[tid] > tpl_attr_lo[tid] {
+                                            gt_push_range(gd_buf, all_raw, tpl_attr_lo[tid], tpl_attr_hi[tid])
+                                        }
+                                        if tpls[gb] == 1 {
+                                            buf_push_str(gd_buf, "record ")
+                                        } else {
+                                            if (tpls[gb + 1] & 2) != 0 { buf_push_str(gd_buf, "priv ") }
+                                            if (tpls[gb + 1] & 1) != 0 { buf_push_str(gd_buf, "pure ") }
+                                            buf_push_str(gd_buf, "fn ")
+                                        }
+                                        gt_push_range(gd_buf, mname, 0, len(mname))
+                                        ints_set(tinfo, 0, acnt)
+                                        for ai in 0..acnt {
+                                            ints_set(tinfo, 1 + ai, tpls[gb + 8 + ai])
+                                            ints_set(tinfo, 5 + ai, tpls[gb + 12 + ai])
+                                            ints_set(tinfo, 9 + ai, alo_arr[ai])
+                                            ints_set(tinfo, 13 + ai, alen_arr[ai])
+                                        }
+                                        gt_emit_subst(gd_buf, all_raw, tpls[gb + 5], tpls[gb + 6], tinfo, cur_buf)
+                                        bytes_push(gd_buf, 10)
+                                        if gd_cnt < 512 {
+                                            ints_set(gd_off, gd_cnt, g_start)
+                                            ints_set(gd_len, gd_cnt, len(gd_buf) - g_start)
+                                            ints_set(gd_own, gd_cnt, own_k)
+                                            gd_cnt += 1
+                                        } else {
+                                            add_diag(st, tbl, 801, 8, 0, 1)
+                                        }
+                                    }
+                                    prev_was_dot = 0
+                                    prev_id_lo = -1
+                                    cp = ap + 1
+                                    continue
+                                }
+                            }
+                        }
+                        gt_push_range(next_buf, cur_buf, cp, ie)
+                        prev_id_lo = cp
+                        prev_id_len = ilen
+                        prev_was_dot = 0
+                        cp = ie
+                        continue
+                    }
+                    if ch == 46 and prev_id_lo >= 0 {
+                        prev_was_dot = 1
+                    } else {
+                        prev_was_dot = 0
+                        prev_id_lo = -1
+                    }
+                    bytes_push(next_buf, ch)
+                    cp += 1
+                }
+                ints_set(next_len, ck, len(next_buf) - next_off[ck])
+                bytes_push(next_buf, 10)
+            }
+
+            if gd_cnt > 0 {
+                rebuilt = bytes_new((len(next_buf) + len(gd_buf)) + 4096)
+                for gk in 0..total {
+                    ints_set(cur_off, gk, len(rebuilt))
+                    no = next_off[gk]
+                    nl = next_len[gk]
+                    if nl > 0 { gt_push_range(rebuilt, next_buf, no, no + nl) }
+                    for gi in 0..gd_cnt {
+                        if gd_own[gi] == gk {
+                            bytes_push(rebuilt, 10)
+                            gt_push_range(rebuilt, gd_buf, gd_off[gi], gd_off[gi] + gd_len[gi])
+                        }
+                    }
+                    ints_set(cur_len, gk, len(rebuilt) - cur_off[gk])
+                    bytes_push(rebuilt, 10)
+                }
+                cur_buf = rebuilt
+            } else {
+                cur_buf = next_buf
+                for gk in 0..total {
+                    ints_set(cur_off, gk, next_off[gk])
+                    ints_set(cur_len, gk, next_len[gk])
+                }
+            }
+            if did_any == 0 { break }
+        }
+    }
+
+    # Pass 4: Run json_decode + lambda lowering per module, then lex root & load pre-lowered modules
+    root_slice = bytes_new(cur_len[0] + 16)
+    if cur_len[0] > 0 { bytes_copy_slice(root_slice, cur_buf, cur_off[0], cur_off[0] + cur_len[0]) }
+    root_low = lower_lambdas(lower_json_decode(st, root_slice, tbl, in_path, 0), 0)
+    pre_paths = bytes_new(4096)
+    pre_src = bytes_new(len(cur_buf) + 32768)
+    pre_meta = ints_new(306)
+    pre_sha_k = ints_new(64)
+    pre_sha_w = ints_new(64)
+    pre_cnt = 0
+    for pk in 1..total {
+        mp_s = str_slice(p_buf, p_off[pk], p_off[pk] + p_len[pk])
+        m_slice = bytes_new(cur_len[pk] + 16)
+        if cur_len[pk] > 0 { bytes_copy_slice(m_slice, cur_buf, cur_off[pk], cur_off[pk] + cur_len[pk]) }
+        ml_b = lower_lambdas(lower_json_decode(st, m_slice, tbl, mp_s, pk), pk)
+        pm = pre_cnt * 9
+        ints_set(pre_meta, pm, len(pre_paths))
+        ints_set(pre_meta, pm + 1, p_len[pk])
+        if p_len[pk] > 0 { bytes_copy_slice(pre_paths, p_buf, p_off[pk], p_off[pk] + p_len[pk]) }
+        ints_set(pre_meta, pm + 2, len(pre_src))
+        ints_set(pre_meta, pm + 3, len(ml_b))
+        ints_set(pre_meta, pm + 4, mod_gt_used[pk])
+        sha256_hash_raw_4i64(all_raw, m_lo[pk], m_hi[pk] - m_lo[pk], pre_sha_k, pre_sha_w, pre_meta, pm + 5)
+        if len(ml_b) > 0 { bytes_copy_slice(pre_src, ml_b, 0, len(ml_b)) }
+        pre_cnt += 1
+    }
+
+    src_out = init_mod_src(root_low)
+    if st[23] == 0 {
+        lex_all(st, src_out, strb, toks, tbl)
+        load_use_modules_pre(st, src_out, strb, toks, tbl, in_path, pre_paths, pre_src, pre_meta, pre_cnt)
+    }
+    return src_out
+}

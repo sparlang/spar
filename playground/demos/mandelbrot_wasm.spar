@@ -1,0 +1,68 @@
+# Mandelbrot & Julia Set — Pure 0-allow SparLang compiled to 0-import WebAssembly.
+# Zero capabilities, zero heap allocations, static .rodata color palette.
+
+const PALETTE: [int] = [
+    0x070B19, 0x0E1B3D, 0x163268, 0x1E4E8C,
+    0x276EB0, 0x3590C8, 0x4FB3D9, 0x76D4E3,
+    0xA8EDF0, 0xE2FAFC, 0xFDE68A, 0xFBBF24,
+    0xF59E0B, 0xEA580C, 0xC2410C, 0x7C2D12
+]
+
+pure fn mandelbrot_iter(cx: float, cy: float, max_iter: int) int {
+    given max_iter > 0
+    zx = 0.0
+    zy = 0.0
+    i = 0
+    for i < max_iter {
+        zx2 = zx * zx
+        zy2 = zy * zy
+        if (zx2 + zy2) > 4.0 {
+            return i
+        }
+        zy = ((2.0 * zx) * zy) + cy
+        zx = (zx2 - zy2) + cx
+        i += 1
+    }
+    return max_iter
+}
+
+pure fn julia_iter(zx0: float, zy0: float, cx: float, cy: float, max_iter: int) int {
+    given max_iter > 0
+    zx = zx0
+    zy = zy0
+    i = 0
+    for i < max_iter {
+        zx2 = zx * zx
+        zy2 = zy * zy
+        if (zx2 + zy2) > 4.0 {
+            return i
+        }
+        zy = ((2.0 * zx) * zy) + cy
+        zx = (zx2 - zy2) + cx
+        i += 1
+    }
+    return max_iter
+}
+
+pure fn palette_rgb(iter: int, max_iter: int) int {
+    if iter >= max_iter {
+        return 0x05070D
+    }
+    return PALETTE[iter & 15]
+}
+
+pure fn mandelbrot_checksum(w: int, h: int, max_iter: int) int {
+    given w > 0 and h > 0 and max_iter > 0
+    acc = 0
+    fw = w as float
+    fh = h as float
+    for py in 0..h {
+        cy = -1.2 + (2.4 * ((py as float) / fh))
+        for px in 0..w {
+            cx = -2.1 + (3.0 * ((px as float) / fw))
+            it = mandelbrot_iter(cx, cy, max_iter)
+            acc = (acc +% ((it + 1) * (px + 1))) ^ (py * 31)
+        }
+    }
+    return acc
+}

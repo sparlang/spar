@@ -1,0 +1,1078 @@
+# stage2_proto/emit_spirv.spar — Pillar 3 Experiment 3B: Zero-C SPIR-V 1.3 GPU Compute Shader Emitter & Validator
+# 100% PURE (0 allow): zero C, zero LLVM, zero glslang, zero shaderc, 0 B in bin/spar!
+#
+# Emits Khronos SPIR-V 1.3 (`0x07230203`, Vulkan 1.1+ GLCompute) binary modules directly into
+# caller-provided `bytes` buffers:
+#   1. `s2_emit_spirv_axpy_f32`:  y[gid] = alpha * x[gid] + y[gid] (1D compute shader)
+#   2. `s2_emit_spirv_gemm_f32`:  C[row*N + col] = sum_k A[row*K + k] * B[k*N + col] (2D structured-loop GEMM)
+#   3. `s2_emit_spirv_from_ssa`:  Compiles a pure single-block SCIR-SSA function into a 1D GPU compute kernel
+#                                 mapping `out[gid] = fn(in0[gid], in1[gid], ...)` across GPU threads,
+#                                 with strict SPIR-V bool/i32 typing & branchless GPU-UB div/rem/shift guards!
+#   4. `s2_validate_spirv`:       Pure-Spar structural SPIR-V 1.3 binary validator checking header, version mask,
+#                                 word bounds, §2.4 section ordering, required Shader/GLSL450/GLCompute/LocalSize,
+#                                 unique result IDs (< bound), §2.11 merge-before-terminator rules, non-empty
+#                                 entry-point functions, balanced OpFunction/End, and valid block termination!
+
+use stage2_proto/ir
+
+# ---- SPIR-V 1.3 Binary Encoding Primitives ----
+pure fn spv_u32(out: bytes, w: int) {
+    bytes_push(out, w & 255)
+    bytes_push(out, (w >> 8) & 255)
+    bytes_push(out, (w >> 16) & 255)
+    bytes_push(out, (w >> 24) & 255)
+}
+
+pure fn spv_patch_u32(out: bytes, byte_off: int, w: int) {
+    if byte_off < 0 or byte_off > (len(out) - 4) { return }
+    bytes_set(out, byte_off, w & 255)
+    bytes_set(out, byte_off + 1, (w >> 8) & 255)
+    bytes_set(out, byte_off + 2, (w >> 16) & 255)
+    bytes_set(out, byte_off + 3, (w >> 24) & 255)
+}
+
+pure fn spv_read_u32(buf: bytes, byte_off: int) int {
+    return bytes_get(buf, byte_off) |
+           (bytes_get(buf, byte_off + 1) << 8) |
+           (bytes_get(buf, byte_off + 2) << 16) |
+           (bytes_get(buf, byte_off + 3) << 24)
+}
+
+pure fn spv_op(out: bytes, wc: int, opcode: int) {
+    spv_u32(out, ((wc & 0xFFFF) << 16) | (opcode & 0xFFFF))
+}
+
+pure fn spv_op1(out: bytes, opcode: int, a: int) {
+    spv_op(out, 2, opcode)
+    spv_u32(out, a)
+}
+
+pure fn spv_op2(out: bytes, opcode: int, a: int, b: int) {
+    spv_op(out, 3, opcode)
+    spv_u32(out, a)
+    spv_u32(out, b)
+}
+
+pure fn spv_op3(out: bytes, opcode: int, a: int, b: int, c: int) {
+    spv_op(out, 4, opcode)
+    spv_u32(out, a)
+    spv_u32(out, b)
+    spv_u32(out, c)
+}
+
+pure fn spv_op4(out: bytes, opcode: int, a: int, b: int, c: int, d: int) {
+    spv_op(out, 5, opcode)
+    spv_u32(out, a)
+    spv_u32(out, b)
+    spv_u32(out, c)
+    spv_u32(out, d)
+}
+
+pure fn spv_op5(out: bytes, opcode: int, a: int, b: int, c: int, d: int, e: int) {
+    spv_op(out, 6, opcode)
+    spv_u32(out, a)
+    spv_u32(out, b)
+    spv_u32(out, c)
+    spv_u32(out, d)
+    spv_u32(out, e)
+}
+
+# Emit SPIR-V 1.3 header (20 bytes); returns byte offset of `bound` word for patching.
+pure fn spv_emit_header(out: bytes, bound: int) int {
+    spv_u32(out, 0x07230203) # SPIR-V Magic
+    spv_u32(out, 0x00010300) # SPIR-V 1.3 (Vulkan 1.1+ baseline)
+    spv_u32(out, 0)          # Generator: 0 (unregistered zero-C emitter)
+    boff = len(out)
+    spv_u32(out, bound)      # ID bound (strictly > max_id)
+    spv_u32(out, 0)          # Reserved schema = 0
+    return boff
+}
+
+# Emit OpEntryPoint GLCompute %entry_id "main" %iface0
+pure fn spv_emit_entry_main(out: bytes, entry_id: int, iface0: int) {
+    # wc = 1 (op) + 1 (GLCompute=5) + 1 (entry_id) + 2 ("main\0\0\0\0") + 1 (iface0) = 6
+    spv_op(out, 6, 15)
+    spv_u32(out, 5)          # ExecutionModel::GLCompute
+    spv_u32(out, entry_id)
+    spv_u32(out, 0x6E69616D) # "main" little-endian
+    spv_u32(out, 0x00000000) # NUL terminator + padding
+    spv_u32(out, iface0)
+}
+
+# =============================================================================
+# 1. GPU Compute Kernel: AXPY f32 (`y[i] = alpha * x[i] + y[i]`)
+#    Binding 0: Params { u32 n; f32 alpha; }
+#    Binding 1: BufX   { f32 data[]; }
+#    Binding 2: BufY   { f32 data[]; }
+# =============================================================================
+pure fn s2_emit_spirv_axpy_f32(out: bytes, local_x: int) int {
+    if local_x <= 0 or local_x > 1024 { return 9401 }
+    # Fixed deterministic IDs 1..40 (bound = 44)
+    spv_emit_header(out, 44)
+
+    # §1 Capabilities
+    spv_op1(out, 17, 1)              # OpCapability Shader
+    # §4 MemoryModel
+    spv_op2(out, 14, 0, 1)           # OpMemoryModel Logical GLSL450
+    # §5 EntryPoint (entry=%4, iface=%19 gl_GlobalInvocationID)
+    spv_emit_entry_main(out, 4, 19)
+    # §6 ExecutionMode LocalSize
+    spv_op5(out, 16, 4, 17, local_x, 1, 1)
+
+    # §8 Annotations (OpDecorate=71, OpMemberDecorate=72)
+    spv_op3(out, 71, 19, 11, 28)     # %19 BuiltIn GlobalInvocationId
+    spv_op2(out, 71, 10, 2)          # %10 (Params struct) Block
+    spv_op4(out, 72, 10, 0, 35, 0)   # Params.n Offset 0
+    spv_op4(out, 72, 10, 1, 35, 4)   # Params.alpha Offset 4
+    spv_op3(out, 71, 11, 6, 4)       # %11 (f32[]) ArrayStride 4
+    spv_op2(out, 71, 12, 2)          # %12 (F32Buf struct) Block
+    spv_op4(out, 72, 12, 0, 35, 0)   # F32Buf.data Offset 0
+    spv_op3(out, 71, 20, 34, 0)      # %20 Params DescriptorSet 0
+    spv_op3(out, 71, 20, 33, 0)      # %20 Params Binding 0
+    spv_op3(out, 71, 21, 34, 0)      # %21 BufX DescriptorSet 0
+    spv_op3(out, 71, 21, 33, 1)      # %21 BufX Binding 1
+    spv_op3(out, 71, 22, 34, 0)      # %22 BufY DescriptorSet 0
+    spv_op3(out, 71, 22, 33, 2)      # %22 BufY Binding 2
+
+    # §9 Types, Constants & Globals
+    spv_op1(out, 19, 1)              # %1 = OpTypeVoid
+    spv_op2(out, 33, 2, 1)           # %2 = OpTypeFunction %1
+    spv_op1(out, 20, 3)              # %3 = OpTypeBool
+    spv_op3(out, 21, 6, 32, 0)       # %6 = OpTypeInt 32 0 (u32)
+    spv_op2(out, 22, 7, 32)          # %7 = OpTypeFloat 32 (f32)
+    spv_op3(out, 23, 8, 6, 3)        # %8 = OpTypeVector %6 3 (uvec3)
+    spv_op3(out, 32, 9, 1, 8)        # %9 = OpTypePointer Input %8
+    spv_op3(out, 30, 10, 6, 7)       # %10 = OpTypeStruct %6 %7 (Params)
+    spv_op2(out, 29, 11, 7)          # %11 = OpTypeRuntimeArray %7
+    spv_op2(out, 30, 12, 11)         # %12 = OpTypeStruct %11 (F32Buf)
+    spv_op3(out, 32, 13, 12, 10)     # %13 = OpTypePointer StorageBuffer %10
+    spv_op3(out, 32, 14, 12, 12)     # %14 = OpTypePointer StorageBuffer %12
+    spv_op3(out, 32, 15, 12, 6)      # %15 = OpTypePointer StorageBuffer %6 (u32*)
+    spv_op3(out, 32, 16, 12, 7)      # %16 = OpTypePointer StorageBuffer %7 (f32*)
+    spv_op3(out, 43, 6, 17, 0)       # %17 = OpConstant %6 0u
+    spv_op3(out, 43, 6, 18, 1)       # %18 = OpConstant %6 1u
+    spv_op3(out, 59, 9, 19, 1)       # %19 = OpVariable %9 Input (gl_GlobalInvocationID)
+    spv_op3(out, 59, 13, 20, 12)     # %20 = OpVariable %13 StorageBuffer (Params)
+    spv_op3(out, 59, 14, 21, 12)     # %21 = OpVariable %14 StorageBuffer (BufX)
+    spv_op3(out, 59, 14, 22, 12)     # %22 = OpVariable %14 StorageBuffer (BufY)
+
+    # §10 Function %4 = main()
+    spv_op4(out, 54, 1, 4, 0, 2)     # OpFunction %1 %4 None %2
+    spv_op1(out, 248, 25)            # %25 = OpLabel (entry)
+    spv_op3(out, 61, 8, 26, 19)      # %26 = OpLoad %8 %19 (gid_vec)
+    spv_op4(out, 81, 6, 27, 26, 0)   # %27 = OpCompositeExtract %6 %26 0 (gid = gid_vec.x)
+    spv_op4(out, 65, 15, 28, 20, 17) # %28 = OpAccessChain %15 %20 %17 (&Params.n)
+    spv_op3(out, 61, 6, 29, 28)      # %29 = OpLoad %6 %28 (n)
+    spv_op4(out, 174, 3, 30, 27, 29) # %30 = OpUGreaterThanEqual %3 %27 %29 (gid >= n)
+    spv_op2(out, 247, 32, 0)         # OpSelectionMerge %32 None
+    spv_op3(out, 250, 30, 31, 32)    # OpBranchConditional %30 %31 %32
+
+    spv_op1(out, 248, 31)            # %31 = OpLabel (oob -> return)
+    spv_op(out, 1, 253)              # OpReturn
+
+    spv_op1(out, 248, 32)            # %32 = OpLabel (in-bounds compute)
+    spv_op4(out, 65, 16, 33, 20, 18) # %33 = OpAccessChain %16 %20 %18 (&Params.alpha)
+    spv_op3(out, 61, 7, 34, 33)      # %34 = OpLoad %7 %33 (alpha)
+    spv_op5(out, 65, 16, 35, 21, 17, 27) # %35 = OpAccessChain %16 %21 %17 %27 (&X[gid])
+    spv_op3(out, 61, 7, 36, 35)      # %36 = OpLoad %7 %35 (x_i)
+    spv_op5(out, 65, 16, 37, 22, 17, 27) # %37 = OpAccessChain %16 %22 %17 %27 (&Y[gid])
+    spv_op3(out, 61, 7, 38, 37)      # %38 = OpLoad %7 %37 (y_i)
+    spv_op4(out, 133, 7, 39, 34, 36) # %39 = OpFMul %7 %34 %36 (alpha * x_i)
+    spv_op4(out, 129, 7, 40, 39, 38) # %40 = OpFAdd %7 %39 %38 (alpha * x_i + y_i)
+    spv_op2(out, 62, 37, 40)         # OpStore %37 %40 (Y[gid] = result)
+    spv_op(out, 1, 253)              # OpReturn
+    spv_op(out, 1, 56)               # OpFunctionEnd
+    return 0
+}
+
+# =============================================================================
+# 2. GPU Compute Kernel: 2D Matrix Multiply GEMM f32
+#    C[row * N + col] = sum_{k=0..K-1} A[row * K + k] * B[k * N + col]
+#    Binding 0: Params { u32 M; u32 N; u32 K; }
+#    Binding 1: BufA   { f32 data[]; }
+#    Binding 2: BufB   { f32 data[]; }
+#    Binding 3: BufC   { f32 data[]; }
+# =============================================================================
+pure fn s2_emit_spirv_gemm_f32(out: bytes, tile_x: int, tile_y: int) int {
+    # Overflow-safe factor bounds before multiplying (Wave 18D Red-Team H1)
+    if ((tile_x <= 0 or tile_y <= 0) or (tile_x > 1024 or tile_y > 1024)) or (tile_x * tile_y) > 1024 {
+        return 9401
+    }
+    # Fixed deterministic IDs 1..65 (bound = 70)
+    spv_emit_header(out, 70)
+
+    # §1 Capabilities & §4 MemoryModel & §5 EntryPoint & §6 ExecutionMode
+    spv_op1(out, 17, 1)              # OpCapability Shader
+    spv_op2(out, 14, 0, 1)           # OpMemoryModel Logical GLSL450
+    spv_emit_entry_main(out, 4, 20)
+    spv_op5(out, 16, 4, 17, tile_x, tile_y, 1)
+
+    # §8 Annotations
+    spv_op3(out, 71, 20, 11, 28)     # %20 BuiltIn GlobalInvocationId
+    spv_op2(out, 71, 10, 2)          # %10 Params Block
+    spv_op4(out, 72, 10, 0, 35, 0)   # Params.M Offset 0
+    spv_op4(out, 72, 10, 1, 35, 4)   # Params.N Offset 4
+    spv_op4(out, 72, 10, 2, 35, 8)   # Params.K Offset 8
+    spv_op3(out, 71, 11, 6, 4)       # %11 f32[] ArrayStride 4
+    spv_op2(out, 71, 12, 2)          # %12 F32Buf Block
+    spv_op4(out, 72, 12, 0, 35, 0)   # F32Buf.data Offset 0
+    spv_op3(out, 71, 21, 34, 0); spv_op3(out, 71, 21, 33, 0) # Params (0, 0)
+    spv_op3(out, 71, 22, 34, 0); spv_op3(out, 71, 22, 33, 1) # BufA   (0, 1)
+    spv_op3(out, 71, 23, 34, 0); spv_op3(out, 71, 23, 33, 2) # BufB   (0, 2)
+    spv_op3(out, 71, 24, 34, 0); spv_op3(out, 71, 24, 33, 3) # BufC   (0, 3)
+
+    # §9 Types, Constants & Globals
+    spv_op1(out, 19, 1)              # %1 = void
+    spv_op2(out, 33, 2, 1)           # %2 = fn() -> void
+    spv_op1(out, 20, 3)              # %3 = bool
+    spv_op3(out, 21, 6, 32, 0)       # %6 = u32
+    spv_op2(out, 22, 7, 32)          # %7 = f32
+    spv_op3(out, 23, 8, 6, 3)        # %8 = uvec3
+    spv_op3(out, 32, 9, 1, 8)        # %9 = Input uvec3*
+    spv_op4(out, 30, 10, 6, 6, 6)    # %10 = struct { u32, u32, u32 }
+    spv_op2(out, 29, 11, 7)          # %11 = f32[]
+    spv_op2(out, 30, 12, 11)         # %12 = struct { f32[] }
+    spv_op3(out, 32, 13, 12, 10)     # %13 = StorageBuffer Params*
+    spv_op3(out, 32, 14, 12, 12)     # %14 = StorageBuffer F32Buf*
+    spv_op3(out, 32, 15, 12, 6)      # %15 = StorageBuffer u32*
+    spv_op3(out, 32, 16, 12, 7)      # %16 = StorageBuffer f32*
+    spv_op3(out, 43, 6, 17, 0)       # %17 = 0u
+    spv_op3(out, 43, 6, 18, 1)       # %18 = 1u
+    spv_op3(out, 43, 6, 19, 2)       # %19 = 2u
+    spv_op3(out, 43, 7, 25, 0)       # %25 = 0.0f
+    spv_op3(out, 59, 9, 20, 1)       # %20 = gl_GlobalInvocationID
+    spv_op3(out, 59, 13, 21, 12)     # %21 = Params
+    spv_op3(out, 59, 14, 22, 12)     # %22 = BufA
+    spv_op3(out, 59, 14, 23, 12)     # %23 = BufB
+    spv_op3(out, 59, 14, 24, 12)     # %24 = BufC
+
+    # §10 Function %4 = main()
+    spv_op4(out, 54, 1, 4, 0, 2)
+    spv_op1(out, 248, 30)            # %30 = entry
+    spv_op3(out, 61, 8, 31, 20)      # %31 = gid_vec
+    spv_op4(out, 81, 6, 32, 31, 0)   # %32 = col = gid.x
+    spv_op4(out, 81, 6, 33, 31, 1)   # %33 = row = gid.y
+    spv_op4(out, 65, 15, 34, 21, 17); spv_op3(out, 61, 6, 35, 34) # %35 = M
+    spv_op4(out, 65, 15, 36, 21, 18); spv_op3(out, 61, 6, 37, 36) # %37 = N
+    spv_op4(out, 65, 15, 38, 21, 19); spv_op3(out, 61, 6, 39, 38) # %39 = K
+    spv_op4(out, 174, 3, 40, 33, 35) # %40 = row >= M
+    spv_op4(out, 174, 3, 41, 32, 37) # %41 = col >= N
+    spv_op4(out, 166, 3, 42, 40, 41) # %42 = (row >= M) || (col >= N)
+    spv_op2(out, 247, 44, 0)         # OpSelectionMerge %44 None
+    spv_op3(out, 250, 42, 43, 44)    # OpBranchConditional %42 %43 %44
+
+    spv_op1(out, 248, 43)            # %43 = oob_ret
+    spv_op(out, 1, 253)              # OpReturn
+
+    spv_op1(out, 248, 44)            # %44 = preheader
+    spv_op4(out, 132, 6, 45, 33, 39) # %45 = row * K
+    spv_op4(out, 132, 6, 46, 33, 37) # %46 = row * N
+    spv_op4(out, 128, 6, 47, 46, 32) # %47 = row * N + col (c_idx)
+    spv_op1(out, 249, 48)            # OpBranch %48 (loop_hdr)
+
+    # Loop Header %48: OpPhi k=%49, acc=%50; OpLoopMerge %54 %53 None
+    spv_op1(out, 248, 48)
+    spv_op(out, 7, 245); spv_u32(out, 6); spv_u32(out, 49); spv_u32(out, 17); spv_u32(out, 44); spv_u32(out, 63); spv_u32(out, 53)
+    spv_op(out, 7, 245); spv_u32(out, 7); spv_u32(out, 50); spv_u32(out, 25); spv_u32(out, 44); spv_u32(out, 62); spv_u32(out, 53)
+    spv_op4(out, 176, 3, 51, 49, 39) # %51 = k < K (OpULessThan)
+    spv_op3(out, 246, 54, 53, 0)     # OpLoopMerge %54 %53 None
+    spv_op3(out, 250, 51, 52, 54)    # OpBranchConditional %51 %52 %54
+
+    # Loop Body %52: acc_next = acc + A[row*K + k] * B[k*N + col]
+    spv_op1(out, 248, 52)
+    spv_op4(out, 128, 6, 55, 45, 49)     # %55 = row*K + k
+    spv_op5(out, 65, 16, 56, 22, 17, 55) # %56 = &A[row*K + k]
+    spv_op3(out, 61, 7, 57, 56)          # %57 = A[...]
+    spv_op4(out, 132, 6, 58, 49, 37)     # %58 = k * N
+    spv_op4(out, 128, 6, 59, 58, 32)     # %59 = k*N + col
+    spv_op5(out, 65, 16, 60, 23, 17, 59) # %60 = &B[k*N + col]
+    spv_op3(out, 61, 7, 61, 60)          # %61 = B[...]
+    spv_op4(out, 133, 7, 64, 57, 61)     # %64 = A[...] * B[...]
+    spv_op4(out, 129, 7, 62, 50, 64)     # %62 = acc + prod
+    spv_op1(out, 249, 53)                # OpBranch %53 (continue)
+
+    # Loop Continue %53: k_next = k + 1
+    spv_op1(out, 248, 53)
+    spv_op4(out, 128, 6, 63, 49, 18)     # %63 = k + 1
+    spv_op1(out, 249, 48)                # OpBranch %48
+
+    # Loop Exit %54: C[c_idx] = acc
+    spv_op1(out, 248, 54)
+    spv_op5(out, 65, 16, 65, 24, 17, 47) # %65 = &C[row*N + col]
+    spv_op2(out, 62, 65, 50)             # OpStore %65 %50
+    spv_op(out, 1, 253)                  # OpReturn
+    spv_op(out, 1, 56)                   # OpFunctionEnd
+    return 0
+}
+
+# =============================================================================
+# 3. Direct Typed-SSA -> SPIR-V 1.3 GPU Compute Kernel Compiler
+#    Compiles the first pure scalar single-block function in `ir` (1..4 int/bool params,
+#    int/bool return) into a 1D data-parallel SPIR-V 1.3 compute shader:
+#      Binding 0: Params { u32 n; }
+#      Binding 1..np: In_k { i32 data[]; }
+#      Binding (np+1): Out  { i32 data[]; }
+# =============================================================================
+pure fn spv_is_supported_ssa_op(op: int) int {
+    if (op == OP_CONST_I64() or op == OP_PARAM()) or op == OP_COPY() { return 1 }
+    if ((op == OP_ADD() or op == OP_SUB()) or (op == OP_MUL() or op == OP_NEG())) { return 1 }
+    if ((op == OP_ADD_W() or op == OP_SUB_W()) or (op == OP_MUL_W() or op == OP_SDIV())) { return 1 }
+    if (op == OP_SREM() or op == OP_AND()) or (op == OP_OR() or op == OP_XOR()) { return 1 }
+    if (op == OP_SHL() or op == OP_ASR()) or (op == OP_LSR() or op == OP_BITNOT()) { return 1 }
+    if ((op == OP_EQ() or op == OP_NE()) or (op == OP_LT() or op == OP_LE())) { return 1 }
+    if ((op == OP_GT() or op == OP_GE()) or (op == OP_NOT() or op == OP_SELECT())) { return 1 }
+    if op == OP_MADD_W() or op == OP_CINC() { return 1 }
+    return 0
+}
+
+pure fn spv_op_arity(op: int) int {
+    if op == OP_CONST_I64() or op == OP_PARAM() { return 0 }
+    if ((op == OP_COPY() or op == OP_NEG()) or (op == OP_BITNOT() or op == OP_NOT())) { return 1 }
+    if op == OP_SELECT() or op == OP_MADD_W() { return 3 }
+    return 2
+}
+
+# Coerce SPIR-V value `sid` (with SSA type `sty`) to i32 (%6), using %18 (1i) / %17 (0i).
+# Allocates next ID via `id_cur[0]`.
+pure fn spv_as_i32(out: bytes, sid: int, sty: int, id_cur: [int]) int {
+    if sty != TY_BOOL() { return sid }
+    tid = id_cur[0]
+    ints_set(id_cur, 0, tid + 1)
+    spv_op5(out, 169, 6, tid, sid, 18, 17) # OpSelect %i32 tid sid 1i 0i
+    return tid
+}
+
+# Coerce SPIR-V value `sid` (with SSA type `sty`) to bool (%3), using %17 (0i).
+pure fn spv_as_bool(out: bytes, sid: int, sty: int, id_cur: [int]) int {
+    if sty == TY_BOOL() { return sid }
+    tid = id_cur[0]
+    ints_set(id_cur, 0, tid + 1)
+    spv_op4(out, 171, 3, tid, sid, 17) # OpINotEqual %bool tid sid 0i
+    return tid
+}
+
+# Pure helper: validate a single block's SSA instructions in Pass 1 (def-before-use + const interning).
+# Returns 0 on success, or error code 9404..9407.
+pure fn spv_scan_blk(ir: SSA, bid: int, np: int, val_def: [int], const_vals: [int], const_ids: [int], scan_st: [int]) int {
+    # scan_st[0]=next_id, scan_st[1]=n_consts, scan_st[2]=max_c
+    nins = ir.meta[0]
+    steps = 0
+    v = ir.blk_head[bid]
+    for v >= 0 {
+        if steps >= nins or v >= nins { return 9405 }
+        steps += 1
+        op = ir.ins_op[v]
+        if op == OP_NOP() { v = ir.ins_next[v]; continue }
+        if spv_is_supported_ssa_op(op) == 0 { return 9405 }
+        vty = ir.ins_ty[v]
+        if vty != TY_I64() and vty != TY_BOOL() { return 9405 }
+        ar = spv_op_arity(op)
+        if ar >= 1 {
+            av0 = ir.ins_a[v]
+            if av0 < 0 or av0 >= nins { return 9405 }
+            if val_def[av0] == 0 { return 9405 }
+        }
+        if ar >= 2 {
+            bv0 = ir.ins_b[v]
+            if bv0 < 0 or bv0 >= nins { return 9405 }
+            if val_def[bv0] == 0 { return 9405 }
+        }
+        if ar >= 3 {
+            cv0 = ir.ins_c[v]
+            if cv0 < 0 or cv0 >= nins { return 9405 }
+            if val_def[cv0] == 0 { return 9405 }
+        }
+        if op == OP_PARAM() {
+            pidx0 = ir.ins_imm[v]
+            if pidx0 < 0 or pidx0 >= np { return 9404 }
+        } elif op == OP_CONST_I64() {
+            imm = ir.ins_imm[v]
+            if imm < -2147483648 or imm > 2147483647 { return 9406 }
+            if (imm != 0 and imm != 1) and ((imm != 31 and imm != -1) and imm != -2147483648) {
+                nc = scan_st[1]
+                found = -1
+                for ci in 0..nc {
+                    if const_vals[ci] == imm { found = ci; break }
+                }
+                if found < 0 {
+                    if nc >= scan_st[2] { return 9407 }
+                    nid = scan_st[0]
+                    ints_set(const_vals, nc, imm)
+                    ints_set(const_ids, nc, nid)
+                    ints_set(scan_st, 0, nid + 1)
+                    ints_set(scan_st, 1, nc + 1)
+                }
+            }
+        }
+        ints_set(val_def, v, 1)
+        v = ir.ins_next[v]
+    }
+    return 0
+}
+
+# Pure helper: clear val_def marks created inside an early-return side block so they never leak to continuation!
+pure fn spv_unmark_blk(ir: SSA, bid: int, val_def: [int]) {
+    nins = ir.meta[0]
+    steps = 0
+    v = ir.blk_head[bid]
+    for v >= 0 {
+        if steps >= nins or v >= nins { break }
+        steps += 1
+        ints_set(val_def, v, 0)
+        v = ir.ins_next[v]
+    }
+}
+
+# Pure helper: lower all SSA instructions in block `bid` into SPIR-V 1.3 instructions.
+pure fn spv_emit_blk_insns(ir: SSA, bid: int, out: bytes, id_gid: int, val_spv: [int], const_vals: [int], const_ids: [int], n_consts: int) int {
+    v = ir.blk_head[bid]
+    for v >= 0 {
+        op = ir.ins_op[v]
+        if op == OP_NOP() { v = ir.ins_next[v]; continue }
+        vty = ir.ins_ty[v]
+        if ir.work4[0] >= 65500 { return 9408 }
+        if op == OP_CONST_I64() {
+            imm = ir.ins_imm[v]
+            cid = 17
+            if imm == 0 { cid = 17 }
+            elif imm == 1 { cid = 18 }
+            elif imm == 31 { cid = 19 }
+            elif imm == -1 { cid = 20 }
+            elif imm == -2147483648 { cid = 21 }
+            else {
+                for ci in 0..n_consts {
+                    if const_vals[ci] == imm { cid = const_ids[ci]; break }
+                }
+            }
+            if vty == TY_BOOL() {
+                ints_set(val_spv, v, spv_as_bool(out, cid, TY_I64(), ir.work4))
+            } else {
+                ints_set(val_spv, v, cid)
+            }
+        } elif op == OP_PARAM() {
+            pidx = ir.ins_imm[v]
+            ptr_id = ir.work4[0]; ints_set(ir.work4, 0, ptr_id + 1)
+            ld_id = ir.work4[0]; ints_set(ir.work4, 0, ld_id + 1)
+            spv_op5(out, 65, 15, ptr_id, 24 + pidx, 16, id_gid)
+            spv_op3(out, 61, 6, ld_id, ptr_id)
+            if vty == TY_BOOL() {
+                ints_set(val_spv, v, spv_as_bool(out, ld_id, TY_I64(), ir.work4))
+            } else {
+                ints_set(val_spv, v, ld_id)
+            }
+        } elif op == OP_COPY() {
+            av = ir.ins_a[v]
+            if vty == TY_BOOL() {
+                ints_set(val_spv, v, spv_as_bool(out, val_spv[av], ir.ins_ty[av], ir.work4))
+            } else {
+                ints_set(val_spv, v, spv_as_i32(out, val_spv[av], ir.ins_ty[av], ir.work4))
+            }
+        } elif op == OP_NEG() {
+            av = ir.ins_a[v]
+            ai = spv_as_i32(out, val_spv[av], ir.ins_ty[av], ir.work4)
+            rid = ir.work4[0]; ints_set(ir.work4, 0, rid + 1)
+            spv_op3(out, 126, 6, rid, ai)
+            ints_set(val_spv, v, rid)
+        } elif op == OP_BITNOT() {
+            av = ir.ins_a[v]
+            ai = spv_as_i32(out, val_spv[av], ir.ins_ty[av], ir.work4)
+            rid = ir.work4[0]; ints_set(ir.work4, 0, rid + 1)
+            spv_op3(out, 200, 6, rid, ai)
+            ints_set(val_spv, v, rid)
+        } elif op == OP_NOT() {
+            av = ir.ins_a[v]
+            ab = spv_as_bool(out, val_spv[av], ir.ins_ty[av], ir.work4)
+            rid = ir.work4[0]; ints_set(ir.work4, 0, rid + 1)
+            spv_op3(out, 168, 3, rid, ab)
+            ints_set(val_spv, v, rid)
+        } elif op == OP_SELECT() {
+            cv = ir.ins_a[v]; bv = ir.ins_b[v]; dv = ir.ins_c[v]
+            cb = spv_as_bool(out, val_spv[cv], ir.ins_ty[cv], ir.work4)
+            if vty == TY_BOOL() {
+                tb = spv_as_bool(out, val_spv[bv], ir.ins_ty[bv], ir.work4)
+                fb = spv_as_bool(out, val_spv[dv], ir.ins_ty[dv], ir.work4)
+                rid = ir.work4[0]; ints_set(ir.work4, 0, rid + 1)
+                spv_op5(out, 169, 3, rid, cb, tb, fb)
+                ints_set(val_spv, v, rid)
+            } else {
+                ti = spv_as_i32(out, val_spv[bv], ir.ins_ty[bv], ir.work4)
+                fi = spv_as_i32(out, val_spv[dv], ir.ins_ty[dv], ir.work4)
+                rid = ir.work4[0]; ints_set(ir.work4, 0, rid + 1)
+                spv_op5(out, 169, 6, rid, cb, ti, fi)
+                ints_set(val_spv, v, rid)
+            }
+        } elif op == OP_MADD_W() {
+            ai = spv_as_i32(out, val_spv[ir.ins_a[v]], ir.ins_ty[ir.ins_a[v]], ir.work4)
+            bi = spv_as_i32(out, val_spv[ir.ins_b[v]], ir.ins_ty[ir.ins_b[v]], ir.work4)
+            ci = spv_as_i32(out, val_spv[ir.ins_c[v]], ir.ins_ty[ir.ins_c[v]], ir.work4)
+            t_mul = ir.work4[0]; ints_set(ir.work4, 0, t_mul + 1)
+            rid = ir.work4[0]; ints_set(ir.work4, 0, rid + 1)
+            spv_op4(out, 132, 6, t_mul, ai, bi)
+            spv_op4(out, 128, 6, rid, t_mul, ci)
+            ints_set(val_spv, v, rid)
+        } elif op == OP_CINC() {
+            ai = spv_as_i32(out, val_spv[ir.ins_a[v]], ir.ins_ty[ir.ins_a[v]], ir.work4)
+            bc = spv_as_bool(out, val_spv[ir.ins_b[v]], ir.ins_ty[ir.ins_b[v]], ir.work4)
+            inc_i = ir.work4[0]; ints_set(ir.work4, 0, inc_i + 1)
+            rid = ir.work4[0]; ints_set(ir.work4, 0, rid + 1)
+            spv_op5(out, 169, 6, inc_i, bc, 18, 17)
+            spv_op4(out, 128, 6, rid, ai, inc_i)
+            ints_set(val_spv, v, rid)
+        } elif op == OP_SDIV() or op == OP_SREM() {
+            ai = spv_as_i32(out, val_spv[ir.ins_a[v]], ir.ins_ty[ir.ins_a[v]], ir.work4)
+            bi = spv_as_i32(out, val_spv[ir.ins_b[v]], ir.ins_ty[ir.ins_b[v]], ir.work4)
+            id_b0 = ir.work4[0]; ints_set(ir.work4, 0, id_b0 + 1)
+            id_am = ir.work4[0]; ints_set(ir.work4, 0, id_am + 1)
+            id_bm1 = ir.work4[0]; ints_set(ir.work4, 0, id_bm1 + 1)
+            id_ovf = ir.work4[0]; ints_set(ir.work4, 0, id_ovf + 1)
+            id_bad = ir.work4[0]; ints_set(ir.work4, 0, id_bad + 1)
+            id_sb = ir.work4[0]; ints_set(ir.work4, 0, id_sb + 1)
+            id_q = ir.work4[0]; ints_set(ir.work4, 0, id_q + 1)
+            rid = ir.work4[0]; ints_set(ir.work4, 0, rid + 1)
+            spv_op4(out, 170, 3, id_b0, bi, 17)
+            spv_op4(out, 170, 3, id_am, ai, 21)
+            spv_op4(out, 170, 3, id_bm1, bi, 20)
+            spv_op4(out, 167, 3, id_ovf, id_am, id_bm1)
+            spv_op4(out, 166, 3, id_bad, id_b0, id_ovf)
+            spv_op5(out, 169, 6, id_sb, id_bad, 18, bi)
+            if op == OP_SDIV() { spv_op4(out, 135, 6, id_q, ai, id_sb) }
+            else { spv_op4(out, 138, 6, id_q, ai, id_sb) }
+            spv_op5(out, 169, 6, rid, id_bad, 17, id_q)
+            ints_set(val_spv, v, rid)
+        } elif (op == OP_SHL() or op == OP_ASR()) or op == OP_LSR() {
+            ai = spv_as_i32(out, val_spv[ir.ins_a[v]], ir.ins_ty[ir.ins_a[v]], ir.work4)
+            bi = spv_as_i32(out, val_spv[ir.ins_b[v]], ir.ins_ty[ir.ins_b[v]], ir.work4)
+            sh_m = ir.work4[0]; ints_set(ir.work4, 0, sh_m + 1)
+            rid = ir.work4[0]; ints_set(ir.work4, 0, rid + 1)
+            spv_op4(out, 199, 6, sh_m, bi, 19)
+            if op == OP_SHL() { spv_op4(out, 196, 6, rid, ai, sh_m) }
+            elif op == OP_ASR() { spv_op4(out, 195, 6, rid, ai, sh_m) }
+            else { spv_op4(out, 194, 6, rid, ai, sh_m) }
+            ints_set(val_spv, v, rid)
+        } elif (op == OP_AND() or op == OP_OR()) or op == OP_XOR() {
+            av = ir.ins_a[v]; bv = ir.ins_b[v]
+            if vty == TY_BOOL() {
+                ab = spv_as_bool(out, val_spv[av], ir.ins_ty[av], ir.work4)
+                bb = spv_as_bool(out, val_spv[bv], ir.ins_ty[bv], ir.work4)
+                rid = ir.work4[0]; ints_set(ir.work4, 0, rid + 1)
+                if op == OP_AND() { spv_op4(out, 167, 3, rid, ab, bb) }
+                elif op == OP_OR() { spv_op4(out, 166, 3, rid, ab, bb) }
+                else { spv_op4(out, 165, 3, rid, ab, bb) }
+                ints_set(val_spv, v, rid)
+            } else {
+                ai = spv_as_i32(out, val_spv[av], ir.ins_ty[av], ir.work4)
+                bi = spv_as_i32(out, val_spv[bv], ir.ins_ty[bv], ir.work4)
+                rid = ir.work4[0]; ints_set(ir.work4, 0, rid + 1)
+                if op == OP_AND() { spv_op4(out, 199, 6, rid, ai, bi) }
+                elif op == OP_OR() { spv_op4(out, 197, 6, rid, ai, bi) }
+                else { spv_op4(out, 198, 6, rid, ai, bi) }
+                ints_set(val_spv, v, rid)
+            }
+        } elif op == OP_EQ() or op == OP_NE() {
+            av = ir.ins_a[v]; bv = ir.ins_b[v]
+            if ir.ins_ty[av] == TY_BOOL() and ir.ins_ty[bv] == TY_BOOL() {
+                rid = ir.work4[0]; ints_set(ir.work4, 0, rid + 1)
+                if op == OP_EQ() { spv_op4(out, 164, 3, rid, val_spv[av], val_spv[bv]) }
+                else { spv_op4(out, 165, 3, rid, val_spv[av], val_spv[bv]) }
+                ints_set(val_spv, v, rid)
+            } else {
+                ai = spv_as_i32(out, val_spv[av], ir.ins_ty[av], ir.work4)
+                bi = spv_as_i32(out, val_spv[bv], ir.ins_ty[bv], ir.work4)
+                rid = ir.work4[0]; ints_set(ir.work4, 0, rid + 1)
+                if op == OP_EQ() { spv_op4(out, 170, 3, rid, ai, bi) }
+                else { spv_op4(out, 171, 3, rid, ai, bi) }
+                ints_set(val_spv, v, rid)
+            }
+        } else {
+            ai = spv_as_i32(out, val_spv[ir.ins_a[v]], ir.ins_ty[ir.ins_a[v]], ir.work4)
+            bi = spv_as_i32(out, val_spv[ir.ins_b[v]], ir.ins_ty[ir.ins_b[v]], ir.work4)
+            rid = ir.work4[0]; ints_set(ir.work4, 0, rid + 1)
+            if op == OP_ADD() or op == OP_ADD_W() { spv_op4(out, 128, 6, rid, ai, bi) }
+            elif op == OP_SUB() or op == OP_SUB_W() { spv_op4(out, 130, 6, rid, ai, bi) }
+            elif op == OP_MUL() or op == OP_MUL_W() { spv_op4(out, 132, 6, rid, ai, bi) }
+            elif op == OP_LT() { spv_op4(out, 177, 3, rid, ai, bi) }
+            elif op == OP_LE() { spv_op4(out, 179, 3, rid, ai, bi) }
+            elif op == OP_GT() { spv_op4(out, 173, 3, rid, ai, bi) }
+            elif op == OP_GE() { spv_op4(out, 175, 3, rid, ai, bi) }
+            else { return 9405 }
+            ints_set(val_spv, v, rid)
+        }
+        v = ir.ins_next[v]
+    }
+    return 0
+}
+
+pure fn spv_emit_store_ret(ir: SSA, out: bytes, kfid: int, ret_v: int, out_var_id: int, id_gid: int, val_spv: [int]) {
+    out_val = val_spv[ret_v]
+    if ir.fn_ret_ty[kfid] == TY_BOOL() {
+        b_ret = spv_as_bool(out, out_val, ir.ins_ty[ret_v], ir.work4)
+        out_val = spv_as_i32(out, b_ret, TY_BOOL(), ir.work4)
+    } else {
+        out_val = spv_as_i32(out, out_val, ir.ins_ty[ret_v], ir.work4)
+    }
+    p_out = ir.work4[0]; ints_set(ir.work4, 0, p_out + 1)
+    spv_op5(out, 65, 15, p_out, out_var_id, 16, id_gid)
+    spv_op2(out, 62, p_out, out_val)
+    spv_op(out, 1, 253)
+}
+
+pure fn s2_emit_spirv_from_ssa(ir: SSA, out: bytes, local_x: int, val_spv: [int], const_vals: [int], const_ids: [int]) int {
+    if local_x <= 0 or local_x > 1024 { return 9401 }
+    if ir.meta[9] != 0 { return ir.meta[9] }
+    nins = ir.meta[0]
+    nblks = ir.meta[1]
+    nfns = ir.meta[2]
+    main_fid = ir.meta[8]
+    if (nins <= 0 or nins > len(val_spv)) or (len(const_vals) < 1 or len(const_ids) < len(const_vals)) {
+        return 9402
+    }
+    # Pick target kernel function: first pure non-main function with 1..4 int/bool params and int/bool return
+    kfid = -1
+    for fid in 0..nfns {
+        if fid == main_fid { continue }
+        if ir.fn_is_pure[fid] != 1 { continue }
+        np_c = ir.fn_nparams[fid]
+        rt_c = ir.fn_ret_ty[fid]
+        if (np_c >= 1 and np_c <= 4) and (rt_c == TY_I64() or rt_c == TY_BOOL()) {
+            kfid = fid
+            break
+        }
+    }
+    if kfid < 0 { return 9402 }
+    eb = ir.fn_entry_blk[kfid]
+    if eb < 0 or eb >= nblks { return 9402 }
+
+    np = ir.fn_nparams[kfid]
+    pbase = ir.fn_param_base[kfid]
+    if pbase < 0 or (pbase + np) > len(ir.param_ty) { return 9404 }
+    for pi in 0..np {
+        pt = ir.param_ty[pbase + pi]
+        if pt != TY_I64() and pt != TY_BOOL() { return 9404 }
+    }
+
+    # Zero val_spv[0..nins) to guarantee clean def-before-use tracking (Wave 18D Red-Team H2)
+    for zi in 0..nins { ints_set(val_spv, zi, 0) }
+
+    # Pass 1: validate structured acyclic early-return chain starting at `eb` (<= 32 blocks)
+    max_c = len(const_vals)
+    if len(const_ids) < max_c { max_c = len(const_ids) }
+    ints_set(ir.work4, 0, 25 + np) # scan_st[0]=next_id
+    ints_set(ir.work4, 1, 0)       # scan_st[1]=n_consts
+    ints_set(ir.work4, 2, max_c)   # scan_st[2]=max_c
+
+    cur_b = eb
+    chain_len = 0
+    for chain_len < 32 {
+        if cur_b < 0 or cur_b >= nblks { return 9403 }
+        src1 = spv_scan_blk(ir, cur_b, np, val_spv, const_vals, const_ids, ir.work4)
+        if src1 != 0 { return src1 }
+        top = ir.blk_term_op[cur_b]
+        if top == TERM_RET() {
+            rv = ir.blk_term_cond[cur_b]
+            if rv < 0 or rv >= nins { return 9403 }
+            if val_spv[rv] == 0 { return 9403 }
+            break
+        } elif top == TERM_JMP() {
+            cur_b = ir.blk_term_t[cur_b]
+            chain_len += 1
+        } elif top == TERM_BR() {
+            cv = ir.blk_term_cond[cur_b]
+            tb = ir.blk_term_t[cur_b]
+            fb = ir.blk_term_f[cur_b]
+            if (cv < 0 or cv >= nins) or val_spv[cv] == 0 { return 9403 }
+            if (tb < 0 or tb >= nblks) or (fb < 0 or fb >= nblks) { return 9403 }
+            # Require at least one arm to be an immediate TERM_RET early-return block!
+            if ir.blk_term_op[tb] == TERM_RET() {
+                src_t = spv_scan_blk(ir, tb, np, val_spv, const_vals, const_ids, ir.work4)
+                if src_t != 0 { return src_t }
+                trv = ir.blk_term_cond[tb]
+                if (trv < 0 or trv >= nins) or val_spv[trv] == 0 { return 9403 }
+                spv_unmark_blk(ir, tb, val_spv)
+                cur_b = fb
+                chain_len += 1
+            } elif ir.blk_term_op[fb] == TERM_RET() {
+                src_f = spv_scan_blk(ir, fb, np, val_spv, const_vals, const_ids, ir.work4)
+                if src_f != 0 { return src_f }
+                frv = ir.blk_term_cond[fb]
+                if (frv < 0 or frv >= nins) or val_spv[frv] == 0 { return 9403 }
+                spv_unmark_blk(ir, fb, val_spv)
+                cur_b = tb
+                chain_len += 1
+            } else {
+                return 9403
+            }
+        } else {
+            return 9403
+        }
+    }
+    if chain_len >= 32 { return 9403 }
+
+    next_id = ir.work4[0]
+    n_consts = ir.work4[1]
+    for zi in 0..nins { ints_set(val_spv, zi, 0) }
+
+    # Reserve block/prologue IDs
+    id_lbl_ent = next_id; next_id += 1
+    id_gid_vec = next_id; next_id += 1
+    id_gid = next_id; next_id += 1
+    id_p_n = next_id; next_id += 1
+    id_n = next_id; next_id += 1
+    id_oob_cmp = next_id; next_id += 1
+    id_lbl_oob = next_id; next_id += 1
+    id_lbl_body = next_id; next_id += 1
+    ints_set(ir.work4, 0, next_id)
+
+    # Emit header (bound patched at end!)
+    boff = spv_emit_header(out, 1)
+
+    # §1 Capability & §4 MemoryModel & §5 EntryPoint & §6 ExecutionMode
+    spv_op1(out, 17, 1)              # OpCapability Shader
+    spv_op2(out, 14, 0, 1)           # OpMemoryModel Logical GLSL450
+    spv_emit_entry_main(out, 4, 22)
+    spv_op5(out, 16, 4, 17, local_x, 1, 1)
+
+    # §8 Annotations
+    spv_op3(out, 71, 22, 11, 28)     # BuiltIn GlobalInvocationId
+    spv_op2(out, 71, 9, 2)           # Params Block
+    spv_op4(out, 72, 9, 0, 35, 0)    # Params.n Offset 0
+    spv_op3(out, 71, 10, 6, 4)       # i32[] ArrayStride 4
+    spv_op2(out, 71, 11, 2)          # I32Buf Block
+    spv_op4(out, 72, 11, 0, 35, 0)   # I32Buf.data Offset 0
+    spv_op3(out, 71, 23, 34, 0); spv_op3(out, 71, 23, 33, 0) # Params (0, 0)
+    for pi in 0..np {
+        vid_b = 24 + pi
+        spv_op3(out, 71, vid_b, 34, 0)
+        spv_op3(out, 71, vid_b, 33, 1 + pi)
+    }
+    out_var_id = 24 + np
+    spv_op3(out, 71, out_var_id, 34, 0)
+    spv_op3(out, 71, out_var_id, 33, 1 + np)
+
+    # §9 Types, Constants & Globals
+    spv_op1(out, 19, 1)              # %1 = void
+    spv_op2(out, 33, 2, 1)           # %2 = fn() -> void
+    spv_op1(out, 20, 3)              # %3 = bool
+    spv_op3(out, 21, 5, 32, 0)       # %5 = u32
+    spv_op3(out, 21, 6, 32, 1)       # %6 = i32
+    spv_op3(out, 23, 7, 5, 3)        # %7 = uvec3
+    spv_op3(out, 32, 8, 1, 7)        # %8 = Input uvec3*
+    spv_op2(out, 30, 9, 5)           # %9 = struct { u32 }
+    spv_op2(out, 29, 10, 6)          # %10 = i32[]
+    spv_op2(out, 30, 11, 10)         # %11 = struct { i32[] }
+    spv_op3(out, 32, 12, 12, 9)      # %12 = StorageBuffer Params*
+    spv_op3(out, 32, 13, 12, 11)     # %13 = StorageBuffer I32Buf*
+    spv_op3(out, 32, 14, 12, 5)      # %14 = StorageBuffer u32*
+    spv_op3(out, 32, 15, 12, 6)      # %15 = StorageBuffer i32*
+    spv_op3(out, 43, 5, 16, 0)       # %16 = 0u
+    spv_op3(out, 43, 6, 17, 0)       # %17 = 0i
+    spv_op3(out, 43, 6, 18, 1)       # %18 = 1i
+    spv_op3(out, 43, 6, 19, 31)      # %19 = 31i (shift mask)
+    spv_op3(out, 43, 6, 20, 0xFFFFFFFF) # %20 = -1i
+    spv_op3(out, 43, 6, 21, 0x80000000) # %21 = INT32_MIN
+    for ci in 0..n_consts {
+        spv_op3(out, 43, 6, const_ids[ci], const_vals[ci] & 0xFFFFFFFF)
+    }
+    spv_op3(out, 59, 8, 22, 1)       # %22 = gl_GlobalInvocationID
+    spv_op3(out, 59, 12, 23, 12)     # %23 = Params
+    for pi in 0..np {
+        spv_op3(out, 59, 13, 24 + pi, 12)
+    }
+    spv_op3(out, 59, 13, out_var_id, 12)
+
+    # §10 Function %4 = main()
+    spv_op4(out, 54, 1, 4, 0, 2)
+    spv_op1(out, 248, id_lbl_ent)
+    spv_op3(out, 61, 7, id_gid_vec, 22)
+    spv_op4(out, 81, 5, id_gid, id_gid_vec, 0)
+    spv_op4(out, 65, 14, id_p_n, 23, 16)
+    spv_op3(out, 61, 5, id_n, id_p_n)
+    spv_op4(out, 174, 3, id_oob_cmp, id_gid, id_n)
+    spv_op2(out, 247, id_lbl_body, 0)
+    spv_op3(out, 250, id_oob_cmp, id_lbl_oob, id_lbl_body)
+
+    spv_op1(out, 248, id_lbl_oob)
+    spv_op(out, 1, 253)
+
+    # Pass 2: emit structured early-return chain starting at `eb` with label `id_lbl_body`
+    cur_b = eb
+    cur_lbl = id_lbl_body
+    for _step in 0..33 {
+        spv_op1(out, 248, cur_lbl)
+        erc_b = spv_emit_blk_insns(ir, cur_b, out, id_gid, val_spv, const_vals, const_ids, n_consts)
+        if erc_b != 0 { return erc_b }
+        top = ir.blk_term_op[cur_b]
+        if top == TERM_RET() {
+            spv_emit_store_ret(ir, out, kfid, ir.blk_term_cond[cur_b], out_var_id, id_gid, val_spv)
+            break
+        } elif top == TERM_JMP() {
+            nxt_lbl = ir.work4[0]; ints_set(ir.work4, 0, nxt_lbl + 1)
+            spv_op1(out, 249, nxt_lbl)
+            cur_b = ir.blk_term_t[cur_b]
+            cur_lbl = nxt_lbl
+        } elif top == TERM_BR() {
+            cv = ir.blk_term_cond[cur_b]
+            tb = ir.blk_term_t[cur_b]
+            fb = ir.blk_term_f[cur_b]
+            cond_id = spv_as_bool(out, val_spv[cv], ir.ins_ty[cv], ir.work4)
+            arm_lbl = ir.work4[0]; ints_set(ir.work4, 0, arm_lbl + 1)
+            cont_lbl = ir.work4[0]; ints_set(ir.work4, 0, cont_lbl + 1)
+            if ir.blk_term_op[tb] == TERM_RET() {
+                spv_op2(out, 247, cont_lbl, 0) # OpSelectionMerge %cont_lbl None
+                spv_op3(out, 250, cond_id, arm_lbl, cont_lbl)
+                spv_op1(out, 248, arm_lbl)
+                erc_t = spv_emit_blk_insns(ir, tb, out, id_gid, val_spv, const_vals, const_ids, n_consts)
+                if erc_t != 0 { return erc_t }
+                spv_emit_store_ret(ir, out, kfid, ir.blk_term_cond[tb], out_var_id, id_gid, val_spv)
+                cur_b = fb
+                cur_lbl = cont_lbl
+            } else {
+                spv_op2(out, 247, cont_lbl, 0) # OpSelectionMerge %cont_lbl None
+                spv_op3(out, 250, cond_id, cont_lbl, arm_lbl)
+                spv_op1(out, 248, arm_lbl)
+                erc_f = spv_emit_blk_insns(ir, fb, out, id_gid, val_spv, const_vals, const_ids, n_consts)
+                if erc_f != 0 { return erc_f }
+                spv_emit_store_ret(ir, out, kfid, ir.blk_term_cond[fb], out_var_id, id_gid, val_spv)
+                cur_b = tb
+                cur_lbl = cont_lbl
+            }
+        }
+    }
+    spv_op(out, 1, 56)
+
+    final_bound = ir.work4[0]
+    if final_bound >= 65536 { return 9408 }
+    spv_patch_u32(out, boff, final_bound)
+    return 0
+}
+
+# =============================================================================
+# 4. Pure-Spar Structural SPIR-V 1.3 Binary Validator (`0 allow`)
+#    Returns 0 on valid SPIR-V 1.0..1.6 GLCompute shader, or specific error code 9410..9429.
+# =============================================================================
+pure fn spv_is_module_preamble_op(op: int) int {
+    if (op == 17 or op == 10) or (op == 11 or op == 14) { return 1 }
+    if (op == 15 or op == 16) or (op >= 2 and op <= 7) { return 1 }
+    if (op >= 71 and op <= 75) or (op >= 19 and op <= 52) { return 1 }
+    return 0
+}
+
+pure fn spv_section_rank(op: int, in_fn: int) int {
+    if in_fn == 1 {
+        # C3: Reject module-preamble opcodes inside OpFunction!
+        if spv_is_module_preamble_op(op) == 1 { return -1 }
+        return 9
+    }
+    if op == 17 { return 0 }                                         # OpCapability
+    if op == 10 { return 1 }                                         # OpExtension
+    if op == 11 { return 2 }                                         # OpExtInstImport
+    if op == 14 { return 3 }                                         # OpMemoryModel
+    if op == 15 { return 4 }                                         # OpEntryPoint
+    if op == 16 { return 5 }                                         # OpExecutionMode
+    if (op == 7 or op == 4) or (op == 3 or op == 2) { return 6 }     # Debug §7a (String/Source*)
+    if op == 5 or op == 6 { return 7 }                               # Debug §7b (OpName/OpMemberName)
+    if op >= 71 and op <= 75 { return 8 }                            # Annotations
+    if ((op >= 19 and op <= 52) or op == 59) or op == 1 { return 9 } # Types, Constants, Globals, Undef
+    if op == 54 { return 10 }                                        # OpFunction
+    return -1
+}
+
+pure fn spv_result_id_word(op: int) int {
+    # Returns 1-based word offset of result <id> in instruction, or 0 if no result <id>
+    if (op >= 19 and op <= 33) or (op == 7 or op == 11) { return 1 }
+    if op == 73 or op == 248 { return 1 }
+    if (op == 1 or op == 12) or (op >= 41 and op <= 52) { return 2 }
+    if (op == 54 or op == 55) or (op == 57 or op == 59) { return 2 }
+    if (op == 61 or op == 65) or op == 81 { return 2 }
+    if (op >= 109 and op <= 152) or (op >= 154 and op <= 186) { return 2 }
+    if (op >= 194 and op <= 200) or op == 245 { return 2 }
+    return 0
+}
+
+pure fn spv_is_compute_terminator(op: int) int {
+    # Note: OpKill (252) is illegal in GLCompute (H4)!
+    if (op == 249 or op == 250) or op == 251 { return 1 }
+    if (op == 253 or op == 254) or op == 255 { return 1 }
+    return 0
+}
+
+pure fn s2_validate_spirv(buf: bytes, id_seen: [int]) int {
+    n = len(buf)
+    if n < 20 or (n & 3) != 0 { return 9410 }
+    magic = spv_read_u32(buf, 0)
+    if magic != 0x07230203 { return 9411 }
+    ver = spv_read_u32(buf, 4)
+    # H4: Strict version bitmask (major=1, minor=0..6, high/low bytes must be 0)
+    if (ver & 0xFFFF00FF) != 0x00010000 or ((ver >> 8) & 0xFF) > 6 { return 9412 }
+    bound = spv_read_u32(buf, 12)
+    schema = spv_read_u32(buf, 16)
+    if schema != 0 or (bound < 2 or bound > len(id_seen)) { return 9413 }
+    for i in 0..bound { ints_set(id_seen, i, 0) }
+
+    total_words = n >> 2
+    wi = 5
+    cur_rank = 0
+    has_shader_cap = 0
+    mem_model_cnt = 0
+    entry_id = -1
+    entry_cnt = 0
+    has_local_size = 0
+    in_fn = 0
+    in_blk = 0
+    fn_has_blk = 0
+    pending_merge = 0 # 0=none, 1=OpSelectionMerge, 2=OpLoopMerge
+    fn_cnt = 0
+
+    for wi < total_words {
+        w0 = spv_read_u32(buf, wi << 2)
+        wc = (w0 >> 16) & 0xFFFF
+        op = w0 & 0xFFFF
+        if wc < 1 or wc > (total_words - wi) { return 9414 }
+
+        rk = spv_section_rank(op, in_fn)
+        if rk < 0 or (in_fn == 0 and rk < cur_rank) { return 9415 }
+        if in_fn == 0 { cur_rank = rk }
+
+        if op == 17 {
+            if in_fn != 0 or wc != 2 { return 9416 }
+            if spv_read_u32(buf, (wi + 1) << 2) == 1 { has_shader_cap = 1 }
+        } elif op == 14 {
+            if in_fn != 0 or wc != 3 { return 9416 }
+            addr_m = spv_read_u32(buf, (wi + 1) << 2)
+            mem_m = spv_read_u32(buf, (wi + 2) << 2)
+            if addr_m != 0 or mem_m != 1 { return 9417 }
+            mem_model_cnt += 1
+        } elif op == 15 {
+            if in_fn != 0 or wc < 4 { return 9416 }
+            emod = spv_read_u32(buf, (wi + 1) << 2)
+            eid = spv_read_u32(buf, (wi + 2) << 2)
+            if emod != 5 or (eid <= 0 or eid >= bound) { return 9418 }
+            # H4: Verify NUL-terminated UTF-8 name within instruction & valid interface IDs
+            ni = 3
+            found_nul = 0
+            for ni < wc {
+                nw = spv_read_u32(buf, (wi + ni) << 2)
+                b0 = nw & 255
+                b1 = (nw >> 8) & 255
+                b2 = (nw >> 16) & 255
+                b3 = (nw >> 24) & 255
+                ni += 1
+                if ((b0 == 0 or b1 == 0) or (b2 == 0 or b3 == 0)) {
+                    found_nul = 1
+                    break
+                }
+            }
+            if found_nul != 1 { return 9418 }
+            for ii in ni..wc {
+                iid = spv_read_u32(buf, (wi + ii) << 2)
+                if iid <= 0 or iid >= bound { return 9418 }
+            }
+            entry_id = eid
+            entry_cnt += 1
+        } elif op == 16 {
+            if in_fn != 0 or wc < 3 { return 9416 }
+            etgt = spv_read_u32(buf, (wi + 1) << 2)
+            em = spv_read_u32(buf, (wi + 2) << 2)
+            if etgt <= 0 or etgt >= bound { return 9418 }
+            if em == 17 {
+                if wc != 6 { return 9416 }
+                lx = spv_read_u32(buf, (wi + 3) << 2)
+                ly = spv_read_u32(buf, (wi + 4) << 2)
+                lz = spv_read_u32(buf, (wi + 5) << 2)
+                if (lx < 1 or ly < 1) or lz < 1 { return 9418 }
+                if etgt == entry_id { has_local_size = 1 }
+            }
+        } elif op == 54 {
+            if in_fn != 0 or wc != 5 { return 9419 }
+            in_fn = 1
+            in_blk = 0
+            fn_has_blk = 0
+            pending_merge = 0
+            fn_cnt += 1
+        } elif op == 55 {
+            # OpFunctionParameter allowed only between OpFunction and first OpLabel
+            if (in_fn != 1 or in_blk != 0) or (fn_has_blk != 0 or wc != 3) { return 9419 }
+        } elif op == 56 {
+            if ((in_fn != 1 or in_blk != 0) or (fn_has_blk < 1 or pending_merge != 0)) or wc != 1 { return 9420 }
+            in_fn = 0
+        } elif op == 248 {
+            if (in_fn != 1 or in_blk != 0) or (pending_merge != 0 or wc != 2) { return 9421 }
+            in_blk = 1
+            fn_has_blk = 1
+        } elif in_fn == 1 {
+            if in_blk != 1 { return 9422 }
+            if op == 247 {
+                # OpSelectionMerge: wc == 3, valid merge target, cannot follow another merge
+                if pending_merge != 0 or wc != 3 { return 9422 }
+                mt = spv_read_u32(buf, (wi + 1) << 2)
+                if mt <= 0 or mt >= bound { return 9424 }
+                pending_merge = 1
+            } elif op == 246 {
+                # OpLoopMerge: wc >= 4, valid merge & continue targets
+                if pending_merge != 0 or wc < 4 { return 9422 }
+                mt = spv_read_u32(buf, (wi + 1) << 2)
+                ct = spv_read_u32(buf, (wi + 2) << 2)
+                if (mt <= 0 or mt >= bound) or (ct <= 0 or ct >= bound) { return 9424 }
+                pending_merge = 2
+            } elif spv_is_compute_terminator(op) == 1 {
+                if op == 249 {
+                    if wc != 2 or pending_merge == 1 { return 9422 }
+                    t0 = spv_read_u32(buf, (wi + 1) << 2)
+                    if t0 <= 0 or t0 >= bound { return 9424 }
+                } elif op == 250 {
+                    if wc < 4 { return 9422 }
+                    c0 = spv_read_u32(buf, (wi + 1) << 2)
+                    t1 = spv_read_u32(buf, (wi + 2) << 2)
+                    t2 = spv_read_u32(buf, (wi + 3) << 2)
+                    if ((c0 <= 0 or c0 >= bound) or (t1 <= 0 or t1 >= bound)) or (t2 <= 0 or t2 >= bound) { return 9424 }
+                } elif op == 253 {
+                    if wc != 1 or pending_merge != 0 { return 9422 }
+                } elif op == 254 {
+                    if wc != 2 or pending_merge != 0 { return 9422 }
+                } elif op == 255 {
+                    if wc != 1 or pending_merge != 0 { return 9422 }
+                }
+                pending_merge = 0
+                in_blk = 0
+            } else {
+                # Any non-terminator instruction after a merge instruction violates §2.11!
+                if pending_merge != 0 or op == 252 { return 9422 }
+            }
+        }
+
+        rpos = spv_result_id_word(op)
+        if rpos > 0 {
+            if rpos >= wc { return 9423 }
+            rid = spv_read_u32(buf, (wi + rpos) << 2)
+            if rid <= 0 or rid >= bound { return 9424 }
+            if id_seen[rid] != 0 { return 9425 }
+            ints_set(id_seen, rid, op)
+        }
+        wi += wc
+    }
+
+    if (in_fn != 0 or in_blk != 0) or pending_merge != 0 { return 9426 }
+    if ((has_shader_cap != 1 or mem_model_cnt != 1) or (entry_cnt < 1 or entry_id < 0)) or has_local_size != 1 {
+        return 9427
+    }
+    if fn_cnt < 1 or id_seen[entry_id] != 54 { return 9428 }
+    # Pass 2: verify every branch & merge target ID resolves to an OpLabel (248) (H4!)
+    wi = 5
+    for wi < total_words {
+        w0 = spv_read_u32(buf, wi << 2)
+        wc = (w0 >> 16) & 0xFFFF
+        op = w0 & 0xFFFF
+        if op == 249 or op == 247 {
+            if id_seen[spv_read_u32(buf, (wi + 1) << 2)] != 248 { return 9429 }
+        } elif op == 246 {
+            if id_seen[spv_read_u32(buf, (wi + 1) << 2)] != 248 or id_seen[spv_read_u32(buf, (wi + 2) << 2)] != 248 {
+                return 9429
+            }
+        } elif op == 250 {
+            if id_seen[spv_read_u32(buf, (wi + 2) << 2)] != 248 or id_seen[spv_read_u32(buf, (wi + 3) << 2)] != 248 {
+                return 9429
+            }
+        }
+        wi += wc
+    }
+    return 0
+}

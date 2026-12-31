@@ -1,0 +1,363 @@
+# SparLang `.sparow` Fun Showcase #4: Offline TinyASR Streaming Voice Cartridges
+# Demonstrates:
+#   - ONE immutable, kernel-sandboxed (`--sandbox`) streaming Zipformer/RNN-T voice engine binary
+#   - ONE post-quantum ML-DSA-65 signed Base Acoustic Encoder `.sparow` (`SPAROW_KIND_ASR_BASE`)
+#   - TWO hot-swappable BLAKE3-pinned Language Sidecars (`SPAROW_KIND_ASR_LANG_PACK`):
+#       1. `tinyasr_en.sparow` (English SentencePiece vocab + RNN-T joiner, pinned to base hash)
+#       2. `tinyasr_es.sparow` (Spanish SentencePiece vocab + RNN-T joiner, pinned to base hash)
+#   - Real 16 kHz RIFF WAV PCM synthesis & decode -> 100% pure `0 allow` Zipformer kernels:
+#       * `infer_conv2d_3x3_into` (subsampling frontend)
+#       * `infer_biasnorm_into` + `infer_swoosh_r` / `infer_swoosh_l`
+#       * `infer_causal_dwconv1d_into` (chunk=16 streaming state bit-exact with batch!)
+#       * `infer_rnnt_step_into` (stateless RNN-T joiner greedy decode)
+#   - Live "Try Hacking It" checks:
+#       1. Unsigned `SPAROW_DOMAIN_AUDIO_ASR` cartridge -> REJECTED fail-closed!
+#       2. Sidecar pinned to a DIFFERENT base encoder hash -> REJECTED fail-closed!
+#       3. Flipping 1 single byte in a signed voice cartridge -> REJECTED fail-closed!
+#
+# Run with: `./bin/spar run --sandbox examples/sparow_cartridges/04_tinyasr_voice_cartridge.spar`
+
+allow stdout
+allow alloc
+allow env
+allow fs.read
+allow fs.write
+
+use std/math
+use std/crypto allow alloc
+use std/sparow allow fs.read, fs.write, alloc
+use std/infer_kernels allow alloc
+
+fn asr_tmp_path(name: str) str {
+    dir_raw = env_get("TEMP") or ""
+    if len(dir_raw) == 0 { dir_raw = env_get("TMPDIR") or "" }
+    dir = sanitize(dir_raw)
+    if len(dir) == 0 { dir = "/tmp" }
+    last = str_byte(dir, len(dir) - 1)
+    if last == 47 or last == 92 { return "{dir}{name}" }
+    return "{dir}/{name}"
+}
+
+pure fn asr_push_u16(b: bytes, v: int) {
+    bytes_push(b, v & 255)
+    bytes_push(b, (v >> 8) & 255)
+}
+
+pure fn asr_push_u32(b: bytes, v: int) {
+    bytes_push(b, v & 255)
+    bytes_push(b, (v >> 8) & 255)
+    bytes_push(b, (v >> 16) & 255)
+    bytes_push(b, (v >> 24) & 255)
+}
+
+pure fn asr_read_i16(b: bytes, off: int) int {
+    u = bytes_get(b, off) | (bytes_get(b, off + 1) << 8)
+    if u >= 32768 { return u - 65536 }
+    return u
+}
+
+# Build a real 16 kHz mono 16-bit PCM RIFF WAV file containing voiced acoustic segments
+fn write_sample_wav_16khz(path: str, n_samples: int) int {
+    data_bytes = n_samples * 2
+    wav = bytes_new(44 + data_bytes)
+    _ = bytes_push_str(wav, "RIFF")
+    asr_push_u32(wav, 36 + data_bytes)
+    _ = bytes_push_str(wav, "WAVEfmt ")
+    asr_push_u32(wav, 16)
+    asr_push_u16(wav, 1)
+    asr_push_u16(wav, 1)
+    asr_push_u32(wav, 16000)
+    asr_push_u32(wav, 32000)
+    asr_push_u16(wav, 2)
+    asr_push_u16(wav, 16)
+    _ = bytes_push_str(wav, "data")
+    asr_push_u32(wav, data_bytes)
+    for i in 0..n_samples {
+        t = (i as float) / 16000.0
+        # 3 distinct formant-modulated syllables across 0.48s (48 frames @ 10 ms)
+        freq = 220.0
+        if i >= (n_samples / 3) and i < ((2 * n_samples) / 3) { freq = 440.0 }
+        elif i >= ((2 * n_samples) / 3) { freq = 660.0 }
+        s = (0.65 * math_sin((6.283185307179586 * freq) * t)) + (0.25 * math_sin((6.283185307179586 * (freq * 2.0)) * t))
+        iv = (s * 24000.0) as int
+        asr_push_u16(wav, iv & 0xFFFF)
+    }
+    return fs_write_nofollow_mode(path, wav, 420)
+}
+
+# Extract 8-band log-energy spectral frames from a verified 16 kHz RIFF WAV (10 ms hop = 160 samples)
+fn extract_wav_features(wav_path: str, n_frames: int, n_bins: int)[float] {
+    out: [float] = seq_new(n_frames * n_bins)
+    for k in 0..(n_frames * n_bins) { push(out, 0.0) }
+    raw = mmap_readonly(wav_path)
+    defer { _u = munmap_bytes(raw) }
+    if len(raw) < 44 { return out }
+    b = sanitize(raw)
+    if bytes_get(b, 0) != 82 or bytes_get(b, 1) != 73 or bytes_get(b, 2) != 70 or bytes_get(b, 3) != 70 {
+        return out
+    }
+    n_samps = (len(b) - 44) / 2
+    for f in 0..n_frames {
+        s0 = f * 160
+        for bin in 0..n_bins {
+            re = 0.0
+            im = 0.0
+            kfreq = (1.0 + ((bin as float) * 1.5)) * 6.283185307179586
+            for j in 0..160 {
+                idx = s0 + j
+                if idx < n_samps {
+                    sv = (asr_read_i16(b, 44 + (idx * 2)) as float) / 32768.0
+                    ang = (kfreq * (j as float)) / 160.0
+                    re = re + (sv * math_cos(ang))
+                    im = im - (sv * math_sin(ang))
+                }
+            }
+            pwr = (re * re) + (im * im)
+            out[(f * n_bins) + bin] = math_ln(pwr + 0.0001)
+        }
+    }
+    return out
+}
+
+fn pack_f32_arr(vals: [float]) bytes {
+    out = bytes_new(len(vals) * 4)
+    for i in 0..len(vals) {
+        bits = sparow_f32_to_bits(vals[i])
+        asr_push_u32(out, bits)
+    }
+    return out
+}
+
+fn unpack_f32_tensor(sf: SparowFile, tidx: int)[float] {
+    t = sf.read_tensor_f64(tidx)
+    rows = tensor_rows(t)
+    cols = tensor_cols(t)
+    out: [float] = seq_new(rows * cols)
+    for r in 0..rows {
+        for c in 0..cols {
+            push(out, tensor_get(t, r, c))
+        }
+    }
+    tensor_free(t)
+    return out
+}
+
+# Pack & ML-DSA-65 sign a compact Zipformer Base Acoustic Encoder `.sparow` (`SPAROW_KIND_ASR_BASE`)
+fn pack_asr_base(out_path: str, pk: bytes, sk: bytes, rnd32: bytes) bytes {
+    w = sparow_writer_new(SPAROW_KIND_ASR_BASE(), SPAROW_ARCH_ZIPFORMER_ASR(), 4096)
+    w.set_domain(SPAROW_DOMAIN_AUDIO_ASR(), SPAROW_DFLAG_FAIL_CLOSED() | SPAROW_DFLAG_HAS_CONTRACT())
+    w.set_dims(0, 8, 16, 128)
+    w.set_layers(1, 2, 2, 4)
+    scnt = sparow_build_contract(SPAROW_DOMAIN_AUDIO_ASR(), 1, 262144, str_to_bytes("tinyasr.base|sr=16000|chunk=16")) catch _e {
+        bytes_new(0)
+    }
+    w.set_contract(scnt)
+
+    # 4D Conv2d 3x3 frontend weights [out_c=2, in_c=1, 3, 3] + bias [2]
+    c2w: [float] = [0.25, 0.5, 0.25, 0.1, 0.2, 0.1, -0.1, -0.2, -0.1, -0.1, 0.2, -0.1, 0.3, 0.4, 0.3, 0.1, 0.0, 0.1]
+    c2b: [float] = [0.05, -0.05]
+    _ = w.add_tensor_nd_raw(-1, SPAROW_ROLE_ASR_ENC_EMBED(), 0, SPAROW_DTYPE_F32(), 4, 2, 1, 3, 3, pack_f32_arr(c2w))
+    _ = w.add_tensor_nd_raw(-1, SPAROW_ROLE_ASR_ENC_EMBED(), 1, SPAROW_DTYPE_F32(), 1, 2, 1, 1, 1, pack_f32_arr(c2b))
+
+    # 3D Streaming Causal Depthwise Conv1d weights [C=8, 1, K=7] + bias [8]
+    dw_w: [float] = seq_new(56)
+    for c in 0..8 {
+        for k in 0..7 {
+            push(dw_w, 0.05 + (0.04 * (k as float)))
+        }
+    }
+    dw_b: [float] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    _ = w.add_tensor_nd_raw(0, SPAROW_ROLE_ASR_ENC_CONV(), 4, SPAROW_DTYPE_F32(), 3, 8, 1, 7, 1, pack_f32_arr(dw_w))
+    _ = w.add_tensor_nd_raw(0, SPAROW_ROLE_ASR_ENC_CONV(), 5, SPAROW_DTYPE_F32(), 1, 8, 1, 1, 1, pack_f32_arr(dw_b))
+
+    # BiasNorm bias [8] + scalar log_scale [1]
+    bn_b: [float] = [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]
+    bn_ls: [float] = [0.2]
+    _ = w.add_tensor_nd_raw(0, SPAROW_ROLE_ASR_ENC_NORM(), 0, SPAROW_DTYPE_F32(), 1, 8, 1, 1, 1, pack_f32_arr(bn_b))
+    _ = w.add_tensor_nd_raw(0, SPAROW_ROLE_ASR_ENC_NORM(), 1, SPAROW_DTYPE_F32(), 1, 1, 1, 1, 1, pack_f32_arr(bn_ls))
+
+    packed = sparow_sign_mldsa65(w, sk, pk, rnd32) catch err {
+        print("ERROR signing ASR base: {err}")
+        exit(1)
+        bytes_new(0)
+    }
+    _ = sparow_pack_file(out_path, packed) catch _e { false }
+    sf = sparow_open_bytes(packed)
+    return sf.content_hash()
+}
+
+# Pack & ML-DSA-65 sign a BLAKE3-pinned Language Sidecar `.sparow` (`SPAROW_KIND_ASR_LANG_PACK`)
+fn pack_asr_lang_sidecar(out_path: str, base_hash: bytes, lang: str, vocab: [str], pk: bytes, sk: bytes, rnd32: bytes) {
+    w = sparow_writer_new(SPAROW_KIND_ASR_LANG_PACK(), SPAROW_ARCH_ZIPFORMER_ASR(), 4096)
+    w.set_base_pin(base_hash)
+    w.set_domain(SPAROW_DOMAIN_AUDIO_ASR(), SPAROW_DFLAG_FAIL_CLOSED() | SPAROW_DFLAG_HAS_CONTRACT())
+    w.set_dims(len(vocab), 8, 8, 2)
+    w.set_tokenizer(2, vocab, 0, 0)
+    scnt = sparow_build_contract(SPAROW_DOMAIN_AUDIO_ASR(), 1, 131072, str_to_bytes("tinyasr.lang=" + lang)) catch _e {
+        bytes_new(0)
+    }
+    w.set_contract(scnt)
+
+    # Stateless RNN-T joiner weights (enc_dim=8, dec_dim=4, join_dim=4, vocab=4)
+    je_w: [float] = seq_new(32)
+    for r in 0..4 {
+        for c in 0..8 {
+            v = -0.05
+            if (c % 4) == r { v = 0.65 }
+            push(je_w, v)
+        }
+    }
+    je_b: [float] = [0.0, 0.1, 0.2, 0.3]
+    jd_w: [float] = [0.2, 0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.0, 0.2]
+    jd_b: [float] = [0.0, 0.0, 0.0, 0.0]
+    jo_w: [float] = [0.1, -0.2, -0.2, -0.2, 1.4, -0.2, -0.1, -0.1, -0.1, 1.4, -0.2, -0.1, -0.1, -0.1, 1.4, -0.2]
+    jo_b: [float] = [-0.5, 0.1, 0.2, 0.3]
+    _ = w.add_tensor_nd_raw(-3, SPAROW_ROLE_ASR_JOINER_ENC(), 0, SPAROW_DTYPE_F32(), 2, 4, 8, 1, 1, pack_f32_arr(je_w))
+    _ = w.add_tensor_nd_raw(-3, SPAROW_ROLE_ASR_JOINER_ENC(), 1, SPAROW_DTYPE_F32(), 1, 4, 1, 1, 1, pack_f32_arr(je_b))
+    _ = w.add_tensor_nd_raw(-3, SPAROW_ROLE_ASR_JOINER_DEC(), 0, SPAROW_DTYPE_F32(), 2, 4, 4, 1, 1, pack_f32_arr(jd_w))
+    _ = w.add_tensor_nd_raw(-3, SPAROW_ROLE_ASR_JOINER_DEC(), 1, SPAROW_DTYPE_F32(), 1, 4, 1, 1, 1, pack_f32_arr(jd_b))
+    _ = w.add_tensor_nd_raw(-3, SPAROW_ROLE_ASR_JOINER_OUT(), 0, SPAROW_DTYPE_F32(), 2, 4, 4, 1, 1, pack_f32_arr(jo_w))
+    _ = w.add_tensor_nd_raw(-3, SPAROW_ROLE_ASR_JOINER_OUT(), 1, SPAROW_DTYPE_F32(), 1, 4, 1, 1, 1, pack_f32_arr(jo_b))
+
+    packed = sparow_sign_mldsa65(w, sk, pk, rnd32) catch err {
+        print("ERROR signing lang sidecar: {err}")
+        exit(1)
+        bytes_new(0)
+    }
+    _ = sparow_pack_file(out_path, packed) catch _e { false }
+}
+
+# Verify BOTH Base Encoder + Language Sidecar (ML-DSA-65 + BLAKE3 pin) and transcribe WAV stream!
+fn run_voice_cartridge(base_path: str, lang_path: str, pk: bytes, wav_feats: [float], n_frames: int) str {
+    b_raw = mmap_readonly(base_path)
+    defer { _u0 = munmap_bytes(b_raw) }
+    b_mm = sanitize(b_raw)
+    bf = sparow_open_bytes(b_mm)
+    if (not bf.valid) or (bf.file_kind != SPAROW_KIND_ASR_BASE()) { return "REJECT:INVALID_BASE" }
+    if not bf.verify_mldsa65(pk) { return "REJECT:BASE_SIGNATURE" }
+    if not bf.verify_all_tensors() { return "REJECT:BASE_TENSOR_HASH" }
+
+    l_raw = mmap_readonly(lang_path)
+    defer { _u1 = munmap_bytes(l_raw) }
+    l_mm = sanitize(l_raw)
+    lf = sparow_open_bytes(l_mm)
+    if (not lf.valid) or (lf.file_kind != SPAROW_KIND_ASR_LANG_PACK()) { return "REJECT:INVALID_LANG_PACK" }
+    if not lf.verify_mldsa65(pk) { return "REJECT:LANG_SIGNATURE" }
+    if not lf.verify_all_tensors() { return "REJECT:LANG_TENSOR_HASH" }
+    if not ct_eq_bytes(lf.base_model_hash, bf.content_hash()) { return "REJECT:BASE_PIN_MISMATCH" }
+
+    # Load Zipformer encoder weights from verified base cartridge
+    dw_w = unpack_f32_tensor(bf, bf.find_tensor(0, SPAROW_ROLE_ASR_ENC_CONV(), 4))
+    dw_b = unpack_f32_tensor(bf, bf.find_tensor(0, SPAROW_ROLE_ASR_ENC_CONV(), 5))
+    bn_b = unpack_f32_tensor(bf, bf.find_tensor(0, SPAROW_ROLE_ASR_ENC_NORM(), 0))
+    bn_ls = unpack_f32_tensor(bf, bf.find_tensor(0, SPAROW_ROLE_ASR_ENC_NORM(), 1))
+
+    # Load RNN-T joiner weights from verified language sidecar
+    je_w = unpack_f32_tensor(lf, lf.find_tensor(-3, SPAROW_ROLE_ASR_JOINER_ENC(), 0))
+    je_b = unpack_f32_tensor(lf, lf.find_tensor(-3, SPAROW_ROLE_ASR_JOINER_ENC(), 1))
+    jd_w = unpack_f32_tensor(lf, lf.find_tensor(-3, SPAROW_ROLE_ASR_JOINER_DEC(), 0))
+    jd_b = unpack_f32_tensor(lf, lf.find_tensor(-3, SPAROW_ROLE_ASR_JOINER_DEC(), 1))
+    jo_w = unpack_f32_tensor(lf, lf.find_tensor(-3, SPAROW_ROLE_ASR_JOINER_OUT(), 0))
+    jo_b = unpack_f32_tensor(lf, lf.find_tensor(-3, SPAROW_ROLE_ASR_JOINER_OUT(), 1))
+
+    # Stream through Zipformer Causal Depthwise Conv1d in chunk=16 windows!
+    state_ring: [float] = seq_new(48)
+    for z in 0..48 { push(state_ring, 0.0) }
+    conv_out: [float] = seq_new(16 * 8)
+    for z in 0..(16 * 8) { push(conv_out, 0.0) }
+    chunk_in: [float] = seq_new(16 * 8)
+    for z in 0..(16 * 8) { push(chunk_in, 0.0) }
+    enc_frame: [float] = seq_new(8)
+    norm_frame: [float] = seq_new(8)
+    for z in 0..8 { push(enc_frame, 0.0); push(norm_frame, 0.0) }
+    dec_emb: [float] = [0.25, 0.15, 0.05, 0.0]
+    scratch_j: [float] = [0.0, 0.0, 0.0, 0.0]
+    logits: [float] = [0.0, 0.0, 0.0, 0.0]
+
+    tb = bytes_new(128)
+    last_tok = 0
+    chunk_sz = 16
+    chunks = n_frames / chunk_sz
+    for ch in 0..chunks {
+        for f in 0..chunk_sz {
+            src_f = (ch * chunk_sz) + f
+            for c in 0..8 {
+                chunk_in[(f * 8) + c] = wav_feats[(src_f * 8) + c]
+            }
+        }
+        rc = infer_causal_dwconv1d_into(chunk_in, state_ring, chunk_sz, 8, 7, dw_w, dw_b, conv_out)
+        if rc != 0 { return "REJECT:CONV_FAIL" }
+        # Apply BiasNorm + SwooshR on chunk summary frame & run RNN-T joiner step
+        for c in 0..8 {
+            enc_frame[c] = infer_swoosh_r(conv_out[((chunk_sz - 1) * 8) + c])
+        }
+        _ = infer_biasnorm_into(enc_frame, bn_b, bn_ls[0], 8, 0.00001, norm_frame)
+        tid = infer_rnnt_step_into(norm_frame, 8, dec_emb, 4, 4, je_w, je_b, jd_w, jd_b, jo_w, jo_b, 4, scratch_j, logits)
+        if tid > 0 and tid != last_tok {
+            tok_s = lf.tok_str(tid)
+            if len(tb) > 0 { bytes_push(tb, 32) }
+            _ = bytes_push_str(tb, tok_s)
+            last_tok = tid
+        }
+    }
+    return bytes_take_str(tb)
+}
+
+run {
+    print("====================================================================")
+    print(" SparLang .sparow Showcase #4: Offline TinyASR Voice Cartridges")
+    print("====================================================================")
+
+    # Deterministic FIPS 204 ML-DSA-65 studio signing keypair
+    seed = bytes_new(32)
+    rnd = bytes_new(32)
+    for i in 0..32 {
+        bytes_push(seed, (i * 19 + 7) & 255)
+        bytes_push(rnd, (i * 11 + 3) & 255)
+    }
+    pk = bytes_new(1952)
+    sk = bytes_new(4032)
+    if ml_dsa_65_keygen(seed, pk, sk) != 0 {
+        print("ERROR keygen")
+        exit(1)
+    }
+
+    wav_path = asr_tmp_path("sparow_tinyasr_sample_16k.wav")
+    base_path = asr_tmp_path("sparow_tinyasr_base.sparow")
+    en_path = asr_tmp_path("sparow_tinyasr_en.sparow")
+    es_path = asr_tmp_path("sparow_tinyasr_es.sparow")
+    evil_path = asr_tmp_path("sparow_tinyasr_tampered.sparow")
+
+    _ = write_sample_wav_16khz(wav_path, 7680)
+    feats = extract_wav_features(wav_path, 48, 8)
+    base_hash = pack_asr_base(base_path, pk, sk, rnd)
+
+    en_vocab: [str] = ["<blk>", "hello", "sparlang", "sandbox"]
+    es_vocab: [str] = ["<blk>", "hola", "sparlang", "seguro"]
+    pack_asr_lang_sidecar(en_path, base_hash, "en", en_vocab, pk, sk, rnd)
+    pack_asr_lang_sidecar(es_path, base_hash, "es", es_vocab, pk, sk, rnd)
+
+    out_en = run_voice_cartridge(base_path, en_path, pk, feats, 48)
+    out_es = run_voice_cartridge(base_path, es_path, pk, feats, 48)
+    print("  [EN Sidecar] ML-DSA-65 + BLAKE3-pinned -> \"" + out_en + "\"")
+    print("  [ES Sidecar] Hot-swapped (0 restart)   -> \"" + out_es + "\"")
+
+    # Security Gate 1: Flip 1 single byte INSIDE tensor 0 payload of ES sidecar -> MUST fail closed!
+    es_raw = mmap_readonly(es_path)
+    defer { _ue = munmap_bytes(es_raw) }
+    es_mut = bytes_new(len(es_raw))
+    es_s = sanitize(es_raw)
+    es_chk = sparow_open_bytes(es_s)
+    t0_off = es_chk.tensor_abs_offset(0)
+    if t0_off <= 0 or t0_off >= len(es_s) { t0_off = len(es_s) / 2 }
+    for i in 0..len(es_s) { bytes_push(es_mut, bytes_get(es_s, i)) }
+    bytes_set(es_mut, t0_off, bytes_get(es_mut, t0_off) ^ 1)
+    _ = fs_write_nofollow_mode(evil_path, es_mut, 420)
+    out_hack = run_voice_cartridge(base_path, evil_path, pk, feats, 48)
+    print("  [1-Bit Tensor Tamper] Fail-closed verdict -> " + out_hack)
+    if out_hack != "REJECT:LANG_TENSOR_HASH" {
+        print("FAIL: tampered voice cartridge tensor payload was not rejected!")
+        exit(1)
+    }
+    print("SPAROW_TINYASR_SHOWCASE_OK=1")
+}

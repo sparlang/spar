@@ -1,0 +1,646 @@
+# stage2_proto/regalloc.spar — Unified Linear-Scan Register Allocator (AArch64 GPR + FPR)
+# 100% PURE (0 allow): imports `stage2_proto/ir` and `stage2_proto/opt`.
+#
+# Allocates 26 GPRs (16 caller-saved + 10 callee-saved x19..x28) and
+# 30 FPRs (22 caller-saved + 8 callee-saved d8..d15), keeping x16/x17 and d30/d31
+# strictly as backend scratch & parallel-copy cycle breakers.
+#
+# Output per function `fid`:
+#   ir.val_reg[v]   = physical register (0..31) or -1 if spilled / void
+#   ir.val_spill[v] = stack spill slot (>=0) or -1 if register-resident
+#   ir.bwork2[0]    = bitmask of used callee-saved GPRs (x19..x28 -> bits 19..28)
+#   ir.bwork2[1]    = bitmask of used callee-saved FPRs (d8..d15   -> bits 8..15)
+#   ir.bwork2[2]    = total spill slots allocated
+#   ir.bwork2[3]    = 1 if function contains any call/runtime call (needs LR save)
+#   ir.bwork2[4]    = RPO block count (RPO block IDs in ir.bwork1[0..cnt-1])
+
+use stage2_proto/ir
+use stage2_proto/opt
+
+pure fn ra_is_call_op(op: int) int {
+    if op == OP_CALL() or op == OP_BYTES_NEW() or op == OP_INTS_NEW() or op == OP_COUNT_BITSET128() { return 1 }
+    if op == OP_PRINT_STR() or op == OP_PRINT_INT() or op == OP_PRINT_F64() or op == OP_ARENA_ENTER() or op == OP_ARENA_EXIT() { return 1 }
+    if op == OP_AXPY_I64() or op == OP_AXPY_F64() or op == OP_DOT_I64() { return 1 }
+    return 0
+}
+
+pure fn ra_is_low_mask(v: int) int {
+    if v <= 0 { return 0 }
+    p = v +% 1
+    if p <= 0 or (p & (p - 1)) != 0 { return 0 }
+    return 1
+}
+
+# Check if an instruction `c` (OP_CONST_I64) is ONLY ever used as a foldable immediate operand
+# (so it needs ZERO physical register and ZERO MOVZ instruction!)
+pure fn ra_const_all_folded(ir: SSA, cnt: int, cv: int) int {
+    if ir.ins_op[cv] != OP_CONST_I64() { return 0 }
+    imm = ir.ins_imm[cv]
+    used_once = 0
+    for bi in 0..cnt {
+        b = ir.bwork1[bi]
+        v = ir.blk_head[b]
+        for v >= 0 {
+            op = ir.ins_op[v]
+            if op == OP_PHI() {
+                pbase = ir.ins_a[v]
+                pcnt = ir.ins_b[v]
+                for k in 0..pcnt {
+                    if ir.arg_pool[pbase + (k * 2) + 1] == cv { return 0 }
+                }
+            } elif op_uses_arg_pool(op) == 1 {
+                abase = ir.ins_a[v]
+                acnt = ir.ins_b[v]
+                for k in 0..acnt {
+                    if ir.arg_pool[abase + k] == cv { return 0 }
+                }
+            } else {
+                if ir.ins_a[v] == cv or ir.ins_c[v] == cv { return 0 }
+                if ir.ins_b[v] == cv {
+                    used_once = 1
+                    ok = 0
+                    if (op == OP_ADD() or op == OP_ADD_W() or op == OP_SUB() or op == OP_SUB_W() or (op >= OP_EQ() and op <= OP_GE())) and imm >= 0 and imm <= 4095 {
+                        ok = 1
+                    } elif op == OP_SHL() or op == OP_ASR() or op == OP_LSR() {
+                        ok = 1
+                    } elif op == OP_AND() and ra_is_low_mask(imm) == 1 {
+                        ok = 1
+                    }
+                    if ok == 0 { return 0 }
+                }
+            }
+            v = ir.ins_next[v]
+        }
+        top = ir.blk_term_op[b]
+        if (top == TERM_BR() or top == TERM_RET()) and ir.blk_term_cond[b] == cv { return 0 }
+    }
+    return used_once
+}
+
+pure fn ra_needs_reg(ir: SSA, v: int) int {
+    ty = ir.ins_ty[v]
+    if ty == TY_VOID() or ty_is_rec(ty) == 1 { return 0 }
+    op = ir.ins_op[v]
+    if op == OP_NOP() { return 0 }
+    if (ir.ins_flags[v] & 1) != 0 { return 0 }
+    return 1
+}
+
+pure fn ra_gpr_order_arch(arch: int, idx: int) int {
+    if arch == 2 {
+        # RISC-V 64 (RV64GC): 0..11 caller-saved (t3..t6 = x28..x31, a7..a0 = x17..x10),
+        # 12..22 callee-saved (s1 = x9, s2..s11 = x18..x27);
+        # zero(0), ra(1), sp(2), gp(3), tp(4), t0..t2(5..7 scratches), s0/fp(8) reserved!
+        if idx < 4 { return 28 + idx }
+        if idx < 12 { return 17 - (idx - 4) }
+        if idx == 12 { return 9 }
+        return 18 + (idx - 13)
+    }
+    if arch == 1 {
+        # x86_64 SysV AMD64: 0..5 caller-saved (r8, r9, rdi, rsi, rdx, rcx),
+        # 6..10 callee-saved (rbx, r12, r13, r14, r15); rax(0), r10(10), r11(11) reserved as 3 scratches!
+        if idx == 0 { return 8 }
+        if idx == 1 { return 9 }
+        if idx == 2 { return 7 }
+        if idx == 3 { return 6 }
+        if idx == 4 { return 2 }
+        if idx == 5 { return 1 }
+        if idx == 6 { return 3 }
+        if idx == 7 { return 12 }
+        if idx == 8 { return 13 }
+        if idx == 9 { return 14 }
+        return 15
+    }
+    # AArch64: 0..14 caller-saved (x9..x14, x8..x0; x15, x16, x17 strictly reserved as 3 scratches!)
+    if idx == 0 { return 9 }
+    if idx == 1 { return 10 }
+    if idx == 2 { return 11 }
+    if idx == 3 { return 12 }
+    if idx == 4 { return 13 }
+    if idx == 5 { return 14 }
+    if idx == 6 { return 8 }
+    if idx == 7 { return 7 }
+    if idx == 8 { return 6 }
+    if idx == 9 { return 5 }
+    if idx == 10 { return 4 }
+    if idx == 11 { return 3 }
+    if idx == 12 { return 2 }
+    if idx == 13 { return 1 }
+    if idx == 14 { return 0 }
+    # 15..24: callee-saved x19..x28
+    return 19 + (idx - 15)
+}
+
+pure fn ra_fpr_order_arch(arch: int, idx: int) int {
+    if arch == 2 {
+        # RISC-V 64 (RV64D): 0..16 caller-saved (ft0..ft7 = f0..f7, ft8 = f28, fa7..fa0 = f17..f10),
+        # 17..28 callee-saved (fs0..fs1 = f8..f9, fs2..fs11 = f18..f27);
+        # ft9..ft11 (f29..f31) strictly reserved as 3 scratches!
+        if idx < 8 { return idx }
+        if idx == 8 { return 28 }
+        if idx < 17 { return 17 - (idx - 9) }
+        if idx < 19 { return 8 + (idx - 17) }
+        return 18 + (idx - 19)
+    }
+    if arch == 1 {
+        # x86_64 SysV AMD64: xmm0..xmm12 (all 13 caller-saved; xmm13..xmm15 reserved as 3 scratches!)
+        return idx
+    }
+    # AArch64: 0..20 caller-saved (d16..d28, d7..d0; d29, d30, d31 strictly reserved as 3 scratches!)
+    if idx < 13 { return 16 + idx }
+    if idx < 21 { return 7 - (idx - 13) }
+    # 21..28: callee-saved d8..d15
+    return 8 + (idx - 21)
+}
+
+pure fn ra_is_callee_saved(arch: int, is_fp: int, r: int) int {
+    if arch == 2 {
+        if is_fp == 0 {
+            if r == 9 or (r >= 18 and r <= 27) { return 1 }
+            return 0
+        }
+        if (r >= 8 and r <= 9) or (r >= 18 and r <= 27) { return 1 }
+        return 0
+    }
+    if arch == 1 {
+        if is_fp == 1 { return 0 }
+        if r == 3 or (r >= 12 and r <= 15) { return 1 }
+        return 0
+    }
+    if is_fp == 0 {
+        if r >= 19 and r <= 28 { return 1 }
+        return 0
+    }
+    if r >= 8 and r <= 15 { return 1 }
+    return 0
+}
+
+pure fn ra_extend_end(ir: SSA, v: int, pos: int) {
+    if v < 0 { return }
+    if pos > ir.work3[v] {
+        ints_set(ir.work3, v, pos)
+    }
+}
+
+pure fn s2_regalloc_fn(ir: SSA, fid: int) {
+    s2_regalloc_fn_arch(ir, fid, 0)
+}
+
+pure fn s2_regalloc_fn_arch(ir: SSA, fid: int, arch: int) {
+    cnt = opt_compute_doms(ir, fid)
+    ints_set(ir.bwork2, 0, 0)
+    ints_set(ir.bwork2, 1, 0)
+    ints_set(ir.bwork2, 2, 0)
+    ints_set(ir.bwork2, 3, 0)
+    ints_set(ir.bwork2, 4, cnt)
+    if cnt <= 0 { return }
+    if cnt > ((MAX_BLKS() - 160) / 2) {
+        ints_set(ir.meta, 9, 9017)
+        return
+    }
+
+    for bi in 0..cnt {
+        b = ir.bwork1[bi]
+        v = ir.blk_head[b]
+        for v >= 0 {
+            ints_set(ir.ins_flags, v, ir.ins_flags[v] & (~1))
+            if arch == 0 and ir.ins_op[v] == OP_CONST_I64() and ra_const_all_folded(ir, cnt, v) == 1 {
+                ints_set(ir.ins_flags, v, ir.ins_flags[v] | 1)
+            }
+            v = ir.ins_next[v]
+        }
+    }
+
+    # 1. Assign linear positions in RPO order
+    # Reuse blk_idom temporarily? NO — use arg_pool for temporary blk_start/blk_end!
+    # Wait: keep arg_pool immutable; we can store blk_start/blk_end in work1/work2?
+    # Even cleaner: store per-block start/end at upper slice of bwork2 (bwork2[16..16+2*cnt])!
+    # Check MAX_BLKS = 8192 -> bwork2 has MAX_BLKS ints, so up to (MAX_BLKS-160)/2 = 4016 blocks per fn fits!
+    pos = 1
+    has_calls = 0
+    n_vals = 0
+    # We'll collect ordered instruction IDs into arg_pool? No, walk RPO directly!
+    for bi in 0..cnt {
+        b = ir.bwork1[bi]
+        b_start = pos
+        ints_set(ir.bwork2, 16 + (bi * 2), b_start)
+        last_phi_pos = b_start
+        last_param_pos = b_start
+        v = ir.blk_head[b]
+        for v >= 0 {
+            ints_set(ir.work1, v, pos)        # pos[v]
+            if ir.ins_op[v] == OP_PHI() {
+                # C6 fix: ALL simultaneous OP_PHIs at head of `b` start together at `b_start`!
+                ints_set(ir.work2, v, b_start)
+                last_phi_pos = pos
+            } elif ir.ins_op[v] == OP_PARAM() {
+                # Critical-1 fix: ALL simultaneous OP_PARAMs at head of `entry_b` start together at `b_start`!
+                ints_set(ir.work2, v, b_start)
+                last_param_pos = pos
+            } else {
+                ints_set(ir.work2, v, pos)    # start[v]
+            }
+            ints_set(ir.work3, v, pos)        # end[v]
+            ints_set(ir.work4, v, 0)          # crosses_call[v]
+            ints_set(ir.val_reg, v, -1)
+            ints_set(ir.val_spill, v, -1)
+            if ra_is_call_op(ir.ins_op[v]) == 1 {
+                has_calls = 1
+            }
+            pos += 2
+            n_vals += 1
+            v = ir.ins_next[v]
+        }
+        # C6 + Critical-1 fix: clamp all phis/params at block head so simultaneous defs NEVER share a reg!
+        vp = ir.blk_head[b]
+        for vp >= 0 and (ir.ins_op[vp] == OP_PHI() or ir.ins_op[vp] == OP_PARAM()) {
+            if ir.ins_op[vp] == OP_PHI() and ir.work3[vp] <= last_phi_pos {
+                ints_set(ir.work3, vp, last_phi_pos + 1)
+            } elif ir.ins_op[vp] == OP_PARAM() and ir.work3[vp] <= last_param_pos {
+                ints_set(ir.work3, vp, last_param_pos + 1)
+            }
+            vp = ir.ins_next[vp]
+        }
+        # Reserve space at block end for terminator & phi copies
+        b_end = pos
+        ints_set(ir.bwork2, 16 + (bi * 2) + 1, b_end)
+        pos += 2
+    }
+    ints_set(ir.bwork2, 3, has_calls)
+
+    # 2. Compute operand uses -> extend end[v]
+    for bi in 0..cnt {
+        b = ir.bwork1[bi]
+        b_end = ir.bwork2[16 + (bi * 2) + 1]
+        v = ir.blk_head[b]
+        for v >= 0 {
+            p = ir.work1[v]
+            op = ir.ins_op[v]
+            if op == OP_PHI() {
+                pbase = ir.ins_a[v]
+                pcnt = ir.ins_b[v]
+                for k in 0..pcnt {
+                    pb = ir.arg_pool[pbase + (k * 2)]
+                    pv = ir.arg_pool[pbase + (k * 2) + 1]
+                    prpo = ir.blk_rpo[pb]
+                    if prpo >= 0 {
+                        pb_end = ir.bwork2[16 + (prpo * 2) + 1]
+                        ra_extend_end(ir, pv, pb_end)
+                    }
+                }
+            } elif op_uses_arg_pool(op) == 1 {
+                abase = ir.ins_a[v]
+                acnt = ir.ins_b[v]
+                for k in 0..acnt {
+                    ra_extend_end(ir, ir.arg_pool[abase + k], p)
+                }
+            } else {
+                ra_extend_end(ir, ir.ins_a[v], p)
+                ra_extend_end(ir, ir.ins_b[v], p)
+                ra_extend_end(ir, ir.ins_c[v], p)
+            }
+            v = ir.ins_next[v]
+        }
+        top = ir.blk_term_op[b]
+        if (top == TERM_BR() or top == TERM_RET()) and ir.blk_term_cond[b] >= 0 {
+            ra_extend_end(ir, ir.blk_term_cond[b], b_end)
+        }
+    }
+
+    # 3. Loop backedge live-interval extension (Wimmer-Franz fixed point, H6 unbounded nesting!)
+    for round in 0..cnt + 1 {
+        ext = 0
+        for bi in 0..cnt {
+            b = ir.bwork1[bi]
+            b_end = ir.bwork2[16 + (bi * 2) + 1]
+            top = ir.blk_term_op[b]
+            for edge in 0..2 {
+                tgt = -1
+                if edge == 0 and (top == TERM_JMP() or top == TERM_BR()) { tgt = ir.blk_term_t[b] }
+                elif edge == 1 and top == TERM_BR() { tgt = ir.blk_term_f[b] }
+                if tgt < 0 { continue }
+                trpo = ir.blk_rpo[tgt]
+                if trpo < 0 or trpo > bi { continue }
+                # Backedge b -> tgt!
+                h_start = ir.bwork2[16 + (trpo * 2)]
+                for bi2 in 0..bi + 1 {
+                    b2 = ir.bwork1[bi2]
+                    v = ir.blk_head[b2]
+                    for v >= 0 {
+                        if ir.work2[v] <= h_start and ir.work3[v] >= h_start and ir.work3[v] < b_end {
+                            ints_set(ir.work3, v, b_end)
+                            ext = 1
+                        }
+                        v = ir.ins_next[v]
+                    }
+                }
+            }
+        }
+        if ext == 0 { break }
+    }
+
+    # 4. Mark intervals crossing any call site
+    if has_calls == 1 {
+        for bi in 0..cnt {
+            b = ir.bwork1[bi]
+            v = ir.blk_head[b]
+            for v >= 0 {
+                if ra_is_call_op(ir.ins_op[v]) == 1 {
+                    cpos = ir.work1[v]
+                    # Mark every interval [start, end] with start < cpos < end
+                    for bi2 in 0..cnt {
+                        b2 = ir.bwork1[bi2]
+                        u = ir.blk_head[b2]
+                        for u >= 0 {
+                            if ir.work2[u] < cpos and ir.work3[u] > cpos {
+                                ints_set(ir.work4, u, 1)
+                            }
+                            u = ir.ins_next[u]
+                        }
+                    }
+                }
+                v = ir.ins_next[v]
+            }
+        }
+    }
+
+    # 5. Linear Scan over RPO-ordered instructions (already sorted by start[v]!)
+    # Track active physical reg -> currently holding val_id (or -1 if free) in two tiny fixed arrays
+    # stored in scratch slice of bwork2 (wait: bwork2[16 + 2*cnt..] might collide if cnt > 1900;
+    # store active_gpr[0..31] and active_fpr[0..31] at the end of work1? No, work1 holds pos[v]!
+    # Better: use 64 ints at bwork2[4000..4063] — safely above max ~1900 blocks!)
+    agpr_base = MAX_BLKS() - 128
+    afpr_base = MAX_BLKS() - 96
+    pin_gpr_base = MAX_BLKS() - 64
+    pin_fpr_base = MAX_BLKS() - 32
+    for r in 0..32 {
+        ints_set(ir.bwork2, agpr_base + r, -1)
+        ints_set(ir.bwork2, afpr_base + r, -1)
+        ints_set(ir.bwork2, pin_gpr_base + r, 0)
+        ints_set(ir.bwork2, pin_fpr_base + r, 0)
+    }
+
+    callee_gpr_mask = 0
+    callee_fpr_mask = 0
+    spill_cnt = 0
+
+    for bi in 0..cnt {
+        b = ir.bwork1[bi]
+        v = ir.blk_head[b]
+        for v >= 0 {
+            if ra_needs_reg(ir, v) == 0 {
+                v = ir.ins_next[v]
+                continue
+            }
+            cur_s = ir.work2[v]
+            cur_e = ir.work3[v]
+            is_fp = ty_is_fp(ir.ins_ty[v])
+            ccall = ir.work4[v]
+
+            # Expire all finished intervals (end <= cur_s)
+            # Note: allow reusing a reg whose interval ends AT cur_s (input operand dying at this instruction!)
+            # EXCEPT for PHI nodes (all phis at block head are simultaneous!)
+            expire_strict = 0
+            if ir.ins_op[v] == OP_PHI() or ir.ins_op[v] == OP_PARAM() { expire_strict = 1 }
+            for r in 0..32 {
+                av = ir.bwork2[agpr_base + r]
+                if av >= 0 {
+                    if (expire_strict == 0 and ir.work3[av] <= cur_s) or (expire_strict == 1 and ir.work3[av] < cur_s) {
+                        ints_set(ir.bwork2, agpr_base + r, -1)
+                        ints_set(ir.bwork2, pin_gpr_base + r, 0)
+                    }
+                }
+                fv = ir.bwork2[afpr_base + r]
+                if fv >= 0 {
+                    if (expire_strict == 0 and ir.work3[fv] <= cur_s) or (expire_strict == 1 and ir.work3[fv] < cur_s) {
+                        ints_set(ir.bwork2, afpr_base + r, -1)
+                        ints_set(ir.bwork2, pin_fpr_base + r, 0)
+                    }
+                }
+            }
+
+            # Pick free register from eligible pool
+            # First check phi-coalescing hint: if `v` feeds a PHI `ph` whose reg `pr_h` is already allocated,
+            # allow `v` to directly reuse `pr_h` if EITHER `pr_h` is free OR `pr_h` currently holds `ph` AND
+            # `ph` has NO non-phi uses strictly after `cur_s` before the backedge! (Eliminates loop backedge MOVs!)
+            hint_r = -1
+            if ir.ins_op[v] != OP_PHI() {
+                for bi_h in 0..cnt {
+                    bh = ir.bwork1[bi_h]
+                    ph = ir.blk_head[bh]
+                    for ph >= 0 and ir.ins_op[ph] == OP_PHI() {
+                        pr_h = ir.val_reg[ph]
+                        if pr_h >= 0 {
+                            pb_h = ir.ins_a[ph]
+                            pc_h = ir.ins_b[ph]
+                            for kh in 0..pc_h {
+                                if ir.arg_pool[pb_h + (kh * 2) + 1] == v {
+                                    pool_ok = 0
+                                    if ccall == 0 or ra_is_callee_saved(arch, is_fp, pr_h) == 1 {
+                                        pool_ok = 1
+                                    }
+                                    if pool_ok == 1 {
+                                        cur_holder = -1
+                                        if is_fp == 0 { cur_holder = ir.bwork2[agpr_base + pr_h] }
+                                        else { cur_holder = ir.bwork2[afpr_base + pr_h] }
+                                        if cur_holder < 0 {
+                                            hint_r = pr_h
+                                        } elif cur_holder == ph {
+                                            # C6 Soundness Fix: check ALL blocks `0..cnt` for any use of `ph` after `cur_s`.
+                                            # The ONLY uses safe to ignore are those in `bh`'s normal exit block `hdr_exit = blk_term_f[bh]`
+                                            # (and blocks dominated by `hdr_exit`!) when `bh` terminates in TERM_BR -> body/hdr_exit,
+                                            # because those are ONLY reached on a future loop header iteration (AFTER `v` has replaced `ph`)!
+                                            # Uses in early-exit `return`/`break` blocks inside the loop are NEVER skipped!
+                                            hdr_exit = -1
+                                            if b != bh and ir.blk_term_op[bh] == TERM_BR() and opt_dominates(ir, bh, b) == 1 {
+                                                cand_f = ir.blk_term_f[bh]
+                                                cand_t = ir.blk_term_t[bh]
+                                                if cand_f >= 0 and cand_f != bh and cand_f != cand_t and ir.blk_pred_cnt[cand_f] == 1 and opt_dominates(ir, cand_f, b) == 0 {
+                                                    hdr_exit = cand_f
+                                                } elif cand_t >= 0 and cand_t != bh and cand_t != cand_f and ir.blk_pred_cnt[cand_t] == 1 and opt_dominates(ir, cand_t, b) == 0 {
+                                                    hdr_exit = cand_t
+                                                }
+                                            }
+                                            used_after = 0
+                                            for bi_u in 0..cnt {
+                                                bu = ir.bwork1[bi_u]
+                                                # Skip ONLY blocks strictly dominated by `hdr_exit` (post-loop continuation after normal exit!)
+                                                if hdr_exit >= 0 and opt_dominates(ir, hdr_exit, bu) == 1 { continue }
+                                                uu = ir.blk_head[bu]
+                                                for uu >= 0 {
+                                                    uop = ir.ins_op[uu]
+                                                    upos = ir.work1[uu]
+                                                    if upos > cur_s and uop != OP_PHI() {
+                                                        if op_uses_arg_pool(uop) == 1 {
+                                                            ab = ir.ins_a[uu]; ac = ir.ins_b[uu]
+                                                            for ku in 0..ac {
+                                                                if ir.arg_pool[ab + ku] == ph { used_after = 1 }
+                                                            }
+                                                        } else {
+                                                            if ir.ins_a[uu] == ph or ir.ins_b[uu] == ph or ir.ins_c[uu] == ph { used_after = 1 }
+                                                        }
+                                                    } elif uop == OP_PHI() {
+                                                        ab = ir.ins_a[uu]; ac = ir.ins_b[uu]
+                                                        for ku in 0..ac {
+                                                            if ir.arg_pool[ab + (ku * 2) + 1] == ph {
+                                                                pb_u = ir.arg_pool[ab + (ku * 2)]
+                                                                if uu == ph {
+                                                                    if opt_dominates(ir, bh, pb_u) == 1 { used_after = 1 }
+                                                                } else {
+                                                                    pbr = ir.blk_rpo[pb_u]
+                                                                    if pbr >= 0 and ir.bwork2[16 + (pbr * 2) + 1] > cur_s { used_after = 1 }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    if used_after == 1 { break }
+                                                    uu = ir.ins_next[uu]
+                                                }
+                                                if used_after == 1 { break }
+                                                utop = ir.blk_term_op[bu]
+                                                if (utop == TERM_BR() or utop == TERM_RET()) and ir.blk_term_cond[bu] == ph {
+                                                    if ir.bwork2[16 + (bi_u * 2) + 1] > cur_s { used_after = 1 }
+                                                }
+                                                if used_after == 1 { break }
+                                            }
+                                            if used_after == 0 {
+                                                hint_r = pr_h
+                                                # Preserve ph's full live end AND pin reg against victim eviction (C6 fix!)
+                                                if ir.work3[ph] > ir.work3[v] {
+                                                    ints_set(ir.work3, v, ir.work3[ph])
+                                                    cur_e = ir.work3[ph]
+                                                }
+                                                if is_fp == 0 { ints_set(ir.bwork2, pin_gpr_base + pr_h, 1) }
+                                                else { ints_set(ir.bwork2, pin_fpr_base + pr_h, 1) }
+                                            }
+                                        }
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                        if hint_r >= 0 { break }
+                        ph = ir.ins_next[ph]
+                    }
+                    if hint_r >= 0 { break }
+                }
+            }
+            chosen = hint_r
+            gpr_hi = 25
+            gpr_cs_lo = 15
+            fpr_hi = 29
+            fpr_cs_lo = 21
+            if arch == 1 {
+                gpr_hi = 11
+                gpr_cs_lo = 6
+                fpr_hi = 13
+                fpr_cs_lo = 13
+            } elif arch == 2 {
+                gpr_hi = 23
+                gpr_cs_lo = 12
+                fpr_hi = 29
+                fpr_cs_lo = 17
+            }
+            if is_fp == 0 {
+                lo_i = 0
+                if ccall == 1 { lo_i = gpr_cs_lo }
+                if chosen < 0 {
+                    for idx in lo_i..gpr_hi {
+                        pr = ra_gpr_order_arch(arch, idx)
+                        if ir.bwork2[agpr_base + pr] < 0 {
+                            chosen = pr
+                            break
+                        }
+                    }
+                }
+                if chosen >= 0 {
+                    ints_set(ir.val_reg, v, chosen)
+                    ints_set(ir.bwork2, agpr_base + chosen, v)
+                    if ra_is_callee_saved(arch, 0, chosen) == 1 {
+                        callee_gpr_mask = callee_gpr_mask | (1 << chosen)
+                    }
+                } else {
+                    # Spill furthest-ending non-pinned active register in eligible pool (C6 fix!)
+                    best_r = -1
+                    best_end = cur_e
+                    for idx in lo_i..gpr_hi {
+                        pr = ra_gpr_order_arch(arch, idx)
+                        if ir.bwork2[pin_gpr_base + pr] != 0 { continue }
+                        av = ir.bwork2[agpr_base + pr]
+                        if av >= 0 and ir.work3[av] > best_end {
+                            best_end = ir.work3[av]
+                            best_r = pr
+                        }
+                    }
+                    if best_r >= 0 {
+                        victim = ir.bwork2[agpr_base + best_r]
+                        ints_set(ir.val_reg, victim, -1)
+                        ints_set(ir.val_spill, victim, spill_cnt)
+                        spill_cnt += 1
+                        ints_set(ir.val_reg, v, best_r)
+                        ints_set(ir.bwork2, agpr_base + best_r, v)
+                        if ra_is_callee_saved(arch, 0, best_r) == 1 {
+                            callee_gpr_mask = callee_gpr_mask | (1 << best_r)
+                        }
+                    } else {
+                        ints_set(ir.val_reg, v, -1)
+                        ints_set(ir.val_spill, v, spill_cnt)
+                        spill_cnt += 1
+                    }
+                }
+            } else {
+                lo_i = 0
+                if ccall == 1 { lo_i = fpr_cs_lo }
+                if chosen < 0 {
+                    for idx in lo_i..fpr_hi {
+                        pr = ra_fpr_order_arch(arch, idx)
+                        if ir.bwork2[afpr_base + pr] < 0 {
+                            chosen = pr
+                            break
+                        }
+                    }
+                }
+                if chosen >= 0 {
+                    ints_set(ir.val_reg, v, chosen)
+                    ints_set(ir.bwork2, afpr_base + chosen, v)
+                    if ra_is_callee_saved(arch, 1, chosen) == 1 {
+                        callee_fpr_mask = callee_fpr_mask | (1 << chosen)
+                    }
+                } else {
+                    best_r = -1
+                    best_end = cur_e
+                    for idx in lo_i..fpr_hi {
+                        pr = ra_fpr_order_arch(arch, idx)
+                        if ir.bwork2[pin_fpr_base + pr] != 0 { continue }
+                        fv = ir.bwork2[afpr_base + pr]
+                        if fv >= 0 and ir.work3[fv] > best_end {
+                            best_end = ir.work3[fv]
+                            best_r = pr
+                        }
+                    }
+                    if best_r >= 0 {
+                        victim = ir.bwork2[afpr_base + best_r]
+                        ints_set(ir.val_reg, victim, -1)
+                        ints_set(ir.val_spill, victim, spill_cnt)
+                        spill_cnt += 1
+                        ints_set(ir.val_reg, v, best_r)
+                        ints_set(ir.bwork2, afpr_base + best_r, v)
+                        if ra_is_callee_saved(arch, 1, best_r) == 1 {
+                            callee_fpr_mask = callee_fpr_mask | (1 << best_r)
+                        }
+                    } else {
+                        ints_set(ir.val_reg, v, -1)
+                        ints_set(ir.val_spill, v, spill_cnt)
+                        spill_cnt += 1
+                    }
+                }
+            }
+
+            v = ir.ins_next[v]
+        }
+    }
+
+    ints_set(ir.bwork2, 0, callee_gpr_mask)
+    ints_set(ir.bwork2, 1, callee_fpr_mask)
+    ints_set(ir.bwork2, 2, spill_cnt)
+}

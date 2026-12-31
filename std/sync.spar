@@ -1,0 +1,564 @@
+# std/sync.spar — Lock-Free Atomic Primitives, Cyclic SpinBarrier, Wait-Free SPSC Rings & Bounded MPSC Queue
+# Zero C, Zero ambient I/O (`allow alloc` ONLY — `0 fs.*`, `0 net.*`, `0 proc`) — passes
+# `--strict --strict-fmt --strict-safety`.
+#
+# All records store mutable state inside pre-allocated, 64 B cache-line-padded `[int]` / `bytes` / `Chan`
+# handles so methods never mutate `self` fields and can be invoked directly on read-only parameters
+# inside `pure fn` and multi-core `parallel {}` workers.
+#
+# Import with: `use std/sync allow alloc`
+
+allow alloc
+
+use std/mem
+
+# -----------------------------------------------------------------------------
+# 0. Internal Helpers
+# -----------------------------------------------------------------------------
+
+pure fn _sync_i64_min() int {
+    return (-9223372036854775807) - 1
+}
+
+fn _sync_zeros_i64(n: int)[int] {
+    buf = ints_new(n)
+    for i in 0..n {
+        ints_set(buf, i, 0)
+    }
+    return buf
+}
+
+# -----------------------------------------------------------------------------
+# 1. AtomicCounter (64 B cache-line padded single i64 slot)
+# -----------------------------------------------------------------------------
+
+record AtomicCounter {
+    slots: [int]
+    check len(slots) >= 8
+
+    pure fn load() int {
+        return atomic_load_i64(slots, 0)
+    }
+
+    pure fn store(v: int) {
+        _ = atomic_store_i64(slots, 0, v)
+    }
+
+    # Atomically adds `delta` (wrapping i64) and returns the previous value.
+    pure fn fetch_add(delta: int) int {
+        return atomic_add_i64(slots, 0, delta)
+    }
+
+    # Atomically subtracts `delta` (wrapping i64) and returns the previous value.
+    pure fn fetch_sub(delta: int) int {
+        return atomic_add_i64(slots, 0, 0 -% delta)
+    }
+
+    # Atomically increments by 1 (wrapping i64) and returns the new value.
+    pure fn inc() int {
+        return atomic_add_i64(slots, 0, 1) +% 1
+    }
+
+    # Atomically decrements by 1 (wrapping i64) and returns the new value.
+    pure fn dec() int {
+        return atomic_add_i64(slots, 0, -1) -% 1
+    }
+
+    pure fn cas(expected: int, desired: int) bool {
+        return atomic_cas_i64(slots, 0, expected, desired)
+    }
+
+    pure fn swap(desired: int) int {
+        for {
+            cur = atomic_load_i64(slots, 0)
+            if atomic_cas_i64(slots, 0, cur, desired) {
+                return cur
+            }
+        }
+        return 0
+    }
+}
+
+fn atomic_counter_new(init: int) AtomicCounter {
+    s = _sync_zeros_i64(8)
+    _ = atomic_store_i64(s, 0, init)
+    return AtomicCounter(slots: s)
+}
+
+# -----------------------------------------------------------------------------
+# 2. AtomicFlag (64 B cache-line padded boolean 0|1 flag)
+# -----------------------------------------------------------------------------
+
+record AtomicFlag {
+    slots: [int]
+    check len(slots) >= 8
+
+    pure fn is_set() bool {
+        return atomic_load_i64(slots, 0) != 0
+    }
+
+    pure fn set() {
+        _ = atomic_store_i64(slots, 0, 1)
+    }
+
+    pure fn clear() {
+        _ = atomic_store_i64(slots, 0, 0)
+    }
+
+    # Atomically sets the flag to true and returns its previous boolean value.
+    pure fn test_and_set() bool {
+        if atomic_cas_i64(slots, 0, 0, 1) {
+            return false
+        }
+        for {
+            cur = atomic_load_i64(slots, 0)
+            if cur != 0 {
+                return true
+            }
+            if atomic_cas_i64(slots, 0, 0, 1) {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+fn atomic_flag_new(init: bool) AtomicFlag {
+    s = _sync_zeros_i64(8)
+    if init {
+        _ = atomic_store_i64(s, 0, 1)
+    }
+    return AtomicFlag(slots: s)
+}
+
+# -----------------------------------------------------------------------------
+# 3. OnceFlag (64 B cache-line padded 0=UNINIT, 1=RUNNING, 2=DONE)
+# -----------------------------------------------------------------------------
+
+record OnceFlag {
+    slots: [int]
+    check len(slots) >= 8
+
+    pure fn try_begin() bool {
+        return atomic_cas_i64(slots, 0, 0, 1)
+    }
+
+    pure fn finish() {
+        _ = atomic_store_i64(slots, 0, 2)
+    }
+
+    pure fn wait() {
+        for atomic_load_i64(slots, 0) != 2 {}
+    }
+
+    pure fn is_done() bool {
+        return atomic_load_i64(slots, 0) == 2
+    }
+}
+
+fn once_flag_new() OnceFlag {
+    s = _sync_zeros_i64(8)
+    return OnceFlag(slots: s)
+}
+
+# -----------------------------------------------------------------------------
+# 4. SpinBarrier (Cyclic reusable generation barrier; stride-8 padded slots)
+#    slots[0] = arrived counter, slots[8] = generation counter
+# -----------------------------------------------------------------------------
+
+record SpinBarrier {
+    parties: int
+    slots: [int]
+    check (parties >= 1) and (parties <= 1024)
+    check len(slots) >= 16
+
+    # Blocks until all `parties` threads arrive. Returns `true` to the single
+    # leader (last arriver) for this generation, and `false` to all peers.
+    # Contract: exact `parties` threads (`<= sys_cores()`) must participate per
+    # generation (under- or over-subscribing will deadlock the spin-wait).
+    pure fn wait() bool {
+        my_gen = atomic_load_i64(slots, 8)
+        prev = atomic_add_i64(slots, 0, 1)
+        if (prev +% 1) == parties {
+            _ = atomic_store_i64(slots, 0, 0)
+            _ = atomic_store_i64(slots, 8, my_gen +% 1)
+            return true
+        }
+        for atomic_load_i64(slots, 8) == my_gen {}
+        return false
+    }
+}
+
+fn spin_barrier_new(parties_in: int) SpinBarrier ! str {
+    if (parties_in < 1) or (parties_in > 1024) {
+        fail "SpinBarrier parties must be in 1..1024"
+    }
+    s = _sync_zeros_i64(16)
+    return SpinBarrier(parties: parties_in, slots: s)
+}
+
+# -----------------------------------------------------------------------------
+# 5. SpscRingInt (Wait-free Lamport SPSC ring, full 64-bit int domain)
+#    ctrl[0] = head, ctrl[8] = tail, ctrl[16] = drops, ctrl[24] = closed
+# -----------------------------------------------------------------------------
+
+record SpscRingInt {
+    cap: int
+    mask: int
+    buf: [int]
+    ctrl: [int]
+    check (cap >= 2) and (cap <= 16777216)
+    check mask == (cap - 1)
+    check (len(buf) >= cap) and (len(ctrl) >= 32)
+
+    pure fn try_push(val: int) bool {
+        if atomic_load_i64(ctrl, 24) != 0 {
+            _ = atomic_add_i64(ctrl, 16, 1)
+            return false
+        }
+        tail = atomic_load_i64(ctrl, 8)
+        head = atomic_load_i64(ctrl, 0)
+        used = tail -% head
+        if (used < 0) or (used >= cap) {
+            _ = atomic_add_i64(ctrl, 16, 1)
+            return false
+        }
+        ints_set(buf, tail & mask, val)
+        _ = atomic_store_i64(ctrl, 8, tail +% 1)
+        return true
+    }
+
+    # Full 64-bit pop (including INT64_MIN) writing the value into `out1[0]`.
+    pure fn try_pop(out1: [int]) bool {
+        if len(out1) < 1 { return false }
+        head = atomic_load_i64(ctrl, 0)
+        tail = atomic_load_i64(ctrl, 8)
+        if head == tail { return false }
+        ints_set(out1, 0, buf[head & mask])
+        _ = atomic_store_i64(ctrl, 0, head +% 1)
+        return true
+    }
+
+    # Convenience optional pop (note: SparLang `int?` reserves INT64_MIN for `none`).
+    pure fn try_pop_opt() int? {
+        head = atomic_load_i64(ctrl, 0)
+        tail = atomic_load_i64(ctrl, 8)
+        if head == tail { return none }
+        val = buf[head & mask]
+        _ = atomic_store_i64(ctrl, 0, head +% 1)
+        return val
+    }
+
+    pure fn len_approx() int {
+        head = atomic_load_i64(ctrl, 0)
+        tail = atomic_load_i64(ctrl, 8)
+        n = tail -% head
+        if n < 0 { return 0 }
+        if n > cap { return cap }
+        return n
+    }
+
+    pure fn capacity() int {
+        return cap
+    }
+
+    pure fn is_empty() bool {
+        return len_approx() == 0
+    }
+
+    pure fn is_full() bool {
+        return len_approx() >= cap
+    }
+
+    pure fn close() {
+        _ = atomic_store_i64(ctrl, 24, 1)
+    }
+
+    pure fn is_closed() bool {
+        return atomic_load_i64(ctrl, 24) != 0
+    }
+
+    pure fn dropped_count() int {
+        return atomic_load_i64(ctrl, 16)
+    }
+}
+
+fn spsc_ring_int_new(cap_pow2: int) SpscRingInt ! str {
+    if (cap_pow2 < 2) or (cap_pow2 > 16777216) {
+        fail "SpscRingInt capacity must be a power of two in 2..16777216"
+    }
+    if not mem_is_pow2(cap_pow2) {
+        fail "SpscRingInt capacity must be a power of two"
+    }
+    buf = ints_new(cap_pow2)
+    ctrl = _sync_zeros_i64(32)
+    return SpscRingInt(cap: cap_pow2, mask: cap_pow2 - 1, buf: buf, ctrl: ctrl)
+}
+
+# -----------------------------------------------------------------------------
+# 6. SpscRingBytes (Zero-copy, zero-allocation fixed-slot byte-frame ring)
+#    ctrl[0] = head, ctrl[8] = tail, ctrl[16] = drops, ctrl[24] = closed
+# -----------------------------------------------------------------------------
+
+record SpscRingBytes {
+    cap: int
+    mask: int
+    slot_bytes: int
+    slab: bytes
+    lens: [int]
+    ctrl: [int]
+    check (cap >= 2) and (cap <= 16777216)
+    check mask == (cap - 1)
+    check slot_bytes >= 1
+    check ((len(lens) >= cap) and (len(ctrl) >= 32)) and (len(slab) >= (cap * slot_bytes))
+
+    pure fn try_push_bytes(src: bytes, src_off: int, n: int) bool {
+        if (n < 0) or (n > slot_bytes) { return false }
+        if not mem_has_range(src, src_off, n) { return false }
+        if atomic_load_i64(ctrl, 24) != 0 {
+            _ = atomic_add_i64(ctrl, 16, 1)
+            return false
+        }
+        tail = atomic_load_i64(ctrl, 8)
+        head = atomic_load_i64(ctrl, 0)
+        used = tail -% head
+        if (used < 0) or (used >= cap) {
+            _ = atomic_add_i64(ctrl, 16, 1)
+            return false
+        }
+        slot = tail & mask
+        dst_off = slot * slot_bytes
+        if n > 0 {
+            if not mem_copy_range(slab, dst_off, src, src_off, n) {
+                return false
+            }
+        }
+        ints_set(lens, slot, n)
+        _ = atomic_store_i64(ctrl, 8, tail +% 1)
+        return true
+    }
+
+    # Returns byte offset in `slab` for zero-copy in-place writes, or -1 if full/closed.
+    pure fn try_acquire_write_slot() int {
+        if atomic_load_i64(ctrl, 24) != 0 { return -1 }
+        tail = atomic_load_i64(ctrl, 8)
+        head = atomic_load_i64(ctrl, 0)
+        used = tail -% head
+        if (used < 0) or (used >= cap) { return -1 }
+        return (tail & mask) * slot_bytes
+    }
+
+    # Publishes the currently acquired write slot with frame length `n` (0..slot_bytes).
+    pure fn commit_write_slot(n: int) bool {
+        if (n < 0) or (n > slot_bytes) { return false }
+        if atomic_load_i64(ctrl, 24) != 0 {
+            _ = atomic_add_i64(ctrl, 16, 1)
+            return false
+        }
+        tail = atomic_load_i64(ctrl, 8)
+        head = atomic_load_i64(ctrl, 0)
+        used = tail -% head
+        if (used < 0) or (used >= cap) {
+            _ = atomic_add_i64(ctrl, 16, 1)
+            return false
+        }
+        ints_set(lens, tail & mask, n)
+        _ = atomic_store_i64(ctrl, 8, tail +% 1)
+        return true
+    }
+
+    # Returns byte length of the head frame (0..slot_bytes), or -1 if empty.
+    pure fn peek_len() int {
+        head = atomic_load_i64(ctrl, 0)
+        tail = atomic_load_i64(ctrl, 8)
+        if head == tail { return -1 }
+        n = lens[head & mask]
+        if (n < 0) or (n > slot_bytes) { return -1 }
+        return n
+    }
+
+    # Returns a zero-copy `bytes_view` over the head frame (or empty view if empty).
+    # Contract: the returned zero-copy view aliases the ring slab slot and MUST NOT
+    # be held or read past `commit_pop()` (which releases the slot to the producer).
+    pure fn try_peek_view() bytes {
+        head = atomic_load_i64(ctrl, 0)
+        tail = atomic_load_i64(ctrl, 8)
+        if head == tail { return bytes_view(slab, 0, 0) }
+        slot = head & mask
+        n = lens[slot]
+        if (n < 0) or (n > slot_bytes) { return bytes_view(slab, 0, 0) }
+        off = slot * slot_bytes
+        return bytes_view(slab, off, off + n)
+    }
+
+    # Releases the head frame after inspecting it via `try_peek_view()`.
+    pure fn commit_pop() bool {
+        head = atomic_load_i64(ctrl, 0)
+        tail = atomic_load_i64(ctrl, 8)
+        if head == tail { return false }
+        _ = atomic_store_i64(ctrl, 0, head +% 1)
+        return true
+    }
+
+    # Copies head frame into `dst[dst_off..dst_off+n]` and advances `head`.
+    # Returns `n >= 0` on success, `-1` if empty, `-2` if `dst` is too small.
+    pure fn try_pop_into(dst: bytes, dst_off: int) int {
+        head = atomic_load_i64(ctrl, 0)
+        tail = atomic_load_i64(ctrl, 8)
+        if head == tail { return -1 }
+        slot = head & mask
+        n = lens[slot]
+        if (n < 0) or (n > slot_bytes) { return -1 }
+        if not mem_has_range(dst, dst_off, n) { return -2 }
+        src_off = slot * slot_bytes
+        if n > 0 {
+            if not mem_copy_range(dst, dst_off, slab, src_off, n) {
+                return -2
+            }
+        }
+        _ = atomic_store_i64(ctrl, 0, head +% 1)
+        return n
+    }
+
+    pure fn len_approx() int {
+        head = atomic_load_i64(ctrl, 0)
+        tail = atomic_load_i64(ctrl, 8)
+        n = tail -% head
+        if n < 0 { return 0 }
+        if n > cap { return cap }
+        return n
+    }
+
+    pure fn capacity() int {
+        return cap
+    }
+
+    pure fn is_empty() bool {
+        return len_approx() == 0
+    }
+
+    pure fn is_full() bool {
+        return len_approx() >= cap
+    }
+
+    pure fn close() {
+        _ = atomic_store_i64(ctrl, 24, 1)
+    }
+
+    pure fn is_closed() bool {
+        return atomic_load_i64(ctrl, 24) != 0
+    }
+
+    pure fn dropped_count() int {
+        return atomic_load_i64(ctrl, 16)
+    }
+}
+
+fn spsc_ring_bytes_new(cap_pow2: int, slot_bytes_in: int) SpscRingBytes ! str {
+    if (cap_pow2 < 2) or (cap_pow2 > 16777216) {
+        fail "SpscRingBytes capacity must be a power of two in 2..16777216"
+    }
+    if not mem_is_pow2(cap_pow2) {
+        fail "SpscRingBytes capacity must be a power of two"
+    }
+    if slot_bytes_in < 1 {
+        fail "SpscRingBytes slot_bytes must be >= 1"
+    }
+    if slot_bytes_in > (1073741824 / cap_pow2) {
+        fail "SpscRingBytes total slab size exceeds 1 GiB limit"
+    }
+    total_bytes = cap_pow2 * slot_bytes_in
+    slab = bytes_zeroed(total_bytes)
+    lens = ints_new(cap_pow2)
+    ctrl = _sync_zeros_i64(32)
+    return SpscRingBytes(
+        cap: cap_pow2,
+        mask: cap_pow2 - 1,
+        slot_bytes: slot_bytes_in,
+        slab: slab,
+        lens: lens,
+        ctrl: ctrl
+    )
+}
+
+# -----------------------------------------------------------------------------
+# 7. MpscQueue (Bounded lock-free MPSC/MPMC queue backed by Vyukov `Chan`)
+#    stats[0] = pushed, stats[8] = popped, stats[16] = dropped
+# -----------------------------------------------------------------------------
+
+record MpscQueue {
+    ch: Chan
+    cap: int
+    stats: [int]
+    check (cap >= 1) and (cap <= 1048576)
+    check len(stats) >= 24
+
+    pure fn try_push(val: int) bool {
+        if val == _sync_i64_min() {
+            _ = atomic_add_i64(stats, 16, 1)
+            return false
+        }
+        if chan_try_send(ch, val) {
+            _ = atomic_add_i64(stats, 0, 1)
+            return true
+        }
+        _ = atomic_add_i64(stats, 16, 1)
+        return false
+    }
+
+    pure fn push(val: int) bool {
+        if val == _sync_i64_min() {
+            _ = atomic_add_i64(stats, 16, 1)
+            return false
+        }
+        if chan_send(ch, val) {
+            _ = atomic_add_i64(stats, 0, 1)
+            return true
+        }
+        _ = atomic_add_i64(stats, 16, 1)
+        return false
+    }
+
+    pure fn try_pop() int? {
+        v = chan_try_recv(ch)
+        if v == none { return none }
+        _ = atomic_add_i64(stats, 8, 1)
+        return v
+    }
+
+    pure fn pop() int? {
+        v = chan_recv(ch)
+        if v == none { return none }
+        _ = atomic_add_i64(stats, 8, 1)
+        return v
+    }
+
+    pure fn close() {
+        chan_close(ch)
+    }
+
+    pure fn size() int {
+        return chan_len(ch)
+    }
+
+    pure fn pushed_count() int {
+        return atomic_load_i64(stats, 0)
+    }
+
+    pure fn popped_count() int {
+        return atomic_load_i64(stats, 8)
+    }
+
+    pure fn dropped_count() int {
+        return atomic_load_i64(stats, 16)
+    }
+}
+
+fn mpsc_queue_new(cap_in: int) MpscQueue ! str {
+    if (cap_in < 1) or (cap_in > 1048576) {
+        fail "MpscQueue capacity must be in 1..1048576"
+    }
+    ch = chan_new(cap_in)
+    stats = _sync_zeros_i64(24)
+    return MpscQueue(ch: ch, cap: cap_in, stats: stats)
+}

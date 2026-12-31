@@ -1,0 +1,50 @@
+# std/sparow.spar — Pure Zero-C `.sparow` v2.0 Binary Weight, Contract & DFA Reader, Writer, Signer & File I/O
+# Re-exports read-only `std/sparow_ro` and in-memory packer/signer `std/sparow_pack`, adding file-backed
+# `sparow_pack_file` and `sparow_read_file`.
+#
+# For strictly read-only inference/simulation sandboxes (`0 fs.*`), import `use std/sparow_ro allow alloc`.
+# For zero-filesystem in-memory packing & ML-DSA-65 signing (`0 fs.*`), import `use std/sparow_pack allow alloc`.
+# Import full reader+writer+file I/O with: `use std/sparow allow fs.read, fs.write, alloc`
+
+allow fs.read
+allow fs.write
+allow alloc
+
+use std/sparow_ro allow alloc
+use std/sparow_pack allow alloc
+
+# Private re-export anchor (0 B when unused via function-level DCE): keeps `std/sparow_ro` and
+# `std/sparow_pack` symbols visible to callers of `use std/sparow` under `--strict` (`ISSUE-027`).
+record _SparowReexportAnchor {
+    kind: int
+
+    fn _anchor() int {
+        w = sparow_writer_new(SPAROW_KIND_BASE(), SPAROW_ARCH_DENSE(), 16384)
+        return w.file_kind + kind
+    }
+}
+
+fn sparow_pack_file(path: str, data: bytes) int ! str {
+    if len(path) == 0 {
+        fail "sparow_pack_file: empty path"
+    }
+    rc = fs_write_nofollow(path, data)
+    if rc < 0 {
+        fail "sparow_pack_file: failed to write (or refused symlink) " + path
+    }
+    return len(data)
+}
+
+fn sparow_read_file(path: str) bytes ! str {
+    if len(path) == 0 {
+        fail "sparow_read_file: empty path"
+    }
+    raw = fs_read(path)
+    if len(raw) < 256 {
+        fail "sparow_read_file: unreadable or truncated file " + path
+    }
+    if ((bytes_get(raw, 0) != 83) or (bytes_get(raw, 1) != 80)) or ((bytes_get(raw, 2) != 82) or (bytes_get(raw, 3) != 87)) {
+        fail "sparow_read_file: invalid .sparow magic header in " + path
+    }
+    return sanitize(raw)
+}

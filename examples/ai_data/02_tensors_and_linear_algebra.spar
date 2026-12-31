@@ -1,0 +1,101 @@
+# Step 2: Native Tensors, Copy-on-Write cloning, normalization, and `@` matmul
+# Run with: `./bin/spar run --sandbox examples/ai_data/02_tensors_and_linear_algebra.spar`
+allow stdout
+allow alloc
+
+run {
+    print("=== Step 2: Native Tensors & Linear-Layer Projection ===")
+
+    # 1. Build a 4x3 feature batch: [latency_ms, cpu_pct, err_pct]
+    raw = tensor_zeros(4, 3)
+    tensor_set(raw, 0, 0, 100.0)
+    tensor_set(raw, 0, 1, 20.0)
+    tensor_set(raw, 0, 2, 0.5)
+
+    tensor_set(raw, 1, 0, 160.0)
+    tensor_set(raw, 1, 1, 50.0)
+    tensor_set(raw, 1, 2, 1.5)
+
+    tensor_set(raw, 2, 0, 220.0)
+    tensor_set(raw, 2, 1, 80.0)
+    tensor_set(raw, 2, 2, 3.0)
+
+    tensor_set(raw, 3, 0, 120.0)
+    tensor_set(raw, 3, 1, 30.0)
+    tensor_set(raw, 3, 2, 1.0)
+
+    # 2. Copy-on-Write (CoW) clone: zero-copy until mutated
+    work = tensor_clone(raw)
+    shared_before = tensor_data_ptr(raw) == tensor_data_ptr(work)
+    rc_before = tensor_refcount(raw)
+
+    # Mutate one outlier in the clone -> triggers CoW detach, leaving `raw` untouched
+    tensor_set(work, 2, 2, 3.5)
+    shared_after = tensor_data_ptr(raw) == tensor_data_ptr(work)
+    print("CoW clone: shared_before={shared_before} (refcount={rc_before}) -> shared_after_write={shared_after}")
+    print("  original raw[2,2]={tensor_get(raw, 2, 2)} | cloned work[2,2]={tensor_get(work, 2, 2)}")
+
+    # 3. Feature normalization: center by per-column mean and scale by inverse std
+    means = tensor_zeros(4, 3)
+    inv_scales = tensor_zeros(4, 3)
+    for c in 0..3 {
+        col_sum = 0.0
+        for r in 0..4 {
+            col_sum = col_sum + tensor_get(work, r, c)
+        }
+        mu = col_sum / 4.0
+        inv_s = 1.0
+        if c == 0 { inv_s = 0.02 }
+        elif c == 1 { inv_s = 0.04 }
+        else { inv_s = 1.0 }
+        for r in 0..4 {
+            tensor_set(means, r, c, mu)
+            tensor_set(inv_scales, r, c, inv_s)
+        }
+    }
+    centered = tensor_sub(work, means)
+    x_norm = tensor_mul(centered, inv_scales)
+
+    # 4. Linear-layer projection: scores = (x_norm @ weights) + bias -> 4x2 [healthy, alert]
+    weights = tensor_zeros(3, 2)
+    tensor_set(weights, 0, 0, -0.6)
+    tensor_set(weights, 0, 1, 0.7)
+    tensor_set(weights, 1, 0, -0.5)
+    tensor_set(weights, 1, 1, 0.6)
+    tensor_set(weights, 2, 0, -0.8)
+    tensor_set(weights, 2, 1, 0.9)
+
+    bias = tensor_zeros(4, 2)
+    for r in 0..4 {
+        tensor_set(bias, r, 0, 0.30)
+        tensor_set(bias, r, 1, -0.10)
+    }
+
+    projected = x_norm @ weights
+    scores = tensor_add(projected, bias)
+    calibrated = tensor_scale_add(scores, 1.0, 0.0)
+
+    print("Linear projection (4 samples -> [healthy, alert]):")
+    for r in 0..4 {
+        h = tensor_get(calibrated, r, 0)
+        a = tensor_get(calibrated, r, 1)
+        label = "HEALTHY"
+        if a > h { label = "ALERT" }
+        print("  sample {r}: healthy={h} alert={a} -> {label}")
+    }
+    print("Total score checksum: {tensor_sum(calibrated)}")
+
+    # 5. Deterministic memory cleanup (zero GC)
+    tensor_free(raw)
+    tensor_free(work)
+    tensor_free(means)
+    tensor_free(inv_scales)
+    tensor_free(centered)
+    tensor_free(x_norm)
+    tensor_free(weights)
+    tensor_free(bias)
+    tensor_free(projected)
+    tensor_free(scores)
+    tensor_free(calibrated)
+    print("All 11 tensors freed deterministically.")
+}

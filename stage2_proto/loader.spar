@@ -1,0 +1,753 @@
+# stage2_proto/loader.spar — Wave 26D Hardened Multi-Module DAG Loader & Per-Module Capability Attenuator
+# Zero C, Zero LLVM, 100% Pure SparLang!
+#
+# Security & Soundness Guarantees (Post-Red-Team 080428d1 — 10/10 Closed):
+#   - True Per-Module Capability Enforcement (C1): Emits `[start_byte, end_byte, eff_caps]` spans
+#     into `mod_spans` so `frontend.spar` checks every function against its OWNING module's attenuated
+#     capabilities (a `use evil allow(none)` dependency cannot inherit root's `stdout`/`alloc`!).
+#   - Token-Level Scanner Matching `s2_lex` (C2/C3/H2): Handles `\r` whitespace, multiline strings,
+#     same-line `allow`/`use` after `}`, comma-separated `allow cap1 [budget], cap2`, rejects trailing
+#     garbage (`{` etc.) on directives, and NEVER lets stripped lines poison `brace_depth`.
+#   - Entrypoint Protection (H1): Rejects top-level `run` blocks and `fn main` in imported modules.
+#   - Symlink & TOCTOU Hardening (H3/M3): Probes directly via `fs_read_nofollow` (fail-closed on
+#     symlinks `-2`, non-regular `-3`, >4MB `-4`, empty `0`), searches `entry_dir -> validated $SPAR_HOME -> CWD (only if entry_dir=="")`,
+#     canonicalizes module keys, enforces 16 MB aggregate merged cap, and returns exact bytes on single-file fast path (L1).
+#   - Strict `use` Grammar (M1): Segment start `[A-Za-z_]` (no leading `-`), strict delimiter after `allow`,
+#     >=1 cap, strict commas, `none` mutually exclusive, zero trailing tokens.
+
+allow fs.read
+allow env
+allow alloc
+
+# Capability bitmask constants matching `stage2_proto/frontend.spar`:
+#   bit0=stdout(1), bit1=alloc(2), bit2=fs.read(4), bit3=fs.write(8), bit4=env(16), bit5=clock(32), bit6=net(64), bit7=proc(128)
+pure fn s2l_cap_bit(src: bytes, pos: int, slen: int) int {
+    if slen <= 0 or pos < 0 or (pos + slen) > len(src) { return -1 }
+    if slen == 6 and bytes_get(src, pos) == 115 and bytes_get(src, pos + 1) == 116 and bytes_get(src, pos + 2) == 100 and bytes_get(src, pos + 3) == 111 and bytes_get(src, pos + 4) == 117 and bytes_get(src, pos + 5) == 116 {
+        return 1
+    }
+    if slen == 5 and bytes_get(src, pos) == 97 and bytes_get(src, pos + 1) == 108 and bytes_get(src, pos + 2) == 108 and bytes_get(src, pos + 3) == 111 and bytes_get(src, pos + 4) == 99 {
+        return 2
+    }
+    if slen == 7 and bytes_get(src, pos) == 102 and bytes_get(src, pos + 1) == 115 and bytes_get(src, pos + 2) == 46 and bytes_get(src, pos + 3) == 114 and bytes_get(src, pos + 4) == 101 and bytes_get(src, pos + 5) == 97 and bytes_get(src, pos + 6) == 100 {
+        return 4
+    }
+    if slen == 8 and bytes_get(src, pos) == 102 and bytes_get(src, pos + 1) == 115 and bytes_get(src, pos + 2) == 46 and bytes_get(src, pos + 3) == 119 and bytes_get(src, pos + 4) == 114 and bytes_get(src, pos + 5) == 105 and bytes_get(src, pos + 6) == 116 and bytes_get(src, pos + 7) == 101 {
+        return 8
+    }
+    if slen == 3 and bytes_get(src, pos) == 101 and bytes_get(src, pos + 1) == 110 and bytes_get(src, pos + 2) == 118 {
+        return 16
+    }
+    if slen == 5 and bytes_get(src, pos) == 99 and bytes_get(src, pos + 1) == 108 and bytes_get(src, pos + 2) == 111 and bytes_get(src, pos + 3) == 99 and bytes_get(src, pos + 4) == 107 {
+        return 32
+    }
+    if slen == 3 and bytes_get(src, pos) == 110 and bytes_get(src, pos + 1) == 101 and bytes_get(src, pos + 2) == 116 {
+        return 64
+    }
+    if slen == 4 and bytes_get(src, pos) == 112 and bytes_get(src, pos + 1) == 114 and bytes_get(src, pos + 2) == 111 and bytes_get(src, pos + 3) == 99 {
+        return 128
+    }
+    return -1
+}
+
+pure fn s2l_is_hws(c: int) int {
+    if c == 32 or c == 9 or c == 13 { return 1 }
+    return 0
+}
+
+pure fn s2l_is_alpha(c: int) int {
+    if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 { return 1 }
+    return 0
+}
+
+pure fn s2l_is_dig(c: int) int {
+    if c >= 48 and c <= 57 { return 1 }
+    return 0
+}
+
+pure fn s2l_is_ident_char(c: int) int {
+    if s2l_is_alpha(c) == 1 or s2l_is_dig(c) == 1 { return 1 }
+    return 0
+}
+
+pure fn s2l_is_mod_char(c: int) int {
+    if s2l_is_ident_char(c) == 1 or c == 47 or c == 45 { return 1 }
+    return 0
+}
+
+# Strict module specifier validation (M1):
+# Rejects empty, leading/trailing '/', '//', '.', '..', NUL, control bytes, non-[A-Za-z0-9_/-],
+# and requires EVERY path segment to start with [A-Za-z_] (rejects leading '-' or digit).
+pure fn s2l_valid_mod_spec(buf: bytes, pos: int, slen: int) int {
+    if slen <= 0 or slen > 160 or pos < 0 or (pos + slen) > len(buf) { return 0 }
+    if bytes_get(buf, pos) == 47 or bytes_get(buf, pos + slen - 1) == 47 { return 0 }
+    seg_start = 1
+    for i in 0..slen {
+        c = bytes_get(buf, pos + i)
+        if s2l_is_mod_char(c) == 0 { return 0 }
+        if c == 47 {
+            if seg_start == 1 { return 0 }
+            seg_start = 1
+        } else {
+            if seg_start == 1 and s2l_is_alpha(c) == 0 { return 0 }
+            seg_start = 0
+        }
+    }
+    return 1
+}
+
+pure fn s2l_bytes_eq_str(buf: bytes, pos: int, slen: int, s: str) int {
+    if slen != len(s) or pos < 0 or (pos + slen) > len(buf) { return 0 }
+    for i in 0..slen {
+        if bytes_get(buf, pos + i) != str_byte(s, i) { return 0 }
+    }
+    return 1
+}
+
+pure fn s2l_valid_dir_path(p: str) int {
+    n = len(p)
+    if n <= 0 or n > 256 or str_byte(p, 0) != 47 { return 0 }
+    for i in 0..n {
+        c = str_byte(p, i)
+        if c < 32 or c == 127 { return 0 }
+        if c == 46 and (i + 1) < n and str_byte(p, i + 1) == 46 { return 0 }
+    }
+    return 1
+}
+
+fn s2l_dir_of(p: str) str {
+    n = len(p)
+    last = -1
+    for i in 0..n {
+        if str_byte(p, i) == 47 { last = i }
+    }
+    if last < 0 { return "" }
+    if last == 0 { return "/" }
+    return str_slice(p, 0, last)
+}
+
+fn s2l_join_path(dir: str, rel: str) str {
+    if len(dir) == 0 { return rel }
+    if len(dir) == 1 and str_byte(dir, 0) == 47 { return "/" + rel }
+    if str_byte(dir, len(dir) - 1) == 47 { return dir + rel }
+    return dir + "/" + rel
+}
+
+# Normalize path for canonical module key (strips leading "./", collapses "//" & "/./")
+fn s2l_canon_path(p: str) str {
+    n = len(p)
+    out = bytes_new(n + 1)
+    i = 0
+    for (i + 1) < n and str_byte(p, i) == 46 and str_byte(p, i + 1) == 47 {
+        i += 2
+    }
+    prev_slash = 0
+    for i < n {
+        c = str_byte(p, i)
+        if c == 47 {
+            if prev_slash == 0 { bytes_push(out, 47) }
+            prev_slash = 1
+            i += 1
+            for (i + 1) < n and str_byte(p, i) == 46 and str_byte(p, i + 1) == 47 {
+                i += 2
+            }
+            continue
+        }
+        prev_slash = 0
+        bytes_push(out, c)
+        i += 1
+    }
+    return bytes_take_str(out)
+}
+
+fn s2l_set_err(err_out: bytes, msg: str) {
+    if len(err_out) == 0 {
+        _ = bytes_push_str(err_out, msg)
+    }
+}
+
+# Validate optional `alloc` budget token (digits + optional B|KB|MB|GB). Returns new cursor or -1 on invalid.
+pure fn s2l_skip_alloc_budget(src: bytes, pos_in: int, n: int) int {
+    q = pos_in
+    for q < n and s2l_is_hws(bytes_get(src, q)) == 1 { q += 1 }
+    if q >= n or s2l_is_dig(bytes_get(src, q)) == 0 { return pos_in }
+    ds = q
+    for q < n and s2l_is_dig(bytes_get(src, q)) == 1 { q += 1 }
+    if q == ds { return pos_in }
+    us = q
+    for q < n and s2l_is_alpha(bytes_get(src, q)) == 1 { q += 1 }
+    ul = q - us
+    if ul == 0 { return q }
+    if s2l_bytes_eq_str(src, us, ul, "B") == 1 or s2l_bytes_eq_str(src, us, ul, "KB") == 1 or s2l_bytes_eq_str(src, us, ul, "MB") == 1 or s2l_bytes_eq_str(src, us, ul, "GB") == 1 {
+        return q
+    }
+    return -1
+}
+
+# Parse a top-level `allow <cap1> [budget], <cap2> ...` directive starting at `pos_after_allow` (matching frontend.spar!).
+# Returns end byte index (at `\n`, `;`, or EOF), writes mask into `mask_box[0]`, or returns -1 on error (under `strict_unknown == 1`).
+fn s2l_parse_allow_stmt(src: bytes, pos_after_allow: int, strict_unknown: int, mask_box: [int], err_out: bytes) int {
+    n = len(src)
+    q = pos_after_allow
+    mask = 0
+    cap_cnt = 0
+    for q < n {
+        for q < n and s2l_is_hws(bytes_get(src, q)) == 1 { q += 1 }
+        if q >= n or bytes_get(src, q) == 10 or bytes_get(src, q) == 59 { break }
+        if bytes_get(src, q) == 35 {
+            for q < n and bytes_get(src, q) != 10 { q += 1 }
+            break
+        }
+        cs = q
+        for q < n and (s2l_is_ident_char(bytes_get(src, q)) == 1 or bytes_get(src, q) == 46) { q += 1 }
+        clen = q - cs
+        if clen <= 0 {
+            if strict_unknown == 1 {
+                s2l_set_err(err_out, "spar2: invalid token in allow directive")
+                return -1
+            }
+            for q < n and bytes_get(src, q) != 10 and bytes_get(src, q) != 59 { q += 1 }
+            break
+        }
+        bit = s2l_cap_bit(src, cs, clen)
+        if bit < 0 {
+            if strict_unknown == 1 {
+                s2l_set_err(err_out, "spar2: unknown allow capability in imported module")
+                return -1
+            }
+        } else {
+            mask = mask | bit
+        }
+        cap_cnt += 1
+        if bit == 2 {
+            qb = s2l_skip_alloc_budget(src, q, n)
+            if qb < 0 {
+                if strict_unknown == 1 {
+                    s2l_set_err(err_out, "spar2: invalid alloc budget unit in allow directive")
+                    return -1
+                }
+                for q < n and bytes_get(src, q) != 10 and bytes_get(src, q) != 59 { q += 1 }
+                break
+            }
+            q = qb
+        }
+        for q < n and s2l_is_hws(bytes_get(src, q)) == 1 { q += 1 }
+        if q < n and bytes_get(src, q) == 44 {
+            q += 1
+            continue
+        }
+        if q < n and bytes_get(src, q) == 35 {
+            for q < n and bytes_get(src, q) != 10 { q += 1 }
+            break
+        }
+        if q >= n or bytes_get(src, q) == 10 or bytes_get(src, q) == 59 { break }
+        if strict_unknown == 1 {
+            s2l_set_err(err_out, "spar2: unexpected trailing token in allow directive")
+            return -1
+        }
+        for q < n and bytes_get(src, q) != 10 and bytes_get(src, q) != 59 { q += 1 }
+        break
+    }
+    if cap_cnt == 0 and strict_unknown == 1 {
+        s2l_set_err(err_out, "spar2: empty allow directive in imported module")
+        return -1
+    }
+    ints_set(mask_box, 0, mask)
+    return q
+}
+
+# Strict `use <mod> [allow (<caps>) | allow <caps>]` parser (M1 + C2.2).
+# Writes `[ms, mlen]` to `span_box[0..1]` and `grant_box[0]` (-1 if unattenuated else cap mask).
+# Returns end byte index (at `\n`, `;`, or EOF), or -1 on error.
+fn s2l_parse_use_stmt(src: bytes, pos_after_use: int, span_box: [int], grant_box: [int], err_out: bytes) int {
+    n = len(src)
+    q = pos_after_use
+    if q >= n or s2l_is_hws(bytes_get(src, q)) == 0 {
+        s2l_set_err(err_out, "spar2: malformed use directive")
+        return -1
+    }
+    for q < n and s2l_is_hws(bytes_get(src, q)) == 1 { q += 1 }
+    ms = q
+    for q < n and s2l_is_hws(bytes_get(src, q)) == 0 and bytes_get(src, q) != 10 and bytes_get(src, q) != 59 and bytes_get(src, q) != 35 {
+        q += 1
+    }
+    mlen = q - ms
+    if s2l_valid_mod_spec(src, ms, mlen) == 0 {
+        s2l_set_err(err_out, "spar2: invalid or unsafe module path in use directive")
+        return -1
+    }
+    ints_set(span_box, 0, ms)
+    ints_set(span_box, 1, mlen)
+    ints_set(grant_box, 0, -1)
+
+    for q < n and s2l_is_hws(bytes_get(src, q)) == 1 { q += 1 }
+    if q >= n or bytes_get(src, q) == 10 or bytes_get(src, q) == 59 { return q }
+    if bytes_get(src, q) == 35 {
+        for q < n and bytes_get(src, q) != 10 { q += 1 }
+        return q
+    }
+
+    # Optional `allow` clause: MUST be delimited by horizontal whitespace or '(' (rejects `allowalloc`!)
+    if (n - q) < 5 or s2l_bytes_eq_str(src, q, 5, "allow") == 0 {
+        s2l_set_err(err_out, "spar2: unexpected trailing tokens in use directive")
+        return -1
+    }
+    q += 5
+    if q >= n or (s2l_is_hws(bytes_get(src, q)) == 0 and bytes_get(src, q) != 40) {
+        s2l_set_err(err_out, "spar2: expected whitespace or '(' after allow in use directive")
+        return -1
+    }
+    for q < n and s2l_is_hws(bytes_get(src, q)) == 1 { q += 1 }
+    has_paren = 0
+    if q < n and bytes_get(src, q) == 40 { has_paren = 1; q += 1 }
+
+    gmask = 0
+    seen_none = 0
+    seen_cap = 0
+    expect_cap = 1
+    for q < n {
+        for q < n and s2l_is_hws(bytes_get(src, q)) == 1 { q += 1 }
+        if q >= n or bytes_get(src, q) == 10 or bytes_get(src, q) == 59 { break }
+        if bytes_get(src, q) == 35 {
+            for q < n and bytes_get(src, q) != 10 { q += 1 }
+            break
+        }
+        if has_paren == 1 and bytes_get(src, q) == 41 {
+            q += 1
+            has_paren = 2
+            break
+        }
+        if expect_cap == 0 {
+            if bytes_get(src, q) == 44 {
+                q += 1
+                expect_cap = 1
+                continue
+            }
+            s2l_set_err(err_out, "spar2: expected ',' between capabilities in use ... allow(...)")
+            return -1
+        }
+        cs = q
+        for q < n and (s2l_is_ident_char(bytes_get(src, q)) == 1 or bytes_get(src, q) == 46) { q += 1 }
+        if q == cs {
+            s2l_set_err(err_out, "spar2: invalid capability in use ... allow(...)")
+            return -1
+        }
+        if s2l_bytes_eq_str(src, cs, q - cs, "none") == 1 {
+            seen_none = 1
+        } else {
+            bit = s2l_cap_bit(src, cs, q - cs)
+            if bit < 0 {
+                s2l_set_err(err_out, "spar2: unknown capability in use ... allow(...)")
+                return -1
+            }
+            gmask = gmask | bit
+            seen_cap += 1
+        }
+        expect_cap = 0
+    }
+    if has_paren == 1 {
+        s2l_set_err(err_out, "spar2: unclosed '(' in use ... allow(...)")
+        return -1
+    }
+    if expect_cap == 1 or (seen_none == 0 and seen_cap == 0) {
+        s2l_set_err(err_out, "spar2: empty or trailing-comma capability list in use ... allow(...)")
+        return -1
+    }
+    if seen_none == 1 and seen_cap > 0 {
+        s2l_set_err(err_out, "spar2: 'none' cannot be combined with other capabilities in use ... allow(...)")
+        return -1
+    }
+    # Reject ANY non-comment trailing tokens after ')' (closes C2.2 trailing '{'!)
+    for q < n and s2l_is_hws(bytes_get(src, q)) == 1 { q += 1 }
+    if q < n and bytes_get(src, q) == 35 {
+        for q < n and bytes_get(src, q) != 10 { q += 1 }
+    }
+    if q < n and bytes_get(src, q) != 10 and bytes_get(src, q) != 59 {
+        s2l_set_err(err_out, "spar2: unexpected trailing tokens after use directive")
+        return -1
+    }
+    ints_set(grant_box, 0, gmask)
+    return q
+}
+
+# Flat key table helpers
+pure fn s2l_find_mod(key_buf: bytes, key_off: [int], key_len: [int], cnt: int, mod_key: str) int {
+    for idx in 0..cnt {
+        if s2l_bytes_eq_str(key_buf, key_off[idx], key_len[idx], mod_key) == 1 {
+            return idx
+        }
+    }
+    return -1
+}
+
+fn s2l_extract_str(src: bytes, pos: int, slen: int) str {
+    tmp = bytes_new(slen)
+    for k in 0..slen { bytes_push(tmp, bytes_get(src, pos + k)) }
+    return bytes_take_str(tmp)
+}
+
+# Direct nofollow file read with distinct fail-closed error diagnostics (H3 + M3):
+# Returns bytes len > 0 on valid regular file, or sets `rc_box[0]` = -1 (not found) / -2 (symlink) / -3 (non-regular) / -4 (>4MB) / 0 (empty).
+fn s2l_try_read_file(path: str, rc_box: [int], err_out: bytes) bytes {
+    raw = sanitize(fs_read_nofollow(path, 4194304))
+    n = len(raw)
+    ints_set(rc_box, 0, n)
+    if n == -2 { s2l_set_err(err_out, "spar2: symlink refused in module path: " + path) }
+    elif n == -3 { s2l_set_err(err_out, "spar2: non-regular file refused in module path: " + path) }
+    elif n == -4 { s2l_set_err(err_out, "spar2: module exceeds 4MB limit: " + path) }
+    elif n == 0 { s2l_set_err(err_out, "spar2: empty module file: " + path) }
+    return raw
+}
+
+# Probe module without symlink/TOCTOU `fs_stat_size` (H3):
+# Search order: `entry_dir` -> validated `$SPAR_HOME` -> CWD (ONLY when `entry_dir == ""`!).
+fn s2l_read_mod_file(mod_spec: str, entry_dir: str, spar_home: str, path_out: bytes, rc_box: [int], err_out: bytes) bytes {
+    rel = mod_spec + ".spar"
+    if len(entry_dir) > 0 {
+        c1 = s2l_join_path(entry_dir, rel)
+        b1 = s2l_try_read_file(c1, rc_box, err_out)
+        if rc_box[0] != -1 {
+            if rc_box[0] > 0 { _ = bytes_push_str(path_out, c1) }
+            return b1
+        }
+    }
+    if len(spar_home) > 0 {
+        c2 = s2l_join_path(spar_home, rel)
+        b2 = s2l_try_read_file(c2, rc_box, err_out)
+        if rc_box[0] != -1 {
+            if rc_box[0] > 0 { _ = bytes_push_str(path_out, c2) }
+            return b2
+        }
+    }
+    if len(entry_dir) == 0 {
+        b3 = s2l_try_read_file(rel, rc_box, err_out)
+        if rc_box[0] != -1 {
+            if rc_box[0] > 0 { _ = bytes_push_str(path_out, rel) }
+            return b3
+        }
+    }
+    s2l_set_err(err_out, "spar2: module not found: " + mod_spec)
+    ints_set(rc_box, 0, -1)
+    return bytes_new(0)
+}
+
+# Single-pass token-level module analyzer & sanitizer (matching `s2_lex` 100% — closes C2/C3/H1/H2/M1!):
+#   - Computes `decl_caps_box[0]`
+#   - Collects all `use` imports into `use_spans[k*3 + {0:ms, 1:mlen, 2:grant}]`, `use_cnt_box[0]`
+#   - Emits clean body bytes into `clean_body` (with top-level `use` and `allow` stripped!)
+#   - For `is_root == 1`, hoists ONLY true top-level `brace_depth == 0` `allow` statements into `root_allows`!
+#   - For `is_root == 0`, REJECTS top-level `run` blocks and `fn main`!
+fn s2l_analyze_module(
+    src: bytes,
+    is_root: int,
+    decl_caps_box: [int],
+    use_spans: [int],
+    use_cnt_box: [int],
+    root_allows: bytes,
+    clean_body: bytes,
+    err_out: bytes
+) int {
+    n = len(src)
+    i = 0
+    brace_depth = 0
+    decl_caps = 0
+    ucnt = 0
+    strict_u = 1
+    if is_root == 1 { strict_u = 0 }
+    mask_box = ints_new(1)
+    span_box = ints_new(2)
+    grant_box = ints_new(1)
+    prev_was_fn = 0
+
+    for i < n {
+        c = bytes_get(src, i)
+        # 1. Comment `# ... \n`: copy verbatim (never touches brace_depth!)
+        if c == 35 {
+            for i < n and bytes_get(src, i) != 10 {
+                bytes_push(clean_body, bytes_get(src, i))
+                i += 1
+            }
+            continue
+        }
+        # 2. String literal `"..."`: span across newlines identically to `s2_lex` (closes C2.4!)
+        if c == 34 {
+            prev_was_fn = 0
+            bytes_push(clean_body, 34)
+            i += 1
+            for i < n {
+                sc = bytes_get(src, i)
+                bytes_push(clean_body, sc)
+                i += 1
+                if sc == 92 and i < n {
+                    bytes_push(clean_body, bytes_get(src, i))
+                    i += 1
+                    continue
+                }
+                if sc == 34 { break }
+            }
+            continue
+        }
+        # 3. Braces (only real tokens outside strings/comments!)
+        if c == 123 {
+            prev_was_fn = 0
+            brace_depth += 1
+            bytes_push(clean_body, 123)
+            i += 1
+            continue
+        }
+        if c == 125 {
+            prev_was_fn = 0
+            if brace_depth > 0 { brace_depth -= 1 }
+            bytes_push(clean_body, 125)
+            i += 1
+            continue
+        }
+        # 4. Identifiers / keywords
+        if s2l_is_alpha(c) == 1 {
+            ts = i
+            for i < n and s2l_is_ident_char(bytes_get(src, i)) == 1 { i += 1 }
+            tlen = i - ts
+
+            if brace_depth == 0 {
+                # Top-level `allow` ANYWHERE (even after `}` on same line — closes C2.1!)
+                if s2l_bytes_eq_str(src, ts, tlen, "allow") == 1 {
+                    prev_was_fn = 0
+                    end_p = s2l_parse_allow_stmt(src, i, strict_u, mask_box, err_out)
+                    if end_p < 0 { return -1 }
+                    decl_caps = decl_caps | mask_box[0]
+                    if is_root == 1 {
+                        for k in ts..end_p { bytes_push(root_allows, bytes_get(src, k)) }
+                        bytes_push(root_allows, 10)
+                    }
+                    # Preserve newline separator in clean_body so adjacent statements stay separated
+                    if end_p < n and bytes_get(src, end_p) == 59 { end_p += 1 }
+                    i = end_p
+                    continue
+                }
+                # Top-level `use` ANYWHERE at brace_depth == 0
+                if s2l_bytes_eq_str(src, ts, tlen, "use") == 1 {
+                    prev_was_fn = 0
+                    end_p = s2l_parse_use_stmt(src, i, span_box, grant_box, err_out)
+                    if end_p < 0 { return -1 }
+                    if ucnt >= 64 {
+                        s2l_set_err(err_out, "spar2: too many use directives in one module (max 64)")
+                        return -1
+                    }
+                    ints_set(use_spans, ucnt * 3, span_box[0])
+                    ints_set(use_spans, (ucnt * 3) + 1, span_box[1])
+                    ints_set(use_spans, (ucnt * 3) + 2, grant_box[0])
+                    ucnt += 1
+                    if end_p < n and bytes_get(src, end_p) == 59 { end_p += 1 }
+                    i = end_p
+                    continue
+                }
+                # Reject `run` or `fn main` in imported modules (closes H1!)
+                if is_root == 0 {
+                    if s2l_bytes_eq_str(src, ts, tlen, "run") == 1 {
+                        s2l_set_err(err_out, "spar2: imported module cannot define a run block")
+                        return -1
+                    }
+                    if prev_was_fn == 1 and s2l_bytes_eq_str(src, ts, tlen, "main") == 1 {
+                        s2l_set_err(err_out, "spar2: imported module cannot define fn main")
+                        return -1
+                    }
+                }
+                if s2l_bytes_eq_str(src, ts, tlen, "fn") == 1 { prev_was_fn = 1 }
+                else { prev_was_fn = 0 }
+            } else {
+                prev_was_fn = 0
+            }
+            for k in ts..i { bytes_push(clean_body, bytes_get(src, k)) }
+            continue
+        }
+        if s2l_is_hws(c) == 0 { prev_was_fn = 0 }
+        bytes_push(clean_body, c)
+        i += 1
+    }
+    ints_set(decl_caps_box, 0, decl_caps)
+    ints_set(use_cnt_box, 0, ucnt)
+    return 0
+}
+
+# Recursive DFS topological loader (bounded depth <= 32, max 64 unique modules, 16 MB aggregate cap).
+fn s2l_dfs_load(
+    canon_key: str,
+    src: bytes,
+    is_root: int,
+    allowed_caps: int,
+    entry_dir: str,
+    spar_home: str,
+    key_buf: bytes,
+    key_off: [int],
+    key_len: [int],
+    mod_state: [int],
+    mod_caps: [int],
+    cnt_box: [int],
+    total_bytes_box: [int],
+    root_allows: bytes,
+    deps_out: bytes,
+    dep_spans: [int],
+    dep_span_cnt: [int],
+    root_body_out: bytes,
+    root_caps_box: [int],
+    err_out: bytes,
+    depth: int
+) int {
+    if depth > 32 {
+        s2l_set_err(err_out, "spar2: module import depth exceeded limit (32)")
+        return -1
+    }
+    cnt = cnt_box[0]
+    found = s2l_find_mod(key_buf, key_off, key_len, cnt, canon_key)
+    if found >= 0 {
+        if mod_state[found] == 1 {
+            s2l_set_err(err_out, "spar2: circular module import detected: " + canon_key)
+            return -1
+        }
+        if (mod_caps[found] & (allowed_caps ^ (-1))) != 0 {
+            s2l_set_err(err_out, "spar2: E0401 capability escalation importing module " + canon_key)
+            return -1
+        }
+        return 0
+    }
+    if cnt >= 64 {
+        s2l_set_err(err_out, "spar2: too many imported modules (max 64)")
+        return -1
+    }
+    if (total_bytes_box[0] + len(src)) > 16777216 {
+        s2l_set_err(err_out, "spar2: aggregate merged source exceeds 16MB limit")
+        return -1
+    }
+    ints_set(total_bytes_box, 0, total_bytes_box[0] + len(src))
+
+    decl_caps_box = ints_new(1)
+    use_spans = ints_new(64 * 3)
+    use_cnt_box = ints_new(1)
+    clean_body = bytes_new(len(src) + 16)
+    if s2l_analyze_module(src, is_root, decl_caps_box, use_spans, use_cnt_box, root_allows, clean_body, err_out) != 0 {
+        return -1
+    }
+    decl_caps = decl_caps_box[0]
+    if is_root == 0 {
+        if (decl_caps & (allowed_caps ^ (-1))) != 0 {
+            s2l_set_err(err_out, "spar2: E0401 module " + canon_key + " requests capabilities not granted by importer")
+            return -1
+        }
+    }
+    eff_caps = decl_caps
+    if is_root == 0 { eff_caps = decl_caps & allowed_caps }
+    else { ints_set(root_caps_box, 0, decl_caps) }
+
+    my_idx = cnt
+    ints_set(key_off, my_idx, len(key_buf))
+    ints_set(key_len, my_idx, len(canon_key))
+    _ = bytes_push_str(key_buf, canon_key)
+    ints_set(mod_state, my_idx, 1)
+    ints_set(mod_caps, my_idx, decl_caps)
+    ints_set(cnt_box, 0, cnt + 1)
+
+    ucnt = use_cnt_box[0]
+    rc_box = ints_new(1)
+    path_pool = bytes_new(1024)
+    for ui in 0..ucnt {
+        ms = use_spans[ui * 3]
+        mlen = use_spans[(ui * 3) + 1]
+        gmask = use_spans[(ui * 3) + 2]
+        dep_spec = s2l_extract_str(src, ms, mlen)
+        child_grant = eff_caps
+        if gmask >= 0 {
+            if (gmask & (eff_caps ^ (-1))) != 0 {
+                s2l_set_err(err_out, "spar2: E0401 use " + dep_spec + " allow(...) exceeds importer capabilities")
+                return -1
+            }
+            child_grant = gmask
+        }
+        p0 = len(path_pool)
+        dep_src = s2l_read_mod_file(dep_spec, entry_dir, spar_home, path_pool, rc_box, err_out)
+        if rc_box[0] <= 0 { return -1 }
+        dep_canon = s2l_canon_path(s2l_extract_str(path_pool, p0, len(path_pool) - p0))
+        if s2l_dfs_load(dep_canon, dep_src, 0, child_grant, entry_dir, spar_home, key_buf, key_off, key_len, mod_state, mod_caps, cnt_box, total_bytes_box, root_allows, deps_out, dep_spans, dep_span_cnt, root_body_out, root_caps_box, err_out, depth + 1) != 0 {
+            return -1
+        }
+    }
+
+    ints_set(mod_state, my_idx, 2)
+    if is_root == 1 {
+        for k in 0..len(clean_body) { bytes_push(root_body_out, bytes_get(clean_body, k)) }
+    } else {
+        ds0 = len(deps_out)
+        for k in 0..len(clean_body) { bytes_push(deps_out, bytes_get(clean_body, k)) }
+        bytes_push(deps_out, 10)
+        ds1 = len(deps_out)
+        sc = dep_span_cnt[0]
+        if sc < 64 {
+            ints_set(dep_spans, sc * 3, ds0)
+            ints_set(dep_spans, (sc * 3) + 1, ds1)
+            ints_set(dep_spans, (sc * 3) + 2, eff_caps)
+            ints_set(dep_span_cnt, 0, sc + 1)
+        }
+    }
+    return 0
+}
+
+# Entry point: loads `entry_path` and its verified transitive `use` DAG into `merged_out`,
+# writing per-module `[start_byte, end_byte, eff_caps]` spans into `mod_spans` (`mod_cnt_box[0]`).
+# Single-file programs (no `use`) copy exact original `src` bytes with `mod_cnt_box[0] = 0` (L1!).
+fn s2_load_program(entry_path: str, merged_out: bytes, mod_spans: [int], mod_cnt_box: [int], err_out: bytes) int {
+    ints_set(mod_cnt_box, 0, 0)
+    rc_box = ints_new(1)
+    root_src = s2l_try_read_file(entry_path, rc_box, err_out)
+    if rc_box[0] <= 0 {
+        if len(err_out) == 0 { s2l_set_err(err_out, "spar2: failed to read " + entry_path) }
+        return -1
+    }
+    entry_dir = s2l_dir_of(entry_path)
+    raw_home = sanitize(env_get("SPAR_HOME") or "")
+    spar_home = ""
+    if s2l_valid_dir_path(raw_home) == 1 { spar_home = raw_home }
+
+    key_buf = bytes_new(4096)
+    key_off = ints_new(64)
+    key_len = ints_new(64)
+    mod_state = ints_new(64)
+    mod_caps = ints_new(64)
+    cnt_box = ints_new(1)
+    total_bytes_box = ints_new(1)
+    root_allows = bytes_new(1024)
+    deps_out = bytes_new(65536)
+    dep_spans = ints_new(64 * 3)
+    dep_span_cnt = ints_new(1)
+    root_body_out = bytes_new(len(root_src) + 16)
+    root_caps_box = ints_new(1)
+
+    root_canon = s2l_canon_path(entry_path)
+    rc = s2l_dfs_load(root_canon, root_src, 1, 255, entry_dir, spar_home, key_buf, key_off, key_len, mod_state, mod_caps, cnt_box, total_bytes_box, root_allows, deps_out, dep_spans, dep_span_cnt, root_body_out, root_caps_box, err_out, 0)
+    if rc != 0 { return -1 }
+
+    # Single-file fast path (L1): preserve EXACT original bytes & line numbers!
+    if cnt_box[0] == 1 {
+        for k in 0..len(root_src) { bytes_push(merged_out, bytes_get(root_src, k)) }
+        return 0
+    }
+
+    # Multi-module assembly: [root_allows] [deps_out...] [root_body_out]
+    for k in 0..len(root_allows) { bytes_push(merged_out, bytes_get(root_allows, k)) }
+    dep_base = len(merged_out)
+    for k in 0..len(deps_out) { bytes_push(merged_out, bytes_get(deps_out, k)) }
+    root_start = len(merged_out)
+    for k in 0..len(root_body_out) { bytes_push(merged_out, bytes_get(root_body_out, k)) }
+    root_end = len(merged_out)
+
+    # Shift dependency byte spans by `dep_base` and append root module span (C1!)
+    sc = dep_span_cnt[0]
+    for mi in 0..sc {
+        ints_set(mod_spans, mi * 3, dep_base + dep_spans[mi * 3])
+        ints_set(mod_spans, (mi * 3) + 1, dep_base + dep_spans[(mi * 3) + 1])
+        ints_set(mod_spans, (mi * 3) + 2, dep_spans[(mi * 3) + 2])
+    }
+    ints_set(mod_spans, sc * 3, root_start)
+    ints_set(mod_spans, (sc * 3) + 1, root_end)
+    ints_set(mod_spans, (sc * 3) + 2, root_caps_box[0])
+    ints_set(mod_cnt_box, 0, sc + 1)
+    return 0
+}

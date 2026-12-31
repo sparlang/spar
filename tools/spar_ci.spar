@@ -1,0 +1,2302 @@
+# tools/spar_ci.spar — Standalone Zero-C Sandboxed Fleet CI Runner & Post-Quantum Attestor
+# Replaces recurring GitHub-hosted Actions minutes with native local-fleet CI across
+# Linux ARM64, Linux x86_64, Apple Silicon macOS, and Windows x86_64/ARM64.
+# Lives outside `bin/spar` (0 B compiler bloat).
+
+allow stdout
+allow env
+allow alloc 128MB
+allow fs.read
+allow fs.write
+allow proc
+allow net.connect
+allow clock
+
+use std/crypto allow alloc
+use std/json
+use std/proc allow proc, alloc
+use std/https allow net.connect, fs.read, clock, alloc
+
+# =============================================================================
+# 1. Data Model
+# =============================================================================
+
+record CiStep {
+    name: str
+    bin: str
+    argv: [str]
+    mem_mb: int
+    cpu_sec: int
+    cache_paths: [str]
+}
+
+record CiProfile {
+    name: str
+    steps: [CiStep]
+}
+
+record CiManifest {
+    repo: str
+    allowed_owners: [str]
+    profiles: [CiProfile]
+}
+
+record StepOutcome {
+    name: str
+    status: str
+    rc: int
+    cached: bool
+    duration_ms: int
+    cache_key: str
+}
+
+record PrHead {
+    number: int
+    sha: str
+    ref_name: str
+    owner: str
+}
+
+record StrArrParse {
+    items: [str]
+    next_pos: int
+}
+
+record StepParse {
+    step: CiStep
+    next_pos: int
+}
+
+record ProfileParse {
+    prof: CiProfile
+    next_pos: int
+}
+
+record StepsCanonParse {
+    canon: str
+    passed: int
+    failed: int
+    cached: int
+}
+
+record ReceiptParse {
+    repo: str
+    sha: str
+    branch: str
+    profile: str
+    status: str
+    passed: int
+    failed: int
+    cached: int
+    total_ms: int
+    signer_mode: str
+    steps_canon: str
+    steps_passed: int
+    steps_failed: int
+    steps_cached: int
+    payload_blake3: str
+    sig_alg: str
+    sig_hex: str
+}
+
+# =============================================================================
+# 2. Pure Security & Format Validators (Fail-Closed)
+# =============================================================================
+
+pure fn has_nul_or_ctrl(s: str) bool {
+    n = len(s)
+    for i in 0..n {
+        c = str_byte(s, i)
+        if (c < 32) or (c == 127) { return true }
+    }
+    return false
+}
+
+pure fn is_hex_lower_char(c: int) bool {
+    if (c >= 48) and (c <= 57) { return true }
+    if (c >= 97) and (c <= 102) { return true }
+    return false
+}
+
+pure fn is_hex_lower_len(s: str, exact_len: int) bool {
+    if len(s) != exact_len { return false }
+    for i in 0..exact_len {
+        if not is_hex_lower_char(str_byte(s, i)) { return false }
+    }
+    return true
+}
+
+pure fn is_hex_sha40(s: str) bool {
+    return is_hex_lower_len(s, 40)
+}
+
+# Strict single-component name (profile/step names: NO '/', NO '..', NO leading '-')
+pure fn is_safe_name(s: str) bool {
+    n = len(s)
+    if (n == 0) or (n > 96) { return false }
+    if str_byte(s, 0) == 45 { return false }
+    if str_index_of(s, "..") >= 0 { return false }
+    for i in 0..n {
+        c = str_byte(s, i)
+        ok = (((c >= 65) and (c <= 90)) or ((c >= 97) and (c <= 122))) or
+            (((c >= 48) and (c <= 57)) or (((c == 45) or (c == 95)) or (c == 46)))
+        if not ok { return false }
+    }
+    return true
+}
+
+# Safe multi-segment identifier (context/branch: allows '/', NO '..', NO leading '-', NO '|'/';'/':')
+pure fn is_safe_ident(s: str) bool {
+    n = len(s)
+    if (n == 0) or (n > 128) { return false }
+    if str_byte(s, 0) == 45 { return false }
+    if str_index_of(s, "..") >= 0 { return false }
+    for i in 0..n {
+        c = str_byte(s, i)
+        ok = (((c >= 65) and (c <= 90)) or ((c >= 97) and (c <= 122))) or
+            (((c >= 48) and (c <= 57)) or (((c == 45) or (c == 95)) or ((c == 46) or (c == 47))))
+        if not ok { return false }
+    }
+    return true
+}
+
+# Safe file/directory path: rejects leading '-', '..', control chars, and shell metacharacters
+pure fn is_safe_path(p: str) bool {
+    n = len(p)
+    if (n == 0) or (n > 1024) { return false }
+    if str_byte(p, 0) == 45 { return false }
+    if has_nul_or_ctrl(p) { return false }
+    if str_index_of(p, "..") >= 0 { return false }
+    for i in 0..n {
+        c = str_byte(p, i)
+        if (((c == 59) or (c == 124)) or ((c == 38) or (c == 36))) or
+            (((c == 96) or (c == 39)) or ((c == 34) or (c == 60))) or
+            (((c == 62) or (c == 40)) or ((c == 41) or (c == 33))) or
+            (((c == 37) or (c == 94)) or ((c == 63) or (c == 42))) {
+            return false
+        }
+    }
+    return true
+}
+
+# Strictly relative cache_path (no leading '/' or '\', no drive ':', no '..')
+pure fn is_safe_rel_cache_path(p: str) bool {
+    if not is_safe_path(p) { return false }
+    b0 = str_byte(p, 0)
+    if (b0 == 47) or (b0 == 92) { return false }
+    for i in 0..len(p) {
+        if str_byte(p, i) == 58 { return false }
+    }
+    return true
+}
+
+# Drive-rooted Windows absolute path check (e.g., C:\Program Files\Git\cmd\git.exe)
+pure fn is_win_drive_path(b: str) bool {
+    n = len(b)
+    if n < 4 { return false }
+    c0 = str_byte(b, 0)
+    is_letter = ((c0 >= 65) and (c0 <= 90)) or ((c0 >= 97) and (c0 <= 122))
+    if not is_letter { return false }
+    if (str_byte(b, 1) != 58) or (str_byte(b, 2) != 92) { return false }
+    if str_byte(b, n - 1) == 32 { return false }
+    return true
+}
+
+# Safe executable path (resolved): no '=', no leading '-', no shell metachars;
+# spaces are rejected on Unix and permitted ONLY inside drive-rooted Windows paths (e.g. C:\Program Files\...)
+pure fn is_safe_bin(b: str) bool {
+    n = len(b)
+    if (n == 0) or (n > 512) { return false }
+    if not is_safe_path(b) { return false }
+    allow_spaces = (host_is_windows() == 1) and is_win_drive_path(b)
+    for i in 0..n {
+        c = str_byte(b, i)
+        if c == 61 { return false }
+        if (c == 32) and (not allow_spaces) { return false }
+    }
+    if (host_is_windows() == 0) and (str_byte(b, 0) != 47) { return false }
+    return true
+}
+
+# Manifest bin validator (allows ${python} / ${spar} / ${node} templates and drive-rooted Windows paths)
+pure fn is_valid_manifest_bin(b: str) bool {
+    if ((b == "$\{python\}") or (b == "$\{spar\}")) or (b == "$\{node\}") { return true }
+    n = len(b)
+    if (n == 0) or (n > 512) { return false }
+    if not is_safe_path(b) { return false }
+    allow_spaces = is_win_drive_path(b)
+    for i in 0..n {
+        c = str_byte(b, i)
+        if c == 61 { return false }
+        if (c == 32) and (not allow_spaces) { return false }
+    }
+    return true
+}
+
+# Strict Windows dir chars for mkdir (no spaces, commas, equals, forward slashes, or metachars)
+pure fn is_safe_win_dir(p: str) bool {
+    n = len(p)
+    if (n == 0) or (n > 512) { return false }
+    if str_byte(p, 0) == 45 { return false }
+    if str_index_of(p, "..") >= 0 { return false }
+    for i in 0..n {
+        c = str_byte(p, i)
+        ok = (((c >= 65) and (c <= 90)) or ((c >= 97) and (c <= 122))) or
+            (((c >= 48) and (c <= 57)) or (((c == 45) or (c == 95)) or (((c == 46) or (c == 92)) or (c == 58))))
+        if not ok { return false }
+    }
+    return true
+}
+
+pure fn is_valid_repo_seg(s: str) bool {
+    n = len(s)
+    if (n == 0) or (n > 100) { return false }
+    if str_byte(s, 0) == 45 { return false }
+    if str_index_of(s, "..") >= 0 { return false }
+    for i in 0..n {
+        c = str_byte(s, i)
+        ok = (((c >= 65) and (c <= 90)) or ((c >= 97) and (c <= 122))) or
+            (((c >= 48) and (c <= 57)) or (((c == 45) or (c == 95)) or (c == 46)))
+        if not ok { return false }
+    }
+    return true
+}
+
+pure fn is_valid_repo(repo: str) bool {
+    sl = str_index_of(repo, "/")
+    if (sl <= 0) or (sl >= (len(repo) - 1)) { return false }
+    owner = str_slice(repo, 0, sl)
+    name = str_slice(repo, sl + 1, len(repo))
+    if str_index_of(name, "/") >= 0 { return false }
+    return is_valid_repo_seg(owner) and is_valid_repo_seg(name)
+}
+
+pure fn repo_owner(repo: str) str {
+    sl = str_index_of(repo, "/")
+    if sl <= 0 { return "" }
+    return str_slice(repo, 0, sl)
+}
+
+pure fn owner_allowed(owner: str, allowed: [str]) bool {
+    if len(owner) == 0 { return false }
+    for i in 0..len(allowed) {
+        if allowed[i] == owner { return true }
+    }
+    return false
+}
+
+pure fn is_valid_gh_state(s: str) bool {
+    return ((s == "pending") or (s == "success")) or ((s == "failure") or (s == "error"))
+}
+
+fn sanitize_desc(s: str) str {
+    n = len(s)
+    out = bytes_new(140)
+    for i in 0..n {
+        if len(out) >= 140 { break }
+        c = str_byte(s, i)
+        if (c >= 32) and (c < 127) {
+            bytes_push(out, c)
+        } else {
+            bytes_push(out, 32)
+        }
+    }
+    return bytes_take_str(out)
+}
+
+fn replace_all_str(s: str, needle: str, repl: str) str {
+    nlen = len(needle)
+    if nlen == 0 { return s }
+    pos = str_index_of(s, needle)
+    if pos < 0 { return s }
+    buf = bytes_new(len(s) + 64)
+    cur = s
+    for _iter in 0..64 {
+        idx = str_index_of(cur, needle)
+        if idx < 0 {
+            bytes_push_str(buf, cur)
+            return bytes_take_str(buf)
+        }
+        bytes_push_str(buf, str_slice(cur, 0, idx))
+        bytes_push_str(buf, repl)
+        cur = str_slice(cur, idx + nlen, len(cur))
+    }
+    bytes_push_str(buf, cur)
+    return bytes_take_str(buf)
+}
+
+fn norm_path_sep(p: str) str {
+    if host_is_windows() == 1 {
+        return replace_all_str(p, "/", "\\")
+    }
+    return p
+}
+
+fn split_csv(s: str)[str] {
+    res: [str] = seq_new(8)
+    cur = s
+    for _iter in 0..64 {
+        idx = str_index_of(cur, ",")
+        if idx < 0 {
+            t = str_trim(cur)
+            if len(t) > 0 { push(res, t) }
+            return res
+        }
+        t = str_trim(str_slice(cur, 0, idx))
+        if len(t) > 0 { push(res, t) }
+        cur = str_slice(cur, idx + 1, len(cur))
+    }
+    return res
+}
+
+fn zero_bytes(b: bytes) {
+    for i in 0..len(b) {
+        bytes_set(b, i, 0)
+    }
+}
+
+# Unambiguous length-prefixed framing `<len>:<value>|` (closes C1 delimiter smuggling!)
+fn lp_push_str(buf: bytes, s: str) {
+    bytes_push_int(buf, len(s))
+    bytes_push(buf, 58)
+    bytes_push_str(buf, s)
+    bytes_push(buf, 124)
+}
+
+fn lp_push_int(buf: bytes, v: int) {
+    s = int_to_str(v)
+    lp_push_str(buf, s)
+}
+
+# =============================================================================
+# 3. Strict Single-Pass JSON Parsers (Duplicate-Key & Overflow Fail-Closed)
+# =============================================================================
+
+pure fn skip_ws(doc: str, pos: int) int {
+    n = len(doc)
+    p = pos
+    for p < n {
+        c = str_byte(doc, p)
+        if (((c == 32) or (c == 9)) or (c == 10)) or (c == 13) {
+            p = p + 1
+        } else {
+            return p
+        }
+    }
+    return p
+}
+
+pure fn skip_json_val(doc: str, pos: int) int ! str {
+    end = _json_skip_value(doc, pos, 0)
+    if end < 0 { fail "invalid JSON value" }
+    return end
+}
+
+pure fn read_tok_str(doc: str, pos: int) JsonStrVal ! str {
+    p = skip_ws(doc, pos)
+    if (p >= len(doc)) or (str_byte(doc, p) != 34) {
+        fail "expected JSON string token"
+    }
+    end = _json_skip_str(doc, p)
+    if end < 0 { fail "unterminated or invalid JSON string" }
+    val = try _json_unescape(doc, p + 1, end - 1) with "unescaping JSON string"
+    return JsonStrVal(val: val, next_pos: end)
+}
+
+pure fn read_tok_int(doc: str, pos: int) JsonIntVal ! str {
+    p = skip_ws(doc, pos)
+    end = _json_skip_number(doc, p)
+    if end < 0 { fail "invalid JSON integer" }
+    raw = str_slice(doc, p, end)
+    iv = str_to_int(raw)
+    if iv == none { fail "JSON number is not an integer: " + raw }
+    return JsonIntVal(val: iv or 0, next_pos: end)
+}
+
+pure fn read_tok_bool(doc: str, pos: int) JsonBoolVal ! str {
+    p = skip_ws(doc, pos)
+    n = len(doc)
+    if ((p + 4) <= n) and (str_slice(doc, p, p + 4) == "true") {
+        return JsonBoolVal(val: true, next_pos: p + 4)
+    }
+    if ((p + 5) <= n) and (str_slice(doc, p, p + 5) == "false") {
+        return JsonBoolVal(val: false, next_pos: p + 5)
+    }
+    fail "expected JSON boolean token"
+}
+
+fn read_str_array(doc: str, pos: int) StrArrParse ! str {
+    p = skip_ws(doc, pos)
+    if (p >= len(doc)) or (str_byte(doc, p) != 91) {
+        fail "expected '[' for JSON string array"
+    }
+    p = skip_ws(doc, p + 1)
+    out: [str] = seq_new(8)
+    if (p < len(doc)) and (str_byte(doc, p) == 93) {
+        return StrArrParse(items: out, next_pos: p + 1)
+    }
+    for _iter in 0..256 {
+        sv = try read_tok_str(doc, p) with "reading JSON array string"
+        push(out, sv.val)
+        p = skip_ws(doc, sv.next_pos)
+        if p >= len(doc) { fail "unterminated JSON string array" }
+        c = str_byte(doc, p)
+        if c == 93 {
+            return StrArrParse(items: out, next_pos: p + 1)
+        }
+        if c != 44 { fail "expected ',' or ']' in JSON string array" }
+        p = skip_ws(doc, p + 1)
+    }
+    fail "JSON string array exceeds 256 elements"
+}
+
+fn parse_step_obj(doc: str, start: int) StepParse ! str {
+    p = skip_ws(doc, start)
+    if (p >= len(doc)) or (str_byte(doc, p) != 123) {
+        fail "expected '\{' for CI step object"
+    }
+    p = skip_ws(doc, p + 1)
+    name = ""
+    bin = ""
+    argv: [str] = seq_new(8)
+    cache_paths: [str] = seq_new(4)
+    mem_mb = 2048
+    cpu_sec = 120
+    seen = 0
+    if (p < len(doc)) and (str_byte(doc, p) == 125) {
+        fail "empty CI step object"
+    }
+    for _iter in 0..16 {
+        kv = try read_tok_str(doc, p) with "reading step field name"
+        p = skip_ws(doc, kv.next_pos)
+        if (p >= len(doc)) or (str_byte(doc, p) != 58) { fail "expected ':' in step object" }
+        p = skip_ws(doc, p + 1)
+        if kv.val == "name" {
+            if (seen & 1) != 0 { fail "duplicate key 'name' in step object" }
+            seen = seen | 1
+            sv = try read_tok_str(doc, p) with "reading step.name"
+            name = sv.val
+            p = sv.next_pos
+        } elif kv.val == "bin" {
+            if (seen & 2) != 0 { fail "duplicate key 'bin' in step object" }
+            seen = seen | 2
+            sv = try read_tok_str(doc, p) with "reading step.bin"
+            bin = sv.val
+            p = sv.next_pos
+        } elif kv.val == "argv" {
+            if (seen & 4) != 0 { fail "duplicate key 'argv' in step object" }
+            seen = seen | 4
+            av = try read_str_array(doc, p) with "reading step.argv"
+            argv = av.items
+            p = av.next_pos
+        } elif kv.val == "cache_paths" {
+            if (seen & 8) != 0 { fail "duplicate key 'cache_paths' in step object" }
+            seen = seen | 8
+            cv = try read_str_array(doc, p) with "reading step.cache_paths"
+            cache_paths = cv.items
+            p = cv.next_pos
+        } elif kv.val == "mem_mb" {
+            if (seen & 16) != 0 { fail "duplicate key 'mem_mb' in step object" }
+            seen = seen | 16
+            iv = try read_tok_int(doc, p) with "reading step.mem_mb"
+            mem_mb = iv.val
+            p = iv.next_pos
+        } elif kv.val == "cpu_sec" {
+            if (seen & 32) != 0 { fail "duplicate key 'cpu_sec' in step object" }
+            seen = seen | 32
+            iv = try read_tok_int(doc, p) with "reading step.cpu_sec"
+            cpu_sec = iv.val
+            p = iv.next_pos
+        } else {
+            fail "unknown field in CI step object: " + kv.val
+        }
+        p = skip_ws(doc, p)
+        if p >= len(doc) { fail "unterminated step object" }
+        c = str_byte(doc, p)
+        if c == 125 {
+            if not is_safe_name(name) { fail "invalid step.name: " + name }
+            if not is_valid_manifest_bin(bin) { fail "invalid step.bin: " + bin }
+            if (len(argv) == 0) or (len(argv) > 24) { fail "step.argv must have 1..24 args: " + name }
+            for ai in 0..len(argv) {
+                if has_nul_or_ctrl(argv[ai]) { fail "control char in step.argv: " + name }
+            }
+            for ci in 0..len(cache_paths) {
+                if not is_safe_rel_cache_path(cache_paths[ci]) { fail "unsafe cache_path in step: " + name }
+            }
+            if (mem_mb < 0) or (mem_mb > 65536) { fail "step.mem_mb out of bounds (0..65536): " + name }
+            if (cpu_sec < 0) or (cpu_sec > 3600) { fail "step.cpu_sec out of bounds (0..3600): " + name }
+            st = CiStep(name: name, bin: bin, argv: argv, mem_mb: mem_mb, cpu_sec: cpu_sec, cache_paths: cache_paths)
+            return StepParse(step: st, next_pos: p + 1)
+        }
+        if c != 44 { fail "expected ',' or '\}' in step object" }
+        p = skip_ws(doc, p + 1)
+    }
+    fail "step object has too many fields"
+}
+
+fn parse_profile_obj(doc: str, start: int) ProfileParse ! str {
+    p = skip_ws(doc, start)
+    if (p >= len(doc)) or (str_byte(doc, p) != 123) {
+        fail "expected '\{' for profile object"
+    }
+    p = skip_ws(doc, p + 1)
+    pname = ""
+    steps: [CiStep] = seq_new(8)
+    seen = 0
+    for _iter in 0..16 {
+        kv = try read_tok_str(doc, p) with "reading profile key"
+        p = skip_ws(doc, kv.next_pos)
+        if (p >= len(doc)) or (str_byte(doc, p) != 58) { fail "expected ':' in profile object" }
+        p = skip_ws(doc, p + 1)
+        if kv.val == "name" {
+            if (seen & 1) != 0 { fail "duplicate key 'name' in profile object" }
+            seen = seen | 1
+            sv = try read_tok_str(doc, p) with "reading profile.name"
+            pname = sv.val
+            p = sv.next_pos
+        } elif kv.val == "steps" {
+            if (seen & 2) != 0 { fail "duplicate key 'steps' in profile object" }
+            seen = seen | 2
+            if (p >= len(doc)) or (str_byte(doc, p) != 91) { fail "expected '[' for profile.steps" }
+            p = skip_ws(doc, p + 1)
+            if (p < len(doc)) and (str_byte(doc, p) == 93) {
+                p = p + 1
+            } else {
+                closed_steps = false
+                for _si in 0..64 {
+                    sp = try parse_step_obj(doc, p) with "parsing profile step"
+                    # Reject duplicate step names within profile
+                    for dup_i in 0..len(steps) {
+                        ex: CiStep = steps[dup_i]
+                        if ex.name == sp.step.name { fail "duplicate step name in profile: " + sp.step.name }
+                    }
+                    push(steps, sp.step)
+                    p = skip_ws(doc, sp.next_pos)
+                    if p >= len(doc) { fail "unterminated profile.steps array" }
+                    sc = str_byte(doc, p)
+                    if sc == 93 {
+                        p = p + 1
+                        closed_steps = true
+                        break
+                    }
+                    if sc != 44 { fail "expected ',' or ']' in profile.steps" }
+                    p = skip_ws(doc, p + 1)
+                }
+                if not closed_steps { fail "profile.steps exceeds 64 steps" }
+            }
+        } else {
+            fail "unknown field in profile object: " + kv.val
+        }
+        p = skip_ws(doc, p)
+        if p >= len(doc) { fail "unterminated profile object" }
+        c = str_byte(doc, p)
+        if c == 125 {
+            if not is_safe_name(pname) { fail "invalid profile.name: " + pname }
+            if len(steps) == 0 { fail "profile has 0 steps: " + pname }
+            return ProfileParse(prof: CiProfile(name: pname, steps: steps), next_pos: p + 1)
+        }
+        if c != 44 { fail "expected ',' or '\}' in profile object" }
+        p = skip_ws(doc, p + 1)
+    }
+    fail "profile object has too many fields"
+}
+
+fn parse_manifest(doc: str) CiManifest ! str {
+    _ok = try json_validate_obj(doc) with "validating manifest JSON"
+    p = skip_ws(doc, 0)
+    if (p >= len(doc)) or (str_byte(doc, p) != 123) { fail "manifest must be a JSON object" }
+    p = skip_ws(doc, p + 1)
+    schema = ""
+    repo = ""
+    allowed: [str] = seq_new(4)
+    profiles: [CiProfile] = seq_new(8)
+    seen = 0
+    closed_m = false
+    for _iter in 0..16 {
+        if (p < len(doc)) and (str_byte(doc, p) == 125) {
+            closed_m = true
+            break
+        }
+        kv = try read_tok_str(doc, p) with "reading manifest key"
+        p = skip_ws(doc, kv.next_pos)
+        if (p >= len(doc)) or (str_byte(doc, p) != 58) { fail "expected ':' in manifest" }
+        p = skip_ws(doc, p + 1)
+        if kv.val == "schema" {
+            if (seen & 1) != 0 { fail "duplicate key 'schema' in manifest" }
+            seen = seen | 1
+            sv = try read_tok_str(doc, p) with "reading manifest.schema"
+            schema = sv.val
+            p = sv.next_pos
+        } elif kv.val == "repo" {
+            if (seen & 2) != 0 { fail "duplicate key 'repo' in manifest" }
+            seen = seen | 2
+            sv = try read_tok_str(doc, p) with "reading manifest.repo"
+            repo = sv.val
+            p = sv.next_pos
+        } elif kv.val == "allowed_owners" {
+            if (seen & 4) != 0 { fail "duplicate key 'allowed_owners' in manifest" }
+            seen = seen | 4
+            av = try read_str_array(doc, p) with "reading manifest.allowed_owners"
+            allowed = av.items
+            p = av.next_pos
+        } elif kv.val == "profiles" {
+            if (seen & 8) != 0 { fail "duplicate key 'profiles' in manifest" }
+            seen = seen | 8
+            if (p >= len(doc)) or (str_byte(doc, p) != 91) { fail "expected '[' for manifest.profiles" }
+            p = skip_ws(doc, p + 1)
+            if (p < len(doc)) and (str_byte(doc, p) == 93) {
+                p = p + 1
+            } else {
+                closed_p = false
+                for _pi in 0..32 {
+                    pp = try parse_profile_obj(doc, p) with "parsing manifest profile"
+                    for dup_i in 0..len(profiles) {
+                        ex: CiProfile = profiles[dup_i]
+                        if ex.name == pp.prof.name { fail "duplicate profile name in manifest: " + pp.prof.name }
+                    }
+                    push(profiles, pp.prof)
+                    p = skip_ws(doc, pp.next_pos)
+                    if p >= len(doc) { fail "unterminated manifest.profiles" }
+                    pc = str_byte(doc, p)
+                    if pc == 93 {
+                        p = p + 1
+                        closed_p = true
+                        break
+                    }
+                    if pc != 44 { fail "expected ',' or ']' in manifest.profiles" }
+                    p = skip_ws(doc, p + 1)
+                }
+                if not closed_p { fail "manifest.profiles exceeds 32 profiles" }
+            }
+        } else {
+            fail "unknown field in manifest: " + kv.val
+        }
+        p = skip_ws(doc, p)
+        if p >= len(doc) { fail "unterminated manifest JSON" }
+        c = str_byte(doc, p)
+        if c == 125 {
+            closed_m = true
+            break
+        }
+        if c != 44 { fail "expected ',' or '\}' in manifest" }
+        p = skip_ws(doc, p + 1)
+    }
+    if not closed_m { fail "manifest object has too many fields" }
+    if schema != "spar.ci.manifest/v1" { fail "unsupported manifest schema: " + schema }
+    if not is_valid_repo(repo) { fail "invalid manifest repo: " + repo }
+    if len(allowed) == 0 { fail "manifest allowed_owners must be non-empty" }
+    for oi in 0..len(allowed) {
+        if not is_valid_repo_seg(allowed[oi]) { fail "invalid allowed_owners entry: " + allowed[oi] }
+    }
+    if not owner_allowed(repo_owner(repo), allowed) {
+        fail "manifest repo owner is not in allowed_owners: " + repo
+    }
+    if len(profiles) == 0 { fail "manifest must define at least 1 profile" }
+    return CiManifest(repo: repo, allowed_owners: allowed, profiles: profiles)
+}
+
+pure fn find_profile(m: CiManifest, name: str) CiProfile ! str {
+    for i in 0..len(m.profiles) {
+        p: CiProfile = m.profiles[i]
+        if p.name == name { return p }
+    }
+    fail "profile not found in manifest: " + name
+}
+
+# Parse GitHub GET /repos/{owner}/{repo}/pulls?state=open JSON array
+pure fn parse_pr_owner_from_repo_obj(doc: str, start: int) str ! str {
+    p = skip_ws(doc, start)
+    if (p >= len(doc)) or (str_byte(doc, p) != 123) { return "" }
+    p = skip_ws(doc, p + 1)
+    for _iter in 0..256 {
+        if (p < len(doc)) and (str_byte(doc, p) == 125) { return "" }
+        kv = try read_tok_str(doc, p) with "reading PR repo key"
+        p = skip_ws(doc, kv.next_pos)
+        if (p >= len(doc)) or (str_byte(doc, p) != 58) { fail "expected ':' in PR repo obj" }
+        p = skip_ws(doc, p + 1)
+        if kv.val == "owner" {
+            if (p < len(doc)) and (str_byte(doc, p) == 123) {
+                end = try skip_json_val(doc, p) with "skipping owner obj"
+                owner_sub = str_slice(doc, p, end)
+                login = json_get_str(owner_sub, "login") catch _e { "" }
+                return login
+            }
+            p = try skip_json_val(doc, p) with "skipping non-obj owner"
+        } else {
+            p = try skip_json_val(doc, p) with "skipping PR repo field"
+        }
+        p = skip_ws(doc, p)
+        if p >= len(doc) { return "" }
+        c = str_byte(doc, p)
+        if c == 125 { return "" }
+        if c != 44 { fail "expected ',' or '\}' in PR repo obj" }
+        p = skip_ws(doc, p + 1)
+    }
+    return ""
+}
+
+pure fn parse_one_pr_obj(doc: str, start: int) PrHead ! str {
+    p = skip_ws(doc, start)
+    if (p >= len(doc)) or (str_byte(doc, p) != 123) { fail "expected '\{' for PR object" }
+    p = skip_ws(doc, p + 1)
+    pr_num = 0
+    sha = ""
+    ref_name = ""
+    owner = ""
+    for _iter in 0..256 {
+        if (p < len(doc)) and (str_byte(doc, p) == 125) { break }
+        kv = try read_tok_str(doc, p) with "reading PR key"
+        p = skip_ws(doc, kv.next_pos)
+        if (p >= len(doc)) or (str_byte(doc, p) != 58) { fail "expected ':' in PR object" }
+        p = skip_ws(doc, p + 1)
+        if kv.val == "number" {
+            iv = try read_tok_int(doc, p) with "reading PR number"
+            pr_num = iv.val
+            p = iv.next_pos
+        } elif kv.val == "head" {
+            if (p < len(doc)) and (str_byte(doc, p) == 123) {
+                hp = skip_ws(doc, p + 1)
+                for _hi in 0..64 {
+                    if (hp < len(doc)) and (str_byte(doc, hp) == 125) {
+                        p = hp + 1
+                        break
+                    }
+                    hkv = try read_tok_str(doc, hp) with "reading PR.head key"
+                    hp = skip_ws(doc, hkv.next_pos)
+                    if (hp >= len(doc)) or (str_byte(doc, hp) != 58) { fail "expected ':' in PR.head" }
+                    hp = skip_ws(doc, hp + 1)
+                    if hkv.val == "sha" {
+                        sv = try read_tok_str(doc, hp) with "reading PR.head.sha"
+                        sha = sv.val
+                        hp = sv.next_pos
+                    } elif hkv.val == "ref" {
+                        sv = try read_tok_str(doc, hp) with "reading PR.head.ref"
+                        ref_name = sv.val
+                        hp = sv.next_pos
+                    } elif hkv.val == "repo" {
+                        if (hp < len(doc)) and (str_byte(doc, hp) == 123) {
+                            owner = try parse_pr_owner_from_repo_obj(doc, hp) with "reading PR.head.repo.owner"
+                        }
+                        hp = try skip_json_val(doc, hp) with "skipping PR.head.repo"
+                    } else {
+                        hp = try skip_json_val(doc, hp) with "skipping PR.head field"
+                    }
+                    hp = skip_ws(doc, hp)
+                    if hp >= len(doc) { fail "unterminated PR.head" }
+                    hc = str_byte(doc, hp)
+                    if hc == 125 {
+                        p = hp + 1
+                        break
+                    }
+                    if hc != 44 { fail "expected ',' or '\}' in PR.head" }
+                    hp = skip_ws(doc, hp + 1)
+                }
+            } else {
+                p = try skip_json_val(doc, p) with "skipping non-obj PR.head"
+            }
+        } else {
+            p = try skip_json_val(doc, p) with "skipping PR field"
+        }
+        p = skip_ws(doc, p)
+        if p >= len(doc) { fail "unterminated PR object" }
+        c = str_byte(doc, p)
+        if c == 125 { break }
+        if c != 44 { fail "expected ',' or '\}' in PR object" }
+        p = skip_ws(doc, p + 1)
+    }
+    return PrHead(number: pr_num, sha: sha, ref_name: ref_name, owner: owner)
+}
+
+fn parse_open_prs(doc: str)[PrHead] ! str {
+    p = skip_ws(doc, 0)
+    if (p >= len(doc)) or (str_byte(doc, p) != 91) {
+        fail "expected '[' for GitHub pulls JSON array"
+    }
+    p = skip_ws(doc, p + 1)
+    out: [PrHead] = seq_new(16)
+    if (p < len(doc)) and (str_byte(doc, p) == 93) {
+        return out
+    }
+    for _iter in 0..64 {
+        pr = try parse_one_pr_obj(doc, p) with "parsing PR entry"
+        push(out, pr)
+        p = try skip_json_val(doc, p) with "advancing past PR object"
+        p = skip_ws(doc, p)
+        if p >= len(doc) { fail "unterminated GitHub pulls array" }
+        c = str_byte(doc, p)
+        if c == 93 { return out }
+        if c != 44 { fail "expected ',' or ']' in GitHub pulls array" }
+        p = skip_ws(doc, p + 1)
+    }
+    return out
+}
+
+# =============================================================================
+# 4. File I/O, Directory Helpers & Length-Prefixed BLAKE3 Step Cache
+# =============================================================================
+
+fn read_text_strict(path: str) str ! str {
+    if not is_safe_path(path) { fail "invalid input path: " + path }
+    raw = fs_read(path)
+    n = len(raw)
+    if n < 0 { fail "cannot read file: " + path }
+    for i in 0..n {
+        if bytes_get(raw, i) == 0 { fail "file contains NUL byte: " + path }
+    }
+    return str_slice(raw, 0, n)
+}
+
+fn write_text_atomic(path: str, content: str) int ! str {
+    if not is_safe_path(path) { fail "invalid output path: " + path }
+    if fs_is_symlink(path) == 1 { fail "refusing atomic write through symlink: " + path }
+    nonce = int_to_str(clock_ns())
+    tmp = path + ".tmp." + nonce
+    if len(tmp) > 4095 { fail "output path exceeds atomic .tmp limit" }
+    if fs_is_symlink(tmp) == 1 { fail "refusing temp write through symlink: " + tmp }
+    buf = str_to_bytes(content)
+    rc = fs_write_file_sync(tmp, buf)
+    if (rc < 0) or (rc != len(buf)) {
+        _u = sys_unlink(tmp)
+        fail "cannot write temp file: " + tmp
+    }
+    if fs_rename(tmp, path) < 0 {
+        _u2 = sys_unlink(tmp)
+        fail "cannot rename temp file to: " + path
+    }
+    return rc
+}
+
+fn ensure_dir(dir: str) int ! str {
+    ndir = norm_path_sep(dir)
+    if not is_safe_path(ndir) { fail "unsafe directory path: " + ndir }
+    if fs_is_dir(ndir) == 1 { return 0 }
+    rc_box = ints_new(1)
+    if host_is_windows() == 1 {
+        if not is_safe_win_dir(ndir) { fail "unsafe Windows directory path: " + ndir }
+        _o = try proc_run_code("C:\\Windows\\System32\\cmd.exe", ["cmd.exe", "/c", "mkdir", ndir], 128, 10, rc_box) with "creating directory"
+    } else {
+        _o = try proc_run_code("/bin/mkdir", ["mkdir", "-p", "--", ndir], 128, 10, rc_box) with "creating directory"
+    }
+    if fs_is_dir(ndir) != 1 { fail "failed to create directory: " + ndir }
+    return 0
+}
+
+fn compute_step_cache_key(sha: str, profile: str, st: CiStep, workdir: str) str ! str {
+    buf = bytes_new(512)
+    bytes_push_str(buf, "spar.ci.cache.v2|")
+    lp_push_str(buf, sha)
+    lp_push_str(buf, profile)
+    lp_push_str(buf, st.name)
+    lp_push_str(buf, st.bin)
+    lp_push_int(buf, len(st.argv))
+    for i in 0..len(st.argv) {
+        lp_push_str(buf, st.argv[i])
+    }
+    lp_push_int(buf, len(st.cache_paths))
+    sep = "/"
+    if host_is_windows() == 1 { sep = "\\" }
+    for ci in 0..len(st.cache_paths) {
+        rel = st.cache_paths[ci]
+        if not is_safe_rel_cache_path(rel) { fail "unsafe relative cache_path: " + rel }
+        full = workdir + sep + norm_path_sep(rel)
+        if fs_is_symlink(full) == 1 { fail "cache_path cannot be a symlink: " + rel }
+        if fs_is_dir(full) == 1 { fail "cache_path cannot be a directory: " + rel }
+        lp_push_str(buf, rel)
+        raw = fs_read_nofollow(full, 16777216)
+        if len(raw) < 0 {
+            lp_push_str(buf, "MISS")
+        } else {
+            lp_push_str(buf, "FILE:" + bytes_to_hex(blake3_bytes(raw)))
+        }
+    }
+    return bytes_to_hex(blake3_bytes(buf))
+}
+
+fn cache_entry_path(cache_dir: str, key: str) str {
+    sep = "/"
+    if host_is_windows() == 1 { sep = "\\" }
+    return norm_path_sep(cache_dir) + sep + key + ".ok"
+}
+
+fn cache_has_hit(cache_dir: str, key: str) bool {
+    if len(cache_dir) == 0 { return false }
+    p = cache_entry_path(cache_dir, key)
+    raw = fs_read_nofollow(p, 128)
+    if len(raw) != 64 { return false }
+    return ct_eq_bytes(raw, str_to_bytes(key))
+}
+
+fn cache_store_pass(cache_dir: str, key: str) int ! str {
+    if len(cache_dir) == 0 { return 0 }
+    _d = try ensure_dir(cache_dir) with "creating cache dir"
+    return try write_text_atomic(cache_entry_path(cache_dir, key), key) with "writing step cache entry"
+}
+
+# =============================================================================
+# 5. Sandboxed Step Execution (Zero Shell Surface, env -i Secret Isolation)
+# =============================================================================
+
+fn resolve_spar_bin(workdir: str) str {
+    ev = str_trim(env_get("SPAR_CI_SPAR_BIN") or "")
+    if len(ev) > 0 { return ev }
+    if host_is_windows() == 1 { return norm_path_sep(workdir) + "\\bin\\spar.exe" }
+    return workdir + "/bin/spar"
+}
+
+fn resolve_python_bin() str {
+    ev = str_trim(env_get("SPAR_CI_PYTHON_BIN") or "")
+    if len(ev) > 0 { return ev }
+    if host_is_windows() == 1 { return "C:\\Python312\\python.exe" }
+    return "/usr/bin/python3"
+}
+
+fn resolve_node_bin() str {
+    ev = str_trim(env_get("SPAR_CI_NODE_BIN") or "")
+    if len(ev) > 0 { return ev }
+    if host_is_windows() == 1 { return "C:\\Program Files\\nodejs\\node.exe" }
+    return "/usr/bin/node"
+}
+
+fn resolve_git_bin() str {
+    ev = str_trim(env_get("SPAR_CI_GIT_BIN") or "")
+    if len(ev) > 0 { return ev }
+    if host_is_windows() == 1 { return "C:\\Program Files\\Git\\cmd\\git.exe" }
+    return "/usr/bin/git"
+}
+
+fn run_sanitized_proc(bin: str, argv: [str], mem_mb: int, cpu_sec: int, out_rc: [int]) str ! str {
+    if not is_safe_bin(bin) { fail "unsafe executable path: " + bin }
+    if len(argv) == 0 { fail "empty argv for executable: " + bin }
+    if host_is_windows() == 1 {
+        if len(argv) > 31 { fail "argv exceeds 31-argument limit" }
+        return try proc_run_code(bin, argv, mem_mb, cpu_sec, out_rc) with "running step on Windows"
+    }
+    # Unix secret isolation: `env -i PATH=... HOME=... LC_ALL=C -- <bin> <args...>`
+    # Guarantees GITHUB_TOKEN, GH_TOKEN, and SPAR_CI_SIGN_SEED NEVER leak into child steps!
+    safe_home = str_trim(env_get("HOME") or "/tmp")
+    if not is_safe_path(safe_home) { safe_home = "/tmp" }
+    env_argv = [
+        "env",
+        "-i",
+        "--",
+        "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME=" + safe_home,
+        "LC_ALL=C",
+        bin
+    ]
+    for i in 1..len(argv) {
+        push(env_argv, argv[i])
+    }
+    if len(env_argv) > 31 { fail "argv exceeds 31-argument subprocess limit (max 25 user args on Unix)" }
+    return try proc_run_code("/usr/bin/env", env_argv, mem_mb, cpu_sec, out_rc) with "running step under sanitized env"
+}
+
+fn resolve_default_profile() str ! str {
+    ev = str_trim(env_get("SPAR_CI_PROFILE") or "")
+    if len(ev) > 0 {
+        if not is_safe_name(ev) { fail "invalid SPAR_CI_PROFILE: " + ev }
+        return ev
+    }
+    if host_is_windows() == 1 {
+        arch = str_trim(env_get("PROCESSOR_ARCHITECTURE") or "")
+        if arch == "ARM64" { return "windows-arm64" }
+        return "windows-x86_64"
+    }
+    if fs_is_dir("/System/Library") == 1 { return "macos-arm64" }
+    rc_box = ints_new(1)
+    ints_set(rc_box, 0, -1)
+    u = run_sanitized_proc("/usr/bin/uname", ["uname", "-m"], 64, 5, rc_box) catch _e { "" }
+    m = str_trim(u)
+    if (rc_box[0] == 0) and ((m == "aarch64") or (m == "arm64")) { return "linux-arm64" }
+    if (rc_box[0] == 0) and (m == "x86_64") { return "linux-x86_64" }
+    fail "could not auto-detect host profile (pass --profile or set SPAR_CI_PROFILE)"
+}
+
+fn resolve_step_bin(raw_bin: str, workdir: str) str ! str {
+    b = replace_all_str(raw_bin, "$\{spar\}", resolve_spar_bin(workdir))
+    b = replace_all_str(b, "$\{python\}", resolve_python_bin())
+    b = replace_all_str(b, "$\{node\}", resolve_node_bin())
+    if not is_safe_bin(b) { fail "resolved step.bin is unsafe: " + b }
+    return b
+}
+
+fn build_step_argv(st: CiStep, workdir: str)[str] {
+    spar_bin = resolve_spar_bin(workdir)
+    py_bin = resolve_python_bin()
+    node_bin = resolve_node_bin()
+    wdir = norm_path_sep(workdir)
+    out: [str] = seq_new(8)
+    for i in 0..len(st.argv) {
+        a = replace_all_str(st.argv[i], "$\{repo\}", wdir)
+        a = replace_all_str(a, "$\{spar\}", spar_bin)
+        a = replace_all_str(a, "$\{python\}", py_bin)
+        a = replace_all_str(a, "$\{node\}", node_bin)
+        push(out, a)
+    }
+    return out
+}
+
+# =============================================================================
+# 6. Length-Prefixed Canonical Receipt, FIPS 204 ML-DSA-65 Sign & Verify
+# =============================================================================
+
+fn append_step_canon(buf: bytes, name: str, status: str, rc: int, cached: bool, dur_ms: int, ckey: str) {
+    lp_push_str(buf, name)
+    lp_push_str(buf, status)
+    lp_push_int(buf, rc)
+    cb = "0"
+    if cached { cb = "1" }
+    lp_push_str(buf, cb)
+    lp_push_int(buf, dur_ms)
+    lp_push_str(buf, ckey)
+}
+
+fn canonical_steps_str(outcomes: [StepOutcome]) str {
+    buf = bytes_new(512)
+    lp_push_int(buf, len(outcomes))
+    for i in 0..len(outcomes) {
+        o: StepOutcome = outcomes[i]
+        append_step_canon(buf, o.name, o.status, o.rc, o.cached, o.duration_ms, o.cache_key)
+    }
+    return bytes_take_str(buf)
+}
+
+fn compute_receipt_payload_blake3(
+    repo: str,
+    sha: str,
+    branch: str,
+    profile: str,
+    status: str,
+    passed: int,
+    failed: int,
+    cached: int,
+    total_ms: int,
+    signer_mode: str,
+    steps_canon: str
+) str {
+    buf = bytes_new(512)
+    bytes_push_str(buf, "spar.ci.receipt.v1|")
+    lp_push_str(buf, repo)
+    lp_push_str(buf, sha)
+    lp_push_str(buf, branch)
+    lp_push_str(buf, profile)
+    lp_push_str(buf, status)
+    lp_push_int(buf, passed)
+    lp_push_int(buf, failed)
+    lp_push_int(buf, cached)
+    lp_push_int(buf, total_ms)
+    lp_push_str(buf, signer_mode)
+    lp_push_str(buf, steps_canon)
+    return bytes_to_hex(blake3_bytes(buf))
+}
+
+fn build_receipt_json(
+    repo: str,
+    sha: str,
+    branch: str,
+    profile: str,
+    status: str,
+    passed: int,
+    failed: int,
+    cached: int,
+    total_ms: int,
+    signer_mode: str,
+    outcomes: [StepOutcome],
+    payload_blake3: str,
+    sig_hex: str
+) str {
+    buf = bytes_new(8192)
+    bytes_push_str(buf, "\{")
+    bytes_push_str(buf, json_kv_str("schema", "spar.ci.receipt/v1") + ",")
+    bytes_push_str(buf, json_kv_str("repo", repo) + ",")
+    bytes_push_str(buf, json_kv_str("commit_sha", sha) + ",")
+    bytes_push_str(buf, json_kv_str("branch", branch) + ",")
+    bytes_push_str(buf, json_kv_str("profile", profile) + ",")
+    bytes_push_str(buf, json_kv_str("status", status) + ",")
+    bytes_push_str(buf, json_kv_int("passed_steps", passed) + ",")
+    bytes_push_str(buf, json_kv_int("failed_steps", failed) + ",")
+    bytes_push_str(buf, json_kv_int("cached_steps", cached) + ",")
+    bytes_push_str(buf, json_kv_int("total_ms", total_ms) + ",")
+    bytes_push_str(buf, json_kv_str("signer_mode", signer_mode) + ",")
+    bytes_push_str(buf, "\"steps\":[")
+    for i in 0..len(outcomes) {
+        if i > 0 { bytes_push(buf, 44) }
+        o: StepOutcome = outcomes[i]
+        bytes_push_str(buf, "\{" + json_kv_str("name", o.name) + "," + json_kv_str("status", o.status) + "," +
+            json_kv_int("rc", o.rc) + "," + json_kv_bool("cached", o.cached) + "," +
+            json_kv_int("duration_ms", o.duration_ms) + "," + json_kv_str("cache_key", o.cache_key) + "\}")
+    }
+    bytes_push_str(buf, "],")
+    bytes_push_str(buf, json_kv_str("payload_blake3", payload_blake3) + ",")
+    bytes_push_str(buf, json_kv_str("sig_alg", "ml-dsa-65") + ",")
+    bytes_push_str(buf, json_kv_str("signature_hex", sig_hex) + "\}\n")
+    return bytes_take_str(buf)
+}
+
+fn sign_receipt_mldsa65(payload_blake3: str, profile: str)[str] ! str {
+    seed_env = str_trim(env_get("SPAR_CI_SIGN_SEED") or "")
+    signer_mode = "dev-seed"
+    xi = bytes_new(32)
+    rnd = bytes_new(32)
+    if len(seed_env) > 0 {
+        signer_mode = "seeded"
+        kg_in = str_to_bytes("spar.ci.mldsa65.keygen.v1:" + seed_env + ":" + profile)
+        sn_in = str_to_bytes("spar.ci.mldsa65.sign.v1:" + seed_env + ":" + payload_blake3)
+        xi = blake3_bytes(kg_in)
+        rnd = blake3_bytes(sn_in)
+        zero_bytes(kg_in)
+        zero_bytes(sn_in)
+    } else {
+        xi = blake3_bytes(str_to_bytes("spar.ci.dev.mldsa65.keygen.v1:" + profile))
+        rnd = blake3_bytes(str_to_bytes("spar.ci.dev.mldsa65.sign.v1:" + payload_blake3))
+    }
+    pk = bytes_new(1952)
+    sk = bytes_new(4032)
+    krc = ml_dsa_65_keygen(xi, pk, sk)
+    zero_bytes(xi)
+    if (krc != 0) or ((len(pk) != 1952) or (len(sk) != 4032)) {
+        zero_bytes(sk)
+        zero_bytes(rnd)
+        fail "ML-DSA-65 keygen failed"
+    }
+    ctx = str_to_bytes("spar.ci.receipt/v1")
+    sign_err = ""
+    sig = ml_dsa_65_sign(sk, str_to_bytes(payload_blake3), ctx, rnd) catch e {
+        sign_err = e
+        bytes_new(0)
+    }
+    zero_bytes(sk)
+    zero_bytes(rnd)
+    if len(sign_err) > 0 { fail "signing CI receipt with ML-DSA-65: " + sign_err }
+    out = [signer_mode, bytes_to_hex(sig), bytes_to_hex(pk)]
+    return out
+}
+
+fn parse_receipt_steps_canon(doc: str, arr_pos: int) StepsCanonParse ! str {
+    p = skip_ws(doc, arr_pos)
+    if (p >= len(doc)) or (str_byte(doc, p) != 91) { fail "expected '[' for receipt.steps" }
+    p = skip_ws(doc, p + 1)
+    if (p < len(doc)) and (str_byte(doc, p) == 93) {
+        eb = bytes_new(16)
+        lp_push_int(eb, 0)
+        return StepsCanonParse(canon: bytes_take_str(eb), passed: 0, failed: 0, cached: 0)
+    }
+    items_buf = bytes_new(512)
+    cnt = 0
+    s_pass = 0
+    s_fail = 0
+    s_cache = 0
+    closed = false
+    for _iter in 0..64 {
+        if (p >= len(doc)) or (str_byte(doc, p) != 123) { fail "expected '\{' in receipt.steps" }
+        sp = skip_ws(doc, p + 1)
+        sname = ""
+        sstat = ""
+        src = 0
+        scached = false
+        sdur = 0
+        skey = ""
+        sseen = 0
+        sclosed = false
+        for _fi in 0..12 {
+            if (sp < len(doc)) and (str_byte(doc, sp) == 125) {
+                sclosed = true
+                sp = sp + 1
+                break
+            }
+            kv = try read_tok_str(doc, sp) with "reading receipt step key"
+            sp = skip_ws(doc, kv.next_pos)
+            if (sp >= len(doc)) or (str_byte(doc, sp) != 58) { fail "expected ':' in receipt step" }
+            sp = skip_ws(doc, sp + 1)
+            if kv.val == "name" {
+                if (sseen & 1) != 0 { fail "duplicate key 'name' in receipt step" }
+                sseen = sseen | 1
+                sv = try read_tok_str(doc, sp) with "reading receipt step.name"
+                sname = sv.val
+                sp = sv.next_pos
+            } elif kv.val == "status" {
+                if (sseen & 2) != 0 { fail "duplicate key 'status' in receipt step" }
+                sseen = sseen | 2
+                sv = try read_tok_str(doc, sp) with "reading receipt step.status"
+                sstat = sv.val
+                sp = sv.next_pos
+            } elif kv.val == "rc" {
+                if (sseen & 4) != 0 { fail "duplicate key 'rc' in receipt step" }
+                sseen = sseen | 4
+                iv = try read_tok_int(doc, sp) with "reading receipt step.rc"
+                src = iv.val
+                sp = iv.next_pos
+            } elif kv.val == "cached" {
+                if (sseen & 8) != 0 { fail "duplicate key 'cached' in receipt step" }
+                sseen = sseen | 8
+                bv = try read_tok_bool(doc, sp) with "reading receipt step.cached"
+                scached = bv.val
+                sp = bv.next_pos
+            } elif kv.val == "duration_ms" {
+                if (sseen & 16) != 0 { fail "duplicate key 'duration_ms' in receipt step" }
+                sseen = sseen | 16
+                iv = try read_tok_int(doc, sp) with "reading receipt step.duration_ms"
+                sdur = iv.val
+                sp = iv.next_pos
+            } elif kv.val == "cache_key" {
+                if (sseen & 32) != 0 { fail "duplicate key 'cache_key' in receipt step" }
+                sseen = sseen | 32
+                sv = try read_tok_str(doc, sp) with "reading receipt step.cache_key"
+                skey = sv.val
+                sp = sv.next_pos
+            } else {
+                fail "unknown key in receipt step: " + kv.val
+            }
+            sp = skip_ws(doc, sp)
+            if sp >= len(doc) { fail "unterminated receipt step object" }
+            sc = str_byte(doc, sp)
+            if sc == 125 {
+                sclosed = true
+                sp = sp + 1
+                break
+            }
+            if sc != 44 { fail "expected ',' or '\}' in receipt step" }
+            sp = skip_ws(doc, sp + 1)
+        }
+        if (not sclosed) or (sseen != 63) { fail "incomplete receipt step object" }
+        if not is_safe_name(sname) { fail "invalid receipt step.name: " + sname }
+        if ((sstat != "pass") and (sstat != "fail")) and (sstat != "skipped") {
+            fail "invalid receipt step.status: " + sstat
+        }
+        if not is_hex_lower_len(skey, 64) { fail "invalid receipt step.cache_key (expected 64 lowercase hex)" }
+        if sdur < 0 { fail "negative duration_ms in receipt step" }
+        if sstat == "pass" { s_pass = s_pass + 1 }
+        if sstat == "fail" { s_fail = s_fail + 1 }
+        if scached { s_cache = s_cache + 1 }
+        append_step_canon(items_buf, sname, sstat, src, scached, sdur, skey)
+        cnt = cnt + 1
+        p = skip_ws(doc, sp)
+        if p >= len(doc) { fail "unterminated receipt.steps" }
+        c = str_byte(doc, p)
+        if c == 93 {
+            closed = true
+            break
+        }
+        if c != 44 { fail "expected ',' or ']' in receipt.steps" }
+        p = skip_ws(doc, p + 1)
+    }
+    if not closed { fail "receipt.steps exceeds 64 entries" }
+    full_buf = bytes_new(len(items_buf) + 16)
+    lp_push_int(full_buf, cnt)
+    bytes_push_str(full_buf, bytes_take_str(items_buf))
+    return StepsCanonParse(canon: bytes_take_str(full_buf), passed: s_pass, failed: s_fail, cached: s_cache)
+}
+
+fn parse_receipt_doc(doc: str) ReceiptParse ! str {
+    _ok = try json_validate_obj(doc) with "validating receipt JSON"
+    p = skip_ws(doc, 0)
+    if (p >= len(doc)) or (str_byte(doc, p) != 123) { fail "receipt must be a JSON object" }
+    p = skip_ws(doc, p + 1)
+    schema = ""
+    repo = ""
+    sha = ""
+    branch = ""
+    profile = ""
+    status = ""
+    passed = 0
+    failed = 0
+    cached = 0
+    total_ms = 0
+    signer_mode = ""
+    steps_res = StepsCanonParse(canon: "", passed: 0, failed: 0, cached: 0)
+    p_b3 = ""
+    sig_alg = ""
+    sig_hex = ""
+    seen = 0
+    closed = false
+    for _iter in 0..24 {
+        if (p < len(doc)) and (str_byte(doc, p) == 125) {
+            closed = true
+            break
+        }
+        kv = try read_tok_str(doc, p) with "reading receipt key"
+        p = skip_ws(doc, kv.next_pos)
+        if (p >= len(doc)) or (str_byte(doc, p) != 58) { fail "expected ':' in receipt" }
+        p = skip_ws(doc, p + 1)
+        if kv.val == "schema" {
+            if (seen & 1) != 0 { fail "duplicate key 'schema' in receipt" }
+            seen = seen | 1
+            sv = try read_tok_str(doc, p) with "reading receipt.schema"
+            schema = sv.val
+            p = sv.next_pos
+        } elif kv.val == "repo" {
+            if (seen & 2) != 0 { fail "duplicate key 'repo' in receipt" }
+            seen = seen | 2
+            sv = try read_tok_str(doc, p) with "reading receipt.repo"
+            repo = sv.val
+            p = sv.next_pos
+        } elif kv.val == "commit_sha" {
+            if (seen & 4) != 0 { fail "duplicate key 'commit_sha' in receipt" }
+            seen = seen | 4
+            sv = try read_tok_str(doc, p) with "reading receipt.commit_sha"
+            sha = sv.val
+            p = sv.next_pos
+        } elif kv.val == "branch" {
+            if (seen & 8) != 0 { fail "duplicate key 'branch' in receipt" }
+            seen = seen | 8
+            sv = try read_tok_str(doc, p) with "reading receipt.branch"
+            branch = sv.val
+            p = sv.next_pos
+        } elif kv.val == "profile" {
+            if (seen & 16) != 0 { fail "duplicate key 'profile' in receipt" }
+            seen = seen | 16
+            sv = try read_tok_str(doc, p) with "reading receipt.profile"
+            profile = sv.val
+            p = sv.next_pos
+        } elif kv.val == "status" {
+            if (seen & 32) != 0 { fail "duplicate key 'status' in receipt" }
+            seen = seen | 32
+            sv = try read_tok_str(doc, p) with "reading receipt.status"
+            status = sv.val
+            p = sv.next_pos
+        } elif kv.val == "passed_steps" {
+            if (seen & 64) != 0 { fail "duplicate key 'passed_steps' in receipt" }
+            seen = seen | 64
+            iv = try read_tok_int(doc, p) with "reading receipt.passed_steps"
+            passed = iv.val
+            p = iv.next_pos
+        } elif kv.val == "failed_steps" {
+            if (seen & 128) != 0 { fail "duplicate key 'failed_steps' in receipt" }
+            seen = seen | 128
+            iv = try read_tok_int(doc, p) with "reading receipt.failed_steps"
+            failed = iv.val
+            p = iv.next_pos
+        } elif kv.val == "cached_steps" {
+            if (seen & 256) != 0 { fail "duplicate key 'cached_steps' in receipt" }
+            seen = seen | 256
+            iv = try read_tok_int(doc, p) with "reading receipt.cached_steps"
+            cached = iv.val
+            p = iv.next_pos
+        } elif kv.val == "total_ms" {
+            if (seen & 512) != 0 { fail "duplicate key 'total_ms' in receipt" }
+            seen = seen | 512
+            iv = try read_tok_int(doc, p) with "reading receipt.total_ms"
+            total_ms = iv.val
+            p = iv.next_pos
+        } elif kv.val == "signer_mode" {
+            if (seen & 1024) != 0 { fail "duplicate key 'signer_mode' in receipt" }
+            seen = seen | 1024
+            sv = try read_tok_str(doc, p) with "reading receipt.signer_mode"
+            signer_mode = sv.val
+            p = sv.next_pos
+        } elif kv.val == "steps" {
+            if (seen & 2048) != 0 { fail "duplicate key 'steps' in receipt" }
+            seen = seen | 2048
+            steps_res = try parse_receipt_steps_canon(doc, p) with "parsing receipt.steps"
+            p = try skip_json_val(doc, p) with "advancing past receipt.steps"
+        } elif kv.val == "payload_blake3" {
+            if (seen & 4096) != 0 { fail "duplicate key 'payload_blake3' in receipt" }
+            seen = seen | 4096
+            sv = try read_tok_str(doc, p) with "reading receipt.payload_blake3"
+            p_b3 = sv.val
+            p = sv.next_pos
+        } elif kv.val == "sig_alg" {
+            if (seen & 8192) != 0 { fail "duplicate key 'sig_alg' in receipt" }
+            seen = seen | 8192
+            sv = try read_tok_str(doc, p) with "reading receipt.sig_alg"
+            sig_alg = sv.val
+            p = sv.next_pos
+        } elif kv.val == "signature_hex" {
+            if (seen & 16384) != 0 { fail "duplicate key 'signature_hex' in receipt" }
+            seen = seen | 16384
+            sv = try read_tok_str(doc, p) with "reading receipt.signature_hex"
+            sig_hex = sv.val
+            p = sv.next_pos
+        } else {
+            fail "unknown field in receipt JSON: " + kv.val
+        }
+        p = skip_ws(doc, p)
+        if p >= len(doc) { fail "unterminated receipt JSON" }
+        c = str_byte(doc, p)
+        if c == 125 {
+            closed = true
+            break
+        }
+        if c != 44 { fail "expected ',' or '\}' in receipt" }
+        p = skip_ws(doc, p + 1)
+    }
+    if (not closed) or (seen != 32767) { fail "incomplete or malformed receipt JSON" }
+    if schema != "spar.ci.receipt/v1" { fail "unsupported receipt schema: " + schema }
+    return ReceiptParse(
+        repo: repo,
+        sha: sha,
+        branch: branch,
+        profile: profile,
+        status: status,
+        passed: passed,
+        failed: failed,
+        cached: cached,
+        total_ms: total_ms,
+        signer_mode: signer_mode,
+        steps_canon: steps_res.canon,
+        steps_passed: steps_res.passed,
+        steps_failed: steps_res.failed,
+        steps_cached: steps_res.cached,
+        payload_blake3: p_b3,
+        sig_alg: sig_alg,
+        sig_hex: sig_hex
+    )
+}
+
+fn verify_receipt_doc(doc: str, pub_hex: str) ReceiptParse ! str {
+    r = try parse_receipt_doc(doc) with "parsing CI receipt"
+    if not is_valid_repo(r.repo) { fail "invalid receipt repo: " + r.repo }
+    if (r.sha != "local") and (not is_hex_sha40(r.sha)) { fail "invalid receipt commit_sha: " + r.sha }
+    if not is_safe_ident(r.branch) { fail "invalid receipt branch: " + r.branch }
+    if not is_safe_name(r.profile) { fail "invalid receipt profile: " + r.profile }
+    if (r.status != "success") and (r.status != "failure") { fail "invalid receipt status: " + r.status }
+    if (r.signer_mode != "seeded") and (r.signer_mode != "dev-seed") { fail "invalid receipt signer_mode: " + r.signer_mode }
+    if r.total_ms < 0 { fail "negative total_ms in receipt" }
+    if ((r.passed != r.steps_passed) or (r.failed != r.steps_failed)) or (r.cached != r.steps_cached) {
+        fail "receipt step counters inconsistent with steps array"
+    }
+    if (r.status == "success") and (r.failed > 0) { fail "receipt claims success with failed_steps > 0" }
+    if (r.status == "failure") and (r.failed == 0) { fail "receipt claims failure with failed_steps == 0" }
+    if r.sig_alg != "ml-dsa-65" { fail "unsupported signature algorithm: " + r.sig_alg }
+    if not is_hex_lower_len(r.payload_blake3, 64) { fail "invalid receipt payload_blake3 hex" }
+    expected_b3 = compute_receipt_payload_blake3(
+        r.repo, r.sha, r.branch, r.profile, r.status,
+        r.passed, r.failed, r.cached, r.total_ms, r.signer_mode, r.steps_canon
+    )
+    if not ct_eq_bytes(str_to_bytes(expected_b3), str_to_bytes(r.payload_blake3)) {
+        fail "receipt payload_blake3 mismatch (tampered receipt)"
+    }
+    clean_pub = str_trim(pub_hex)
+    clean_sig = str_trim(r.sig_hex)
+    if not is_hex_lower_len(clean_pub, 3904) { fail "invalid ML-DSA-65 public key hex (expected 3904 lowercase hex chars)" }
+    if not is_hex_lower_len(clean_sig, 6618) { fail "invalid ML-DSA-65 signature hex (expected 6618 lowercase hex chars)" }
+    pk = hex_to_bytes(clean_pub)
+    sig = hex_to_bytes(clean_sig)
+    if len(pk) != 1952 { fail "invalid ML-DSA-65 public key length" }
+    if len(sig) != 3309 { fail "invalid ML-DSA-65 signature length" }
+    ctx = str_to_bytes("spar.ci.receipt/v1")
+    if not ml_dsa_65_verify(pk, str_to_bytes(expected_b3), ctx, sig) {
+        fail "ML-DSA-65 signature verification FAILED"
+    }
+    return r
+}
+
+# =============================================================================
+# 7. Zero-C TLS 1.3 GitHub API Client (Commit Statuses & Open PRs)
+# =============================================================================
+
+fn load_github_token(token_file: str) str ! str {
+    tok = ""
+    if len(token_file) > 0 {
+        tok = str_trim(try read_text_strict(token_file) with "reading GitHub token file")
+    } else {
+        tok = str_trim(env_get("GITHUB_TOKEN") or "")
+        if len(tok) == 0 {
+            tok = str_trim(env_get("GH_TOKEN") or "")
+        }
+    }
+    if len(tok) == 0 {
+        fail "missing GitHub token (set GITHUB_TOKEN / GH_TOKEN or pass --token-file)"
+    }
+    if has_nul_or_ctrl(tok) { fail "invalid control character in GitHub token" }
+    return tok
+}
+
+fn build_gh_status_json(state: str, context: str, desc: str, target_url: str) str {
+    clean_desc = sanitize_desc(desc)
+    s = "\{" + json_kv_str("state", state) + "," + json_kv_str("context", context) + "," +
+        json_kv_str("description", clean_desc)
+    if len(target_url) > 0 {
+        s = s + "," + json_kv_str("target_url", target_url)
+    }
+    return s + "\}"
+}
+
+fn gh_post_status(
+    repo: str,
+    sha: str,
+    state: str,
+    context: str,
+    desc: str,
+    target_url: str,
+    allowed_owners: [str],
+    token: str
+) str ! str {
+    if not is_valid_repo(repo) { fail "invalid repo: " + repo }
+    if not owner_allowed(repo_owner(repo), allowed_owners) {
+        fail "refusing GitHub write outside allowed_owners: " + repo
+    }
+    if not is_hex_sha40(sha) { fail "GitHub status requires 40-char lowercase hex SHA: " + sha }
+    if not is_valid_gh_state(state) { fail "invalid GitHub status state: " + state }
+    if not is_safe_ident(context) { fail "invalid GitHub status context: " + context }
+    if len(target_url) > 0 {
+        if len(target_url) > 2048 { fail "target_url exceeds 2048 bytes" }
+        _u = try https_parse_url(target_url) with "validating --target-url (must be https://)"
+    }
+    body = build_gh_status_json(state, context, desc, target_url)
+    url = "https://api.github.com/repos/" + repo + "/statuses/" + sha
+    resp = try https_fetch_post_json(url, "Bearer " + token, body, 15000) with "posting GitHub Commit Status"
+    return resp
+}
+
+fn gh_list_open_prs(repo: str, allowed_owners: [str], token: str)[PrHead] ! str {
+    if not is_valid_repo(repo) { fail "invalid repo: " + repo }
+    if not owner_allowed(repo_owner(repo), allowed_owners) {
+        fail "refusing GitHub poll outside allowed_owners: " + repo
+    }
+    url = "https://api.github.com/repos/" + repo + "/pulls?state=open&per_page=10"
+    body = try https_fetch_get(url, "Bearer " + token, 15000) with "listing open PRs from GitHub"
+    return try parse_open_prs(body) with "parsing GitHub open PRs"
+}
+
+# =============================================================================
+# 8. Core Commands: run, verify, quorum, status, poll, kat
+# =============================================================================
+
+fn detect_git_sha(workdir: str) str {
+    rc_box = ints_new(1)
+    bin = resolve_git_bin()
+    # Check working tree cleanliness first (closes H5 dirty-tree cache/publish bug!)
+    ints_set(rc_box, 0, -1)
+    st_out = run_sanitized_proc(bin, ["git", "-C", workdir, "status", "--porcelain", "--untracked-files=no"], 256, 15, rc_box) catch _e { "DIRTY" }
+    if (rc_box[0] != 0) or (len(str_trim(st_out)) > 0) { return "local" }
+    ints_set(rc_box, 0, -1)
+    out = run_sanitized_proc(bin, ["git", "-C", workdir, "rev-parse", "HEAD"], 256, 15, rc_box) catch _e { "" }
+    s = str_trim(out)
+    if (rc_box[0] == 0) and is_hex_sha40(s) { return s }
+    return "local"
+}
+
+fn detect_git_branch(workdir: str) str {
+    rc_box = ints_new(1)
+    bin = resolve_git_bin()
+    ints_set(rc_box, 0, -1)
+    out = run_sanitized_proc(bin, ["git", "-C", workdir, "rev-parse", "--abbrev-ref", "HEAD"], 256, 15, rc_box) catch _e { "" }
+    s = str_trim(out)
+    if (rc_box[0] == 0) and is_safe_ident(s) { return s }
+    return "detached"
+}
+
+fn cmd_run(
+    manifest_path: str,
+    profile_arg: str,
+    repo_override: str,
+    sha_arg: str,
+    branch_arg: str,
+    workdir: str,
+    cache_dir: str,
+    receipt_out: str,
+    pub_out: str,
+    use_cache: bool,
+    keep_going: bool,
+    publish: bool,
+    token_file: str
+) int ! str {
+    if not is_safe_path(workdir) { fail "unsafe workdir: " + workdir }
+    mdoc = try read_text_strict(manifest_path) with "reading CI manifest"
+    m = try parse_manifest(mdoc) with "parsing CI manifest"
+    repo = m.repo
+    if len(repo_override) > 0 {
+        if not is_valid_repo(repo_override) { fail "invalid --repo: " + repo_override }
+        if not owner_allowed(repo_owner(repo_override), m.allowed_owners) {
+            fail "repo owner not in manifest allowed_owners: " + repo_override
+        }
+        repo = repo_override
+    }
+    profile_name = profile_arg
+    if len(profile_name) == 0 {
+        profile_name = try resolve_default_profile() with "auto-detecting host profile"
+    }
+    if not is_safe_name(profile_name) { fail "invalid --profile: " + profile_name }
+    prof = try find_profile(m, profile_name) with "selecting CI profile"
+
+    sha = sha_arg
+    if len(sha) == 0 {
+        sha = detect_git_sha(workdir)
+    } elif (sha != "local") and (not is_hex_sha40(sha)) {
+        fail "invalid --sha (must be 40-char lowercase hex or 'local'): " + sha
+    }
+    branch = branch_arg
+    if len(branch) == 0 {
+        branch = detect_git_branch(workdir)
+    } elif not is_safe_ident(branch) {
+        fail "invalid --branch: " + branch
+    }
+
+    gh_tok = ""
+    gh_ctx = "spar-ci/" + prof.name
+    pending_posted = false
+    if publish {
+        if not is_hex_sha40(sha) {
+            fail "--publish requires a clean git checkout with 40-char commit SHA (got: " + sha + ")"
+        }
+        gh_tok = try load_github_token(token_file) with "loading GitHub token for --publish"
+        _p = try gh_post_status(repo, sha, "pending", gh_ctx, "Running " + int_to_str(len(prof.steps)) + " steps on " + prof.name, "", m.allowed_owners, gh_tok) with "publishing pending GitHub status"
+        pending_posted = true
+    }
+
+    print("[spar-ci] repo=" + repo + " profile=" + prof.name + " sha=" + sha + " steps=" + int_to_str(len(prof.steps)))
+
+    outcomes: [StepOutcome] = seq_new(16)
+    passed = 0
+    failed = 0
+    cached_cnt = 0
+    t_all0 = clock_ns()
+    aborted = false
+    rc_box = ints_new(1)
+
+    for i in 0..len(prof.steps) {
+        st: CiStep = prof.steps[i]
+        ckey = compute_step_cache_key(sha, prof.name, st, workdir) catch err {
+            if pending_posted {
+                _pe = gh_post_status(repo, sha, "error", gh_ctx, "Cache key error: " + err, "", m.allowed_owners, gh_tok) catch _e2 { "" }
+            }
+            fail "hashing step cache key: " + err
+            ""
+        }
+        if aborted {
+            push(outcomes, StepOutcome(name: st.name, status: "skipped", rc: -1, cached: false, duration_ms: 0, cache_key: ckey))
+            print("  [SKIP] " + st.name)
+            continue
+        }
+        can_cache = use_cache and is_hex_sha40(sha)
+        if can_cache and cache_has_hit(cache_dir, ckey) {
+            passed = passed + 1
+            cached_cnt = cached_cnt + 1
+            push(outcomes, StepOutcome(name: st.name, status: "pass", rc: 0, cached: true, duration_ms: 0, cache_key: ckey))
+            print("  [CACHED] " + st.name + " (0 ms, blake3=" + str_slice(ckey, 0, 12) + ")")
+            continue
+        }
+        t0 = clock_ns()
+        rbin = resolve_step_bin(st.bin, workdir) catch err {
+            ints_set(rc_box, 0, 127)
+            ""
+        }
+        argv = build_step_argv(st, workdir)
+        out = ""
+        if len(rbin) == 0 {
+            ints_set(rc_box, 0, 127)
+            out = "EXEC_ERROR: unsafe or unresolved step.bin: " + st.bin
+        } else {
+            ints_set(rc_box, 0, -1)
+            out = run_sanitized_proc(rbin, argv, st.mem_mb, st.cpu_sec, rc_box) catch err {
+                ints_set(rc_box, 0, 127)
+                "EXEC_ERROR: " + err
+            }
+        }
+        t1 = clock_ns()
+        dur_ms = (t1 - t0) / 1000000
+        if dur_ms < 0 { dur_ms = 0 }
+        rc = rc_box[0]
+        if rc == 0 {
+            passed = passed + 1
+            if can_cache {
+                _cs = cache_store_pass(cache_dir, ckey) catch _e { 0 }
+            }
+            push(outcomes, StepOutcome(name: st.name, status: "pass", rc: 0, cached: false, duration_ms: dur_ms, cache_key: ckey))
+            print("  [PASS] " + st.name + " (" + int_to_str(dur_ms) + " ms)")
+        } else {
+            failed = failed + 1
+            push(outcomes, StepOutcome(name: st.name, status: "fail", rc: rc, cached: false, duration_ms: dur_ms, cache_key: ckey))
+            print("  [FAIL] " + st.name + " rc=" + int_to_str(rc) + " (" + int_to_str(dur_ms) + " ms)")
+            olen = len(out)
+            if olen > 0 {
+                tail_start = 0
+                if olen > 1024 { tail_start = olen - 1024 }
+                print(str_slice(out, tail_start, olen))
+            }
+            if not keep_going { aborted = true }
+        }
+    }
+
+    t_all1 = clock_ns()
+    total_ms = (t_all1 - t_all0) / 1000000
+    if total_ms < 0 { total_ms = 0 }
+    overall = "success"
+    if failed > 0 { overall = "failure" }
+
+    seed_present = len(str_trim(env_get("SPAR_CI_SIGN_SEED") or "")) > 0
+    signer_mode = "dev-seed"
+    if seed_present { signer_mode = "seeded" }
+    steps_canon = canonical_steps_str(outcomes)
+    payload_b3 = compute_receipt_payload_blake3(
+        repo, sha, branch, prof.name, overall,
+        passed, failed, cached_cnt, total_ms, signer_mode, steps_canon
+    )
+    signed = sign_receipt_mldsa65(payload_b3, prof.name) catch err {
+        if pending_posted {
+            _pe2 = gh_post_status(repo, sha, "error", gh_ctx, "Signing failed: " + err, "", m.allowed_owners, gh_tok) catch _e2 { "" }
+        }
+        fail "signing receipt: " + err
+        [""]
+    }
+    receipt_json = build_receipt_json(
+        repo, sha, branch, prof.name, overall,
+        passed, failed, cached_cnt, total_ms, signed[0],
+        outcomes, payload_b3, signed[1]
+    )
+
+    if len(receipt_out) > 0 {
+        _w1 = write_text_atomic(receipt_out, receipt_json) catch err {
+            if pending_posted {
+                _pe3 = gh_post_status(repo, sha, "error", gh_ctx, "Receipt write failed: " + err, "", m.allowed_owners, gh_tok) catch _e2 { "" }
+            }
+            fail "writing receipt JSON: " + err
+            0
+        }
+    }
+    if len(pub_out) > 0 {
+        _w2 = write_text_atomic(pub_out, signed[2] + "\n") catch err {
+            if pending_posted {
+                _pe4 = gh_post_status(repo, sha, "error", gh_ctx, "Pubkey write failed: " + err, "", m.allowed_owners, gh_tok) catch _e2 { "" }
+            }
+            fail "writing ML-DSA-65 pubkey hex: " + err
+            0
+        }
+    }
+
+    short_b3 = str_slice(payload_b3, 0, 12)
+    summary = "PASS " + int_to_str(passed) + "/" + int_to_str(len(prof.steps)) + " (" +
+        int_to_str(cached_cnt) + " cached) in " + int_to_str(total_ms) + "ms [ml-dsa-65:" + short_b3 + "]"
+    if failed > 0 {
+        summary = "FAIL " + int_to_str(failed) + "/" + int_to_str(len(prof.steps)) + " failed in " +
+            int_to_str(total_ms) + "ms [ml-dsa-65:" + short_b3 + "]"
+    }
+
+    if publish {
+        _pf = try gh_post_status(repo, sha, overall, gh_ctx, summary, "", m.allowed_owners, gh_tok) with "publishing final GitHub status"
+        print("[spar-ci] published GitHub status: " + gh_ctx + " -> " + overall)
+    }
+
+    print("[spar-ci] " + overall + ": " + summary)
+    if failed > 0 { return 1 }
+    return 0
+}
+
+fn cmd_verify(receipt_path: str, pub_path: str) str ! str {
+    rdoc = try read_text_strict(receipt_path) with "reading receipt file"
+    phex = try read_text_strict(pub_path) with "reading pubkey file"
+    r = try verify_receipt_doc(rdoc, phex) with "verifying receipt"
+    return "VERIFIED " + r.repo + "@" + r.sha + " profile=" + r.profile +
+        " status=" + r.status + " signer=" + r.signer_mode +
+        " blake3=" + r.payload_blake3
+}
+
+fn cmd_quorum(receipt_dir: str, pub_dir: str, repo: str, sha: str, req_csv: str, allow_dev_seed: bool) str ! str {
+    if len(receipt_dir) == 0 { fail "quorum requires --dir <receipt_dir>" }
+    if len(pub_dir) == 0 { fail "quorum requires explicit --pub-dir <trusted_pub_dir>" }
+    ndir = norm_path_sep(receipt_dir)
+    npub = norm_path_sep(pub_dir)
+    if not is_safe_path(ndir) { fail "unsafe --dir" }
+    if not is_safe_path(npub) { fail "unsafe --pub-dir" }
+    if ndir == npub { fail "--pub-dir must be distinct from untrusted --dir" }
+    if not is_valid_repo(repo) { fail "quorum requires valid --repo <owner/repo>" }
+    if not is_hex_sha40(sha) { fail "--sha must be 40-char lowercase hex" }
+    reqs = split_csv(req_csv)
+    if len(reqs) == 0 { fail "--require must list at least 1 profile" }
+    # Reject duplicate required profiles (closes C3)
+    for i in 0..len(reqs) {
+        if not is_safe_name(reqs[i]) { fail "invalid required profile: " + reqs[i] }
+        for j in (i + 1)..len(reqs) {
+            if reqs[i] == reqs[j] { fail "duplicate profile in --require: " + reqs[i] }
+        }
+    }
+    sep = "/"
+    if host_is_windows() == 1 { sep = "\\" }
+    for i in 0..len(reqs) {
+        prof = reqs[i]
+        rpath = ndir + sep + sha + "_" + prof + ".json"
+        # Strict trusted pubkey lookup ONLY in --pub-dir (no untrusted receipt_dir fallback — closes C2!)
+        ppath = npub + sep + prof + ".pub.hex"
+        rdoc = try read_text_strict(rpath) with "reading receipt for " + prof
+        phex = try read_text_strict(ppath) with "reading trusted pubkey for " + prof
+        r = try verify_receipt_doc(rdoc, phex) with "verifying receipt for " + prof
+        if r.repo != repo { fail "receipt repo mismatch for " + prof + " (got " + r.repo + ")" }
+        if r.sha != sha { fail "receipt SHA mismatch for " + prof }
+        if r.profile != prof { fail "receipt profile mismatch for " + prof }
+        if (not allow_dev_seed) and (r.signer_mode != "seeded") {
+            fail "quorum rejected dev-seed receipt for " + prof + " (pass --allow-dev-seed only for dev testing)"
+        }
+        if r.status != "success" { fail "quorum blocked: " + prof + " status=" + r.status }
+    }
+    return "QUORUM PASS " + int_to_str(len(reqs)) + "/" + int_to_str(len(reqs)) + " verified (ML-DSA-65) for " + repo + "@" + sha
+}
+
+fn cmd_poll(
+    manifest_path: str,
+    repo_override: str,
+    profile_arg: str,
+    workdir: str,
+    cache_dir: str,
+    receipt_dir: str,
+    interval_sec: int,
+    once: bool,
+    publish: bool,
+    dry_run: bool,
+    token_file: str
+) int ! str {
+    if not is_safe_path(workdir) { fail "unsafe --workdir" }
+    if (interval_sec < 5) or (interval_sec > 86400) { fail "--interval must be in 5..86400 seconds" }
+    mdoc = try read_text_strict(manifest_path) with "reading manifest"
+    m = try parse_manifest(mdoc) with "parsing manifest"
+    repo = m.repo
+    if len(repo_override) > 0 {
+        if not is_valid_repo(repo_override) { fail "invalid --repo" }
+        if not owner_allowed(repo_owner(repo_override), m.allowed_owners) {
+            fail "repo owner not allowed: " + repo_override
+        }
+        repo = repo_override
+    }
+    prof_name = profile_arg
+    if len(prof_name) == 0 {
+        prof_name = try resolve_default_profile() with "auto-detecting host profile"
+    }
+    if not is_safe_name(prof_name) { fail "invalid --profile: " + prof_name }
+    _pf = try find_profile(m, prof_name) with "validating profile"
+    tok = try load_github_token(token_file) with "loading GitHub token for poll"
+
+    sep = "/"
+    if host_is_windows() == 1 { sep = "\\" }
+    rdir = norm_path_sep(receipt_dir)
+    seen_dir = rdir + sep + "seen"
+    wt_root = rdir + sep + "wt"
+    if not dry_run {
+        _d1 = try ensure_dir(rdir) with "creating receipt_dir"
+        _d2 = try ensure_dir(seen_dir) with "creating seen_dir"
+        _d3 = try ensure_dir(wt_root) with "creating wt_root"
+    }
+
+    git_bin = resolve_git_bin()
+    rc_box = ints_new(1)
+
+    for _cycle in 0..1000000 {
+        prs = try gh_list_open_prs(repo, m.allowed_owners, tok) with "polling open PRs"
+        print("[spar-ci poll] repo=" + repo + " profile=" + prof_name + " open_prs=" + int_to_str(len(prs)))
+        for i in 0..len(prs) {
+            pr: PrHead = prs[i]
+            if (pr.number <= 0) or (not is_hex_sha40(pr.sha)) {
+                print("  [SKIP] PR #" + int_to_str(pr.number) + " invalid number or SHA")
+                continue
+            }
+            if not owner_allowed(pr.owner, m.allowed_owners) {
+                print("  [REJECT] PR #" + int_to_str(pr.number) + " untrusted head owner: " + pr.owner)
+                continue
+            }
+            safe_ref = pr.ref_name
+            if not is_safe_ident(safe_ref) { safe_ref = "pr-" + int_to_str(pr.number) }
+            seen_file = seen_dir + sep + pr.sha + "_" + prof_name + ".done"
+            if len(fs_read_nofollow(seen_file, 128)) >= 0 {
+                print("  [SEEN] PR #" + int_to_str(pr.number) + " sha=" + str_slice(pr.sha, 0, 12))
+                continue
+            }
+            if dry_run {
+                print("  [DRY-RUN] would run PR #" + int_to_str(pr.number) + " (" + safe_ref + ") sha=" + pr.sha)
+                continue
+            }
+            wt_dir = wt_root + sep + pr.sha + "_" + prof_name
+            ints_set(rc_box, 0, -1)
+            _f = run_sanitized_proc(git_bin, ["git", "-C", workdir, "fetch", "origin", pr.sha], 512, 60, rc_box) catch _e { "" }
+            if rc_box[0] != 0 {
+                ints_set(rc_box, 0, -1)
+                _f2 = run_sanitized_proc(git_bin, ["git", "-C", workdir, "fetch", "origin", "pull/" + int_to_str(pr.number) + "/head"], 512, 60, rc_box) catch _e { "" }
+            }
+            if rc_box[0] != 0 {
+                print("  [ERR] git fetch failed for PR #" + int_to_str(pr.number))
+                continue
+            }
+            ints_set(rc_box, 0, -1)
+            _wt_rm0 = run_sanitized_proc(git_bin, ["git", "-C", workdir, "worktree", "remove", "--force", "--", wt_dir], 256, 30, rc_box) catch _e { "" }
+            ints_set(rc_box, 0, -1)
+            _wt_add = run_sanitized_proc(git_bin, ["git", "-C", workdir, "worktree", "add", "--detach", "--", wt_dir, pr.sha], 512, 60, rc_box) catch _e { "" }
+            if rc_box[0] != 0 {
+                print("  [ERR] git worktree add failed for PR #" + int_to_str(pr.number))
+                continue
+            }
+            r_out = rdir + sep + pr.sha + "_" + prof_name + ".json"
+            p_out = rdir + sep + pr.sha + "_" + prof_name + ".pub.hex"
+            run_rc = cmd_run(
+                manifest_path, prof_name, repo, pr.sha, safe_ref,
+                wt_dir, cache_dir, r_out, p_out, true, false, publish, token_file
+            ) catch err {
+                print("  [ERR] run failed: " + err)
+                -1
+            }
+            # Unconditional worktree cleanup + prune (Machine #1 invariant)
+            ints_set(rc_box, 0, -1)
+            _wt_rm1 = run_sanitized_proc(git_bin, ["git", "-C", workdir, "worktree", "remove", "--force", "--", wt_dir], 256, 30, rc_box) catch _e { "" }
+            ints_set(rc_box, 0, -1)
+            _wt_pr = run_sanitized_proc(git_bin, ["git", "-C", workdir, "worktree", "prune"], 256, 30, rc_box) catch _e { "" }
+            # Only mark seen if the run actually completed and persisted a receipt (closes H6!)
+            if (run_rc >= 0) and (len(fs_read_nofollow(r_out, 65536)) > 0) {
+                _mark = write_text_atomic(seen_file, int_to_str(run_rc) + "\n") catch _e { 0 }
+            }
+        }
+        if once { return 0 }
+        _sl = sleep_ns(interval_sec * 1000000000)
+    }
+    return 0
+}
+
+fn cmd_kat() int ! str {
+    # 1. Valid manifest parse + duplicate-key rejection (H3)
+    m_ok = "\{\"schema\":\"spar.ci.manifest/v1\",\"repo\":\"sparlang/spar\",\"allowed_owners\":[\"sparlang\"],\"profiles\":[\{\"name\":\"linux-arm64\",\"steps\":[\{\"name\":\"s1\",\"bin\":\"/bin/echo\",\"argv\":[\"echo\",\"ok\"],\"mem_mb\":64,\"cpu_sec\":5,\"cache_paths\":[\"spar-ci.json\"]\}]\}]\}"
+    m = try parse_manifest(m_ok) with "KAT-1 valid manifest"
+    if (m.repo != "sparlang/spar") or (len(m.profiles) != 1) { fail "KAT-1 mismatch" }
+    m_dup = "\{\"schema\":\"spar.ci.manifest/v1\",\"repo\":\"sparlang/spar\",\"repo\":\"evilorg/spar\",\"allowed_owners\":[\"sparlang\"],\"profiles\":[\{\"name\":\"p\",\"steps\":[\{\"name\":\"s1\",\"bin\":\"/bin/echo\",\"argv\":[\"echo\",\"ok\"]\}]\}]\}"
+    dup_blocked = false
+    _rd = parse_manifest(m_dup) catch _e {
+        dup_blocked = true
+        m
+    }
+    if not dup_blocked { fail "KAT-1b failed to block duplicate JSON key" }
+
+    # 2. Fail-closed security guards (C4, H1, H5, H6)
+    m_org = "\{\"schema\":\"spar.ci.manifest/v1\",\"repo\":\"evilorg/spar\",\"allowed_owners\":[\"sparlang\"],\"profiles\":[\{\"name\":\"p\",\"steps\":[\{\"name\":\"s1\",\"bin\":\"/bin/echo\",\"argv\":[\"echo\",\"x\"]\}]\}]\}"
+    org_blocked = false
+    _r1 = parse_manifest(m_org) catch _e {
+        org_blocked = true
+        m
+    }
+    if not org_blocked { fail "KAT-2a failed to block disallowed owner" }
+    if is_safe_bin("/bin/sh;rm -rf /") { fail "KAT-2b failed to block shell metacharacters" }
+    if is_safe_bin("LD_PRELOAD=/tmp/x.so") { fail "KAT-2c failed to block env '=' injection" }
+    if is_safe_bin("-S") { fail "KAT-2d failed to block leading '-' option injection" }
+    if is_safe_path("../etc/passwd") { fail "KAT-2e failed to block path traversal" }
+    if is_safe_path("-rf") { fail "KAT-2f failed to block leading '-' path" }
+    if is_safe_rel_cache_path("/etc/passwd") { fail "KAT-2g failed to block absolute cache_path" }
+    if is_safe_name("linux/arm64") { fail "KAT-2h failed to block '/' in profile/step name" }
+    if not is_valid_manifest_bin("$\{node\}") { fail "KAT-2i failed to accept $\{node\} template" }
+    if not is_valid_manifest_bin("C:\\Program Files\\Git\\cmd\\git.exe") { fail "KAT-2j failed to accept Windows Program Files path" }
+    if is_valid_manifest_bin("/usr/bin/my tool") { fail "KAT-2k failed to reject Unix path with spaces" }
+
+    # 3. Open PR array parser (trusted + untrusted fork + deleted-fork null repo)
+    prs_json = "[\{\"number\":129,\"head\":\{\"sha\":\"4861e9a01234567890abcdef1234567890abcdef\",\"ref\":\"fix/i97\",\"repo\":\{\"owner\":\{\"login\":\"sparlang\"\}\}\}\},\{\"number\":130,\"head\":\{\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"ref\":\"fork-pr\",\"repo\":\{\"owner\":\{\"login\":\"attacker\"\}\}\}\},\{\"number\":131,\"head\":\{\"sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"ref\":\"deleted\",\"repo\":null\}\}]"
+    prs = try parse_open_prs(prs_json) with "KAT-3 parse open PRs"
+    if len(prs) != 3 { fail "KAT-3 expected 3 PRs" }
+    p0: PrHead = prs[0]
+    p1: PrHead = prs[1]
+    p2: PrHead = prs[2]
+    if (p0.number != 129) or (not owner_allowed(p0.owner, m.allowed_owners)) { fail "KAT-3a trusted PR failed" }
+    if owner_allowed(p1.owner, m.allowed_owners) { fail "KAT-3b untrusted fork allowed!" }
+    if owner_allowed(p2.owner, m.allowed_owners) { fail "KAT-3c null-repo fork allowed!" }
+
+    # 4. Length-prefixed BLAKE3 determinism + delimiter-smuggling immunity (C1)
+    s_ck = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    outs = [StepOutcome(name: "s1", status: "pass", rc: 0, cached: false, duration_ms: 12, cache_key: s_ck)]
+    sc = canonical_steps_str(outs)
+    k1 = compute_receipt_payload_blake3("sparlang/spar", "4861e9a01234567890abcdef1234567890abcdef", "a|b", "c", "success", 1, 0, 0, 12, "dev-seed", sc)
+    k2 = compute_receipt_payload_blake3("sparlang/spar", "4861e9a01234567890abcdef1234567890abcdef", "a", "b|c", "success", 1, 0, 0, 12, "dev-seed", sc)
+    if k1 == k2 { fail "KAT-4 length-prefixed BLAKE3 delimiter collision!" }
+
+    # 5. FIPS 204 ML-DSA-65 sign + verify + tamper + trailing-junk hex rejection (M1)
+    k_ok = compute_receipt_payload_blake3("sparlang/spar", "4861e9a01234567890abcdef1234567890abcdef", "dev", "linux-arm64", "success", 1, 0, 0, 12, "dev-seed", sc)
+    signed = try sign_receipt_mldsa65(k_ok, "linux-arm64") with "KAT-5 sign"
+    rjson = build_receipt_json("sparlang/spar", "4861e9a01234567890abcdef1234567890abcdef", "dev", "linux-arm64", "success", 1, 0, 0, 12, signed[0], outs, k_ok, signed[1])
+    _vr = try verify_receipt_doc(rjson, signed[2]) with "KAT-5 verify valid receipt"
+    tampered = replace_all_str(rjson, "\"status\":\"success\"", "\"status\":\"failure\"")
+    tamper_blocked = false
+    _vt = verify_receipt_doc(tampered, signed[2]) catch _e {
+        tamper_blocked = true
+        _vr
+    }
+    if not tamper_blocked { fail "KAT-5 failed to reject tampered receipt!" }
+    junk_blocked = false
+    _vj = verify_receipt_doc(rjson, signed[2] + "ZZZZ") catch _e {
+        junk_blocked = true
+        _vr
+    }
+    if not junk_blocked { fail "KAT-5b failed to reject trailing-junk pubkey hex!" }
+
+    # 6. GitHub Commit Status JSON escaping & 140-char cap
+    st_json = build_gh_status_json("success", "spar-ci/linux-arm64", "PASS \"quoted\"\nline2", "")
+    _okj = try json_validate_obj(st_json) with "KAT-6 status JSON valid"
+    if str_index_of(st_json, "\"state\":\"success\"") < 0 { fail "KAT-6 bad state JSON" }
+
+    print("KAT PASS 6/6 (manifest+dup-key, security-guards, pr-parser, lp-blake3, ml-dsa-65+hex, gh-status)")
+    return 0
+}
+
+# =============================================================================
+# 9. CLI Entrypoint
+# =============================================================================
+
+fn print_usage() {
+    print("spar-ci 0.1.1 — Zero-C Sandboxed Fleet CI Runner & ML-DSA-65 Attestor")
+    print("Usage:")
+    print("  spar-ci run       --manifest <file> [--profile <p>] [--repo <o/r>] [--sha <40-hex>] [--branch <b>] [--workdir <d>] [--cache-dir <d>] [--receipt <f>] [--pub <f>] [--no-cache] [--keep-going] [--publish] [--token-file <f>]")
+    print("  spar-ci verify    <receipt.json> <pub.hex>")
+    print("  spar-ci quorum    --dir <receipt_dir> --pub-dir <trusted_pub_dir> --repo <o/r> --sha <40-hex> --require <p1,p2,...> [--allow-dev-seed]")
+    print("  spar-ci status    --repo <o/r> --sha <40-hex> --state <pending|success|failure|error> --context <ctx> --desc <txt> [--target-url <https://...>] [--allow-owner <o>] [--token-file <f>]")
+    print("  spar-ci poll      --manifest <file> [--repo <o/r>] [--profile <p>] [--workdir <d>] [--cache-dir <d>] [--receipt-dir <d>] [--interval <5..86400>] [--once] [--publish] [--dry-run] [--token-file <f>]")
+    print("  spar-ci kat")
+    print("  spar-ci --version | --help")
+}
+
+run {
+    ac = arg_count()
+    if ac < 2 {
+        print_usage()
+        exit(2)
+    }
+    cmd = arg_at(1)
+    if ((cmd == "--version") or (cmd == "-V")) or (cmd == "version") {
+        print("spar-ci 0.1.1 (zero-C pure-SparLang fleet CI runner, ML-DSA-65 + TLS 1.3)")
+        exit(0)
+    } elif ((cmd == "--help") or (cmd == "-h")) or (cmd == "help") {
+        print_usage()
+        exit(0)
+    } elif cmd == "kat" {
+        rc = cmd_kat() catch e {
+            print("ERROR: " + e)
+            exit(1)
+            1
+        }
+        exit(rc)
+    } elif cmd == "verify" {
+        if ac != 4 {
+            print("ERROR: verify requires <receipt.json> <pub.hex>")
+            exit(2)
+        }
+        msg = cmd_verify(arg_at(2), arg_at(3)) catch e {
+            print("ERROR: " + e)
+            exit(1)
+            ""
+        }
+        print(msg)
+        exit(0)
+    } elif cmd == "quorum" {
+        rdir = ""
+        pdir = ""
+        repo = ""
+        sha = ""
+        req = ""
+        allow_dev = false
+        i = 2
+        for i < ac {
+            a = arg_at(i)
+            if (a == "--dir") and ((i + 1) < ac) {
+                rdir = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--pub-dir") and ((i + 1) < ac) {
+                pdir = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--repo") and ((i + 1) < ac) {
+                repo = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--sha") and ((i + 1) < ac) {
+                sha = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--require") and ((i + 1) < ac) {
+                req = arg_at(i + 1)
+                i = i + 2
+            } elif a == "--allow-dev-seed" {
+                allow_dev = true
+                i = i + 1
+            } else {
+                print("ERROR: unknown quorum flag: " + a)
+                exit(2)
+            }
+        }
+        msg = cmd_quorum(rdir, pdir, repo, sha, req, allow_dev) catch e {
+            print("ERROR: " + e)
+            exit(1)
+            ""
+        }
+        print(msg)
+        exit(0)
+    } elif cmd == "status" {
+        repo = ""
+        sha = ""
+        state = ""
+        ctx = ""
+        desc = ""
+        turl = ""
+        allow_owner = "sparlang"
+        tok_file = ""
+        i = 2
+        for i < ac {
+            a = arg_at(i)
+            if (a == "--repo") and ((i + 1) < ac) {
+                repo = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--sha") and ((i + 1) < ac) {
+                sha = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--state") and ((i + 1) < ac) {
+                state = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--context") and ((i + 1) < ac) {
+                ctx = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--desc") and ((i + 1) < ac) {
+                desc = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--target-url") and ((i + 1) < ac) {
+                turl = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--allow-owner") and ((i + 1) < ac) {
+                allow_owner = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--token-file") and ((i + 1) < ac) {
+                tok_file = arg_at(i + 1)
+                i = i + 2
+            } else {
+                print("ERROR: unknown status flag: " + a)
+                exit(2)
+            }
+        }
+        tok = load_github_token(tok_file) catch e {
+            print("ERROR: " + e)
+            exit(1)
+            ""
+        }
+        _resp = gh_post_status(repo, sha, state, ctx, desc, turl, [allow_owner], tok) catch e {
+            print("ERROR: " + e)
+            exit(1)
+            ""
+        }
+        print("STATUS POSTED " + repo + "@" + sha + " " + ctx + "=" + state)
+        exit(0)
+    } elif cmd == "run" {
+        manifest = "spar-ci.json"
+        profile = ""
+        repo = ""
+        sha = ""
+        branch = ""
+        workdir = "."
+        cache_dir = ".spar-ci/cache"
+        receipt_out = ""
+        pub_out = ""
+        use_cache = true
+        keep_going = false
+        publish = false
+        tok_file = ""
+        i = 2
+        for i < ac {
+            a = arg_at(i)
+            if (a == "--manifest") and ((i + 1) < ac) {
+                manifest = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--profile") and ((i + 1) < ac) {
+                profile = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--repo") and ((i + 1) < ac) {
+                repo = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--sha") and ((i + 1) < ac) {
+                sha = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--branch") and ((i + 1) < ac) {
+                branch = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--workdir") and ((i + 1) < ac) {
+                workdir = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--cache-dir") and ((i + 1) < ac) {
+                cache_dir = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--receipt") and ((i + 1) < ac) {
+                receipt_out = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--pub") and ((i + 1) < ac) {
+                pub_out = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--token-file") and ((i + 1) < ac) {
+                tok_file = arg_at(i + 1)
+                i = i + 2
+            } elif a == "--no-cache" {
+                use_cache = false
+                i = i + 1
+            } elif a == "--keep-going" {
+                keep_going = true
+                i = i + 1
+            } elif a == "--publish" {
+                publish = true
+                i = i + 1
+            } else {
+                print("ERROR: unknown run flag: " + a)
+                exit(2)
+            }
+        }
+        rc = cmd_run(
+            manifest, profile, repo, sha, branch, workdir, cache_dir,
+            receipt_out, pub_out, use_cache, keep_going, publish, tok_file
+        ) catch e {
+            print("ERROR: " + e)
+            exit(1)
+            1
+        }
+        exit(rc)
+    } elif cmd == "poll" {
+        manifest = "spar-ci.json"
+        repo = ""
+        profile = ""
+        workdir = "."
+        cache_dir = ".spar-ci/cache"
+        receipt_dir = ".spar-ci/receipts"
+        interval_sec = 60
+        once = false
+        publish = false
+        dry_run = false
+        tok_file = ""
+        i = 2
+        for i < ac {
+            a = arg_at(i)
+            if (a == "--manifest") and ((i + 1) < ac) {
+                manifest = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--repo") and ((i + 1) < ac) {
+                repo = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--profile") and ((i + 1) < ac) {
+                profile = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--workdir") and ((i + 1) < ac) {
+                workdir = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--cache-dir") and ((i + 1) < ac) {
+                cache_dir = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--receipt-dir") and ((i + 1) < ac) {
+                receipt_dir = arg_at(i + 1)
+                i = i + 2
+            } elif (a == "--interval") and ((i + 1) < ac) {
+                iv = str_to_int(arg_at(i + 1))
+                if iv == none {
+                    print("ERROR: --interval must be an integer in 5..86400")
+                    exit(2)
+                }
+                interval_sec = iv or 0
+                i = i + 2
+            } elif (a == "--token-file") and ((i + 1) < ac) {
+                tok_file = arg_at(i + 1)
+                i = i + 2
+            } elif a == "--once" {
+                once = true
+                i = i + 1
+            } elif a == "--publish" {
+                publish = true
+                i = i + 1
+            } elif a == "--dry-run" {
+                dry_run = true
+                i = i + 1
+            } else {
+                print("ERROR: unknown poll flag: " + a)
+                exit(2)
+            }
+        }
+        rc = cmd_poll(
+            manifest, repo, profile, workdir, cache_dir, receipt_dir,
+            interval_sec, once, publish, dry_run, tok_file
+        ) catch e {
+            print("ERROR: " + e)
+            exit(1)
+            1
+        }
+        exit(rc)
+    } else {
+        print("ERROR: unknown command: " + cmd)
+        print_usage()
+        exit(2)
+    }
+}

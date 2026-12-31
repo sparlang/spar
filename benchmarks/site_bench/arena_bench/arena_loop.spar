@@ -1,0 +1,32 @@
+allow stdout
+allow alloc
+allow clock
+
+run {
+    t0 = clock_ns()
+    acc = 0
+    max_used = 0
+    for i in 0..50000 {
+        arena 65536 {
+            buf = bytes_new(4096)
+            hist = ints_new(512)
+            h = 2166136261
+            for k in 0..128 {
+                v = (i + (k * 13)) & 255
+                bytes_push(buf, v)
+                h = (((h ^ v) * 16777619) & 0x7FFFFFFF)
+                slot = v & 511
+                ints_set(hist, slot, hist[slot] + 1)
+            }
+            req_id = "req-" + int_to_str(i)
+            u = arena_used()
+            if u > max_used { max_used = u }
+            acc = (acc + (h & 65535) + hist[i & 255] + len(req_id)) & 0x7FFFFFFF
+        }
+    }
+    t1 = clock_ns()
+    elapsed_us = (t1 - t0) / 1000
+    print("CHECKSUM {acc}")
+    print("ELAPSED_US {elapsed_us}")
+    print("ARENA_PEAK {max_used} FINAL {arena_used()}")
+}

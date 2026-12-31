@@ -1,0 +1,206 @@
+# SparLang `.sparow` Fun Showcase #2: Offline "Tweet / Message Vibe-Check" Cartridge
+# Demonstrates:
+#   - Hot-swappable tone classifier cartridges (`vibe_founder.sparow` vs `vibe_engineer.sparow`)
+#   - Tiny F32 neural weights (4 tones x 6 lexical features) + embedded `"SCNT"` calibration contract
+#     + `"SDFA"` strict structured-JSON grammar + ML-DSA-65 + BLAKE3 signature verification.
+#   - 100% offline, 0 GPU, 0 Python, < 1 ms inference, tamper-proof!
+#
+# Run with: `./bin/spar run --sandbox examples/sparow_cartridges/02_vibe_check_cartridge.spar`
+
+allow stdout
+allow alloc
+allow env
+allow fs.read
+allow fs.write
+
+use std/crypto allow alloc
+use std/sparow allow fs.read, fs.write, alloc
+
+fn demo_tmp_path(name: str) str {
+    dir = env_get("TEMP") or ""
+    if len(dir) == 0 { dir = env_get("TMPDIR") or "" }
+    if len(dir) == 0 { dir = "/tmp" }
+    last = str_byte(dir, len(dir) - 1)
+    if last == 47 or last == 92 { return "{dir}{name}" }
+    return "{dir}/{name}"
+}
+
+pure fn contains_ci_word(text: str, word: str) bool {
+    n = len(text)
+    m = len(word)
+    if m <= 0 or m > n { return false }
+    for i in 0..((n - m) + 1) {
+        ok = true
+        for j in 0..m {
+            c1 = str_byte(text, i + j)
+            if c1 >= 65 and c1 <= 90 { c1 += 32 }
+            c2 = str_byte(word, j)
+            if c2 >= 65 and c2 <= 90 { c2 += 32 }
+            if c1 != c2 {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+# Extract 7 normalized lexical signals from any draft tweet/post:
+#   f0: exclamation density, f1: ALL-CAPS ratio, f2: numeric/metric density,
+#   f3: engineering terms,   f4: hype buzzwords, f5: @mention spam, f6: calm bias (1.0)
+fn extract_vibe_features(msg: str) Tensor {
+    n = len(msg)
+    if n <= 0 { n = 1 }
+    excl = 0
+    caps = 0
+    digits = 0
+    mentions = 0
+    for i in 0..len(msg) {
+        b = str_byte(msg, i)
+        if b == 33 { excl += 1 }
+        if b >= 65 and b <= 90 { caps += 1 }
+        if b >= 48 and b <= 57 { digits += 1 }
+        if b == 64 { mentions += 1 }
+    }
+    tech_hits = 0
+    if contains_ci_word(msg, "compiler") or contains_ci_word(msg, "binary") { tech_hits += 1 }
+    if contains_ci_word(msg, "benchmark") or contains_ci_word(msg, "verified") { tech_hits += 1 }
+    if contains_ci_word(msg, "kernel") or contains_ci_word(msg, "proof") { tech_hits += 1 }
+    if contains_ci_word(msg, "zero-c") or contains_ci_word(msg, "wasm") { tech_hits += 1 }
+
+    hype_hits = 0
+    if contains_ci_word(msg, "insane") or contains_ci_word(msg, "1000x") { hype_hits += 1 }
+    if contains_ci_word(msg, "revolutionary") or contains_ci_word(msg, "game-changer") { hype_hits += 1 }
+    if contains_ci_word(msg, "urgent") or contains_ci_word(msg, "please") { hype_hits += 1 }
+
+    f = tensor_zeros(7, 1)
+    tensor_set(f, 0, 0, (excl as float) * 0.5)
+    tensor_set(f, 1, 0, ((caps as float) / (n as float)) * 4.0)
+    tensor_set(f, 2, 0, ((digits as float) / (n as float)) * 6.0)
+    tensor_set(f, 3, 0, (tech_hits as float) * 0.6)
+    tensor_set(f, 4, 0, (hype_hits as float) * 0.8)
+    tensor_set(f, 5, 0, (mentions as float) * 0.6)
+    tensor_set(f, 6, 0, 1.0)
+    return f
+}
+
+fn pack_vibe_cartridge(out_path: str, pk: bytes, sk: bytes, profile_id: int, w_cls: Tensor) int {
+    # Vocab: 0="CALM", 1="TECHNICAL", 2="HYPE", 3="PANICKED", 4="RAW_UNSAFE_HTML" (blocked by SDFA!)
+    vocab: [str] = ["CALM", "TECHNICAL", "HYPE", "PANICKED", "RAW_UNSAFE_HTML"]
+    w = sparow_writer_new(SPAROW_KIND_BASE(), SPAROW_ARCH_POLICY_MLP(), 4096)
+    w.set_dims(len(vocab), 7, 4, 8)
+    w.set_layers(1, 1, 1, 7)
+    w.set_rope_norm(10000.0, 0.00001, 1.0)
+    w.set_tokenizer(1, vocab, 0, 3)
+    w.set_domain(SPAROW_DOMAIN_DATA_EXTRACT(), SPAROW_DFLAG_FAIL_CLOSED() | (SPAROW_DFLAG_HAS_DFA() | SPAROW_DFLAG_HAS_CONTRACT()))
+
+    _ = w.add_tensor(0, SPAROW_ROLE_ATTN_Q(), SPAROW_NO_EXPERT(), SPAROW_DTYPE_F32(), w_cls)
+
+    cpay = bytes_new(4)
+    bytes_push(cpay, profile_id & 255)
+    scnt = sparow_build_contract(SPAROW_DOMAIN_DATA_EXTRACT(), 1, 32768, cpay) catch _e { bytes_new(0) }
+    w.set_contract(scnt)
+
+    # SDFA strictly permits ONLY the 4 structured tone enum tokens (0..3); token 4 blocked!
+    masks = ints_new(1)
+    ints_set(masks, 0, 15)
+    sdfa = sparow_build_dfa_masks(1, 5, 0, masks) catch _e { bytes_new(0) }
+    w.set_dfa(sdfa)
+
+    rnd0 = bytes_zeroed(32)
+    packed = sparow_sign_mldsa65(w, sk, pk, rnd0) catch _e { bytes_new(0) }
+    n = sparow_pack_file(out_path, packed) catch _e { 0 }
+    return n
+}
+
+fn check_vibe(cart_path: str, pk: bytes, msg: str) {
+    mapped = mmap_readonly(cart_path)
+    sf = sparow_open_bytes(mapped)
+    if (not sf.valid) or (not sf.verify_mldsa65(pk)) or (not sf.verify_all_tensors()) {
+        print("  [REJECTED] Tampered vibe cartridge: {cart_path}")
+        return
+    }
+    cb = sf.contract_bytes()
+    if len(cb) < 25 {
+        print("  [REJECTED] Invalid vibe contract length: {cart_path}")
+        return
+    }
+    prof = "Founder-Lens"
+    if bytes_get(cb, 24) == 2 { prof = "Engineer-Lens" }
+
+    w_cls = sf.read_tensor_f64(0)
+    feats = extract_vibe_features(msg)
+    logits = w_cls @ feats
+
+    best_tok = 0
+    best_v = -1000000.0
+    for tok in 0..4 {
+        if sf.dfa_allows(0, tok) {
+            v = tensor_get(logits, tok, 0)
+            if v > best_v {
+                best_v = v
+                best_tok = tok
+            }
+        }
+    }
+    tone = sf.tok_str(best_tok)
+    score = ((best_v * 10.0) + 50.0) as int
+    if score < 0 { score = 0 }
+    if score > 99 { score = 99 }
+    print("  [{prof}] \{\"tone\":\"{tone}\",\"confidence\":{score},\"sdfa_valid\":true\}  <- \"{msg}\"")
+}
+
+run {
+    print("=== .sparow Fun Cartridge #2: Offline Tweet / Message Vibe-Check ===")
+    xi = hex_to_bytes("223344556677889900aabbccddeeff11223344556677889900aabbccddeeff11")
+    pk = bytes_new(1952)
+    sk = bytes_new(4032)
+    if ml_dsa_65_keygen(xi, pk, sk) != 0 { exit(1) }
+
+    # Founder-Lens weights (4 tones x 7 features: excl, caps, digits, tech, hype, mentions, bias)
+    w_fnd = tensor_zeros(4, 7)
+    # 0=CALM (positive bias so measured prose defaults to CALM)
+    tensor_set(w_fnd, 0, 0, -0.8); tensor_set(w_fnd, 0, 1, -0.5); tensor_set(w_fnd, 0, 2, -0.1); tensor_set(w_fnd, 0, 3, -0.2); tensor_set(w_fnd, 0, 4, -0.9); tensor_set(w_fnd, 0, 5, -0.8); tensor_set(w_fnd, 0, 6, 1.2)
+    # 1=TECHNICAL
+    tensor_set(w_fnd, 1, 0, -0.3); tensor_set(w_fnd, 1, 1, 0.0); tensor_set(w_fnd, 1, 2, 1.1); tensor_set(w_fnd, 1, 3, 1.8); tensor_set(w_fnd, 1, 4, -0.2); tensor_set(w_fnd, 1, 5, -0.4); tensor_set(w_fnd, 1, 6, 0.2)
+    # 2=HYPE (founder lens is tolerant of mild excitement when paired with real metrics)
+    tensor_set(w_fnd, 2, 0, 0.5); tensor_set(w_fnd, 2, 1, 0.4); tensor_set(w_fnd, 2, 2, 0.0); tensor_set(w_fnd, 2, 3, -0.4); tensor_set(w_fnd, 2, 4, 1.0); tensor_set(w_fnd, 2, 5, 0.2); tensor_set(w_fnd, 2, 6, -0.3)
+    # 3=PANICKED (high mentions + exclamation + ALL-CAPS + urgent/please)
+    tensor_set(w_fnd, 3, 0, 1.2); tensor_set(w_fnd, 3, 1, 1.4); tensor_set(w_fnd, 3, 2, -0.5); tensor_set(w_fnd, 3, 3, -0.6); tensor_set(w_fnd, 3, 4, 1.0); tensor_set(w_fnd, 3, 5, 1.8); tensor_set(w_fnd, 3, 6, -0.6)
+
+    # Engineer-Lens weights (strict against buzzwords/hype, rewards verified metrics)
+    w_eng = tensor_zeros(4, 7)
+    tensor_set(w_eng, 0, 0, -1.0); tensor_set(w_eng, 0, 1, -0.6); tensor_set(w_eng, 0, 2, -0.1); tensor_set(w_eng, 0, 3, -0.2); tensor_set(w_eng, 0, 4, -1.4); tensor_set(w_eng, 0, 5, -1.0); tensor_set(w_eng, 0, 6, 1.1)
+    tensor_set(w_eng, 1, 0, -0.8); tensor_set(w_eng, 1, 1, -0.2); tensor_set(w_eng, 1, 2, 1.4); tensor_set(w_eng, 1, 3, 2.0); tensor_set(w_eng, 1, 4, -1.8); tensor_set(w_eng, 1, 5, -0.8); tensor_set(w_eng, 1, 6, 0.1)
+    tensor_set(w_eng, 2, 0, 1.4); tensor_set(w_eng, 2, 1, 0.6); tensor_set(w_eng, 2, 2, -0.2); tensor_set(w_eng, 2, 3, -0.6); tensor_set(w_eng, 2, 4, 2.8); tensor_set(w_eng, 2, 5, 0.4); tensor_set(w_eng, 2, 6, 0.0)
+    tensor_set(w_eng, 3, 0, 1.3); tensor_set(w_eng, 3, 1, 1.5); tensor_set(w_eng, 3, 2, -0.5); tensor_set(w_eng, 3, 3, -0.8); tensor_set(w_eng, 3, 4, 1.0); tensor_set(w_eng, 3, 5, 2.0); tensor_set(w_eng, 3, 6, -0.8)
+
+    p_f = demo_tmp_path("vibe_founder.sparow")
+    p_e = demo_tmp_path("vibe_engineer.sparow")
+    sz_f = pack_vibe_cartridge(p_f, pk, sk, 1, w_fnd)
+    sz_e = pack_vibe_cartridge(p_e, pk, sk, 2, w_eng)
+    print("Packed cartridges: vibe_founder.sparow ({sz_f} B), vibe_engineer.sparow ({sz_e} B)")
+
+    m1 = "Zero-C compiler: 568 B Linux binary, 1536 B Windows PE, 5/5 benchmark verified with kernel proof."
+    m2 = "INSANE REVOLUTIONARY 1000x GAME-CHANGER!!! PLEASE CHECK @a @b @c @d @e URGENT!!!"
+    m3 = "Built a small language from first principles. Curious what systems builders think."
+    m4 = "Our zero-c benchmark is insane! A real game-changer for small binaries."
+
+    check_vibe(p_f, pk, m1)
+    check_vibe(p_f, pk, m2)
+    check_vibe(p_f, pk, m3)
+    check_vibe(p_f, pk, m4)
+    print("Hot-swapping cartridge -> vibe_engineer.sparow (same engine, stricter hype filter):")
+    check_vibe(p_e, pk, m1)
+    check_vibe(p_e, pk, m4)
+
+    # Anti-tamper check: flip 1 bit in vibe_founder.sparow
+    raw_f = mmap_readonly(p_f)
+    bad_f = bytes_slice(raw_f, 0, len(raw_f))
+    bytes_set(bad_f, 260, bytes_get(bad_f, 260) ^ 1)
+    p_bad = demo_tmp_path("vibe_founder_tampered.sparow")
+    _ = sparow_pack_file(p_bad, bad_f) catch _e { 0 }
+    print("Tampering 1 bit in vibe_founder.sparow:")
+    check_vibe(p_bad, pk, m1)
+}

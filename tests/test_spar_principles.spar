@@ -1,0 +1,226 @@
+# tests/test_spar_principles.spar — Pure-SparLang Unit & Tamper Test Suite for `spar_principles`
+# Zero Python, Zero C, Zero Bash: verifies `tools/spar_principles_core.spar` + `tools/spar_principles.spar`
+# against both synthetic edge cases and real cross-compiled ELF64 / Mach-O 64 / PE32+ binaries.
+
+allow stdout
+allow fs.read
+allow fs.write
+allow alloc
+allow proc
+allow rand
+allow env
+
+use tools/spar_principles_core
+
+fn s2b(s: str) bytes {
+    b = bytes_new(len(s))
+    bytes_push_str(b, s)
+    return b
+}
+
+fn clone_bytes(src: bytes) bytes {
+    n = len(src)
+    out = bytes_new(n)
+    for i in 0..n { bytes_push(out, bytes_get(src, i)) }
+    return out
+}
+
+fn set_u16_le(b: bytes, off: int, v: int) {
+    bytes_set(b, off, v & 255)
+    bytes_set(b, off + 1, (v >> 8) & 255)
+}
+
+fn set_u32_le(b: bytes, off: int, v: int) {
+    bytes_set(b, off, v & 255)
+    bytes_set(b, off + 1, (v >> 8) & 255)
+    bytes_set(b, off + 2, (v >> 16) & 255)
+    bytes_set(b, off + 3, (v >> 24) & 255)
+}
+
+fn set_u32_be(b: bytes, off: int, v: int) {
+    bytes_set(b, off, (v >> 24) & 255)
+    bytes_set(b, off + 1, (v >> 16) & 255)
+    bytes_set(b, off + 2, (v >> 8) & 255)
+    bytes_set(b, off + 3, v & 255)
+}
+
+fn check_eq(cnt: [int], label: str, got: int, want: int) {
+    if got == want {
+        ints_set(cnt, 0, cnt[0] + 1)
+    } else {
+        ints_set(cnt, 1, cnt[1] + 1)
+        print("  [FAIL] " + label + " (got=" + int_to_str(got) + ", want=" + int_to_str(want) + ")")
+    }
+}
+
+fn rand_tag() str {
+    rb = bytes_new(8)
+    _ = rand_bytes(rb, 8)
+    out = bytes_new(16)
+    for i in 0..8 {
+        v = bytes_get(rb, i)
+        hi = (v >> 4) & 15
+        lo = v & 15
+        if hi < 10 { bytes_push(out, 48 + hi) } else { bytes_push(out, 87 + hi) }
+        if lo < 10 { bytes_push(out, 48 + lo) } else { bytes_push(out, 87 + lo) }
+    }
+    return bytes_take_str(out)
+}
+
+run {
+    cnt = ints_new(2)
+    sect_buf = ints_new(256)
+    rc_buf = ints_new(2)
+    tag = rand_tag()
+    pfx = "/tmp/spar_pr_test_" + tag + "_"
+
+    # ---- 1. ELF64 Positive & Tamper Vectors ----
+    elf = bytes_zeroed(176)
+    bytes_set(elf, 0, 0x7F); bytes_set(elf, 1, 69); bytes_set(elf, 2, 76); bytes_set(elf, 3, 70)
+    bytes_set(elf, 4, 2); bytes_set(elf, 5, 1)
+    set_u16_le(elf, 16, 2)     # ET_EXEC
+    set_u16_le(elf, 18, 183)   # EM_AARCH64
+    set_u32_le(elf, 32, 64)    # e_phoff = 64
+    set_u16_le(elf, 54, 56)    # e_phentsize = 56
+    set_u16_le(elf, 56, 2)     # e_phnum = 2
+    set_u32_le(elf, 64, 1)     # PT_LOAD
+    set_u32_le(elf, 68, 5)     # PF_R | PF_X
+    set_u32_le(elf, 120, 0x6474E551) # PT_GNU_STACK
+    set_u32_le(elf, 124, 6)    # PF_R | PF_W (non-exec stack OK)
+    check_eq(cnt, "elf64 valid aarch64", pr_verify_elf64(elf, 183), 0)
+    check_eq(cnt, "elf64 wrong machine", pr_verify_elf64(elf, 62), 103)
+
+    t1 = clone_bytes(elf); set_u16_le(t1, 16, 1)
+    check_eq(cnt, "elf64 reject ET_REL", pr_verify_elf64(t1, 183), 102)
+    t2 = clone_bytes(elf); set_u32_le(t2, 68, 7)
+    check_eq(cnt, "elf64 reject RWX PT_LOAD", pr_verify_elf64(t2, 183), 107)
+    t3 = clone_bytes(elf); set_u32_le(t3, 124, 5)
+    check_eq(cnt, "elf64 reject exec PT_GNU_STACK", pr_verify_elf64(t3, 183), 107)
+    t4 = clone_bytes(elf); set_u32_le(t4, 120, 3); set_u32_le(t4, 124, 4)
+    check_eq(cnt, "elf64 reject PT_INTERP", pr_verify_elf64(t4, 183), 105)
+    t5 = clone_bytes(elf); set_u32_le(t5, 120, 2); set_u32_le(t5, 124, 4)
+    check_eq(cnt, "elf64 reject PT_DYNAMIC", pr_verify_elf64(t5, 183), 106)
+    t6 = clone_bytes(elf); set_u32_le(t6, 64, 0)
+    check_eq(cnt, "elf64 reject 0 PT_LOAD", pr_verify_elf64(t6, 183), 104)
+
+    # ---- 2. `spar inspect --json` Authority Positive & Tamper Vectors ----
+    check_eq(cnt, "inspect valid pure", pr_check_inspect_pure(s2b("\{\"file\":\"std/path.spar\",\"allowed\":\"pure\",\"alloc_budget\":0,\"functions\":[]\}")), 0)
+    check_eq(cnt, "inspect reject non-pure", pr_check_inspect_pure(s2b("\{\"allowed\":\"stdout\",\"alloc_budget\":0\}")), 401)
+    check_eq(cnt, "inspect reject nonzero budget", pr_check_inspect_pure(s2b("\{\"allowed\":\"pure\",\"alloc_budget\":1024\}")), 402)
+    check_eq(cnt, "inspect reject 0.5 budget", pr_check_inspect_pure(s2b("\{\"allowed\":\"pure\",\"alloc_budget\":0.5\}")), 402)
+    check_eq(cnt, "inspect reject 0e1 budget", pr_check_inspect_pure(s2b("\{\"allowed\":\"pure\",\"alloc_budget\":0e1\}")), 402)
+    check_eq(cnt, "inspect reject 05 budget", pr_check_inspect_pure(s2b("\{\"allowed\":\"pure\",\"alloc_budget\":05\}")), 402)
+    check_eq(cnt, "inspect reject nested smuggling", pr_check_inspect_pure(s2b("\{\"allowed\":\"alloc\",\"alloc_budget\":64,\"functions\":[\{\"allowed\":\"pure\",\"alloc_budget\":0\}]\}")), 401)
+    check_eq(cnt, "inspect reject duplicate allowed", pr_check_inspect_pure(s2b("\{\"allowed\":\"pure\",\"allowed\":\"pure\",\"alloc_budget\":0\}")), 401)
+    check_eq(cnt, "inspect reject trailing garbage", pr_check_inspect_pure(s2b("\{\"allowed\":\"pure\",\"alloc_budget\":0\}x")), 401)
+
+    # ---- 3. Docs Hygiene Positive & Tamper Vectors ----
+    check_eq(cnt, "md clean", pr_check_md_hygiene(s2b("# SparLang\nClean docs!\n")), 0)
+    check_eq(cnt, "md file:///home/", pr_check_md_hygiene(s2b("a\nsee file:///home/u/x\n")), 2)
+    check_eq(cnt, "md neo0", pr_check_md_hygiene(s2b("a\nb\nneo0\n")), 3)
+    check_eq(cnt, "md neo1", pr_check_md_hygiene(s2b("neo1")), 1)
+    check_eq(cnt, "md neolang", pr_check_md_hygiene(s2b("x\nneolang\n")), 2)
+    check_eq(cnt, "md NeoVM", pr_check_md_hygiene(s2b("1\n2\n3\nNeoVM\n")), 4)
+
+    raw_spar = env_get("SPAR_BIN") or ""
+    spar_bin = "bin/spar"
+    if len(raw_spar) > 0 { spar_bin = sanitize(raw_spar) }
+    # ---- 4. Real Cross-Compiled Mach-O 64 ARM64 Positive & Tamper Vectors ----
+    mac_bin = pfx + "hello_mac"
+    mac_sb = pfx + "hello_mac_sb"
+    _ = proc_exec_env(spar_bin, [spar_bin, "build", "benchmarks/site_bench/hello_bench/hello.spar", "--target=macos-arm64", "-o", mac_bin], [], [0, 60], rc_buf)
+    check_eq(cnt, "build hello_mac", rc_buf[0], 0)
+    _ = proc_exec_env(spar_bin, [spar_bin, "build", "benchmarks/site_bench/hello_bench/hello.spar", "--target=macos-arm64", "--sandbox", "-o", mac_sb], [], [0, 60], rc_buf)
+    check_eq(cnt, "build hello_mac_sb", rc_buf[0], 0)
+    d_mac = fs_read_nofollow(mac_bin, 1048576)
+    d_msb = fs_read_nofollow(mac_sb, 1048576)
+    check_eq(cnt, "macho plain valid", pr_verify_macho_arm64(d_mac, 0, 1), 0)
+    check_eq(cnt, "macho sandbox valid", pr_verify_macho_arm64(d_msb, 1, 0), 0)
+    check_eq(cnt, "macho plain fails sandbox check", pr_verify_macho_arm64(d_mac, 1, 0), 212)
+    check_eq(cnt, "macho sandbox fails nosb-bloat check", pr_verify_macho_arm64(d_msb, 0, 1), 211)
+
+    # Tamper Mach-O: filetype != MH_EXECUTE
+    tm1 = clone_bytes(d_mac); set_u32_le(tm1, 12, 6)
+    check_eq(cnt, "macho reject MH_DYLIB filetype", pr_verify_macho_arm64(tm1, 0, 1), 202)
+    # Tamper Mach-O: inject svc #0x80 (0xD4001001) into __TEXT.__text
+    tm2 = clone_bytes(d_mac)
+    off = 32
+    ncmds = pr_u32_le(tm2, 16)
+    for ci in 0..ncmds {
+        cmd = pr_u32_le(tm2, off)
+        csz = pr_u32_le(tm2, off + 4)
+        if cmd == 0x19 {
+            nsc = pr_u32_le(tm2, off + 64)
+            for si in 0..nsc {
+                so = off + 72 + (si * 80)
+                if pr_match_cstr(tm2, so, so + 16, "__text") == 1 {
+                    sfo = pr_u32_le(tm2, so + 48)
+                    set_u32_le(tm2, sfo, 0xD4001001) # svc #0x80
+                }
+            }
+        }
+        off += csz
+    }
+    check_eq(cnt, "macho reject svc #0x80 in __text", pr_verify_macho_arm64(tm2, 0, 1), 207)
+    # Tamper Mach-O: mutate LC_LOAD_DYLIB -> LC_LOAD_WEAK_DYLIB (0x80000018)
+    tm3 = clone_bytes(d_mac)
+    off = 32
+    for ci in 0..ncmds {
+        cmd = pr_u32_le(tm3, off)
+        csz = pr_u32_le(tm3, off + 4)
+        if cmd == 0x0C { set_u32_le(tm3, off, 0x80000018) }
+        off += csz
+    }
+    check_eq(cnt, "macho reject LC_LOAD_WEAK_DYLIB", pr_verify_macho_arm64(tm3, 0, 1), 205)
+
+    # ---- 5. Real Cross-Compiled Windows PE32+ (x86_64 & ARM64 + compiler mode=0) Vectors ----
+    wx_bin = pfx + "hello_wx64.exe"
+    wa_bin = pfx + "hello_wa64.exe"
+    wa_sb = pfx + "hello_wa64_sb.exe"
+    wcli_bin = pfx + "spar_pr_win.exe"
+    _ = proc_exec_env(spar_bin, [spar_bin, "build", "benchmarks/site_bench/hello_bench/hello.spar", "--target=windows-x86_64", "-o", wx_bin], [], [0, 60], rc_buf)
+    check_eq(cnt, "build hello_wx64.exe", rc_buf[0], 0)
+    _ = proc_exec_env(spar_bin, [spar_bin, "build", "benchmarks/site_bench/hello_bench/hello.spar", "--target=windows-arm64", "-o", wa_bin], [], [0, 60], rc_buf)
+    check_eq(cnt, "build hello_wa64.exe", rc_buf[0], 0)
+    _ = proc_exec_env(spar_bin, [spar_bin, "build", "benchmarks/site_bench/hello_bench/hello.spar", "--target=windows-arm64", "--sandbox", "-o", wa_sb], [], [0, 60], rc_buf)
+    check_eq(cnt, "build hello_wa64_sb.exe", rc_buf[0], 0)
+    _ = proc_exec_env(spar_bin, [spar_bin, "build", "tools/spar_principles.spar", "--target=windows-x86_64", "-o", wcli_bin], [], [0, 60], rc_buf)
+    check_eq(cnt, "build spar_principles windows-x86_64", rc_buf[0], 0)
+
+    d_wx = fs_read_nofollow(wx_bin, 1048576)
+    d_wa = fs_read_nofollow(wa_bin, 1048576)
+    d_wasb = fs_read_nofollow(wa_sb, 1048576)
+    d_wcli = fs_read_nofollow(wcli_bin, 4194304)
+    check_eq(cnt, "pe64 x64 hello mode=1 valid", pr_verify_pe64(d_wx, 0x8664, 1, 0, sect_buf), 0)
+    check_eq(cnt, "pe64 arm64 hello mode=1 valid", pr_verify_pe64(d_wa, 0xAA64, 1, 1, sect_buf), 0)
+    check_eq(cnt, "pe64 arm64 sandbox mode=2 valid", pr_verify_pe64(d_wasb, 0xAA64, 2, 1, sect_buf), 0)
+    # Win32 CLI executable (containing CreateJobObjectA string, KnownDLLs-only after F2-01) MUST pass mode=0 (C1 fix!)
+    check_eq(cnt, "pe64 x64 multi-dll CLI mode=0 valid (C1)", pr_verify_pe64(d_wcli, 0x8664, 0, 0, sect_buf), 0)
+    check_eq(cnt, "pe64 x64 multi-dll CLI rejected in mode=1", pr_verify_pe64(d_wcli, 0x8664, 1, 0, sect_buf), 315)
+
+    # PE32+ tampers: Delay-Load Import Directory (H5), bad DllCharacteristics, COFF DLL flag, ARM64 svc #0x1234 (H4)
+    lfa = pr_u32_le(d_wa, 0x3C)
+    opt_off = lfa + 24
+    tp1 = clone_bytes(d_wa); set_u32_le(tp1, opt_off + 216, 0x2000)
+    check_eq(cnt, "pe64 reject Delay-Load Import Directory (H5)", pr_verify_pe64(tp1, 0xAA64, 1, 1, sect_buf), 314)
+    tp2 = clone_bytes(d_wa); set_u16_le(tp2, opt_off + 70, 0x8140)
+    check_eq(cnt, "pe64 reject bad DllCharacteristics", pr_verify_pe64(tp2, 0xAA64, 1, 1, sect_buf), 307)
+    tp3 = clone_bytes(d_wa); set_u16_le(tp3, lfa + 22, 0x2002)
+    check_eq(cnt, "pe64 reject IMAGE_FILE_DLL flag (M6)", pr_verify_pe64(tp3, 0xAA64, 1, 1, sect_buf), 303)
+    tp4 = clone_bytes(d_wa)
+    sect_off = opt_off + pr_u16_le(tp4, lfa + 20)
+    text_rptr = pr_u32_le(tp4, sect_off + 20)
+    set_u32_le(tp4, text_rptr, 0xD4024681) # svc #0x1234 (non-zero imm16!)
+    check_eq(cnt, "pe64 arm64 reject svc #0x1234 (H4)", pr_verify_pe64(tp4, 0xAA64, 1, 1, sect_buf), 311)
+
+    _ = fs_unlink(mac_bin)
+    _ = fs_unlink(mac_sb)
+    _ = fs_unlink(wx_bin)
+    _ = fs_unlink(wa_bin)
+    _ = fs_unlink(wa_sb)
+    _ = fs_unlink(wcli_bin)
+
+    print("test_spar_principles: " + int_to_str(cnt[0]) + " passed, " + int_to_str(cnt[1]) + " failed")
+    if cnt[1] > 0 { exit(1) }
+    exit(0)
+}

@@ -1,0 +1,27 @@
+# Step 3: Functions, contracts, and built-in tests (`spar test`)
+allow stdout
+
+pure fn clamp(value: int, low: int, high: int) int {
+    given low <= high
+    ensure it >= low and it <= high
+    if value < low { return low }
+    if value > high { return high }
+    return value
+}
+
+fn show_reading(label: str, raw: int) {
+    safe = clamp(raw, 0, 100)
+    print("{label}: raw={raw} -> clamped={safe}")
+}
+
+example clamp {
+    clamp(42, 0, 100) == 42
+    clamp(-10, 0, 100) == 0
+    clamp(250, 0, 100) == 100
+}
+
+run {
+    show_reading("battery", 85)
+    show_reading("sensor_spike", 140)
+    show_reading("underflow", -5)
+}

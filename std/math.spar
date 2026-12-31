@@ -1,0 +1,1161 @@
+# std/math.spar — Pure IEEE-754 f64 Constants, Elementary & Transcendental Math
+# Zero C, Zero libm, Zero ambient authority — import with: `use std/math` (ZERO `allow`)
+
+# -----------------------------------------------------------------------------
+# 1. Mathematical Constants (exact IEEE-754 f64)
+# -----------------------------------------------------------------------------
+
+pure fn math_pi() float {
+    return 3.141592653589793
+}
+
+pure fn math_tau() float {
+    return 6.283185307179586
+}
+
+pure fn math_e() float {
+    return 2.718281828459045
+}
+
+pure fn math_ln2() float {
+    return 0.6931471805599453
+}
+
+pure fn math_ln10() float {
+    return 2.302585092994046
+}
+
+pure fn math_sqrt2() float {
+    return 1.4142135623730951
+}
+
+pure fn math_inf() float {
+    z = 0.0
+    return (1 as float) / z
+}
+
+pure fn math_nan() float {
+    z = 0.0
+    return z / z
+}
+
+# -----------------------------------------------------------------------------
+# 2. Classification & Basic Operations
+# -----------------------------------------------------------------------------
+
+pure fn math_is_nan(x: float) bool {
+    return x != x
+}
+
+pure fn math_is_inf(x: float) bool {
+    return (x == x) and ((x - x) != 0.0)
+}
+
+pure fn math_is_finite(x: float) bool {
+    return (x - x) == 0.0
+}
+
+pure fn _math_is_neg_zero(x: float) bool {
+    return (x == 0.0) and (((1 as float) / x) < 0.0)
+}
+
+pure fn math_abs(x: float) float {
+    return f64_abs(x)
+}
+
+pure fn math_min(a: float, b: float) float {
+    if (a != a) or (b != b) {
+        return math_nan()
+    }
+    if (a == 0.0) and (b == 0.0) {
+        if ((1 as float) / a) < 0.0 {
+            return a
+        }
+        return b
+    }
+    if a < b {
+        return a
+    }
+    return b
+}
+
+pure fn math_max(a: float, b: float) float {
+    if (a != a) or (b != b) {
+        return math_nan()
+    }
+    if (a == 0.0) and (b == 0.0) {
+        if ((1 as float) / a) > 0.0 {
+            return a
+        }
+        return b
+    }
+    if a > b {
+        return a
+    }
+    return b
+}
+
+pure fn math_clamp(x: float, lo: float, hi: float) float {
+    if ((x != x) or (lo != lo)) or (hi != hi) {
+        return math_nan()
+    }
+    if lo > hi {
+        return math_nan()
+    }
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+pure fn math_sign(x: float) float {
+    if x != x {
+        return x
+    }
+    if x > 0.0 {
+        return 1 as float
+    }
+    if x < 0.0 {
+        return -1 as float
+    }
+    return x
+}
+
+pure fn math_trunc(x: float) float {
+    return f64_trunc(x)
+}
+
+pure fn math_floor(x: float) float {
+    return f64_floor(x)
+}
+
+pure fn math_ceil(x: float) float {
+    return f64_ceil(x)
+}
+
+pure fn math_round(x: float) float {
+    if (x - x) != 0.0 {
+        return x
+    }
+    if x == 0.0 {
+        return x
+    }
+    if abs(x) >= (4503599627370496 as float) {
+        return x
+    }
+    if x > 0.0 {
+        f = (x as int) as float
+        if (x - f) >= 0.5 {
+            return f + (1 as float)
+        }
+        return f
+    }
+    c = (x as int) as float
+    if (c - x) >= 0.5 {
+        return c - (1 as float)
+    }
+    if c == 0.0 {
+        return (-1 as float) * 0.0
+    }
+    return c
+}
+
+pure fn math_fmod(a: float, b: float) float {
+    if (((a - a) != 0.0) or (b != b)) or (b == 0.0) {
+        return math_nan()
+    }
+    if (b - b) != 0.0 {
+        return a
+    }
+    if a == 0.0 {
+        return a
+    }
+    aa = abs(a)
+    ab = abs(b)
+    if aa < ab {
+        return a
+    }
+    half = 0.5
+    half_a = aa * half
+    d = ab
+    steps = 0
+    for (d <= half_a) and (steps < 2100) {
+        d = d * (2 as float)
+        steps += 1
+    }
+    r = aa
+    for steps >= 0 {
+        if r >= d {
+            r = r - d
+        }
+        d = d * half
+        steps -= 1
+    }
+    if a < 0.0 {
+        if r == 0.0 {
+            return (-1 as float) * 0.0
+        }
+        return 0.0 - r
+    }
+    return r
+}
+
+pure fn math_deg_to_rad(deg: float) float {
+    return deg * (3.141592653589793 / (180 as float))
+}
+
+pure fn math_rad_to_deg(rad: float) float {
+    return rad * ((180 as float) / 3.141592653589793)
+}
+
+# -----------------------------------------------------------------------------
+# 3. Internal Power-of-2 Scaling (Single-Shift Fast Path + Binary Decomposition)
+# -----------------------------------------------------------------------------
+
+pure fn _math_ldexp(x: float, exp2: int) float {
+    if (((x - x) != 0.0) or (x == 0.0)) or (exp2 == 0) {
+        return x
+    }
+    if (exp2 > 0) and (exp2 <= 62) {
+        return x * ((1 << exp2) as float)
+    }
+    if (exp2 < 0) and (exp2 >= -62) {
+        return x / ((1 << (0 - exp2)) as float)
+    }
+    if exp2 > 2200 {
+        if x < 0.0 {
+            return 0.0 - math_inf()
+        }
+        return math_inf()
+    }
+    if exp2 < -2200 {
+        if x < 0.0 {
+            return (-1 as float) * 0.0
+        }
+        return 0.0
+    }
+    v = x
+    k = exp2
+    if k > 0 {
+        p32 = 4294967296 as float
+        p64 = p32 * p32
+        if k >= 512 {
+            p256 = (p64 * p64) * (p64 * p64)
+            p512 = p256 * p256
+            for k >= 512 {
+                v = v * p512
+                k -= 512
+            }
+        }
+        if (k & 256) != 0 {
+            v = v * ((p64 * p64) * (p64 * p64))
+        }
+        if (k & 128) != 0 {
+            v = v * (p64 * p64)
+        }
+        if (k & 64) != 0 {
+            v = v * p64
+        }
+        if (k & 32) != 0 {
+            v = v * p32
+        }
+        rem = k & 31
+        if rem > 0 {
+            v = v * ((1 << rem) as float)
+        }
+        return v
+    }
+    nk = 0 - k
+    n32 = (1 as float) / (4294967296 as float)
+    n64 = n32 * n32
+    if nk >= 512 {
+        n256 = (n64 * n64) * (n64 * n64)
+        n512 = n256 * n256
+        for nk >= 512 {
+            v = v * n512
+            nk -= 512
+        }
+    }
+    if (nk & 256) != 0 {
+        v = v * ((n64 * n64) * (n64 * n64))
+    }
+    if (nk & 128) != 0 {
+        v = v * (n64 * n64)
+    }
+    if (nk & 64) != 0 {
+        v = v * n64
+    }
+    if (nk & 32) != 0 {
+        v = v * n32
+    }
+    rem = nk & 31
+    if rem > 0 {
+        v = v / ((1 << rem) as float)
+    }
+    return v
+}
+
+# -----------------------------------------------------------------------------
+# 4. Roots, Exponentials & Logarithms (Minimal-Op Padé / Minimax, <=9 Locals)
+# -----------------------------------------------------------------------------
+
+pure fn math_sqrt(x: float) float {
+    return f64_sqrt(x)
+}
+
+pure fn math_hypot(a: float, b: float) float {
+    if ((a == a) and ((a - a) != 0.0)) or ((b == b) and ((b - b) != 0.0)) {
+        return math_inf()
+    }
+    if (a != a) or (b != b) {
+        return math_nan()
+    }
+    xa = abs(a)
+    xb = abs(b)
+    hi = xa
+    lo = xb
+    if xb > xa {
+        hi = xb
+        lo = xa
+    }
+    if hi == 0.0 {
+        return 0.0
+    }
+    r = lo / hi
+    return hi * math_sqrt((1 as float) + (r * r))
+}
+
+pure fn math_exp(x: float) float {
+    # 7 locals (x, t, k, r, r2, q, acc) -> 100% in x19..x25 registers!
+    if x != x {
+        return x
+    }
+    if abs(x) > (709 as float) {
+        if x > 709.782712893384 {
+            return math_inf()
+        }
+        if x < -745.1332191019412 {
+            return 0.0
+        }
+    }
+    if x == 0.0 {
+        return 1 as float
+    }
+    t = x * 1.4426950408889634
+    k = 0
+    if t >= 0.0 {
+        k = (t + 0.5) as int
+    } else {
+        k = (t - 0.5) as int
+    }
+    r = x
+    if k != 0 {
+        t = k as float
+        if abs(x) <= (64 as float) {
+            r = x - (t * 0.6931471805599453)
+        } else {
+            r = (x - (t * 0.6931471824645996)) - (t * -0.00000000190465429)
+        }
+    }
+    # S-cancelled Estrin Padé Q(r^2): 0 literal fdivs, 4-step parallel critical path (1.45e-15!)
+    r2 = r * r
+    t = r2 * r2
+    q = (750599937894831 as float) - ((12509998885123 as float) * r2)
+    acc = (297853702559 as float) - ((7400939755 as float) * r2)
+    q = (9007199254740992 as float) + (r2 * (q + (t * acc)))
+    r = r * (4503599627370496 as float)
+    acc = (q + r) / (q - r)
+    if k == 0 {
+        return acc
+    }
+    if (k > 0) and (k <= 62) {
+        return acc * ((1 << k) as float)
+    }
+    if (k < 0) and (k >= -62) {
+        return acc / ((1 << (0 - k)) as float)
+    }
+    return _math_ldexp(acc, k)
+}
+
+pure fn math_expm1(x: float) float {
+    if x != x {
+        return x
+    }
+    if x == 0.0 {
+        return x
+    }
+    if abs(x) <= 0.35 {
+        # Exact cancellation-free S-cancelled Padé Q(x^2) (0 literal fdivs, 5.4e-15!)
+        r2 = x * x
+        q = -7400939755 as float
+        q = (q * r2) + (297853702559 as float)
+        q = (q * r2) - (12509998885123 as float)
+        q = (q * r2) + (750599937894831 as float)
+        q = (9007199254740992 as float) + (r2 * q)
+        xs = x * (4503599627370496 as float)
+        return ((2 as float) * xs) / (q - xs)
+    }
+    if x > 709.782712893384 {
+        return math_inf()
+    }
+    if x < (-40 as float) {
+        return -1 as float
+    }
+    return math_exp(x) - (1 as float)
+}
+
+pure fn _math_ln_extreme(x: float) float {
+    m = x
+    k = 0
+    p32 = 4294967296 as float
+    p64 = p32 * p32
+    p128 = p64 * p64
+    p256 = p128 * p128
+    p512 = p256 * p256
+    n32 = (1 as float) / p32
+    n64 = n32 * n32
+    n128 = n64 * n64
+    n256 = n128 * n128
+    n512 = n256 * n256
+    if m >= (65536 as float) {
+        if m >= p512 {
+            m = m * n512
+            k += 512
+        }
+        if m >= p512 {
+            m = m * n512
+            k += 512
+        }
+        if m >= p256 {
+            m = m * n256
+            k += 256
+        }
+        if m >= p128 {
+            m = m * n128
+            k += 128
+        }
+        if m >= p64 {
+            m = m * n64
+            k += 64
+        }
+        if m >= p32 {
+            m = m * n32
+            k += 32
+        }
+        if m >= (65536 as float) {
+            m = m * 0.0000152587890625
+            k += 16
+        }
+    } else {
+        if m < n512 {
+            m = m * p512
+            k -= 512
+        }
+        if m < n512 {
+            m = m * p512
+            k -= 512
+        }
+        if m < n256 {
+            m = m * p256
+            k -= 256
+        }
+        if m < n128 {
+            m = m * p128
+            k -= 128
+        }
+        if m < n64 {
+            m = m * p64
+            k -= 64
+        }
+        if m < n32 {
+            m = m * p32
+            k -= 32
+        }
+        if m < 0.0000152587890625 {
+            m = m * (65536 as float)
+            k -= 16
+        }
+    }
+    kf = k as float
+    return (kf * 0.6931471824645996) + ((kf * -0.00000000190465429) + math_ln(m))
+}
+
+pure fn math_ln(x: float) float {
+    # 7 locals (x, one, m, k, u, u2, num) -> 100% in x19..x25 registers!
+    if x != x {
+        return x
+    }
+    if x <= 0.0 {
+        if x == 0.0 {
+            return 0.0 - math_inf()
+        }
+        return math_nan()
+    }
+    if (x - x) != 0.0 {
+        return x
+    }
+    one = 1 as float
+    if x == one {
+        return 0.0
+    }
+    m = x
+    k = 0
+    if m >= one {
+        if m >= (65536 as float) {
+            return _math_ln_extreme(m)
+        }
+        if m >= (256 as float) {
+            if m >= (4096 as float) {
+                if m >= (16384 as float) {
+                    if m >= (32768 as float) {
+                        k = 15
+                    } else {
+                        k = 14
+                    }
+                } elif m >= (8192 as float) {
+                    k = 13
+                } else {
+                    k = 12
+                }
+            } elif m >= (1024 as float) {
+                if m >= (2048 as float) {
+                    k = 11
+                } else {
+                    k = 10
+                }
+            } elif m >= (512 as float) {
+                k = 9
+            } else {
+                k = 8
+            }
+        } elif m >= (16 as float) {
+            if m >= (64 as float) {
+                if m >= (128 as float) {
+                    k = 7
+                } else {
+                    k = 6
+                }
+            } elif m >= (32 as float) {
+                k = 5
+            } else {
+                k = 4
+            }
+        } elif m >= (4 as float) {
+            if m >= (8 as float) {
+                k = 3
+            } else {
+                k = 2
+            }
+        } elif m >= (2 as float) {
+            k = 1
+        }
+        if k > 0 {
+            m = m / ((1 << k) as float)
+        }
+        if m >= 1.4142135623730951 {
+            m = m * 0.5
+            k += 1
+        }
+    } else {
+        if m < 0.0000152587890625 {
+            return _math_ln_extreme(m)
+        }
+        if m < 0.00390625 {
+            m = m * (256 as float)
+            k -= 8
+        }
+        if m < 0.0625 {
+            m = m * (16 as float)
+            k -= 4
+        }
+        if m < 0.25 {
+            m = m * (4 as float)
+            k -= 2
+        }
+        if m < 0.5 {
+            m = m * (2 as float)
+            k -= 1
+        }
+        if m < 0.7071067811865475 {
+            m = m * (2 as float)
+            k -= 1
+        }
+    }
+    # S-cancelled [2/2] Padé rational for atanh(u)/u: 0 literal fdivs (max abs err 9.7e-14!)
+    u = (m - one) / (m + one)
+    u2 = u * u
+    num = (4503599627370496 as float) + (u2 * ((-3520004054800925 as float) + ((309615490931546 as float) * u2)))
+    u = ((2 as float) * u) * (num / ((4503599627370496 as float) + (u2 * ((-5021203930549993 as float) + ((1082630165424949 as float) * u2)))))
+    if k == 0 {
+        return u
+    }
+    m = k as float
+    return (m * 0.6931471805599453) + u
+}
+
+pure fn math_log10(x: float) float {
+    return math_ln(x) / 2.302585092994046
+}
+
+pure fn math_log2(x: float) float {
+    return math_ln(x) / 0.6931471805599453
+}
+
+pure fn _math_pow_int_pos(base: float, n: int) float {
+    res = 1 as float
+    b = base
+    e = n
+    for e > 0 {
+        if (e & 1) == 1 {
+            res = res * b
+        }
+        e = e >> 1
+        if e > 0 {
+            b = b * b
+        }
+    }
+    return res
+}
+
+pure fn math_pow(base: float, exp_v: float) float {
+    if exp_v == 0.0 {
+        return 1 as float
+    }
+    if base == (1 as float) {
+        return 1 as float
+    }
+    if (base != base) or (exp_v != exp_v) {
+        return math_nan()
+    }
+    is_int_exp = ((exp_v - exp_v) == 0.0) and (math_trunc(exp_v) == exp_v)
+    is_odd_int = false
+    if is_int_exp and (abs(exp_v) < (9007199254740992 as float)) {
+        if math_fmod(abs(exp_v), 2 as float) == (1 as float) {
+            is_odd_int = true
+        }
+    }
+    if base == 0.0 {
+        neg_zero = ((1 as float) / base) < 0.0
+        if exp_v < 0.0 {
+            if is_odd_int and neg_zero {
+                return 0.0 - math_inf()
+            }
+            return math_inf()
+        }
+        if is_odd_int and neg_zero {
+            return (-1 as float) * 0.0
+        }
+        return 0.0
+    }
+    if (exp_v == exp_v) and ((exp_v - exp_v) != 0.0) {
+        ab = abs(base)
+        if ab == (1 as float) {
+            return 1 as float
+        }
+        if ((ab > (1 as float)) and (exp_v > 0.0)) or ((ab < (1 as float)) and (exp_v < 0.0)) {
+            return math_inf()
+        }
+        return 0.0
+    }
+    if (base == base) and ((base - base) != 0.0) {
+        if base > 0.0 {
+            if exp_v > 0.0 {
+                return math_inf()
+            }
+            return 0.0
+        }
+        if exp_v > 0.0 {
+            if is_odd_int {
+                return 0.0 - math_inf()
+            }
+            return math_inf()
+        }
+        if is_odd_int {
+            return (-1 as float) * 0.0
+        }
+        return 0.0
+    }
+    if base < 0.0 {
+        if not is_int_exp {
+            return math_nan()
+        }
+        ab = abs(base)
+        mag = 0.0
+        if abs(exp_v) <= (64 as float) {
+            ni = exp_v as int
+            if ni > 0 {
+                mag = _math_pow_int_pos(ab, ni)
+            } else {
+                p = _math_pow_int_pos(ab, 0 - ni)
+                if (p == p) and ((p - p) != 0.0) {
+                    mag = math_exp(exp_v * math_ln(ab))
+                } else {
+                    mag = (1 as float) / p
+                }
+            }
+        } else {
+            mag = math_exp(exp_v * math_ln(ab))
+        }
+        if is_odd_int {
+            if mag == 0.0 {
+                return (-1 as float) * 0.0
+            }
+            return 0.0 - mag
+        }
+        return mag
+    }
+    if is_int_exp and (abs(exp_v) <= (64 as float)) {
+        ni = exp_v as int
+        if ni > 0 {
+            return _math_pow_int_pos(base, ni)
+        }
+        p = _math_pow_int_pos(base, 0 - ni)
+        if (p == p) and ((p - p) != 0.0) {
+            return math_exp(exp_v * math_ln(base))
+        }
+        return (1 as float) / p
+    }
+    return math_exp(exp_v * math_ln(base))
+}
+
+# -----------------------------------------------------------------------------
+# 5. Trigonometry, Hyperbolic Functions & ML Activations
+# -----------------------------------------------------------------------------
+
+pure fn _math_trig_large(x: float, q_off: int) float {
+    # Exact 3-part Cody-Waite reduction for 16384 < |x| <= 2.5e8 (and bounded fmod above 2.5e8)
+    v = x
+    if abs(v) > (250000000 as float) {
+        v = math_fmod(v, 6.283185307179586)
+    }
+    t = v * 0.6366197723675814
+    k = 0
+    if t >= 0.0 {
+        k = (t + 0.5) as int
+    } else {
+        k = (t - 0.5) as int
+    }
+    kf = k as float
+    p1 = (13176794 as float) / (8388608 as float)
+    p2 = (21250770 as float) / (281474976710656 as float)
+    p3 = -1.715124499442883 / (1000000000000000 as float)
+    r = ((v - (kf * p1)) - (kf * p2)) - (kf * p3)
+    r2 = r * r
+    q = (k + q_off) & 3
+    if (q & 1) == 0 {
+        p = -0.00000002480550261
+        p = (p * r2) + 0.00000275559889015
+        p = (p * r2) - 0.00019841266906554
+        p = (p * r2) + 0.00833333333105914
+        p = (p * r2) - 0.16666666666663782
+        res = r + ((r * r2) * p)
+        if q == 2 {
+            return 0.0 - res
+        }
+        return res
+    }
+    p = 0.00000000204313057
+    p = (p * r2) - 0.00000027552261356
+    p = (p * r2) + 0.00002480156348004
+    p = (p * r2) - 0.00138888888415296
+    p = (p * r2) + 0.04166666666635957
+    res = (1 as float) + (r2 * (-0.5 + (r2 * p)))
+    if q == 3 {
+        return 0.0 - res
+    }
+    return res
+}
+
+# Precision domain for math_sin / math_cos / math_tan:
+#   - Full <1e-12 f64 accuracy via exact Cody-Waite reduction for |x| <= 2.5e8.
+#   - For |x| > 2.5e8, falls back to bounded fmod(x, 2*pi) (finite, in [-1, 1], reduced precision).
+pure fn math_sin(x: float) float {
+    # 6 locals (x, k, r, r2, q, p) -> 100% in x19..x24 registers!
+    if (x - x) != 0.0 {
+        return math_nan()
+    }
+    if x == 0.0 {
+        return x
+    }
+    if abs(x) > (16384 as float) {
+        return _math_trig_large(x, 0)
+    }
+    p = x * 0.6366197723675814
+    k = 0
+    if p >= 0.0 {
+        k = (p + 0.5) as int
+    } else {
+        k = (p - 0.5) as int
+    }
+    p = k as float
+    r = (x - (p * 1.570796251296997)) - (p * 0.00000007549789955)
+    r2 = r * r
+    q = k & 3
+    if (q & 1) == 0 {
+        # Estrin parallel evaluation of degree-11 i52 minimax sin(r) (critical path: 4 ops!)
+        r4 = r2 * r2
+        p = (-750599937894953 as float) + ((37529996884512 as float) * r2)
+        p1 = (-893571222469 as float) + ((12410114135 as float) * r2)
+        p = p + (r4 * (p1 - ((111714052 as float) * r4)))
+        r = r + (((r * r2) * p) / (4503599627370496 as float))
+        if q == 2 {
+            return 0.0 - r
+        }
+        return r
+    }
+    r4 = r2 * r2
+    p = (187649984472388 as float) - ((6254999461130 as float) * r2)
+    p1 = (111696312047 as float) - ((1240843540 as float) * r2)
+    p = p + (r4 * (p1 + ((9201442 as float) * r4)))
+    r = (1 as float) + (r2 * (-0.5 + ((r2 * p) / (4503599627370496 as float))))
+    if q == 3 {
+        return 0.0 - r
+    }
+    return r
+}
+
+pure fn math_cos(x: float) float {
+    # 8 locals (x, k, r, r2, q, p, r4, p1) -> 100% in x19..x26 registers!
+    if (x - x) != 0.0 {
+        return math_nan()
+    }
+    if x == 0.0 {
+        return 1 as float
+    }
+    if abs(x) > (16384 as float) {
+        return _math_trig_large(x, 1)
+    }
+    p = x * 0.6366197723675814
+    k = 0
+    if p >= 0.0 {
+        k = (p + 0.5) as int
+    } else {
+        k = (p - 0.5) as int
+    }
+    p = k as float
+    r = (x - (p * 1.570796251296997)) - (p * 0.00000007549789955)
+    r2 = r * r
+    q = (k + 1) & 3
+    if (q & 1) == 0 {
+        r4 = r2 * r2
+        p = (-750599937894953 as float) + ((37529996884512 as float) * r2)
+        p1 = (-893571222469 as float) + ((12410114135 as float) * r2)
+        p = p + (r4 * (p1 - ((111714052 as float) * r4)))
+        r = r + (((r * r2) * p) / (4503599627370496 as float))
+        if q == 2 {
+            return 0.0 - r
+        }
+        return r
+    }
+    r4 = r2 * r2
+    p = (187649984472388 as float) - ((6254999461130 as float) * r2)
+    p1 = (111696312047 as float) - ((1240843540 as float) * r2)
+    p = p + (r4 * (p1 + ((9201442 as float) * r4)))
+    r = (1 as float) + (r2 * (-0.5 + ((r2 * p) / (4503599627370496 as float))))
+    if q == 3 {
+        return 0.0 - r
+    }
+    return r
+}
+
+pure fn math_tan(x: float) float {
+    if (x - x) != 0.0 {
+        return math_nan()
+    }
+    if x == 0.0 {
+        return x
+    }
+    return math_sin(x) / math_cos(x)
+}
+
+pure fn math_atan(x: float) float {
+    # 8 locals (x, neg, ax, one, inv, shifted, a2, p) -> 100% in x19..x26 registers!
+    if x != x {
+        return x
+    }
+    if (x - x) != 0.0 {
+        if x > 0.0 {
+            return 1.5707963267948966
+        }
+        return -1.5707963267948966
+    }
+    if x == 0.0 {
+        return x
+    }
+    neg = x < 0.0
+    ax = abs(x)
+    one = 1 as float
+    inv = false
+    if ax > one {
+        ax = one / ax
+        inv = true
+    }
+    shifted = false
+    if ax > 0.2679491924311227 {
+        p = 1.7320508075688772
+        ax = ((ax * p) - one) / (ax + p)
+        shifted = true
+    }
+    # Estrin parallel evaluation of degree-13 i52 Chebyshev minimax on |ax| <= tan(pi/12) (6.7e-14!)
+    a2 = ax * ax
+    one = a2 * a2
+    p = (-1501199875773442 as float) + ((900719908722856 as float) * a2)
+    p1 = (-643368641675311 as float) + ((500235990265601 as float) * a2)
+    p = p + (one * (p1 + (one * ((-404934197119656 as float) + ((288756848988486 as float) * a2)))))
+    ax = ax + (((ax * a2) * p) / (4503599627370496 as float))
+    if shifted {
+        ax = ax + 0.5235987755982989
+    }
+    if inv {
+        ax = 1.5707963267948966 - ax
+    }
+    if neg {
+        return 0.0 - ax
+    }
+    return ax
+}
+
+pure fn math_atan2(y: float, x: float) float {
+    # Fast path for common finite x > 0 (avoids double division when |y| > x and preserves +-0.0)
+    if ((x > 0.0) and ((x - x) == 0.0)) and ((y - y) == 0.0) {
+        if abs(y) > x {
+            if y > 0.0 {
+                return 1.5707963267948966 - math_atan(x / y)
+            }
+            return -1.5707963267948966 - math_atan(x / y)
+        }
+        return math_atan(y / x)
+    }
+    if (y != y) or (x != x) {
+        return math_nan()
+    }
+    y_neg = (y < 0.0) or ((y == 0.0) and (((1 as float) / y) < 0.0))
+    x_neg = (x < 0.0) or ((x == 0.0) and (((1 as float) / x) < 0.0))
+    pi = 3.141592653589793
+    if (y == y) and ((y - y) != 0.0) {
+        if (x == x) and ((x - x) != 0.0) {
+            if x > 0.0 {
+                if y > 0.0 {
+                    return pi * 0.25
+                }
+                return 0.0 - (pi * 0.25)
+            }
+            if y > 0.0 {
+                return pi * 0.75
+            }
+            return 0.0 - (pi * 0.75)
+        }
+        if y > 0.0 {
+            return pi * 0.5
+        }
+        return 0.0 - (pi * 0.5)
+    }
+    if (x == x) and ((x - x) != 0.0) {
+        if x > 0.0 {
+            if y_neg {
+                return (-1 as float) * 0.0
+            }
+            return 0.0
+        }
+        if y_neg {
+            return 0.0 - pi
+        }
+        return pi
+    }
+    if x < 0.0 {
+        if y_neg {
+            return math_atan(y / x) - pi
+        }
+        return math_atan(y / x) + pi
+    }
+    if y > 0.0 {
+        return pi * 0.5
+    }
+    if y < 0.0 {
+        return 0.0 - (pi * 0.5)
+    }
+    if x_neg {
+        if y_neg {
+            return 0.0 - pi
+        }
+        return pi
+    }
+    if y_neg {
+        return (-1 as float) * 0.0
+    }
+    return 0.0
+}
+
+pure fn math_asin(x: float) float {
+    one = 1 as float
+    if (x != x) or (abs(x) > one) {
+        return math_nan()
+    }
+    if x == one {
+        return 1.5707963267948966
+    }
+    if x == (-1 as float) {
+        return -1.5707963267948966
+    }
+    if x == 0.0 {
+        return x
+    }
+    return math_atan2(x, math_sqrt((one - x) * (one + x)))
+}
+
+pure fn math_acos(x: float) float {
+    one = 1 as float
+    if (x != x) or (abs(x) > one) {
+        return math_nan()
+    }
+    return math_atan2(math_sqrt((one - x) * (one + x)), x)
+}
+
+pure fn math_sinh(x: float) float {
+    if x != x {
+        return x
+    }
+    if x == 0.0 {
+        return x
+    }
+    ax = abs(x)
+    if ax > 710.4758600739439 {
+        if x > 0.0 {
+            return math_inf()
+        }
+        return 0.0 - math_inf()
+    }
+    r = 0.0
+    if ax < (1 as float) {
+        e = math_expm1(ax)
+        r = 0.5 * (e + (e / (e + (1 as float))))
+    } elif ax > (22 as float) {
+        r = math_exp(ax - 0.6931471805599453)
+    } else {
+        ep = math_exp(ax)
+        r = 0.5 * (ep - ((1 as float) / ep))
+    }
+    if x < 0.0 {
+        return 0.0 - r
+    }
+    return r
+}
+
+pure fn math_cosh(x: float) float {
+    if x != x {
+        return x
+    }
+    ax = abs(x)
+    if ax > 710.4758600739439 {
+        return math_inf()
+    }
+    if ax > (22 as float) {
+        return math_exp(ax - 0.6931471805599453)
+    }
+    ep = math_exp(ax)
+    return 0.5 * (ep + ((1 as float) / ep))
+}
+
+pure fn math_tanh(x: float) float {
+    # 9 locals (x, y, k, r, r2, r4, q, q1, b) -> 100% in x19..x27 registers, 1 fdiv total!
+    if x != x {
+        return x
+    }
+    if x == 0.0 {
+        return x
+    }
+    y = abs(x)
+    if y >= (20 as float) {
+        if x > 0.0 {
+            return 1 as float
+        }
+        return -1 as float
+    }
+    y = y + y
+    k = ((y * 1.4426950408889634) + 0.5) as int
+    r = y
+    if k != 0 {
+        r = y - ((k as float) * 0.6931471805599453)
+    }
+    r2 = r * r
+    r4 = r2 * r2
+    q = (750599937894831 as float) - ((12509998885123 as float) * r2)
+    q1 = (297853702559 as float) - ((7400939755 as float) * r2)
+    q = (9007199254740992 as float) + (r2 * (q + (r4 * q1)))
+    r = r * (4503599627370496 as float)
+    if k == 0 {
+        r = r / q
+    } else {
+        b = q - r
+        q = ((1 << k) as float) * (q + r)
+        r = (q - b) / (q + b)
+    }
+    if x < 0.0 {
+        return 0.0 - r
+    }
+    return r
+}
+
+pure fn math_sigmoid(x: float) float {
+    if x != x {
+        return x
+    }
+    one = 1 as float
+    if x >= 0.0 {
+        if x > (40 as float) {
+            return one
+        }
+        return one / (one + math_exp(0.0 - x))
+    }
+    if x < (-745 as float) {
+        return 0.0
+    }
+    ex = math_exp(x)
+    return ex / (one + ex)
+}
+
+pure fn math_erf(x: float) float {
+    if x != x {
+        return x
+    }
+    if x == 0.0 {
+        return x
+    }
+    ax = abs(x)
+    if ax >= (6 as float) {
+        if x > 0.0 {
+            return 1 as float
+        }
+        return -1 as float
+    }
+    inv_sqrt_pi = 0.5641895835477563
+    r = 0.0
+    if ax < 2.2 {
+        x2 = ax * ax
+        term = ax
+        acc = ax
+        two_x2 = (2 as float) * x2
+        for k in 1..45 {
+            term = (term * two_x2) / (((2 * k) + 1) as float)
+            acc = acc + term
+        }
+        r = (((2 as float) * inv_sqrt_pi) * math_exp(0.0 - x2)) * acc
+    } else {
+        cf = ax
+        k = 45
+        half = 0.5
+        for k >= 1 {
+            cf = ax + ((half * (k as float)) / cf)
+            k -= 1
+        }
+        erfc_v = (math_exp(0.0 - (ax * ax)) * inv_sqrt_pi) / cf
+        r = (1 as float) - erfc_v
+    }
+    if x < 0.0 {
+        return 0.0 - r
+    }
+    return r
+}

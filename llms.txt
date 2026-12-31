@@ -1,0 +1,100 @@
+# SparLang
+
+> Compiled, memory-safe, capability-sandboxed systems & AI language (`spar 0.9.5 — SparLang (self-hosted zero-C, created by Kirtan Desai)`) — Python readability, Go simplicity, zero-C/zero-LLVM binaries on Linux AArch64 (`680 B`), Linux `x86_64` (`568 B`), macOS ARM64 (`33.3 KB` + Seatbelt), and Windows PE32+ (`2,048 B`).
+
+## Principles, Mission & Vision
+
+- **Zero-C:** Self-hosted 14-module (+ driver, 15-file) compiler; never emit C shims, `extern fn` FFI, or `sh -c`. Use the 50 pure-SparLang `std/*` modules (1231 public fns).
+- **Least-Privilege `allow`:** Pure by default (`0 allow`). Scope `allow fs.read("/dir")`, `allow fs.write("/dir")`, `allow proc("/usr/bin/exact")`, `allow alloc 16MB`, and attenuated `use ... allow ...`. `--sandbox` enforces Landlock+Seccomp-BPF or Seatbelt SBPL.
+- **Contracts, Concurrency & Types:** Ranged ints (`1024..65535`), `record` `check`, `given`/`ensure`, `choice`/`match`, `T ! E` + `try ... with`, `defer`, `Secret` (`E0407`), `arena`, `json_decode<T>`, lock-free MPMC `Chan` (`chan_new`/`chan_send`/`chan_recv`/`chan_close`) with persistent `parallel {}`, pure `bit_{popcount,clz,ctz,rotl,rotr}`, native `fs_list_dir`/`fs_is_dir`/`fs_stat_size`/`eprint`.
+- **Verify:** `spar fmt --check <dir>` -> `spar check --strict --strict-fmt --format=agent` (`W1008`) -> `spar test --sandbox` (MCP: `spar_principles`, `spar_stdlib_doc`, `spar_guide_list`, `spar_guide_get`, `spar_explain`, `spar_check`, `spar_verify_code`).
+
+## Core Syntax
+
+English keywords (`and`/`or`/`not`, `pure fn`, `record`, `choice`, `match`, `for`), `#` comments, braced blocks, no `;`/`let`/`var`/`mut`, explicit `as float`/`as int`, parenthesized mixed ops (`E0201`), literal braces `\{`/`\}`.
+
+```spar
+allow stdout
+
+record Config {
+    port: 1024..65535 = 8080
+    check port >= 1024
+}
+
+pure fn double_pos(n: int) int {
+    given n >= 0
+    ensure it >= n
+    return n * 2
+}
+
+run {
+    cfg = Config()
+    print("port={cfg.port} val={double_pos(21)}")
+}
+```
+
+## Standard Library (50 Modules)
+
+| Module | `allow` | Purpose |
+| :--- | :--- | :--- |
+| `std/async` | alloc, clock | epoll/kqueue reactor, scope & SimNet |
+| `std/bigint` | alloc | Pure BigInt, U128, Montgomery & Miller-Rabin |
+| `std/cli` | alloc, env | CLI args & env helpers |
+| `std/codec` | pure | Pure Zero-Copy UTF-8, Deterministic CBOR (RFC 8949) & CSV (RFC 4180) |
+| `std/crypto` | alloc | BLAKE3, AEAD, Ed25519, ML-KEM-768, ML-DSA-65 |
+| `std/csv` | alloc | RFC 4180 CSV & tabular wrangling |
+| `std/deflate` | alloc | Zero-C RFC 1950/1951/1952 DEFLATE, Zlib & Gzip compression/decompression + pure CRC32/Adler32 (`allow alloc`) |
+| `std/dfa` | pure | Pure zero-alloc binary "SDFA" deterministic finite automaton builder, validator & O(1) evaluator (`0 allow`) |
+| `std/dns` | fs.read, alloc, net.connect | RFC 1035 DNS resolver |
+| `std/dpor` | pure | Exhaustive Stateless Dynamic Partial-Order Reduction (DPOR) Model Checker |
+| `std/fixed` | pure | Pure deterministic signed Q32.32 & Q48.16 fixed-point math with exact 128-bit mul/div/sqrt (`0 allow`) |
+| `std/fs` | fs.read, fs.write, alloc | Scoped file read/write/exists |
+| `std/fs_safe` | fs.read, alloc | Audited Symlink-Resistant & Errno-Aware Filesystem Helpers |
+| `std/gen_arena` | alloc | O(1) generational handle arena & free-list |
+| `std/harness` | stdout, fs.read, fs.write, alloc, clock, proc | Opt-in Cross-OS Pure-SparLang Test Harness Library |
+| `std/http` | alloc, net.connect | HTTP/1.1 client & helpers |
+| `std/https` | fs.read, alloc, clock, net.connect | Verified HTTPS (DNS+TLS 1.3+PQC+CA) |
+| `std/infer` | alloc | Unified Local Transformer Inference, `.sparow` v2.1 Lazy Runner & SDFA/Sampling Facade |
+| `std/infer_kernels` | alloc | Zero-C quantized LLM & LoRA inference kernels |
+| `std/infer_quant` | alloc | Zero-C Multi-Layer Quantized Transformer Runtime (Q8_0 / Q4_K / F32), |
+| `std/json` | pure | Pure RFC 8259 JSON encoder/scanner |
+| `std/kv` | fs.read, fs.write, alloc | Durable KV store (WAL+SSTable) |
+| `std/llm` | alloc, net.connect | Structured LLM & tool client |
+| `std/log` | stdout | Structured JSONL logging |
+| `std/math` | pure | Pure IEEE-754 transcendentals & trig |
+| `std/mem` | pure | Pure binary endianness, IEEE-754 F16/BF16/F32/F64 bit codecs, overlap-safe range ops & `RingCursor` (`0 allow`) |
+| `std/mesh` | alloc, clock, net.listen, net.connect | Binary wire protocol & mesh sim |
+| `std/ml` | alloc | Scikit-learn, AdamW, autograd, LoRA, DPO & AllReduce |
+| `std/net_wire` | pure | Pure IPv4/IPv6, Big-Endian Wire & RFC 9000 QUIC Codecs |
+| `std/path` | pure | Pure POSIX paths & safety checks |
+| `std/path_safe` | pure | Pure Cross-Platform Path Security Validators (Zero C, 0 allow) |
+| `std/proc` | alloc, proc | Argv-only subprocesses (no shell) |
+| `std/provenance` | fs.read, fs.write, alloc | ML-DSA-65 & Ed25519 provenance |
+| `std/quic` | alloc | Pure-SparLang Post-Quantum QUIC v0.1 Transport Core (RFC 9000 / RFC 9001 / RFC 10024) |
+| `std/regex` | alloc | Linear-time ReDoS-immune Thompson NFA |
+| `std/router` | alloc | Zero-net HTTP/1.1 server & URL router |
+| `std/sparow` | fs.read, fs.write, alloc | Pure Zero-C `.sparow` v2.0 Binary Weight, Contract & DFA Reader, Writer, Signer & File I/O |
+| `std/sparow_convert` | fs.read, fs.write, alloc | Pure Zero-Python Safetensors, PEFT LoRA & GGUF v3 -> `.sparow` v2.0 Converter |
+| `std/sparow_pack` | alloc | In-Memory Zero-C `.sparow` v2.0 Binary Weight, Contract & DFA Packer & Signer (`0 fs.*`) |
+| `std/sparow_ro` | alloc | Read-Only Zero-C `.sparow` v2.0 Binary Weight, Contract & DFA Reader (`0 fs.write`, `0 fs.read`) |
+| `std/stats` | alloc | Stable stats, quantiles, OLS & softmax |
+| `std/sync` | alloc | Atomics, cyclic SpinBarrier, SPSC rings & MpscQueue |
+| `std/table` | alloc | Arrow tables & Quarantine ETL |
+| `std/test` | pure | Pure assertions & property fuzzing |
+| `std/time` | pure | Pure Gregorian calendar & RFC 3339 |
+| `std/tls` | alloc, net.connect | TLS 1.3 + Hybrid PQC X25519MLKEM768 |
+| `std/trace` | fs.read, fs.write, alloc, clock | `.spartrace` binary flight recorder |
+| `std/vec` | alloc | HNSW vector similarity index |
+| `std/view` | fs.read, fs.write, alloc, clock | Visual notebook API over `.spartrace` |
+| `std/x509` | alloc | RFC 5280/6125 X.509 verifier |
+
+## Links
+
+- [llms-full.txt](llms-full.txt) — Full LLM context (skill + 50 `std/*` APIs + 10 recipes)
+- [skills/sparlang/SKILL.md](skills/sparlang/SKILL.md) — Portable Agent Skill
+- [editors/cursor/sparlang.mdc](editors/cursor/sparlang.mdc) — Cursor `.mdc` rule
+- [PRINCIPLES.md](PRINCIPLES.md) — Design Constitution
+- [README.md](README.md) — Overview & Benchmarks
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Compiler & Runtime Architecture
+- [docs/MCP_SETUP.md](docs/MCP_SETUP.md) — MCP Server Setup
+- [examples/learn/](examples/learn/README.md) — 8-Step Tutorial

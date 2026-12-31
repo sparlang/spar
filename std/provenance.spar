@@ -1,0 +1,718 @@
+# std/provenance.spar — Opt-in signed cryptographic provenance manifests
+# Supports NIST FIPS 204 ML-DSA-65 (post-quantum Level 3) and Ed25519 (RFC 8032),
+# BLAKE3 artifact digests, canonical length-prefixed signing payloads, and durable
+# fdatasync JSON manifest persistence. Zero C, zero ambient authority, zero magic hooks.
+# Import with: `use std/provenance allow alloc, fs.read, fs.write`
+
+allow alloc
+allow fs.read
+allow fs.write
+
+use std/crypto allow alloc
+use std/json
+
+# -----------------------------------------------------------------------------
+# 1. Provenance Manifest Record & Constants
+# -----------------------------------------------------------------------------
+
+record ProvenanceManifest {
+    schema_version: str = "spar.provenance/v1"
+    subject: str = ""
+    binary_blake3: str = ""
+    model_blake3: str = ""
+    input_blake3: str = ""
+    output_blake3: str = ""
+    clean_rows: int = 0
+    quarantined_rows: int = 0
+    sig_alg: str = ""
+    pubkey_hex: str = ""
+    sig_hex: str = ""
+}
+
+pure fn _prov_schema_v1() str {
+    return "spar.provenance/v1"
+}
+
+pure fn _prov_has_nul(s: str) bool {
+    n = len(s)
+    for i in 0..n {
+        if str_byte(s, i) == 0 { return true }
+    }
+    return false
+}
+
+pure fn _prov_bytes_has_nul(b: bytes) bool {
+    n = len(b)
+    for i in 0..n {
+        if bytes_get(b, i) == 0 { return true }
+    }
+    return false
+}
+
+pure fn _prov_hex_nibble(c: int) int {
+    if (c >= 48) and (c <= 57) { return c - 48 }
+    if (c >= 97) and (c <= 102) { return (c - 97) + 10 }
+    if (c >= 65) and (c <= 70) { return (c - 65) + 10 }
+    return -1
+}
+
+pure fn _prov_hex_nibble_lower(c: int) int {
+    if (c >= 48) and (c <= 57) { return c - 48 }
+    if (c >= 97) and (c <= 102) { return (c - 97) + 10 }
+    return -1
+}
+
+fn _prov_hex_decode_strict(s: str) bytes ! str {
+    n = len(s)
+    if (n % 2) != 0 {
+        fail "hex string must have even length"
+    }
+    out = bytes_new((n / 2) + 16)
+    i = 0
+    for i < n {
+        hi = _prov_hex_nibble(str_byte(s, i))
+        lo = _prov_hex_nibble(str_byte(s, i + 1))
+        if (hi < 0) or (lo < 0) {
+            fail "invalid hex character in provenance manifest"
+        }
+        bytes_push(out, (hi << 4) | lo)
+        i += 2
+    }
+    return out
+}
+
+fn _prov_hex_decode_lower(s: str) bytes ! str {
+    n = len(s)
+    if (n % 2) != 0 {
+        fail "hex string must have even length"
+    }
+    out = bytes_new((n / 2) + 16)
+    i = 0
+    for i < n {
+        hi = _prov_hex_nibble_lower(str_byte(s, i))
+        lo = _prov_hex_nibble_lower(str_byte(s, i + 1))
+        if (hi < 0) or (lo < 0) {
+            fail "invalid or non-lowercase hex character in provenance manifest"
+        }
+        bytes_push(out, (hi << 4) | lo)
+        i += 2
+    }
+    return out
+}
+
+pure fn _prov_check_no_nul_fields(m: ProvenanceManifest) bool ! str {
+    if _prov_has_nul(m.schema_version) { fail "provenance schema_version contains NUL byte" }
+    if _prov_has_nul(m.subject) { fail "provenance subject contains NUL byte" }
+    if _prov_has_nul(m.binary_blake3) { fail "provenance binary_blake3 contains NUL byte" }
+    if _prov_has_nul(m.model_blake3) { fail "provenance model_blake3 contains NUL byte" }
+    if _prov_has_nul(m.input_blake3) { fail "provenance input_blake3 contains NUL byte" }
+    if _prov_has_nul(m.output_blake3) { fail "provenance output_blake3 contains NUL byte" }
+    return true
+}
+
+pure fn _prov_check_nonneg_rows(m: ProvenanceManifest) bool ! str {
+    if (m.clean_rows < 0) or (m.quarantined_rows < 0) {
+        fail "provenance row counts must be non-negative"
+    }
+    return true
+}
+
+# -----------------------------------------------------------------------------
+# 2. File Hashing (BLAKE3) & Canonical Length-Prefixed Signing Payload
+# -----------------------------------------------------------------------------
+
+fn prov_hash_file(path: str) str ! str {
+    if len(path) == 0 {
+        fail "cannot hash file: empty path"
+    }
+    if _prov_has_nul(path) {
+        fail "cannot hash file: path contains NUL byte"
+    }
+    raw = fs_read(path)
+    if len(raw) < 0 {
+        fail "cannot read file for provenance hash: " + path
+    }
+    return bytes_to_hex(blake3_bytes(sanitize(raw)))
+}
+
+pure fn _prov_lp_field(name: str, val: str) str {
+    return (((name + ":") + int_to_str(len(val))) + ":") + val
+}
+
+pure fn prov_canonical_payload(m: ProvenanceManifest) str {
+    # Deterministic newline-delimited canonical signing payload with exact byte-length
+    # prefixes on every field so newline/delimiter/field-boundary injection is impossible.
+    out = "spar.provenance.payload/v1\n"
+    out = (out + _prov_lp_field("schema_version", m.schema_version)) + "\n"
+    out = (out + _prov_lp_field("subject", m.subject)) + "\n"
+    out = (out + _prov_lp_field("binary_blake3", m.binary_blake3)) + "\n"
+    out = (out + _prov_lp_field("model_blake3", m.model_blake3)) + "\n"
+    out = (out + _prov_lp_field("input_blake3", m.input_blake3)) + "\n"
+    out = (out + _prov_lp_field("output_blake3", m.output_blake3)) + "\n"
+    out = (out + _prov_lp_field("clean_rows", int_to_str(m.clean_rows))) + "\n"
+    out = (out + _prov_lp_field("quarantined_rows", int_to_str(m.quarantined_rows))) + "\n"
+    return out
+}
+
+# -----------------------------------------------------------------------------
+# 3. Signing & Verification (ML-DSA-65 & Ed25519)
+# -----------------------------------------------------------------------------
+
+fn prov_sign_ml_dsa_65(m: ProvenanceManifest, sk: bytes, pk: bytes, rnd32: bytes) ProvenanceManifest ! str {
+    if m.schema_version != _prov_schema_v1() {
+        fail "unsupported provenance schema_version: " + m.schema_version
+    }
+    _ok_rows = try _prov_check_nonneg_rows(m) with "validating provenance row counts"
+    _ok_nul = try _prov_check_no_nul_fields(m) with "validating provenance string fields"
+    if len(sk) != 4032 {
+        fail "ML-DSA-65 secret key must be 4032 bytes"
+    }
+    if len(pk) != 1952 {
+        fail "ML-DSA-65 public key must be 1952 bytes"
+    }
+    if len(rnd32) != 32 {
+        fail "ML-DSA-65 signing randomness must be 32 bytes"
+    }
+    # Verify sk.tr == SHAKE256(pk, 64) to catch mismatched keypairs early
+    sk_tr = bytes_slice(sk, 64, 128)
+    pk_tr = shake256_bytes(pk, 64)
+    if not ct_eq_bytes(sk_tr, pk_tr) {
+        fail "ML-DSA-65 public key does not match secret key"
+    }
+
+    payload = str_to_bytes(prov_canonical_payload(m))
+    ctx = str_to_bytes(_prov_schema_v1())
+    sig = try ml_dsa_65_sign(sk, payload, ctx, rnd32) with "ML-DSA-65 provenance sign"
+    return ProvenanceManifest(
+        schema_version: m.schema_version,
+        subject: m.subject,
+        binary_blake3: m.binary_blake3,
+        model_blake3: m.model_blake3,
+        input_blake3: m.input_blake3,
+        output_blake3: m.output_blake3,
+        clean_rows: m.clean_rows,
+        quarantined_rows: m.quarantined_rows,
+        sig_alg: "ml-dsa-65",
+        pubkey_hex: bytes_to_hex(pk),
+        sig_hex: bytes_to_hex(sig)
+    )
+}
+
+fn prov_sign_ed25519(m: ProvenanceManifest, seed32: bytes) ProvenanceManifest ! str {
+    if m.schema_version != _prov_schema_v1() {
+        fail "unsupported provenance schema_version: " + m.schema_version
+    }
+    _ok_rows = try _prov_check_nonneg_rows(m) with "validating provenance row counts"
+    _ok_nul = try _prov_check_no_nul_fields(m) with "validating provenance string fields"
+    if len(seed32) != 32 {
+        fail "Ed25519 signing seed must be 32 bytes"
+    }
+    payload = str_to_bytes(prov_canonical_payload(m))
+    pk = ed25519_public_key(seed32)
+    sig = ed25519_sign(seed32, payload)
+    return ProvenanceManifest(
+        schema_version: m.schema_version,
+        subject: m.subject,
+        binary_blake3: m.binary_blake3,
+        model_blake3: m.model_blake3,
+        input_blake3: m.input_blake3,
+        output_blake3: m.output_blake3,
+        clean_rows: m.clean_rows,
+        quarantined_rows: m.quarantined_rows,
+        sig_alg: "ed25519",
+        pubkey_hex: bytes_to_hex(pk),
+        sig_hex: bytes_to_hex(sig)
+    )
+}
+
+fn prov_verify_manifest(m: ProvenanceManifest, expected_pubkey_hex: str, require_pqc: bool) bool ! str {
+    if m.schema_version != _prov_schema_v1() {
+        fail "unsupported provenance schema_version: " + m.schema_version
+    }
+    _ok_rows = try _prov_check_nonneg_rows(m) with "validating provenance row counts"
+    _ok_nul = try _prov_check_no_nul_fields(m) with "validating provenance string fields"
+    if len(expected_pubkey_hex) == 0 {
+        fail "expected_pubkey_hex must not be empty"
+    }
+    if require_pqc and (m.sig_alg != "ml-dsa-65") {
+        fail "provenance policy requires post-quantum ml-dsa-65 signature"
+    }
+    is_mldsa = m.sig_alg == "ml-dsa-65"
+    is_ed = m.sig_alg == "ed25519"
+    if (not is_mldsa) and (not is_ed) {
+        fail "unsupported provenance sig_alg: " + m.sig_alg
+    }
+
+    pk = try _prov_hex_decode_lower(m.pubkey_hex) with "decoding manifest pubkey_hex"
+    exp_pk = try _prov_hex_decode_strict(expected_pubkey_hex) with "decoding expected_pubkey_hex"
+    sig = try _prov_hex_decode_lower(m.sig_hex) with "decoding manifest sig_hex"
+
+    if is_mldsa {
+        if len(exp_pk) != 1952 {
+            fail "expected ML-DSA-65 public key must be 1952 bytes"
+        }
+        if (len(pk) != 1952) or (len(sig) != 3309) {
+            fail "invalid ML-DSA-65 public key or signature length"
+        }
+    } else {
+        if len(exp_pk) != 32 {
+            fail "expected Ed25519 public key must be 32 bytes"
+        }
+        if (len(pk) != 32) or (len(sig) != 64) {
+            fail "invalid Ed25519 public key or signature length"
+        }
+    }
+
+    if not ct_eq_bytes(pk, exp_pk) {
+        return false
+    }
+
+    payload = str_to_bytes(prov_canonical_payload(m))
+    if is_mldsa {
+        ctx = str_to_bytes(_prov_schema_v1())
+        return ml_dsa_65_verify(pk, payload, ctx, sig)
+    }
+    return ed25519_verify(pk, payload, sig)
+}
+
+# -----------------------------------------------------------------------------
+# 4. Strict JSON Serialization & Durable File I/O
+# -----------------------------------------------------------------------------
+
+fn prov_to_json(m: ProvenanceManifest) str {
+    out = "\{"
+    out = (out + json_kv_str("schema_version", m.schema_version)) + ","
+    out = (out + json_kv_str("subject", m.subject)) + ","
+    out = (out + json_kv_str("binary_blake3", m.binary_blake3)) + ","
+    out = (out + json_kv_str("model_blake3", m.model_blake3)) + ","
+    out = (out + json_kv_str("input_blake3", m.input_blake3)) + ","
+    out = (out + json_kv_str("output_blake3", m.output_blake3)) + ","
+    out = (out + json_kv_int("clean_rows", m.clean_rows)) + ","
+    out = (out + json_kv_int("quarantined_rows", m.quarantined_rows)) + ","
+    out = (out + json_kv_str("sig_alg", m.sig_alg)) + ","
+    out = (out + json_kv_str("pubkey_hex", m.pubkey_hex)) + ","
+    out = (out + json_kv_str("sig_hex", m.sig_hex)) + "\}"
+    return out
+}
+
+pure fn _prov_is_ws(c: int) bool {
+    return ((c == 32) or (c == 9)) or ((c == 10) or (c == 13))
+}
+
+pure fn _prov_is_digit(c: int) bool {
+    return (c >= 48) and (c <= 57)
+}
+
+pure fn _prov_is_json_delim(c: int) bool {
+    return (_prov_is_ws(c) or (c == 44)) or ((c == 125) or (c == 93))
+}
+
+pure fn _prov_skip_ws(doc: str, pos: int) int {
+    n = len(doc)
+    p = pos
+    for (p < n) and _prov_is_ws(str_byte(doc, p)) {
+        p += 1
+    }
+    return p
+}
+
+pure fn _prov_parse_u4(doc: str, pos: int, limit: int) int {
+    if (pos + 4) > limit { return -1 }
+    h0 = _prov_hex_nibble(str_byte(doc, pos))
+    h1 = _prov_hex_nibble(str_byte(doc, pos + 1))
+    h2 = _prov_hex_nibble(str_byte(doc, pos + 2))
+    h3 = _prov_hex_nibble(str_byte(doc, pos + 3))
+    if (h0 < 0) or (h1 < 0) { return -1 }
+    if (h2 < 0) or (h3 < 0) { return -1 }
+    return (((h0 << 12) | (h1 << 8)) | (h2 << 4)) | h3
+}
+
+fn _prov_push_utf8(out: bytes, cp: int) bool ! str {
+    if (cp <= 0) or (cp > 1114111) {
+        fail "unsupported unicode code point in provenance json"
+    }
+    if (cp >= 55296) and (cp <= 57343) {
+        fail "unpaired UTF-16 surrogate in provenance json"
+    }
+    if cp <= 127 {
+        bytes_push(out, cp)
+        return true
+    }
+    if cp <= 2047 {
+        bytes_push(out, 192 | ((cp >> 6) & 31))
+        bytes_push(out, 128 | (cp & 63))
+        return true
+    }
+    if cp <= 65535 {
+        bytes_push(out, 224 | ((cp >> 12) & 15))
+        bytes_push(out, 128 | ((cp >> 6) & 63))
+        bytes_push(out, 128 | (cp & 63))
+        return true
+    }
+    bytes_push(out, 240 | ((cp >> 18) & 7))
+    bytes_push(out, 128 | ((cp >> 12) & 63))
+    bytes_push(out, 128 | ((cp >> 6) & 63))
+    bytes_push(out, 128 | (cp & 63))
+    return true
+}
+
+pure fn _prov_skip_json_str(doc: str, pos: int) int {
+    n = len(doc)
+    if (pos >= n) or (str_byte(doc, pos) != 34) {
+        return -1
+    }
+    p = pos + 1
+    for p < n {
+        c = str_byte(doc, p)
+        if c == 34 {
+            return p + 1
+        }
+        if c < 32 {
+            return -1
+        }
+        if c == 92 {
+            p += 1
+            if p >= n { return -1 }
+            e = str_byte(doc, p)
+            if (((e == 34) or (e == 92)) or ((e == 47) or (e == 98))) or
+               (((e == 102) or (e == 110)) or ((e == 114) or (e == 116))) {
+                p += 1
+                continue
+            }
+            if e == 117 {
+                cp = _prov_parse_u4(doc, p + 1, n)
+                if cp <= 0 { return -1 }
+                if (cp >= 55296) and (cp <= 56319) {
+                    if (p + 10) >= n { return -1 }
+                    if (str_byte(doc, p + 5) != 92) or (str_byte(doc, p + 6) != 117) {
+                        return -1
+                    }
+                    lo = _prov_parse_u4(doc, p + 7, n)
+                    if (lo < 56320) or (lo > 57343) { return -1 }
+                    p += 11
+                    continue
+                }
+                if (cp >= 56320) and (cp <= 57343) {
+                    return -1
+                }
+                p += 5
+                continue
+            }
+            return -1
+        }
+        p += 1
+    }
+    return -1
+}
+
+fn _prov_unescape_json_str(doc: str, start: int, end: int) str ! str {
+    has_esc = false
+    for i in start..end {
+        if str_byte(doc, i) == 92 {
+            has_esc = true
+            break
+        }
+    }
+    if not has_esc {
+        return str_slice(doc, start, end)
+    }
+    out = bytes_new((end - start) + 16)
+    p = start
+    for p < end {
+        c = str_byte(doc, p)
+        if c == 92 {
+            p += 1
+            if p >= end { fail "truncated json escape in provenance manifest" }
+            e = str_byte(doc, p)
+            if e == 34 {
+                bytes_push(out, 34)
+                p += 1
+            } elif e == 92 {
+                bytes_push(out, 92)
+                p += 1
+            } elif e == 47 {
+                bytes_push(out, 47)
+                p += 1
+            } elif e == 98 {
+                bytes_push(out, 8)
+                p += 1
+            } elif e == 102 {
+                bytes_push(out, 12)
+                p += 1
+            } elif e == 110 {
+                bytes_push(out, 10)
+                p += 1
+            } elif e == 114 {
+                bytes_push(out, 13)
+                p += 1
+            } elif e == 116 {
+                bytes_push(out, 9)
+                p += 1
+            } elif e == 117 {
+                cp = _prov_parse_u4(doc, p + 1, end)
+                if cp <= 0 { fail "invalid or NUL \\u escape in provenance json" }
+                if (cp >= 55296) and (cp <= 56319) {
+                    if (p + 10) >= end { fail "unpaired high surrogate in provenance json" }
+                    if (str_byte(doc, p + 5) != 92) or (str_byte(doc, p + 6) != 117) {
+                        fail "unpaired high surrogate in provenance json"
+                    }
+                    lo = _prov_parse_u4(doc, p + 7, end)
+                    if (lo < 56320) or (lo > 57343) {
+                        fail "unpaired high surrogate in provenance json"
+                    }
+                    full = 65536 + (((cp - 55296) << 10) | (lo - 56320))
+                    _ok = try _prov_push_utf8(out, full) with "encoding utf8 surrogate pair"
+                    p += 11
+                } elif (cp >= 56320) and (cp <= 57343) {
+                    fail "unpaired low surrogate in provenance json"
+                } else {
+                    _ok = try _prov_push_utf8(out, cp) with "encoding utf8 code point"
+                    p += 5
+                }
+            } else {
+                fail "invalid json escape sequence in provenance manifest"
+            }
+        } else {
+            bytes_push(out, c)
+            p += 1
+        }
+    }
+    return str_slice(out, 0, len(out))
+}
+
+fn prov_from_json(raw: str) ProvenanceManifest ! str {
+    if _prov_has_nul(raw) {
+        fail "provenance json contains NUL byte"
+    }
+    _ok = try json_validate_obj(raw) with "validating provenance json"
+    n = len(raw)
+    p = _prov_skip_ws(raw, 0)
+    if (p >= n) or (str_byte(raw, p) != 123) {
+        fail "expected top-level json object in provenance manifest"
+    }
+    p = _prov_skip_ws(raw, p + 1)
+    if (p < n) and (str_byte(raw, p) == 125) {
+        fail "missing required fields in provenance json"
+    }
+
+    seen_mask = 0
+    sv = ""
+    subj = ""
+    bin_h = ""
+    mod_h = ""
+    in_h = ""
+    out_h = ""
+    clean = 0
+    quar = 0
+    alg = ""
+    pk_h = ""
+    sig_h = ""
+    closed = false
+
+    for p < n {
+        p = _prov_skip_ws(raw, p)
+        ke = _prov_skip_json_str(raw, p)
+        if ke < 0 {
+            fail "invalid json object key in provenance manifest"
+        }
+        key = try _prov_unescape_json_str(raw, p + 1, ke - 1) with "unescaping provenance json key"
+        p = _prov_skip_ws(raw, ke)
+        if (p >= n) or (str_byte(raw, p) != 58) {
+            fail "expected ':' after key in provenance json"
+        }
+        vpos = _prov_skip_ws(raw, p + 1)
+        if vpos >= n {
+            fail "missing value for key in provenance json: " + key
+        }
+
+        bit = 0
+        is_int = false
+        if key == "schema_version" {
+            bit = 1
+        } elif key == "subject" {
+            bit = 2
+        } elif key == "binary_blake3" {
+            bit = 4
+        } elif key == "model_blake3" {
+            bit = 8
+        } elif key == "input_blake3" {
+            bit = 16
+        } elif key == "output_blake3" {
+            bit = 32
+        } elif key == "clean_rows" {
+            bit = 64
+            is_int = true
+        } elif key == "quarantined_rows" {
+            bit = 128
+            is_int = true
+        } elif key == "sig_alg" {
+            bit = 256
+        } elif key == "pubkey_hex" {
+            bit = 512
+        } elif key == "sig_hex" {
+            bit = 1024
+        } else {
+            fail "unknown top-level key in provenance json: " + key
+        }
+
+        if (seen_mask & bit) != 0 {
+            fail "duplicate key in provenance json: " + key
+        }
+        seen_mask = seen_mask | bit
+
+        ve = vpos
+        if is_int {
+            c0 = str_byte(raw, vpos)
+            if c0 == 45 {
+                fail "negative integer not allowed for provenance key: " + key
+            }
+            if not _prov_is_digit(c0) {
+                fail "expected non-negative integer for provenance key: " + key
+            }
+            if (c0 == 48) and (((vpos + 1) < n) and _prov_is_digit(str_byte(raw, vpos + 1))) {
+                fail "leading zero in integer for provenance key: " + key
+            }
+            ip = vpos
+            ival = 0
+            for (ip < n) and _prov_is_digit(str_byte(raw, ip)) {
+                d = str_byte(raw, ip) - 48
+                if (ival > 922337203685477580) or ((ival == 922337203685477580) and (d > 7)) {
+                    fail "integer out of range for provenance key: " + key
+                }
+                ival = (ival * 10) + d
+                ip += 1
+            }
+            if (ip < n) and (not _prov_is_json_delim(str_byte(raw, ip))) {
+                fail "expected strict integer for provenance key: " + key
+            }
+            ve = ip
+            if bit == 64 {
+                clean = ival
+            } else {
+                quar = ival
+            }
+        } else {
+            if str_byte(raw, vpos) != 34 {
+                fail "expected string value for provenance key: " + key
+            }
+            ve = _prov_skip_json_str(raw, vpos)
+            if ve < 0 {
+                fail "unterminated string value for provenance key: " + key
+            }
+            sval = try _prov_unescape_json_str(raw, vpos + 1, ve - 1) with "unescaping provenance string value"
+            if bit == 1 {
+                sv = sval
+            } elif bit == 2 {
+                subj = sval
+            } elif bit == 4 {
+                bin_h = sval
+            } elif bit == 8 {
+                mod_h = sval
+            } elif bit == 16 {
+                in_h = sval
+            } elif bit == 32 {
+                out_h = sval
+            } elif bit == 256 {
+                alg = sval
+            } elif bit == 512 {
+                pk_h = sval
+            } else {
+                sig_h = sval
+            }
+        }
+
+        p = _prov_skip_ws(raw, ve)
+        if p >= n {
+            fail "unterminated provenance json object"
+        }
+        sep = str_byte(raw, p)
+        if sep == 125 {
+            p += 1
+            closed = true
+            break
+        }
+        if sep != 44 {
+            fail "expected ',' or '\}' in provenance json object"
+        }
+        p += 1
+    }
+
+    if not closed {
+        fail "unterminated provenance json object"
+    }
+    if _prov_skip_ws(raw, p) != n {
+        fail "unexpected trailing characters after provenance json object"
+    }
+    if seen_mask != 2047 {
+        fail "missing required field(s) in provenance json"
+    }
+    if (clean < 0) or (quar < 0) {
+        fail "provenance row counts must be non-negative"
+    }
+    return ProvenanceManifest(
+        schema_version: sv,
+        subject: subj,
+        binary_blake3: bin_h,
+        model_blake3: mod_h,
+        input_blake3: in_h,
+        output_blake3: out_h,
+        clean_rows: clean,
+        quarantined_rows: quar,
+        sig_alg: alg,
+        pubkey_hex: pk_h,
+        sig_hex: sig_h
+    )
+}
+
+fn prov_write_file(path: str, m: ProvenanceManifest) int ! str {
+    if len(path) == 0 {
+        fail "cannot write provenance file: empty path"
+    }
+    if (len(path) + 4) > 4095 {
+        fail "cannot write provenance file: path exceeds 4091-byte limit for atomic .tmp write"
+    }
+    if _prov_has_nul(path) {
+        fail "cannot write provenance file: path contains NUL byte"
+    }
+    _ok_nul = try _prov_check_no_nul_fields(m) with "validating provenance string fields"
+    if (_prov_has_nul(m.sig_alg) or _prov_has_nul(m.pubkey_hex)) or _prov_has_nul(m.sig_hex) {
+        fail "cannot write provenance file: signature field contains NUL byte"
+    }
+    doc = prov_to_json(m) + "\n"
+    buf = str_to_bytes(doc)
+    tmp = path + ".tmp"
+    rc = fs_write_file_sync(tmp, buf)
+    if (rc < 0) or (rc != len(buf)) {
+        fail "cannot write temporary provenance file: " + tmp
+    }
+    rrc = fs_rename(tmp, path)
+    if rrc < 0 {
+        fail "cannot atomically rename provenance file: " + path
+    }
+    return rc
+}
+
+fn prov_verify_file(path: str, expected_pubkey_hex: str, require_pqc: bool) ProvenanceManifest ! str {
+    if len(path) == 0 {
+        fail "cannot read provenance file: empty path"
+    }
+    if _prov_has_nul(path) {
+        fail "cannot read provenance file: path contains NUL byte"
+    }
+    raw_in = fs_read(path)
+    n = len(raw_in)
+    if n < 0 {
+        fail "cannot read provenance file: " + path
+    }
+    raw = sanitize(raw_in)
+    if _prov_bytes_has_nul(raw) {
+        fail "provenance file contains NUL byte"
+    }
+    doc = str_slice(raw, 0, n)
+    m = try prov_from_json(doc) with "parsing provenance manifest"
+    ok = try prov_verify_manifest(m, expected_pubkey_hex, require_pqc) with "verifying provenance manifest"
+    if not ok {
+        fail "provenance signature verification failed"
+    }
+    return m
+}

@@ -1,0 +1,583 @@
+# stage2_proto/emit_wgsl.spar — Pure Zero-C WebGPU Shading Language (WGSL 1.0) Compute Shader Emitter
+# 100% PURE (0 allow, 0 heap alloc): imports ONLY `stage2_proto/ir`.
+#
+# Lowers the EXACT SAME flat-arena SCIR-SSA IR as `emit_spirv.spar` directly to
+# bounds-checked, zero-UB WebGPU WGSL 1.0 `@compute` shaders (`0 B` in `bin/spar`):
+#   1. `s2_emit_wgsl_axpy_f32(out, local_x)` — 1D f32 AXPY compute shader
+#   2. `s2_emit_wgsl_gemm_f32(out, tile_x, tile_y)` — 2D f32 GEMM compute shader
+#   3. `s2_emit_wgsl_from_ssa(ir, out, local_x, val_seen)` — lowers any pure scalar
+#      single-block or structured acyclic early-return SCIR-SSA function into a
+#      WGSL 1.0 `@compute @workgroup_size(local_x)` kernel matching `emit_spirv.spar`
+#      bit-for-bit across all GPU threads (including branchless div/rem/shift UB guards
+#      and `arrayLength()` OOB guards on every storage buffer!).
+#
+# Error codes (disjoint 9501..9509):
+#   9501 = invalid local_x / tile parameter
+#   9502 = no pure scalar function found in SSA
+#   9503 = unsupported op/type/CFG in WGSL acyclic fragment
+#   9504 = sticky IR arena overflow
+
+use stage2_proto/ir
+
+# ---- Pure 0-Alloc ASCII & Signed Int32 Emission Helpers ----
+pure fn wg_push_str(out: bytes, s: str) {
+    n = len(s)
+    for i in 0..n {
+        bytes_push(out, str_byte(s, i))
+    }
+}
+
+pure fn wg_push_u64(out: bytes, v: int) {
+    if v <= 0 {
+        bytes_push(out, 48)
+        return
+    }
+    # Write up to 20 digits without heap allocation using divisor scan
+    d = 1
+    for (v / d) >= 10 {
+        d = d * 10
+    }
+    rem = v
+    for d > 0 {
+        dig = rem / d
+        bytes_push(out, 48 + dig)
+        rem = rem - (dig * d)
+        d = d / 10
+    }
+}
+
+pure fn wg_push_i32_lit(out: bytes, v: int) {
+    # Truncate to signed 32-bit [-2147483648, 2147483647] matching SPIR-V i32 semantics.
+    # WGSL 1.0 rejects `-2147483648i` literal directly, so emit `bitcast<i32>(0x80000000u)`!
+    u = v & 0xFFFFFFFF
+    if u == 0x80000000 {
+        wg_push_str(out, "bitcast<i32>(0x80000000u)")
+        return
+    }
+    if (u & 0x80000000) != 0 {
+        mag = (0x100000000 - u)
+        bytes_push(out, 45)
+        wg_push_u64(out, mag)
+        bytes_push(out, 105)
+        return
+    }
+    wg_push_u64(out, u)
+    bytes_push(out, 105)
+}
+
+pure fn wg_push_vid(out: bytes, v: int) {
+    bytes_push(out, 118)
+    wg_push_u64(out, v)
+}
+
+# ---- 1. Built-In 1D f32 AXPY WGSL Compute Shader ----
+pure fn s2_emit_wgsl_axpy_f32(out: bytes, local_x: int) int {
+    if local_x < 1 or local_x > 1024 { return 9501 }
+    wg_push_str(out, "// SparLang Zero-C WGSL 1.0 Compute Shader: AXPY f32\n")
+    wg_push_str(out, "struct Params \{\n    n: u32,\n    alpha: f32,\n\}\n\n")
+    wg_push_str(out, "@group(0) @binding(0) var<storage, read> params: Params;\n")
+    wg_push_str(out, "@group(0) @binding(1) var<storage, read> x_buf: array<f32>;\n")
+    wg_push_str(out, "@group(0) @binding(2) var<storage, read_write> y_buf: array<f32>;\n\n")
+    wg_push_str(out, "@compute @workgroup_size(")
+    wg_push_u64(out, local_x)
+    wg_push_str(out, ", 1, 1)\n")
+    wg_push_str(out, "fn main(@builtin(global_invocation_id) gid: vec3<u32>) \{\n")
+    wg_push_str(out, "    let i: u32 = gid.x;\n")
+    wg_push_str(out, "    if (i >= params.n || i >= arrayLength(&x_buf) || i >= arrayLength(&y_buf)) \{\n")
+    wg_push_str(out, "        return;\n")
+    wg_push_str(out, "    \}\n")
+    wg_push_str(out, "    y_buf[i] = fma(params.alpha, x_buf[i], y_buf[i]);\n")
+    wg_push_str(out, "\}\n")
+    return 0
+}
+
+# ---- 2. Built-In 2D f32 GEMM WGSL Compute Shader ----
+pure fn s2_emit_wgsl_gemm_f32(out: bytes, tile_x: int, tile_y: int) int {
+    if (tile_x < 1 or tile_x > 256) or (tile_y < 1 or tile_y > 256) { return 9501 }
+    if (tile_x * tile_y) > 1024 { return 9501 }
+    wg_push_str(out, "// SparLang Zero-C WGSL 1.0 Compute Shader: 2D GEMM f32\n")
+    wg_push_str(out, "struct GemmParams \{\n    m: u32,\n    n: u32,\n    k: u32,\n\}\n\n")
+    wg_push_str(out, "@group(0) @binding(0) var<storage, read> params: GemmParams;\n")
+    wg_push_str(out, "@group(0) @binding(1) var<storage, read> a_buf: array<f32>;\n")
+    wg_push_str(out, "@group(0) @binding(2) var<storage, read> b_buf: array<f32>;\n")
+    wg_push_str(out, "@group(0) @binding(3) var<storage, read_write> c_buf: array<f32>;\n\n")
+    wg_push_str(out, "@compute @workgroup_size(")
+    wg_push_u64(out, tile_x)
+    wg_push_str(out, ", ")
+    wg_push_u64(out, tile_y)
+    wg_push_str(out, ", 1)\n")
+    wg_push_str(out, "fn main(@builtin(global_invocation_id) gid: vec3<u32>) \{\n")
+    wg_push_str(out, "    let col: u32 = gid.x;\n")
+    wg_push_str(out, "    let row: u32 = gid.y;\n")
+    wg_push_str(out, "    if (row >= params.m || col >= params.n) \{\n")
+    wg_push_str(out, "        return;\n")
+    wg_push_str(out, "    \}\n")
+    # Red-Team H1: overflow-free u32 division bounds checks + hoisted a_buf/b_buf guards (no partial dot overwrite!)
+    wg_push_str(out, "    let c_len: u32 = arrayLength(&c_buf);\n")
+    wg_push_str(out, "    if (c_len == 0u || col >= c_len || row > (c_len - 1u - col) / params.n) \{\n")
+    wg_push_str(out, "        return;\n")
+    wg_push_str(out, "    \}\n")
+    wg_push_str(out, "    let c_idx: u32 = row * params.n + col;\n")
+    wg_push_str(out, "    var acc: f32 = 0.0;\n")
+    wg_push_str(out, "    if (params.k > 0u) \{\n")
+    wg_push_str(out, "        let a_len: u32 = arrayLength(&a_buf);\n")
+    wg_push_str(out, "        let b_len: u32 = arrayLength(&b_buf);\n")
+    wg_push_str(out, "        if (a_len < params.k || row >= a_len / params.k) \{\n")
+    wg_push_str(out, "            return;\n")
+    wg_push_str(out, "        \}\n")
+    wg_push_str(out, "        if (b_len == 0u || col >= b_len || (params.k - 1u) > (b_len - 1u - col) / params.n) \{\n")
+    wg_push_str(out, "            return;\n")
+    wg_push_str(out, "        \}\n")
+    wg_push_str(out, "        let a_row: u32 = row * params.k;\n")
+    wg_push_str(out, "        for (var kk: u32 = 0u; kk < params.k; kk = kk + 1u) \{\n")
+    wg_push_str(out, "            acc = fma(a_buf[a_row + kk], b_buf[kk * params.n + col], acc);\n")
+    wg_push_str(out, "        \}\n")
+    wg_push_str(out, "    \}\n")
+    wg_push_str(out, "    c_buf[c_idx] = acc;\n")
+    wg_push_str(out, "\}\n")
+    return 0
+}
+
+# ---- 3. SCIR-SSA -> WGSL 1.0 Acyclic Pure Compute Shader Lowering ----
+pure fn wg_op_supported(op: int) int {
+    if op == OP_NOP() or op == OP_PARAM() or op == OP_CONST_I64() or op == OP_COPY() { return 1 }
+    if op == OP_ADD() or op == OP_ADD_W() or op == OP_SUB() or op == OP_SUB_W() { return 1 }
+    if op == OP_MUL() or op == OP_MUL_W() or op == OP_SDIV() or op == OP_SREM() { return 1 }
+    if op == OP_NEG() or op == OP_MADD_W() or op == OP_EOR_LSL() or op == OP_EOR_ASR() { return 1 }
+    if op == OP_AND() or op == OP_OR() or op == OP_XOR() or op == OP_SHL() or op == OP_ASR() or op == OP_LSR() or op == OP_BITNOT() { return 1 }
+    if (op >= OP_EQ() and op <= OP_GE()) or op == OP_NOT() or op == OP_CINC() or op == OP_SELECT() { return 1 }
+    return 0
+}
+
+pure fn wg_op_arity(op: int) int {
+    if op == OP_NOP() or op == OP_PARAM() or op == OP_CONST_I64() { return 0 }
+    if op == OP_COPY() or op == OP_NEG() or op == OP_BITNOT() or op == OP_NOT() { return 1 }
+    if op == OP_MADD_W() or op == OP_SELECT() { return 3 }
+    return 2
+}
+
+pure fn wg_is_bool_ins(ir: SSA, v: int) int {
+    if ir.ins_ty[v] == TY_BOOL() { return 1 }
+    op = ir.ins_op[v]
+    if (op >= OP_EQ() and op <= OP_GE()) or op == OP_NOT() { return 1 }
+    return 0
+}
+
+# Pass 1: validate block instructions, exact arity, i32 constant range, & def-before-use (`val_seen[v] = 1`)
+pure fn wg_scan_blk(ir: SSA, blk: int, np: int, val_seen: [int]) int {
+    nins = ir.meta[0]
+    v = ir.blk_head[blk]
+    steps = 0
+    for v >= 0 {
+        if v >= nins or steps >= nins { return 9503 }
+        steps += 1
+        op = ir.ins_op[v]
+        if op == OP_NOP() {
+            v = ir.ins_next[v]
+            continue
+        }
+        if wg_op_supported(op) == 0 { return 9503 }
+        ty = ir.ins_ty[v]
+        if ty != TY_I64() and ty != TY_BOOL() { return 9503 }
+        if op == OP_PARAM() {
+            pi = ir.ins_imm[v]
+            if pi < 0 or pi >= np { return 9503 }
+            ints_set(val_seen, v, 1)
+        } elif op == OP_CONST_I64() {
+            # Red-Team M1: fail-closed on non-i32 constants (matching emit_spirv.spar!)
+            imm = ir.ins_imm[v]
+            if ty != TY_BOOL() and (imm < -2147483648 or imm > 2147483647) { return 9505 }
+            ints_set(val_seen, v, 1)
+        } else {
+            ar = wg_op_arity(op)
+            av = ir.ins_a[v]; bv = ir.ins_b[v]; cv = ir.ins_c[v]
+            if ar >= 1 and (av < 0 or av >= nins or val_seen[av] == 0) { return 9503 }
+            if ar >= 2 and (bv < 0 or bv >= nins or val_seen[bv] == 0) { return 9503 }
+            if ar >= 3 and (cv < 0 or cv >= nins or val_seen[cv] == 0) { return 9503 }
+            ints_set(val_seen, v, 1)
+        }
+        v = ir.ins_next[v]
+    }
+    return 0
+}
+
+pure fn wg_unmark_blk(ir: SSA, blk: int, val_seen: [int]) {
+    nins = ir.meta[0]
+    v = ir.blk_head[blk]
+    steps = 0
+    for v >= 0 {
+        if v >= nins or steps >= nins { return }
+        steps += 1
+        ints_set(val_seen, v, 0)
+        v = ir.ins_next[v]
+    }
+}
+
+pure fn wg_emit_i32_expr(ir: SSA, out: bytes, v: int) {
+    if wg_is_bool_ins(ir, v) == 1 {
+        wg_push_str(out, "select(0i, 1i, ")
+        wg_push_vid(out, v)
+        wg_push_str(out, ")")
+    } else {
+        wg_push_vid(out, v)
+    }
+}
+
+pure fn wg_emit_bool_expr(ir: SSA, out: bytes, v: int) {
+    if wg_is_bool_ins(ir, v) == 1 {
+        wg_push_vid(out, v)
+    } else {
+        wg_push_str(out, "(")
+        wg_push_vid(out, v)
+        wg_push_str(out, " != 0i)")
+    }
+}
+
+pure fn wg_emit_indent(out: bytes, depth: int) {
+    for _ in 0..depth {
+        wg_push_str(out, "    ")
+    }
+}
+
+pure fn wg_emit_blk_insns(ir: SSA, out: bytes, blk: int, indent: int) {
+    v = ir.blk_head[blk]
+    for v >= 0 {
+        op = ir.ins_op[v]
+        if op == OP_NOP() {
+            v = ir.ins_next[v]
+            continue
+        }
+        wg_emit_indent(out, indent)
+        if op == OP_PARAM() {
+            if ir.ins_ty[v] == TY_BOOL() {
+                wg_push_str(out, "let ")
+                wg_push_vid(out, v)
+                wg_push_str(out, ": bool = (in_")
+                wg_push_u64(out, ir.ins_imm[v])
+                wg_push_str(out, "[i] != 0i);\n")
+            } else {
+                wg_push_str(out, "let ")
+                wg_push_vid(out, v)
+                wg_push_str(out, ": i32 = in_")
+                wg_push_u64(out, ir.ins_imm[v])
+                wg_push_str(out, "[i];\n")
+            }
+        } elif op == OP_CONST_I64() {
+            if ir.ins_ty[v] == TY_BOOL() {
+                wg_push_str(out, "let ")
+                wg_push_vid(out, v)
+                if ir.ins_imm[v] != 0 { wg_push_str(out, ": bool = true;\n") }
+                else { wg_push_str(out, ": bool = false;\n") }
+            } else {
+                wg_push_str(out, "let ")
+                wg_push_vid(out, v)
+                wg_push_str(out, ": i32 = ")
+                wg_push_i32_lit(out, ir.ins_imm[v])
+                wg_push_str(out, ";\n")
+            }
+        } elif op == OP_COPY() {
+            if wg_is_bool_ins(ir, v) == 1 {
+                wg_push_str(out, "let ")
+                wg_push_vid(out, v)
+                wg_push_str(out, ": bool = ")
+                wg_emit_bool_expr(ir, out, ir.ins_a[v])
+                wg_push_str(out, ";\n")
+            } else {
+                wg_push_str(out, "let ")
+                wg_push_vid(out, v)
+                wg_push_str(out, ": i32 = ")
+                wg_emit_i32_expr(ir, out, ir.ins_a[v])
+                wg_push_str(out, ";\n")
+            }
+        } elif op == OP_ADD() or op == OP_ADD_W() {
+            wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": i32 = ")
+            wg_emit_i32_expr(ir, out, ir.ins_a[v]); wg_push_str(out, " + "); wg_emit_i32_expr(ir, out, ir.ins_b[v]); wg_push_str(out, ";\n")
+        } elif op == OP_SUB() or op == OP_SUB_W() {
+            wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": i32 = ")
+            wg_emit_i32_expr(ir, out, ir.ins_a[v]); wg_push_str(out, " - "); wg_emit_i32_expr(ir, out, ir.ins_b[v]); wg_push_str(out, ";\n")
+        } elif op == OP_MUL() or op == OP_MUL_W() {
+            wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": i32 = ")
+            wg_emit_i32_expr(ir, out, ir.ins_a[v]); wg_push_str(out, " * "); wg_emit_i32_expr(ir, out, ir.ins_b[v]); wg_push_str(out, ";\n")
+        } elif op == OP_SDIV() {
+            wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": i32 = spar_sdiv_i32(")
+            wg_emit_i32_expr(ir, out, ir.ins_a[v]); wg_push_str(out, ", "); wg_emit_i32_expr(ir, out, ir.ins_b[v]); wg_push_str(out, ");\n")
+        } elif op == OP_SREM() {
+            wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": i32 = spar_srem_i32(")
+            wg_emit_i32_expr(ir, out, ir.ins_a[v]); wg_push_str(out, ", "); wg_emit_i32_expr(ir, out, ir.ins_b[v]); wg_push_str(out, ");\n")
+        } elif op == OP_NEG() {
+            wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": i32 = 0i - ")
+            wg_emit_i32_expr(ir, out, ir.ins_a[v]); wg_push_str(out, ";\n")
+        } elif op == OP_MADD_W() {
+            wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": i32 = (")
+            wg_emit_i32_expr(ir, out, ir.ins_a[v]); wg_push_str(out, " * "); wg_emit_i32_expr(ir, out, ir.ins_b[v])
+            wg_push_str(out, ") + "); wg_emit_i32_expr(ir, out, ir.ins_c[v]); wg_push_str(out, ";\n")
+        } elif op == OP_EOR_LSL() {
+            wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": i32 = ")
+            wg_emit_i32_expr(ir, out, ir.ins_a[v]); wg_push_str(out, " ^ (")
+            wg_emit_i32_expr(ir, out, ir.ins_b[v]); wg_push_str(out, " << ")
+            wg_push_u64(out, ir.ins_imm[v] & 31); wg_push_str(out, "u);\n")
+        } elif op == OP_EOR_ASR() {
+            wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": i32 = ")
+            wg_emit_i32_expr(ir, out, ir.ins_a[v]); wg_push_str(out, " ^ (")
+            wg_emit_i32_expr(ir, out, ir.ins_b[v]); wg_push_str(out, " >> ")
+            wg_push_u64(out, ir.ins_imm[v] & 31); wg_push_str(out, "u);\n")
+        } elif op == OP_AND() or op == OP_OR() or op == OP_XOR() {
+            if ir.ins_ty[v] == TY_BOOL() {
+                wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": bool = ")
+                wg_emit_bool_expr(ir, out, ir.ins_a[v])
+                if op == OP_AND() { wg_push_str(out, " && ") }
+                elif op == OP_OR() { wg_push_str(out, " || ") }
+                else { wg_push_str(out, " != ") }
+                wg_emit_bool_expr(ir, out, ir.ins_b[v]); wg_push_str(out, ";\n")
+            } else {
+                wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": i32 = ")
+                wg_emit_i32_expr(ir, out, ir.ins_a[v])
+                if op == OP_AND() { wg_push_str(out, " & ") }
+                elif op == OP_OR() { wg_push_str(out, " | ") }
+                else { wg_push_str(out, " ^ ") }
+                wg_emit_i32_expr(ir, out, ir.ins_b[v]); wg_push_str(out, ";\n")
+            }
+        } elif op == OP_SHL() {
+            wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": i32 = ")
+            wg_emit_i32_expr(ir, out, ir.ins_a[v]); wg_push_str(out, " << (bitcast<u32>(")
+            wg_emit_i32_expr(ir, out, ir.ins_b[v]); wg_push_str(out, ") & 31u);\n")
+        } elif op == OP_ASR() {
+            wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": i32 = ")
+            wg_emit_i32_expr(ir, out, ir.ins_a[v]); wg_push_str(out, " >> (bitcast<u32>(")
+            wg_emit_i32_expr(ir, out, ir.ins_b[v]); wg_push_str(out, ") & 31u);\n")
+        } elif op == OP_LSR() {
+            wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": i32 = bitcast<i32>(bitcast<u32>(")
+            wg_emit_i32_expr(ir, out, ir.ins_a[v]); wg_push_str(out, ") >> (bitcast<u32>(")
+            wg_emit_i32_expr(ir, out, ir.ins_b[v]); wg_push_str(out, ") & 31u));\n")
+        } elif op == OP_BITNOT() {
+            wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": i32 = ~(")
+            wg_emit_i32_expr(ir, out, ir.ins_a[v]); wg_push_str(out, ");\n")
+        } elif op == OP_NOT() {
+            wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": bool = !(")
+            wg_emit_bool_expr(ir, out, ir.ins_a[v]); wg_push_str(out, ");\n")
+        } elif op == OP_CINC() {
+            wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": i32 = ")
+            wg_emit_i32_expr(ir, out, ir.ins_a[v]); wg_push_str(out, " + select(0i, 1i, ")
+            wg_emit_bool_expr(ir, out, ir.ins_b[v]); wg_push_str(out, ");\n")
+        } elif op == OP_SELECT() {
+            if ir.ins_ty[v] == TY_BOOL() {
+                wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": bool = select(")
+                wg_emit_bool_expr(ir, out, ir.ins_c[v]); wg_push_str(out, ", ")
+                wg_emit_bool_expr(ir, out, ir.ins_b[v]); wg_push_str(out, ", ")
+                wg_emit_bool_expr(ir, out, ir.ins_a[v]); wg_push_str(out, ");\n")
+            } else {
+                wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": i32 = select(")
+                wg_emit_i32_expr(ir, out, ir.ins_c[v]); wg_push_str(out, ", ")
+                wg_emit_i32_expr(ir, out, ir.ins_b[v]); wg_push_str(out, ", ")
+                wg_emit_bool_expr(ir, out, ir.ins_a[v]); wg_push_str(out, ");\n")
+            }
+        } elif op >= OP_EQ() and op <= OP_GE() {
+            wg_push_str(out, "let "); wg_push_vid(out, v); wg_push_str(out, ": bool = ")
+            if (op == OP_EQ() or op == OP_NE()) and wg_is_bool_ins(ir, ir.ins_a[v]) == 1 and wg_is_bool_ins(ir, ir.ins_b[v]) == 1 {
+                wg_emit_bool_expr(ir, out, ir.ins_a[v])
+                if op == OP_EQ() { wg_push_str(out, " == ") } else { wg_push_str(out, " != ") }
+                wg_emit_bool_expr(ir, out, ir.ins_b[v])
+            } else {
+                wg_emit_i32_expr(ir, out, ir.ins_a[v])
+                if op == OP_EQ() { wg_push_str(out, " == ") }
+                elif op == OP_NE() { wg_push_str(out, " != ") }
+                elif op == OP_LT() { wg_push_str(out, " < ") }
+                elif op == OP_LE() { wg_push_str(out, " <= ") }
+                elif op == OP_GT() { wg_push_str(out, " > ") }
+                else { wg_push_str(out, " >= ") }
+                wg_emit_i32_expr(ir, out, ir.ins_b[v])
+            }
+            wg_push_str(out, ";\n")
+        }
+        v = ir.ins_next[v]
+    }
+}
+
+pure fn s2_emit_wgsl_from_ssa(ir: SSA, out: bytes, local_x: int, val_seen: [int]) int {
+    if ir.meta[9] != 0 { return 9504 }
+    if local_x < 1 or local_x > 1024 { return 9501 }
+    nfns = ir.meta[2]
+    main_fid = ir.meta[8]
+    if nfns <= 0 { return 9502 }
+
+    # Pick first compatible pure non-main function (0..4 i64/bool params, returning i64/bool; Red-Team H3!)
+    kf = -1
+    for fid in 0..nfns {
+        if fid == main_fid { continue }
+        if ir.fn_is_pure[fid] == 1 {
+            rty = ir.fn_ret_ty[fid]
+            fnp = ir.fn_nparams[fid]
+            if (rty == TY_I64() or rty == TY_BOOL()) and fnp >= 0 and fnp <= 4 {
+                pbase = ir.fn_param_base[fid]
+                p_ok = 1
+                for pi in 0..fnp {
+                    pty = ir.param_ty[pbase + pi]
+                    if pty != TY_I64() and pty != TY_BOOL() {
+                        p_ok = 0
+                        break
+                    }
+                }
+                if p_ok == 1 {
+                    kf = fid
+                    break
+                }
+            }
+        }
+    }
+    if kf < 0 { return 9502 }
+
+    np = ir.fn_nparams[kf]
+    ret_is_bool = 0
+    if ir.fn_ret_ty[kf] == TY_BOOL() { ret_is_bool = 1 }
+    eb = ir.fn_entry_blk[kf]
+    nblks = ir.meta[1]
+    nins = ir.meta[0]
+    if eb < 0 or eb >= nblks or nins < 0 or len(val_seen) < nins { return 9503 }
+
+    # Pass 1: validate acyclic single-block or structured early-return chain (max depth 32)
+    for zi in 0..nins { ints_set(val_seen, zi, 0) }
+    cur_b = eb
+    chain_len = 0
+    for chain_len < 32 {
+        src_rc = wg_scan_blk(ir, cur_b, np, val_seen)
+        if src_rc != 0 { return src_rc }
+        top = ir.blk_term_op[cur_b]
+        if top == TERM_RET() {
+            rv = ir.blk_term_cond[cur_b]
+            if (rv < 0 or rv >= nins) or val_seen[rv] == 0 { return 9503 }
+            break
+        } elif top == TERM_JMP() {
+            tgt = ir.blk_term_t[cur_b]
+            if tgt < 0 or tgt >= nblks { return 9503 }
+            cur_b = tgt
+            chain_len += 1
+        } elif top == TERM_BR() {
+            cv = ir.blk_term_cond[cur_b]
+            tb = ir.blk_term_t[cur_b]
+            fb = ir.blk_term_f[cur_b]
+            if (cv < 0 or cv >= nins) or val_seen[cv] == 0 { return 9503 }
+            if (tb < 0 or tb >= nblks) or (fb < 0 or fb >= nblks) { return 9503 }
+            if ir.blk_term_op[tb] == TERM_RET() {
+                src_t = wg_scan_blk(ir, tb, np, val_seen)
+                if src_t != 0 { return src_t }
+                trv = ir.blk_term_cond[tb]
+                if (trv < 0 or trv >= nins) or val_seen[trv] == 0 { return 9503 }
+                wg_unmark_blk(ir, tb, val_seen)
+                cur_b = fb
+                chain_len += 1
+            } elif ir.blk_term_op[fb] == TERM_RET() {
+                src_f = wg_scan_blk(ir, fb, np, val_seen)
+                if src_f != 0 { return src_f }
+                frv = ir.blk_term_cond[fb]
+                if (frv < 0 or frv >= nins) or val_seen[frv] == 0 { return 9503 }
+                wg_unmark_blk(ir, fb, val_seen)
+                cur_b = tb
+                chain_len += 1
+            } else {
+                return 9503
+            }
+        } else {
+            return 9503
+        }
+    }
+    if chain_len >= 32 { return 9503 }
+
+    # Emit WGSL 1.0 header, bindings & branchless GPU-UB-free div/rem helpers
+    wg_push_str(out, "// SparLang Zero-C WGSL 1.0 Compute Shader (Lowered from SCIR-SSA)\n")
+    wg_push_str(out, "struct Params \{\n    n: u32,\n\}\n\n")
+    wg_push_str(out, "@group(0) @binding(0) var<storage, read> params: Params;\n")
+    for pi in 0..np {
+        wg_push_str(out, "@group(0) @binding(")
+        wg_push_u64(out, 1 + pi)
+        wg_push_str(out, ") var<storage, read> in_")
+        wg_push_u64(out, pi)
+        wg_push_str(out, ": array<i32>;\n")
+    }
+    wg_push_str(out, "@group(0) @binding(")
+    wg_push_u64(out, 1 + np)
+    wg_push_str(out, ") var<storage, read_write> out_buf: array<i32>;\n\n")
+
+    wg_push_str(out, "fn spar_sdiv_i32(a: i32, b: i32) -> i32 \{\n")
+    wg_push_str(out, "    let bad: bool = (b == 0i) || (a == bitcast<i32>(0x80000000u) && b == -1i);\n")
+    wg_push_str(out, "    let safe_b: i32 = select(b, 1i, bad);\n")
+    wg_push_str(out, "    return select(a / safe_b, 0i, bad);\n")
+    wg_push_str(out, "\}\n\n")
+    wg_push_str(out, "fn spar_srem_i32(a: i32, b: i32) -> i32 \{\n")
+    wg_push_str(out, "    let bad: bool = (b == 0i) || (a == bitcast<i32>(0x80000000u) && b == -1i);\n")
+    wg_push_str(out, "    let safe_b: i32 = select(b, 1i, bad);\n")
+    wg_push_str(out, "    return select(a % safe_b, 0i, bad);\n")
+    wg_push_str(out, "\}\n\n")
+
+    wg_push_str(out, "@compute @workgroup_size(")
+    wg_push_u64(out, local_x)
+    wg_push_str(out, ", 1, 1)\n")
+    wg_push_str(out, "fn main(@builtin(global_invocation_id) gid: vec3<u32>) \{\n")
+    wg_push_str(out, "    let i: u32 = gid.x;\n")
+    wg_push_str(out, "    if (i >= params.n || i >= arrayLength(&out_buf)")
+    for pi in 0..np {
+        wg_push_str(out, " || i >= arrayLength(&in_")
+        wg_push_u64(out, pi)
+        wg_push_str(out, ")")
+    }
+    wg_push_str(out, ") \{\n        return;\n    \}\n")
+
+    # Pass 2: emit structured early-return chain starting at `eb`
+    cur_b = eb
+    for _step in 0..33 {
+        wg_emit_blk_insns(ir, out, cur_b, 1)
+        top = ir.blk_term_op[cur_b]
+        if top == TERM_RET() {
+            rv = ir.blk_term_cond[cur_b]
+            wg_push_str(out, "    out_buf[i] = ")
+            if ret_is_bool == 1 {
+                wg_push_str(out, "select(0i, 1i, ")
+                wg_emit_bool_expr(ir, out, rv)
+                wg_push_str(out, ")")
+            } else {
+                wg_emit_i32_expr(ir, out, rv)
+            }
+            wg_push_str(out, ";\n    return;\n")
+            break
+        } elif top == TERM_JMP() {
+            cur_b = ir.blk_term_t[cur_b]
+        } else {
+            cv = ir.blk_term_cond[cur_b]
+            tb = ir.blk_term_t[cur_b]
+            fb = ir.blk_term_f[cur_b]
+            if ir.blk_term_op[tb] == TERM_RET() {
+                wg_push_str(out, "    if (")
+                wg_emit_bool_expr(ir, out, cv)
+                wg_push_str(out, ") \{\n")
+                wg_emit_blk_insns(ir, out, tb, 2)
+                wg_push_str(out, "        out_buf[i] = ")
+                if ret_is_bool == 1 {
+                    wg_push_str(out, "select(0i, 1i, ")
+                    wg_emit_bool_expr(ir, out, ir.blk_term_cond[tb])
+                    wg_push_str(out, ")")
+                } else {
+                    wg_emit_i32_expr(ir, out, ir.blk_term_cond[tb])
+                }
+                wg_push_str(out, ";\n        return;\n    \}\n")
+                cur_b = fb
+            } else {
+                wg_push_str(out, "    if (!(")
+                wg_emit_bool_expr(ir, out, cv)
+                wg_push_str(out, ")) \{\n")
+                wg_emit_blk_insns(ir, out, fb, 2)
+                wg_push_str(out, "        out_buf[i] = ")
+                if ret_is_bool == 1 {
+                    wg_push_str(out, "select(0i, 1i, ")
+                    wg_emit_bool_expr(ir, out, ir.blk_term_cond[fb])
+                    wg_push_str(out, ")")
+                } else {
+                    wg_emit_i32_expr(ir, out, ir.blk_term_cond[fb])
+                }
+                wg_push_str(out, ";\n        return;\n    \}\n")
+                cur_b = tb
+            }
+        }
+    }
+
+    wg_push_str(out, "\}\n")
+    return 0
+}

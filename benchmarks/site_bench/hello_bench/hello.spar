@@ -1,0 +1,5 @@
+allow stdout
+
+run {
+    print("hello")
+}

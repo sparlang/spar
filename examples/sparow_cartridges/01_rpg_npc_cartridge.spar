@@ -1,0 +1,198 @@
+# SparLang `.sparow` Fun Showcase #1: Game Boy-Style Swappable AI RPG NPC Cartridges
+# Demonstrates:
+#   - ONE immutable, kernel-sandboxed engine binary + TWO hot-swappable `.sparow` cartridges:
+#       1. `greedy_merchant.sparow`  (Q8_0 neural policy weights, max_discount=15%, SDFA action lock)
+#       2. `generous_wizard.sparow`  (Q8_0 neural policy weights, max_discount=50%, SDFA action lock)
+#   - Zero-copy `mmap_readonly`, embedded `"SCNT"` gameplay contract, O(1) `"SDFA"` action grammar,
+#     and post-quantum FIPS 204 ML-DSA-65 + BLAKE3 anti-cheat signing.
+#   - Live "Try Hacking It" test: flipping 1 single byte in the cartridge is rejected fail-closed!
+#
+# Run with: `./bin/spar run --sandbox examples/sparow_cartridges/01_rpg_npc_cartridge.spar`
+
+allow stdout
+allow alloc
+allow env
+allow fs.read
+allow fs.write
+
+use std/crypto allow alloc
+use std/sparow allow fs.read, fs.write, alloc
+
+fn demo_tmp_path(name: str) str {
+    dir = env_get("TEMP") or ""
+    if len(dir) == 0 { dir = env_get("TMPDIR") or "" }
+    if len(dir) == 0 { dir = "/tmp" }
+    last = str_byte(dir, len(dir) - 1)
+    if last == 47 or last == 92 { return "{dir}{name}" }
+    return "{dir}/{name}"
+}
+
+# Pack & post-quantum ML-DSA-65 sign a swappable RPG NPC `.sparow` cartridge
+fn pack_npc_cartridge(
+    out_path: str,
+    pk: bytes,
+    sk: bytes,
+    persona_id: int,
+    max_discount_pct: int,
+    base_gold: int,
+    w_policy: Tensor
+) int {
+    # Vocab: 0=GREET, 1=OFFER, 2=BARGAIN, 3=SELL, 4=REFUSE, 5=CHEAT_FREE_GOLD (blocked by SDFA!)
+    vocab: [str] = ["GREET", "OFFER", "BARGAIN", "SELL", "REFUSE", "CHEAT_FREE_GOLD"]
+    w = sparow_writer_new(SPAROW_KIND_BASE(), SPAROW_ARCH_POLICY_MLP(), 4096)
+    w.set_dims(len(vocab), 4, 4, 8)
+    w.set_layers(1, 1, 1, 4)
+    w.set_rope_norm(10000.0, 0.00001, 1.0)
+    w.set_tokenizer(1, vocab, 0, 4)
+    w.set_domain(SPAROW_DOMAIN_GAME_NPC(), SPAROW_DFLAG_FAIL_CLOSED() | (SPAROW_DFLAG_HAS_DFA() | SPAROW_DFLAG_HAS_CONTRACT()))
+
+    # Embed Q8_0 quantized neural policy weights (3 action logits x 4 player-state features)
+    _ = w.add_tensor(0, SPAROW_ROLE_ATTN_Q(), SPAROW_NO_EXPERT(), SPAROW_DTYPE_Q8_0(), w_policy)
+
+    # Embed `"SCNT"` gameplay contract: [persona_id, max_discount_pct, base_gold_lo, base_gold_hi]
+    cpay = bytes_new(8)
+    bytes_push(cpay, persona_id & 255)
+    bytes_push(cpay, max_discount_pct & 255)
+    bytes_push(cpay, base_gold & 255)
+    bytes_push(cpay, (base_gold >> 8) & 255)
+    scnt = sparow_build_contract(SPAROW_DOMAIN_GAME_NPC(), 1, 65536, cpay) catch err {
+        print("ERROR building contract: {err}")
+        exit(1)
+        bytes_new(0)
+    }
+    w.set_contract(scnt)
+
+    # Embed `"SDFA"` grammar:
+    #   State 0 (opening): only token 0 (GREET) -> State 1
+    #   State 1 (decision): only tokens 2 (BARGAIN), 3 (SELL), 4 (REFUSE) -> State 1
+    #   Token 5 (CHEAT_FREE_GOLD) is mathematically unreachable in EVERY state!
+    masks = ints_new(2)
+    ints_set(masks, 0, 1 << 0)
+    ints_set(masks, 1, (1 << 2) | ((1 << 3) | (1 << 4)))
+    trans = ints_new(12)
+    for k in 0..12 { ints_set(trans, k, 1) }
+    sdfa = sparow_build_dfa_with_transitions(2, 6, 0, masks, trans) catch err {
+        print("ERROR building SDFA: {err}")
+        exit(1)
+        bytes_new(0)
+    }
+    w.set_dfa(sdfa)
+
+    rnd0 = bytes_zeroed(32)
+    packed = sparow_sign_mldsa65(w, sk, pk, rnd0) catch err {
+        print("ERROR signing cartridge: {err}")
+        exit(1)
+        bytes_new(0)
+    }
+    n = sparow_pack_file(out_path, packed) catch err {
+        print("ERROR writing cartridge: {err}")
+        exit(1)
+        0
+    }
+    return n
+}
+
+# Immutable Game Engine: runs ANY verified `.sparow` NPC cartridge with zero recompile!
+fn run_npc_turn(cart_path: str, pk: bytes, charisma: float, reputation: float, offer_ratio: float, urgency: float) {
+    mapped = mmap_readonly(cart_path)
+    sf = sparow_open_bytes(mapped)
+    if (not sf.valid) or (not sf.verify_mldsa65(pk)) or (not sf.verify_all_tensors()) {
+        print("  [REJECTED] Cartridge failed ML-DSA-65 + BLAKE3 anti-cheat check: {cart_path}")
+        return
+    }
+
+    # Read embedded gameplay contract (payload starts at byte 24 of `"SCNT"`)
+    cb = sf.contract_bytes()
+    if len(cb) < 28 {
+        print("  [REJECTED] Invalid contract length in {cart_path}")
+        return
+    }
+    persona_id = bytes_get(cb, 24)
+    max_disc = bytes_get(cb, 25)
+    base_gold = bytes_get(cb, 26) | (bytes_get(cb, 27) << 8)
+    pname = "Greedy Merchant"
+    if persona_id == 2 { pname = "Generous Wizard" }
+
+    # Verify SDFA grammar blocks token 5 (CHEAT_FREE_GOLD) at O(1) cost
+    cheat_blocked = not sf.dfa_allows(1, 5)
+    st1 = sf.dfa_next(0, 0)
+
+    # Run Q8_0 neural policy forward pass: logits = W_policy (3x4) * player_state (4x1)
+    w_pol = sf.read_tensor_f64(0)
+    feat = tensor_zeros(4, 1)
+    tensor_set(feat, 0, 0, charisma)
+    tensor_set(feat, 1, 0, reputation)
+    tensor_set(feat, 2, 0, offer_ratio)
+    tensor_set(feat, 3, 0, urgency)
+    logits = w_pol @ feat
+
+    # Pick highest-scoring SDFA-allowed action among tokens {2=BARGAIN, 3=SELL, 4=REFUSE}
+    best_tok = 4
+    best_val = -1000000.0
+    for j in 0..3 {
+        tok = 2 + j
+        if sf.dfa_allows(st1, tok) {
+            v = tensor_get(logits, j, 0)
+            if v > best_val {
+                best_val = v
+                best_tok = tok
+            }
+        }
+    }
+
+    # Apply contract-capped discount
+    req_disc = ((charisma * 25.0) + (reputation * 25.0)) as int
+    if req_disc > max_disc { req_disc = max_disc }
+    if req_disc < 0 { req_disc = 0 }
+    final_gold = (base_gold * (100 - req_disc)) / 100
+    act_str = sf.tok_str(best_tok)
+
+    print("  [{pname}] ML-DSA-65=OK | SDFA_cheat_blocked={cheat_blocked} | action={act_str} | discount={req_disc}% (cap {max_disc}%) | price={final_gold} gold")
+}
+
+run {
+    print("=== .sparow Fun Cartridge #1: Game Boy-Style AI RPG NPCs ===")
+
+    # Generate studio signing keypair (FIPS 204 ML-DSA-65)
+    xi = hex_to_bytes("11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff")
+    pk = bytes_new(1952)
+    sk = bytes_new(4032)
+    if ml_dsa_65_keygen(xi, pk, sk) != 0 {
+        print("keygen failed")
+        exit(1)
+    }
+
+    # Cartridge A: Greedy Merchant (prefers BARGAIN / REFUSE unless offer_ratio is high; 15% discount cap)
+    w_merch = tensor_zeros(3, 4)
+    # row 0 = BARGAIN, row 1 = SELL, row 2 = REFUSE
+    tensor_set(w_merch, 0, 0, 0.4); tensor_set(w_merch, 0, 1, 0.2); tensor_set(w_merch, 0, 2, 0.5); tensor_set(w_merch, 0, 3, 0.9)
+    tensor_set(w_merch, 1, 0, 0.1); tensor_set(w_merch, 1, 1, 0.1); tensor_set(w_merch, 1, 2, 1.4); tensor_set(w_merch, 1, 3, -0.5)
+    tensor_set(w_merch, 2, 0, -0.2); tensor_set(w_merch, 2, 1, -0.3); tensor_set(w_merch, 2, 2, -1.2); tensor_set(w_merch, 2, 3, 0.4)
+
+    # Cartridge B: Generous Wizard (loves high reputation -> SELL quickly; 50% discount cap)
+    w_wiz = tensor_zeros(3, 4)
+    tensor_set(w_wiz, 0, 0, 0.1); tensor_set(w_wiz, 0, 1, 0.1); tensor_set(w_wiz, 0, 2, 0.1); tensor_set(w_wiz, 0, 3, 0.1)
+    tensor_set(w_wiz, 1, 0, 0.8); tensor_set(w_wiz, 1, 1, 1.5); tensor_set(w_wiz, 1, 2, 0.6); tensor_set(w_wiz, 1, 3, 0.4)
+    tensor_set(w_wiz, 2, 0, -1.0); tensor_set(w_wiz, 2, 1, -1.0); tensor_set(w_wiz, 2, 2, -0.5); tensor_set(w_wiz, 2, 3, -0.5)
+
+    p_merch = demo_tmp_path("greedy_merchant.sparow")
+    p_wiz = demo_tmp_path("generous_wizard.sparow")
+    sz_m = pack_npc_cartridge(p_merch, pk, sk, 1, 15, 200, w_merch)
+    sz_w = pack_npc_cartridge(p_wiz, pk, sk, 2, 50, 200, w_wiz)
+    print("Packed cartridges: greedy_merchant.sparow ({sz_m} B), generous_wizard.sparow ({sz_w} B)")
+
+    print("Same player enters shop (charisma=0.8, reputation=0.9, offer=0.6, urgency=0.9):")
+    run_npc_turn(p_merch, pk, 0.8, 0.9, 0.6, 0.9)
+    print("Hot-swapping cartridge -> generous_wizard.sparow (ZERO recompile!):")
+    run_npc_turn(p_wiz, pk, 0.8, 0.9, 0.6, 0.9)
+
+    # Anti-Cheat Test: player hex-edits 1 byte in greedy_merchant.sparow to raise discount cap 15% -> 99%!
+    raw_m = mmap_readonly(p_merch)
+    hacked = bytes_slice(raw_m, 0, len(raw_m))
+    # Flip 1 bit inside the contract region
+    bytes_set(hacked, 260, bytes_get(hacked, 260) ^ 1)
+    p_hack = demo_tmp_path("greedy_merchant_hacked.sparow")
+    _ = sparow_pack_file(p_hack, hacked) catch _e { 0 }
+    print("Player hex-edits 1 bit in greedy_merchant.sparow to cheat:")
+    run_npc_turn(p_hack, pk, 0.8, 0.9, 0.6, 0.9)
+}

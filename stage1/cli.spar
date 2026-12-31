@@ -1,0 +1,2294 @@
+# stage1/cli.spar — Interactive REPL, trace viewer, bounded prove runners & spar guide CLI
+# Copyright (c) 2026 Kirtan Desai (@kirtandesai) | SPDX-License-Identifier: Apache-2.0 OR MIT
+
+allow stdout
+allow stdin
+allow fs.read
+allow fs.write
+allow alloc
+allow env
+allow proc
+
+use common
+use lower allow fs.read, alloc, env
+use prover allow stdout, fs.read, fs.write, alloc
+use macho allow alloc
+use pe64 allow alloc
+use pe64_a64 allow alloc
+use codegen_a64 allow alloc
+use codegen_x64 allow alloc
+
+pure fn repl_starts(buf: bytes, lo: int, hi: int, pat: str) bool {
+    pl = len(pat)
+    if (hi - lo) < pl { return false }
+    return slice_eq_str(buf, lo, pl, pat)
+}
+
+pure fn repl_brace_delta(line: str) int {
+    n = len(line)
+    delta = 0
+    in_str = 0
+    i = 0
+    for i < n {
+        c = str_byte(line, i)
+        if in_str == 1 {
+            if c == 92 and ((i + 1) < n) {
+                i += 2
+                continue
+            }
+            if c == 34 { in_str = 0 }
+            i += 1
+            continue
+        }
+        if c == 35 { break }
+        if c == 34 {
+            in_str = 1
+        } elif c == 123 {
+            delta += 1
+        } elif c == 125 {
+            delta -= 1
+        }
+        i += 1
+    }
+    return delta
+}
+
+pure fn repl_classify(buf: bytes, lo: int, hi: int) int {
+    # 0=empty/comment, 1=allow/use, 2=top-level def, 3=assignment, 4=statement, 5=expression
+    if lo >= hi or bytes_get(buf, lo) == 35 { return 0 }
+    if (repl_starts(buf, lo, hi, "allow ") or repl_starts(buf, lo, hi, "allow\t")) or
+       (repl_starts(buf, lo, hi, "use ") or repl_starts(buf, lo, hi, "use\t")) {
+        return 1
+    }
+    if (repl_starts(buf, lo, hi, "fn ") or repl_starts(buf, lo, hi, "pure ")) or
+       (repl_starts(buf, lo, hi, "tool ") or repl_starts(buf, lo, hi, "record ")) {
+        return 2
+    }
+    if (repl_starts(buf, lo, hi, "choice ") or repl_starts(buf, lo, hi, "example ")) or
+       ((repl_starts(buf, lo, hi, "trait ") or repl_starts(buf, lo, hi, "impl ")) or
+        (bytes_get(buf, lo) == 64)) {
+        return 2
+    }
+    if ((repl_starts(buf, lo, hi, "print(") or repl_starts(buf, lo, hi, "stdout_write(")) or repl_starts(buf, lo, hi, "stdout_flush(")) or
+       (repl_starts(buf, lo, hi, "if ") or repl_starts(buf, lo, hi, "for ")) {
+        return 4
+    }
+    if (repl_starts(buf, lo, hi, "match ") or repl_starts(buf, lo, hi, "exit(")) or
+       (((repl_starts(buf, lo, hi, "fail ") or repl_starts(buf, lo, hi, "defer ")) or
+         (repl_starts(buf, lo, hi, "parallel ") or repl_starts(buf, lo, hi, "arena "))) or
+        repl_starts(buf, lo, hi, "scope ")) {
+        return 4
+    }
+    if is_alpha(bytes_get(buf, lo)) {
+        p = lo + 1
+        for p < hi and is_alnum(bytes_get(buf, p)) { p += 1 }
+        for p < hi {
+            c = bytes_get(buf, p)
+            if c == 91 {
+                bd = 1
+                p += 1
+                for p < hi and bd > 0 {
+                    bc = bytes_get(buf, p)
+                    if bc == 91 { bd += 1 }
+                    elif bc == 93 { bd -= 1 }
+                    p += 1
+                }
+            } elif c == 46 {
+                p += 1
+                for p < hi and is_alnum(bytes_get(buf, p)) { p += 1 }
+            } else {
+                break
+            }
+        }
+        for p < hi and (bytes_get(buf, p) == 32 or bytes_get(buf, p) == 9) { p += 1 }
+        if p < hi {
+            c0 = bytes_get(buf, p)
+            if c0 == 61 {
+                if (p + 1) >= hi or bytes_get(buf, p + 1) != 61 { return 3 }
+            }
+            if ((c0 == 43 or c0 == 45) or (c0 == 42 or c0 == 47)) and
+               ((p + 1) < hi and bytes_get(buf, p + 1) == 61) {
+                return 3
+            }
+        }
+    }
+    return 5
+}
+
+fn repl_build_src(hdr: bytes, defs: bytes, stmts: bytes, cand: bytes, kind: int) bytes {
+    cap = (((len(hdr) + len(defs)) + len(stmts)) + len(cand)) + 262144
+    out = bytes_new(cap)
+    buf_push_slice(out, hdr, 0, len(hdr))
+    if kind == 1 {
+        buf_push_slice(out, cand, 0, len(cand))
+        bytes_push(out, 10)
+    }
+    buf_push_slice(out, defs, 0, len(defs))
+    if kind == 2 {
+        buf_push_slice(out, cand, 0, len(cand))
+        bytes_push(out, 10)
+    }
+    buf_push_str(out, "run ")
+    bytes_push(out, 123)
+    bytes_push(out, 10)
+    buf_push_slice(out, stmts, 0, len(stmts))
+    if kind == 3 or kind == 4 {
+        buf_push_slice(out, cand, 0, len(cand))
+        bytes_push(out, 10)
+    } elif kind == 5 {
+        buf_push_str(out, "__repl_r = (")
+        buf_push_slice(out, cand, 0, len(cand))
+        buf_push_str(out, ")\nprint(__repl_r)\n")
+    }
+    bytes_push(out, 125)
+    bytes_push(out, 10)
+    return out
+}
+
+fn make_pid_tmp_path(prefix: str) bytes {
+    p = bytes_new(512)
+    if host_is_windows() == 1 {
+        tdir = env_get("TEMP") or "."
+        if len(tdir) == 0 { tdir = "." }
+        buf_push_str(p, tdir)
+        last_ch = str_byte(tdir, len(tdir) - 1)
+        if last_ch != 92 and last_ch != 47 {
+            bytes_push(p, 92)
+        }
+        base = prefix
+        if str_starts_with(prefix, "/tmp/") {
+            base = str_slice(prefix, 5, len(prefix))
+        }
+        buf_push_str(p, base)
+        buf_push_int(p, sys_getpid())
+        buf_push_str(p, ".exe")
+        return p
+    }
+    buf_push_str(p, prefix)
+    buf_push_int(p, sys_getpid())
+    buf_push_str(p, ".bin")
+    return p
+}
+
+fn repl_exec_src(src: bytes, do_run: int, sandbox: int) int {
+    st = ints_new(1024)
+    ints_set(st, 24, sandbox)
+    ints_set(st, 61, -1)
+    ints_set(st, 62, -1)
+    ints_set(st, 64, 0)
+    ints_set(st, 65, 1)
+    ints_set(st, 66, 0)
+    ints_set(st, 80, -1)
+    ints_set(st, 81, host_is_x86_64())
+    ints_set(st, 373, host_is_macos())
+    if host_is_x86_64() == 1 {
+        ints_set(st, 453, host_is_windows())
+    } else {
+        ints_set(st, 479, host_is_windows())
+    }
+    ints_set(st, 116, -1)
+    ints_set(st, 186, 0)
+    ints_set(st, 192, 0)
+    toks = ints_new(524288)
+    tbl = ints_new(1671168)
+    strb = bytes_new(262144)
+    code = bytes_new(262144)
+    elf = bytes_new(262144)
+
+    msrc = load_and_lower_program(st, src, strb, toks, tbl, "<repl>")
+    if st[23] == 0 and st[115] > 0 {
+        verify_spar_lock(st, msrc, strb, toks, tbl, "<repl>", "")
+    }
+    if st[23] == 0 {
+        if st[81] == 1 {
+            emit_x86_64_program(st, msrc, code, strb, toks, tbl)
+        } else {
+            compile_program(st, msrc, code, strb, toks, tbl)
+        }
+    }
+    if st[512] == 1 {
+        print("error: call patch table overflow (>= 131072 call sites)")
+        return -1
+    }
+    if st[373] == 1 {
+        if st[415] == 1 {
+            print("error: --target=macos-arm64 call patch table overflow (>= 32768 libSystem call sites)")
+            return -1
+        }
+        if st[416] == 1 {
+            print("error: --target=macos-arm64 .bss patch table overflow (>= 16384 .bss address sites)")
+            return -1
+        }
+        if st[226] > 0 {
+            print("error: Linux ELF FFI (extern fn) is not supported on --target=macos-arm64")
+            return -1
+        }
+    }
+    if st[453] == 1 {
+        if st[457] == 1 {
+            print("error: --target=windows-x86_64 IAT call patch table overflow (>= 24576 Win32 call sites)")
+            return -1
+        }
+        if st[458] == 1 {
+            print("error: --target=windows-x86_64 .bss patch table overflow (>= 10069 .bss address sites)")
+            return -1
+        }
+        if st[226] > 0 {
+            print("error: Linux ELF FFI (extern fn) is not supported on --target=windows-x86_64")
+            return -1
+        }
+    }
+    if st[479] == 1 {
+        if st[457] == 1 {
+            print("error: --target=windows-arm64 IAT call patch table overflow (>= 24576 Win32 call sites)")
+            return -1
+        }
+        if st[458] == 1 {
+            print("error: --target=windows-arm64 .bss patch table overflow (>= 10069 .bss address sites)")
+            return -1
+        }
+        if st[226] > 0 {
+            print("error: Linux ELF FFI (extern fn) is not supported on --target=windows-arm64")
+            return -1
+        }
+    }
+    if st[262] == 1 and st[23] == 0 {
+        cmask = cbom_compute_reachable_mask(st, msrc, tbl)
+        has_cl_kex = ((cmask & 256) != 0) and ((cmask & (1024 | 2048)) == 0)
+        has_cl_sig = (cmask & (512 | 8192 | 32768 | 65536)) != 0
+        if has_cl_kex or has_cl_sig {
+            add_diag(st, tbl, 408, 4, 0, 1)
+        }
+    }
+    if st[23] > 0 {
+        emit_all_diags(st, msrc, tbl, "<repl>")
+        if st[74] == 0 {
+            print("<repl>: error: compilation failed")
+        }
+        return -1
+    }
+    if do_run == 0 { return 0 }
+    tmp_bin = make_pid_tmp_path("/tmp/spar_repl_")
+    if st[81] == 1 and st[453] == 1 {
+        build_pe64_x86_64(st, code, strb, tbl, elf)
+    } elif st[81] == 1 {
+        build_elf64_x86_64(st, code, elf)
+    } elif st[373] == 1 {
+        build_macho64_arm64(st, code, tbl, elf)
+    } elif st[479] == 1 {
+        build_pe64_arm64(st, code, strb, tbl, elf)
+    } else {
+        build_elf64(st, msrc, code, tbl, elf)
+    }
+    wrc = fs_write_exec(tmp_bin, elf)
+    if wrc < 0 {
+        print("error: cannot write temporary repl binary")
+        return -1
+    }
+    return sys_run_and_unlink(tmp_bin)
+}
+
+fn repl_handle_meta(pending: bytes, lo: int, hi: int, hdr: bytes, defs: bytes, stmts: bytes) int {
+    mlen = hi - lo
+    if (slice_eq_str(pending, lo, mlen, ":quit") or slice_eq_str(pending, lo, mlen, ":exit")) or
+       slice_eq_str(pending, lo, mlen, ":q") {
+        return 1
+    }
+    if slice_eq_str(pending, lo, mlen, ":clear") {
+        return 2
+    }
+    if slice_eq_str(pending, lo, mlen, ":help") or slice_eq_str(pending, lo, mlen, ":h") {
+        print("Spar Instant AOT REPL commands:")
+        print("  :help          Show this help")
+        print("  :vars / :show  Show active headers, definitions, and bindings")
+        print("  :clear         Reset definitions and variable bindings")
+        print("  :quit / :exit  Exit the REPL")
+        return 0
+    }
+    if slice_eq_str(pending, lo, mlen, ":vars") or slice_eq_str(pending, lo, mlen, ":show") {
+        print("-- headers --")
+        stdout_write(hdr)
+        if len(defs) > 0 {
+            print("-- definitions --")
+            stdout_write(defs)
+        }
+        if len(stmts) > 0 {
+            print("-- bindings --")
+            stdout_write(stmts)
+        }
+        return 0
+    }
+    print("unknown REPL command (try :help)")
+    return 0
+}
+
+fn run_spar_repl(quiet: int, sandbox: int) int {
+    hdr = bytes_new(16384)
+    buf_push_str(hdr, "allow stdout\nallow alloc\nallow clock\nallow env\n")
+    defs = bytes_new(65536)
+    stmts = bytes_new(65536)
+    pending = bytes_new(16384)
+    if quiet == 0 {
+        print("Spar Instant AOT REPL (type :help for commands, :quit to exit)")
+    }
+    depth = 0
+    running = 1
+    for running == 1 {
+        if quiet == 0 {
+            if depth == 0 {
+                stdout_write("spar> ")
+            } else {
+                stdout_write("... ")
+            }
+        }
+        line = stdin_read_line()
+        llen = len(line)
+        if llen == 0 {
+            running = 0
+            continue
+        }
+        for i in 0..llen {
+            c = str_byte(line, i)
+            if c != 13 {
+                bytes_push(pending, c)
+            }
+        }
+        if str_byte(line, llen - 1) != 10 {
+            bytes_push(pending, 10)
+        }
+        depth += repl_brace_delta(line)
+        if depth < 0 { depth = 0 }
+        if depth > 0 { continue }
+
+        plen = len(pending)
+        lo = 0
+        for lo < plen {
+            c = bytes_get(pending, lo)
+            if (c == 32 or c == 9) or (c == 10 or c == 13) {
+                lo += 1
+            } else {
+                break
+            }
+        }
+        hi = plen
+        for hi > lo {
+            c = bytes_get(pending, hi - 1)
+            if (c == 32 or c == 9) or (c == 10 or c == 13) {
+                hi -= 1
+            } else {
+                break
+            }
+        }
+        if lo >= hi {
+            pending = bytes_new(16384)
+            continue
+        }
+        if bytes_get(pending, lo) == 58 {
+            mc = repl_handle_meta(pending, lo, hi, hdr, defs, stmts)
+            pending = bytes_new(16384)
+            if mc == 1 {
+                running = 0
+            } elif mc == 2 {
+                defs = bytes_new(65536)
+                stmts = bytes_new(65536)
+                print("cleared")
+            }
+            continue
+        }
+        kind = repl_classify(pending, lo, hi)
+        if kind == 0 {
+            pending = bytes_new(16384)
+            continue
+        }
+        cand = bytes_new((hi - lo) + 16)
+        buf_push_slice(cand, pending, lo, hi - lo)
+        pending = bytes_new(16384)
+        src = repl_build_src(hdr, defs, stmts, cand, kind)
+        do_run = 1
+        if kind == 1 or kind == 2 { do_run = 0 }
+        rc = repl_exec_src(src, do_run, sandbox)
+        if rc == 0 {
+            if kind == 1 {
+                buf_push_slice(hdr, cand, 0, len(cand))
+                bytes_push(hdr, 10)
+            } elif kind == 2 {
+                buf_push_slice(defs, cand, 0, len(cand))
+                bytes_push(defs, 10)
+                print("defined")
+            } elif kind == 3 {
+                buf_push_slice(stmts, cand, 0, len(cand))
+                bytes_push(stmts, 10)
+            }
+        }
+    }
+    return 0
+}
+
+# =============================================================================
+# Spar Milestone 16 — Zero-C `.spartrace` Visual Notebook & TUI/HTML/JSON Viewer
+# (`spar view [--tui|--json|--html=<out.html>] <file.spartrace>`)
+# =============================================================================
+
+pure fn sv_le_u16(b: bytes, off: int) int {
+    return bytes_get(b, off) | (bytes_get(b, off + 1) << 8)
+}
+
+pure fn sv_le_u32(b: bytes, off: int) int {
+    return (bytes_get(b, off) | (bytes_get(b, off + 1) << 8)) | ((bytes_get(b, off + 2) << 16) | (bytes_get(b, off + 3) << 24))
+}
+
+pure fn sv_le_u64(b: bytes, off: int) int {
+    lo = sv_le_u32(b, off)
+    hi = sv_le_u32(b, off + 4)
+    return lo | (hi << 32)
+}
+
+pure fn sv_push_slice(out: bytes, b: bytes, lo: int, hi: int) {
+    for i in lo..hi { bytes_push(out, bytes_get(b, i)) }
+}
+
+pure fn sv_push_html_esc_byte(out: bytes, c: int) {
+    if c == 60 { buf_push_str(out, "&lt;") }
+    elif c == 62 { buf_push_str(out, "&gt;") }
+    elif c == 38 { buf_push_str(out, "&amp;") }
+    elif c == 34 { buf_push_str(out, "&quot;") }
+    elif c == 39 { buf_push_str(out, "&#39;") }
+    else { bytes_push(out, c) }
+}
+
+pure fn sv_push_html_esc(out: bytes, b: bytes, lo: int, hi: int) {
+    for i in lo..hi {
+        sv_push_html_esc_byte(out, bytes_get(b, i))
+    }
+}
+
+pure fn sv_push_html_esc_str(out: bytes, s: str) {
+    n = len(s)
+    for i in 0..n {
+        sv_push_html_esc_byte(out, str_byte(s, i))
+    }
+}
+
+pure fn sv_push_f64(out: bytes, v_in: float) {
+    v = v_in
+    if v != v {
+        buf_push_str(out, "NaN")
+        return
+    }
+    if v < 0.0 {
+        bytes_push(out, 45)
+        v = 0.0 - v
+    }
+    if v > 1000000000000.0 {
+        buf_push_str(out, "inf")
+        return
+    }
+    iv = v as int
+    buf_push_int(out, iv)
+    frac = ((v - (iv as float)) * 10000.0) as int
+    if frac < 0 { frac = 0 }
+    if frac > 9999 { frac = 9999 }
+    bytes_push(out, 46)
+    if frac < 1000 { bytes_push(out, 48) }
+    if frac < 100 { bytes_push(out, 48) }
+    if frac < 10 { bytes_push(out, 48) }
+    buf_push_int(out, frac)
+}
+
+pure fn sv_push_json_f64(out: bytes, v_in: float) {
+    v = v_in
+    if (v != v) or ((v - v) != 0.0) {
+        buf_push_str(out, "null")
+        return
+    }
+    if v < 0.0 {
+        bytes_push(out, 45)
+        v = 0.0 - v
+    }
+    if v <= 1000000000000.0 {
+        sv_push_f64(out, v)
+        return
+    }
+    lim18 = 1000000000.0 * 1000000000.0
+    if v < lim18 {
+        iv = v as int
+        buf_push_int(out, iv)
+        buf_push_str(out, ".0")
+        return
+    }
+    exp = 0
+    for v >= 1000000000.0 {
+        v = v / 1000000000.0
+        exp += 9
+    }
+    for v >= 10.0 {
+        v = v / 10.0
+        exp += 1
+    }
+    sv_push_f64(out, v)
+    bytes_push(out, 101)
+    bytes_push(out, 43)
+    buf_push_int(out, exp)
+}
+
+pure fn sv_push_spark_block(out: bytes, lvl: int) {
+    # UTF-8 ▁..█ = 0xE2 0x96 (0x81 + lvl), lvl in 0..7
+    l = lvl
+    if l < 0 { l = 0 }
+    if l > 7 { l = 7 }
+    bytes_push(out, 0xE2)
+    bytes_push(out, 0x96)
+    bytes_push(out, 0x81 + l)
+}
+
+pure fn sv_lvl_name(lvl: int) str {
+    if lvl == 0 { return "TRACE" }
+    if lvl == 1 { return "DEBUG" }
+    if lvl == 2 { return "INFO" }
+    if lvl == 3 { return "WARN" }
+    if lvl == 4 { return "ERROR" }
+    return "FATAL"
+}
+
+fn sv_render_tui(raw: bytes, in_path: str, limit: int, idx_cnt: int) {
+    out = bytes_new((len(raw) * 6) + 262144)
+    buf_push_str(out, "=== Spar View (TUI Notebook & Trace Inspector) ===\n")
+    buf_push_str(out, "File: ")
+    buf_push_str(out, in_path)
+    buf_push_str(out, " | Size: ")
+    buf_push_int(out, len(raw))
+    buf_push_str(out, " B | Seek Checkpoints: ")
+    buf_push_int(out, idx_cnt)
+    buf_push_str(out, "\n--------------------------------------------------\n")
+
+    pos = 16
+    fcnt = 0
+    first_ts = -1
+    last_ts = 0
+    for (pos + 32) <= limit {
+        ts = sv_le_u64(raw, pos)
+        sid = sv_le_u64(raw, pos + 8)
+        fkind = sv_le_u16(raw, pos + 20)
+        lvl = bytes_get(raw, pos + 22)
+        plen = sv_le_u32(raw, pos + 24)
+        p0 = pos + 32
+        p1 = p0 + plen
+        if p1 > limit { break }
+        if first_ts < 0 { first_ts = ts }
+        last_ts = ts
+        fcnt += 1
+
+        if fkind == 2 {
+            buf_push_str(out, "\n[SECTION #")
+            buf_push_int(out, sid)
+            buf_push_str(out, "] ")
+            sv_push_slice(out, raw, p0, p1)
+            buf_push_str(out, "\n")
+        } elif fkind == 3 {
+            el_ns = 0
+            t0 = p0
+            if plen >= 8 {
+                el_ns = sv_le_u64(raw, p0)
+                t0 = p0 + 8
+            }
+            buf_push_str(out, "  `-- done: ")
+            sv_push_slice(out, raw, t0, p1)
+            buf_push_str(out, " (")
+            buf_push_int(out, el_ns / 1000)
+            buf_push_str(out, " us)\n")
+        } elif fkind == 1 {
+            buf_push_str(out, "  [")
+            buf_push_str(out, sv_lvl_name(lvl))
+            buf_push_str(out, "] ")
+            sv_push_slice(out, raw, p0, p1)
+            bytes_push(out, 10)
+        } elif fkind == 4 {
+            if plen >= 8 {
+                mv = bytes_f64_at(raw, p0)
+                buf_push_str(out, "  * metric ")
+                sv_push_slice(out, raw, p0 + 8, p1)
+                buf_push_str(out, " = ")
+                sv_push_f64(out, mv)
+                bytes_push(out, 10)
+            }
+        } elif (fkind == 16) and (plen >= 1) {
+            sub = bytes_get(raw, p0)
+            if sub == 1 {
+                buf_push_str(out, "  [MD] ")
+                sv_push_slice(out, raw, p0 + 1, p1)
+                bytes_push(out, 10)
+            } elif (sub == 2) and (plen >= 47) {
+                rows = sv_le_u32(raw, p0 + 1)
+                cols = sv_le_u32(raw, p0 + 5)
+                nans = sv_le_u32(raw, p0 + 9)
+                vmin = bytes_f64_at(raw, p0 + 13)
+                vmax = bytes_f64_at(raw, p0 + 21)
+                vmean = bytes_f64_at(raw, p0 + 29)
+                vstd = bytes_f64_at(raw, p0 + 37)
+                tlen = sv_le_u16(raw, p0 + 45)
+                ts0 = p0 + 47
+                ts1 = ts0 + tlen
+                buf_push_str(out, "  [TENSOR] ")
+                if ts1 <= p1 { sv_push_slice(out, raw, ts0, ts1) }
+                buf_push_str(out, " shape=")
+                buf_push_int(out, rows)
+                bytes_push(out, 120)
+                buf_push_int(out, cols)
+                buf_push_str(out, " min=")
+                sv_push_f64(out, vmin)
+                buf_push_str(out, " max=")
+                sv_push_f64(out, vmax)
+                buf_push_str(out, " mean=")
+                sv_push_f64(out, vmean)
+                buf_push_str(out, " std=")
+                sv_push_f64(out, vstd)
+                buf_push_str(out, " nan=")
+                buf_push_int(out, nans)
+                if (ts1 + 2) <= p1 {
+                    scnt = sv_le_u16(raw, ts1)
+                    if scnt > 0 {
+                        buf_push_str(out, " spark=")
+                        rng = vmax - vmin
+                        if rng <= 0.0000000001 { rng = 1.0 }
+                        for si in 0..scnt {
+                            soff = ts1 + 2 + (si * 8)
+                            if (soff + 8) <= p1 {
+                                sv = bytes_f64_at(raw, soff)
+                                bin = (((sv - vmin) / rng) * 7.0) as int
+                                sv_push_spark_block(out, bin)
+                            }
+                        }
+                    }
+                }
+                bytes_push(out, 10)
+            } elif (sub == 3) and (plen >= 19) {
+                trows = sv_le_u32(raw, p0 + 1)
+                crows = sv_le_u32(raw, p0 + 5)
+                nulls = sv_le_u32(raw, p0 + 9)
+                brows = sv_le_u32(raw, p0 + 13)
+                tlen = sv_le_u16(raw, p0 + 17)
+                ts0 = p0 + 19
+                ts1 = ts0 + tlen
+                buf_push_str(out, "  [TABLE] ")
+                if ts1 <= p1 { sv_push_slice(out, raw, ts0, ts1) }
+                buf_push_str(out, " rows=")
+                buf_push_int(out, trows)
+                buf_push_str(out, " clean=")
+                buf_push_int(out, crows)
+                buf_push_str(out, " nulls=")
+                buf_push_int(out, nulls)
+                buf_push_str(out, " quarantine=")
+                buf_push_int(out, brows)
+                bytes_push(out, 10)
+                if ts1 < p1 {
+                    buf_push_str(out, "    | ")
+                    for pi in ts1..p1 {
+                        ch = bytes_get(raw, pi)
+                        if ch == 9 { buf_push_str(out, " | ") }
+                        elif ch == 10 {
+                            if (pi + 1) < p1 { buf_push_str(out, "\n    | ") }
+                        } else { bytes_push(out, ch) }
+                    }
+                    bytes_push(out, 10)
+                }
+            } elif (sub == 4) and (plen >= 27) {
+                rows = sv_le_u32(raw, p0 + 1)
+                cols = sv_le_u32(raw, p0 + 5)
+                merr = bytes_f64_at(raw, p0 + 9)
+                rmse = bytes_f64_at(raw, p0 + 17)
+                tlen = sv_le_u16(raw, p0 + 25)
+                ts0 = p0 + 27
+                ts1 = ts0 + tlen
+                buf_push_str(out, "  [DIFF] ")
+                if ts1 <= p1 { sv_push_slice(out, raw, ts0, ts1) }
+                buf_push_str(out, " [")
+                buf_push_int(out, rows)
+                bytes_push(out, 120)
+                buf_push_int(out, cols)
+                buf_push_str(out, "] max_err=")
+                sv_push_f64(out, merr)
+                buf_push_str(out, " rmse=")
+                sv_push_f64(out, rmse)
+                bytes_push(out, 10)
+            } elif (sub == 5) and (plen >= 3) {
+                tlen = sv_le_u16(raw, p0 + 1)
+                ts0 = p0 + 3
+                ts1 = ts0 + tlen
+                buf_push_str(out, "  [DAG] ")
+                if ts1 <= p1 { sv_push_slice(out, raw, ts0, ts1) }
+                bytes_push(out, 10)
+                if ts1 < p1 {
+                    buf_push_str(out, "    ")
+                    for pi in ts1..p1 {
+                        ch = bytes_get(raw, pi)
+                        if ch == 10 {
+                            if (pi + 1) < p1 { buf_push_str(out, "\n    ") }
+                        } else { bytes_push(out, ch) }
+                    }
+                    bytes_push(out, 10)
+                }
+            }
+        } elif (fkind == 32) and (plen >= 16) {
+            lg = bytes_f64_at(raw, p0)
+            vcnt = sv_le_u32(raw, p0 + 8)
+            vsz = sv_le_u32(raw, p0 + 12)
+            buf_push_str(out, "  [INFER] tok=\"")
+            sv_push_slice(out, raw, p0 + 16, p1)
+            buf_push_str(out, "\" logit=")
+            sv_push_f64(out, lg)
+            buf_push_str(out, " dfa_mask=")
+            buf_push_int(out, vcnt)
+            bytes_push(out, 47)
+            buf_push_int(out, vsz)
+            bytes_push(out, 10)
+        }
+        pos = p1
+    }
+    buf_push_str(out, "--------------------------------------------------\n")
+    buf_push_str(out, "Total frames: ")
+    buf_push_int(out, fcnt)
+    if first_ts >= 0 {
+        buf_push_str(out, " | Span: ")
+        buf_push_int(out, (last_ts - first_ts) / 1000)
+        buf_push_str(out, " us")
+    }
+    bytes_push(out, 10)
+    cli_write_stdout(out)
+}
+
+fn sv_render_json(raw: bytes, in_path: str, limit: int, idx_cnt: int) {
+    out = bytes_new((len(raw) * 6) + 262144)
+    buf_push_str(out, "\{\"format\":\"spartrace\",\"version\":1,\"file\":")
+    buf_push_json_str(out, in_path)
+    buf_push_str(out, ",\"index_entries\":")
+    buf_push_int(out, idx_cnt)
+    buf_push_str(out, ",\"events\":[")
+    pos = 16
+    first = 1
+    for (pos + 32) <= limit {
+        ts = sv_le_u64(raw, pos)
+        sid = sv_le_u64(raw, pos + 8)
+        fkind = sv_le_u16(raw, pos + 20)
+        lvl = bytes_get(raw, pos + 22)
+        plen = sv_le_u32(raw, pos + 24)
+        p0 = pos + 32
+        p1 = p0 + plen
+        if p1 > limit { break }
+        if first == 0 { bytes_push(out, 44) }
+        first = 0
+        buf_push_str(out, "\{\"ts_ns\":")
+        buf_push_int(out, ts)
+        buf_push_str(out, ",\"span_id\":")
+        buf_push_int(out, sid)
+        buf_push_str(out, ",\"kind\":")
+        buf_push_int(out, fkind)
+        buf_push_str(out, ",\"level\":")
+        buf_push_int(out, lvl)
+        if fkind == 1 or fkind == 2 {
+            buf_push_str(out, ",\"text\":")
+            buf_push_json_slice(out, raw, p0, plen)
+        } elif (fkind == 3) and (plen >= 8) {
+            buf_push_str(out, ",\"elapsed_ns\":")
+            buf_push_int(out, sv_le_u64(raw, p0))
+            buf_push_str(out, ",\"text\":")
+            buf_push_json_slice(out, raw, p0 + 8, plen - 8)
+        } elif (fkind == 4) and (plen >= 8) {
+            buf_push_str(out, ",\"value\":")
+            sv_push_json_f64(out, bytes_f64_at(raw, p0))
+            buf_push_str(out, ",\"name\":")
+            buf_push_json_slice(out, raw, p0 + 8, plen - 8)
+        } elif (fkind == 16) and (plen >= 1) {
+            sub = bytes_get(raw, p0)
+            buf_push_str(out, ",\"view_subkind\":")
+            buf_push_int(out, sub)
+            if (sub == 2) and (plen >= 47) {
+                buf_push_str(out, ",\"rows\":")
+                buf_push_int(out, sv_le_u32(raw, p0 + 1))
+                buf_push_str(out, ",\"cols\":")
+                buf_push_int(out, sv_le_u32(raw, p0 + 5))
+                buf_push_str(out, ",\"nan_count\":")
+                buf_push_int(out, sv_le_u32(raw, p0 + 9))
+            } elif (sub == 3) and (plen >= 19) {
+                buf_push_str(out, ",\"total_rows\":")
+                buf_push_int(out, sv_le_u32(raw, p0 + 1))
+                buf_push_str(out, ",\"clean_rows\":")
+                buf_push_int(out, sv_le_u32(raw, p0 + 5))
+                buf_push_str(out, ",\"quarantine_rows\":")
+                buf_push_int(out, sv_le_u32(raw, p0 + 13))
+            }
+        } elif (fkind == 32) and (plen >= 16) {
+            buf_push_str(out, ",\"logit\":")
+            sv_push_json_f64(out, bytes_f64_at(raw, p0))
+            buf_push_str(out, ",\"valid_mask\":")
+            buf_push_int(out, sv_le_u32(raw, p0 + 8))
+            buf_push_str(out, ",\"vocab_size\":")
+            buf_push_int(out, sv_le_u32(raw, p0 + 12))
+            buf_push_str(out, ",\"token\":")
+            buf_push_json_slice(out, raw, p0 + 16, plen - 16)
+        }
+        bytes_push(out, 125)
+        pos = p1
+    }
+    buf_push_str(out, "]\}\n")
+    cli_write_stdout(out)
+}
+
+fn sv_render_html(raw: bytes, in_path: str, limit: int, idx_cnt: int, html_path: str) int {
+    out = bytes_new((len(raw) * 6) + 262144)
+    buf_push_str(out, "<!doctype html><html><head><meta charset=\"utf-8\"><title>Spar View: ")
+    sv_push_html_esc_str(out, in_path)
+    buf_push_str(out, "</title><style>body\{background:#0d1117;color:#e6edf3;font-family:ui-monospace,SFMono-Regular,monospace;padding:20px;max-width:1080px;margin:auto\}details\{border:1px solid #30363d;border-radius:8px;padding:12px;margin:12px 0;background:#161b22\}summary\{font-weight:700;cursor:pointer;color:#58a6ff\}.card\{border-left:3px solid #3fb950;padding:8px 12px;margin:8px 0;background:#0d1117\}.warn\{border-left-color:#d29922\}.chip\{display:inline-block;padding:2px 8px;margin:2px;border-radius:12px;background:#1f6feb33;border:1px solid #1f6feb\}table\{border-collapse:collapse;width:100%;margin-top:6px\}td,th\{border:1px solid #30363d;padding:4px 8px\}</style></head><body><h1>Spar Interactive Notebook</h1><p>Source: <code>")
+    sv_push_html_esc_str(out, in_path)
+    buf_push_str(out, "</code> | Seek Checkpoints: ")
+    buf_push_int(out, idx_cnt)
+    buf_push_str(out, "</p>")
+    in_sec = 0
+    pos = 16
+    for (pos + 32) <= limit {
+        fkind = sv_le_u16(raw, pos + 20)
+        lvl = bytes_get(raw, pos + 22)
+        plen = sv_le_u32(raw, pos + 24)
+        p0 = pos + 32
+        p1 = p0 + plen
+        if p1 > limit { break }
+        if fkind == 2 {
+            if in_sec == 1 { buf_push_str(out, "</details>") }
+            buf_push_str(out, "<details open><summary>")
+            sv_push_html_esc(out, raw, p0, p1)
+            buf_push_str(out, "</summary>")
+            in_sec = 1
+        } elif fkind == 3 {
+            el_ns = 0
+            if plen >= 8 { el_ns = sv_le_u64(raw, p0) }
+            buf_push_str(out, "<div class=\"card\">Completed in ")
+            buf_push_int(out, el_ns / 1000)
+            buf_push_str(out, " &micro;s</div>")
+            if in_sec == 1 {
+                buf_push_str(out, "</details>")
+                in_sec = 0
+            }
+        } elif fkind == 1 {
+            buf_push_str(out, "<div class=\"card\"><b>[")
+            buf_push_str(out, sv_lvl_name(lvl))
+            buf_push_str(out, "]</b> ")
+            sv_push_html_esc(out, raw, p0, p1)
+            buf_push_str(out, "</div>")
+        } elif (fkind == 4) and (plen >= 8) {
+            buf_push_str(out, "<div class=\"card\"><b>Metric:</b> ")
+            sv_push_html_esc(out, raw, p0 + 8, p1)
+            buf_push_str(out, " = ")
+            sv_push_f64(out, bytes_f64_at(raw, p0))
+            buf_push_str(out, "</div>")
+        } elif (fkind == 16) and (plen >= 1) {
+            sub = bytes_get(raw, p0)
+            if sub == 1 {
+                buf_push_str(out, "<p>")
+                sv_push_html_esc(out, raw, p0 + 1, p1)
+                buf_push_str(out, "</p>")
+            } elif (sub == 2) and (plen >= 47) {
+                tlen = sv_le_u16(raw, p0 + 45)
+                ts0 = p0 + 47
+                ts1 = ts0 + tlen
+                buf_push_str(out, "<div class=\"card\"><b>Tensor:</b> ")
+                if ts1 <= p1 { sv_push_html_esc(out, raw, ts0, ts1) }
+                buf_push_str(out, " (")
+                buf_push_int(out, sv_le_u32(raw, p0 + 1))
+                buf_push_str(out, "x")
+                buf_push_int(out, sv_le_u32(raw, p0 + 5))
+                buf_push_str(out, ") min=")
+                sv_push_f64(out, bytes_f64_at(raw, p0 + 13))
+                buf_push_str(out, " max=")
+                sv_push_f64(out, bytes_f64_at(raw, p0 + 21))
+                buf_push_str(out, " mean=")
+                sv_push_f64(out, bytes_f64_at(raw, p0 + 29))
+                buf_push_str(out, "</div>")
+            } elif (sub == 3) and (plen >= 19) {
+                tlen = sv_le_u16(raw, p0 + 17)
+                ts0 = p0 + 19
+                ts1 = ts0 + tlen
+                buf_push_str(out, "<div class=\"card warn\"><b>Table:</b> ")
+                if ts1 <= p1 { sv_push_html_esc(out, raw, ts0, ts1) }
+                buf_push_str(out, " (clean=")
+                buf_push_int(out, sv_le_u32(raw, p0 + 5))
+                buf_push_str(out, ", quarantine=")
+                buf_push_int(out, sv_le_u32(raw, p0 + 13))
+                buf_push_str(out, ")</div>")
+            } elif (sub == 4) and (plen >= 27) {
+                tlen = sv_le_u16(raw, p0 + 25)
+                ts0 = p0 + 27
+                ts1 = ts0 + tlen
+                buf_push_str(out, "<div class=\"card\"><b>Diff:</b> ")
+                if ts1 <= p1 { sv_push_html_esc(out, raw, ts0, ts1) }
+                buf_push_str(out, " max_err=")
+                sv_push_f64(out, bytes_f64_at(raw, p0 + 9))
+                buf_push_str(out, " rmse=")
+                sv_push_f64(out, bytes_f64_at(raw, p0 + 17))
+                buf_push_str(out, "</div>")
+            } elif (sub == 5) and (plen >= 3) {
+                tlen = sv_le_u16(raw, p0 + 1)
+                ts0 = p0 + 3
+                ts1 = ts0 + tlen
+                buf_push_str(out, "<div class=\"card\"><b>DAG:</b> ")
+                if ts1 <= p1 { sv_push_html_esc(out, raw, ts0, ts1) }
+                buf_push_str(out, "<pre>")
+                if ts1 < p1 { sv_push_html_esc(out, raw, ts1, p1) }
+                buf_push_str(out, "</pre></div>")
+            }
+        } elif (fkind == 32) and (plen >= 16) {
+            buf_push_str(out, "<span class=\"chip\">")
+            sv_push_html_esc(out, raw, p0 + 16, p1)
+            buf_push_str(out, " (")
+            buf_push_int(out, sv_le_u32(raw, p0 + 8))
+            buf_push_str(out, "/")
+            buf_push_int(out, sv_le_u32(raw, p0 + 12))
+            buf_push_str(out, ")</span>")
+        }
+        pos = p1
+    }
+    if in_sec == 1 { buf_push_str(out, "</details>") }
+    buf_push_str(out, "</body></html>\n")
+    wrc = fs_write_file(html_path, out)
+    if wrc < 0 {
+        print("error: cannot write HTML notebook")
+        return 1
+    }
+    print("Wrote interactive HTML notebook to {html_path} ({len(out)} bytes)")
+    return 0
+}
+
+fn run_spar_view(raw: bytes, in_path: str, json_mode: int, html_path: str) int {
+    n = len(raw)
+    if n < 16 {
+        print("error: invalid .spartrace file (too short)")
+        return 1
+    }
+    if ((bytes_get(raw, 0) != 83) or (bytes_get(raw, 1) != 80)) or ((bytes_get(raw, 2) != 84) or (bytes_get(raw, 3) != 82)) {
+        print("error: invalid .spartrace magic (expected SPTR)")
+        return 1
+    }
+    idx_off = sv_le_u64(raw, 8)
+    limit = n
+    idx_cnt = 0
+    if (idx_off >= 16) and (idx_off <= (n - 8)) {
+        limit = idx_off
+        idx_cnt = sv_le_u32(raw, idx_off)
+    }
+    if len(html_path) > 0 {
+        return sv_render_html(raw, in_path, limit, idx_cnt, html_path)
+    }
+    if json_mode == 1 {
+        sv_render_json(raw, in_path, limit, idx_cnt)
+        return 0
+    }
+    sv_render_tui(raw, in_path, limit, idx_cnt)
+    return 0
+}
+
+fn run_prove_on_aarch64(raw_src: bytes, in_path: str, json_mode: int, format_agent: int, sandbox: int) int {
+    stp = ints_new(1024)
+    is_mac_host = host_is_macos()
+    ints_set(stp, 24, sandbox)
+    ints_set(stp, 61, -1)
+    ints_set(stp, 62, -1)
+    ints_set(stp, 64, json_mode)
+    ints_set(stp, 65, 3)
+    ints_set(stp, 66, json_mode)
+    ints_set(stp, 80, -1)
+    ints_set(stp, 81, 0)
+    ints_set(stp, 116, -1)
+    ints_set(stp, 192, 1)
+    ints_set(stp, 373, is_mac_host)
+    ints_set(stp, 400, format_agent)
+    ints_set(stp, 447, -1)
+    toksp = ints_new(8388608)
+    tblp = ints_new(1671168)
+    strbp = bytes_new(524288)
+    codep = bytes_new(4194304)
+    elfp = bytes_new(4194304)
+    srcp = load_and_lower_program(stp, raw_src, strbp, toksp, tblp, in_path)
+    if stp[23] == 0 {
+        verify_spar_lock(stp, srcp, strbp, toksp, tblp, in_path, "")
+    }
+    if stp[23] == 0 {
+        if format_agent == 1 {
+            ints_set(stp, 447, add_const_str_lit(stp, strbp, tblp, in_path))
+        }
+        if stp[23] == 0 {
+            compile_program(stp, srcp, codep, strbp, toksp, tblp)
+        }
+    }
+    if stp[512] == 1 {
+        print("error: call patch table overflow (>= 131072 call sites)")
+        return 1
+    }
+    if stp[373] == 1 {
+        if stp[415] == 1 {
+            print("error: --target=macos-arm64 call patch table overflow (>= 32768 libSystem call sites)")
+            return 1
+        }
+        if stp[416] == 1 {
+            print("error: --target=macos-arm64 .bss patch table overflow (>= 16384 .bss address sites)")
+            return 1
+        }
+        if stp[226] > 0 {
+            print("error: Linux ELF FFI (extern fn) is not supported on --target=macos-arm64")
+            return 1
+        }
+    }
+    if stp[23] > 0 {
+        if format_agent == 1 {
+            emit_agent_format_json(stp, srcp, tblp, in_path, 0)
+        } else {
+            emit_all_diags(stp, srcp, tblp, in_path)
+        }
+        return 1
+    }
+    if stp[193] == 0 {
+        sp_c = stp[444]
+        if format_agent == 1 {
+            ag_ok = bytes_new(512)
+            bytes_push(ag_ok, 123)
+            buf_push_str(ag_ok, "\"ok\":true,\"file\":")
+            buf_push_json_str(ag_ok, in_path)
+            buf_push_str(ag_ok, ",\"errors\":0,\"warnings\":0,\"diagnostics\":[],\"proved_fns\":")
+            buf_push_int(ag_ok, sp_c)
+            buf_push_str(ag_ok, ",\"statically_proved\":")
+            buf_push_int(ag_ok, sp_c)
+            buf_push_str(ag_ok, ",\"bounded_proved\":0")
+            bytes_push(ag_ok, 125)
+            bytes_push(ag_ok, 10)
+            cli_write_stdout(ag_ok)
+        } elif json_mode == 1 {
+            print("\{\"ok\":true,\"proved_fns\":{sp_c},\"statically_proved\":{sp_c},\"bounded_proved\":0\}")
+        } else {
+            print("OK --prove: verified {sp_c} contract function(s) ({sp_c} statically proved, 0 bounded proved)")
+        }
+        return 0
+    }
+    tmp_pbin = make_pid_tmp_path("/tmp/spar_prove_")
+    if stp[373] == 1 {
+        build_macho64_arm64(stp, codep, tblp, elfp)
+    } else {
+        build_elf64(stp, srcp, codep, tblp, elfp)
+    }
+    prc = fs_write_exec(tmp_pbin, elfp)
+    if prc < 0 {
+        print("error: cannot write temporary prove binary")
+        return 1
+    }
+    return sys_run_and_unlink(tmp_pbin)
+}
+
+fn run_prove_on_x86_64(raw_src: bytes, in_path: str, json_mode: int, format_agent: int, sandbox: int, st_static: [int], tbl_static: [int], lockfile_path: str) int {
+    stp = ints_new(1024)
+    ints_set(stp, 24, sandbox)
+    ints_set(stp, 61, -1)
+    ints_set(stp, 62, -1)
+    ints_set(stp, 64, json_mode)
+    ints_set(stp, 65, 3)
+    ints_set(stp, 66, json_mode)
+    ints_set(stp, 80, -1)
+    ints_set(stp, 81, 1)
+    ints_set(stp, 116, -1)
+    ints_set(stp, 192, 1)
+    ints_set(stp, 373, 0)
+    ints_set(stp, 453, host_is_windows())
+    ints_set(stp, 400, format_agent)
+    ints_set(stp, 444, st_static[444])
+    ints_set(stp, 447, -1)
+    toksp = ints_new(8388608)
+    tblp = ints_new(1671168)
+    strbp = bytes_new(524288)
+    codep = bytes_new(4194304)
+    elfp = bytes_new(4194304)
+    nf_st = st_static[3]
+    if nf_st > 2048 { nf_st = 2048 }
+    for fi in 0..nf_st {
+        ints_set(tblp, 835344 + fi, tbl_static[835344 + fi])
+    }
+    srcp = load_and_lower_program(stp, raw_src, strbp, toksp, tblp, in_path)
+    if stp[23] == 0 {
+        verify_spar_lock(stp, srcp, strbp, toksp, tblp, in_path, lockfile_path)
+    }
+    if stp[23] == 0 {
+        if format_agent == 1 {
+            ints_set(stp, 447, add_const_str_lit(stp, strbp, tblp, in_path))
+        }
+        if stp[23] == 0 {
+            emit_x86_64_program(stp, srcp, codep, strbp, toksp, tblp)
+        }
+    }
+    if stp[512] == 1 {
+        print("error: call patch table overflow (>= 131072 call sites)")
+        return 1
+    }
+    if stp[23] > 0 {
+        if format_agent == 1 {
+            emit_agent_format_json(stp, srcp, tblp, in_path, 0)
+        } else {
+            emit_all_diags(stp, srcp, tblp, in_path)
+        }
+        return 1
+    }
+    if stp[193] == 0 {
+        sp_c = stp[444]
+        if format_agent == 1 {
+            ag_ok = bytes_new(512)
+            bytes_push(ag_ok, 123)
+            buf_push_str(ag_ok, "\"ok\":true,\"file\":")
+            buf_push_json_str(ag_ok, in_path)
+            buf_push_str(ag_ok, ",\"errors\":0,\"warnings\":0,\"diagnostics\":[],\"proved_fns\":")
+            buf_push_int(ag_ok, sp_c)
+            buf_push_str(ag_ok, ",\"statically_proved\":")
+            buf_push_int(ag_ok, sp_c)
+            buf_push_str(ag_ok, ",\"bounded_proved\":0")
+            bytes_push(ag_ok, 125)
+            bytes_push(ag_ok, 10)
+            cli_write_stdout(ag_ok)
+        } elif json_mode == 1 {
+            print("\{\"ok\":true,\"proved_fns\":{sp_c},\"statically_proved\":{sp_c},\"bounded_proved\":0\}")
+        } else {
+            print("OK --prove: verified {sp_c} contract function(s) ({sp_c} statically proved, 0 bounded proved)")
+        }
+        return 0
+    }
+    tmp_pbin = make_pid_tmp_path("/tmp/spar_prove_")
+    if stp[453] == 1 {
+        if stp[457] == 1 {
+            print("error: --target=windows-x86_64 IAT call patch table overflow (>= 24576 Win32 call sites)")
+            return 1
+        }
+        if stp[458] == 1 {
+            print("error: --target=windows-x86_64 .bss patch table overflow (>= 10069 .bss address sites)")
+            return 1
+        }
+        if stp[226] > 0 {
+            print("error: Linux ELF FFI (extern fn) is not supported on --target=windows-x86_64")
+            return 1
+        }
+        build_pe64_x86_64(stp, codep, strbp, tblp, elfp)
+    } else {
+        build_elf64_x86_64(stp, codep, elfp)
+    }
+    prc = fs_write_exec(tmp_pbin, elfp)
+    if prc < 0 {
+        print("error: cannot write temporary prove binary")
+        return 1
+    }
+    return sys_run_and_unlink(tmp_pbin)
+}
+
+fn guide_extract_meta(raw: bytes, key_prefix: str) str {
+    n = len(raw)
+    kn = len(key_prefix)
+    pos = 0
+    for pos < n {
+        ls = pos
+        for pos < n and bytes_get(raw, pos) != 10 { pos += 1 }
+        le = pos
+        if pos < n and bytes_get(raw, pos) == 10 { pos += 1 }
+        if (le - ls) >= kn and slice_eq_str(raw, ls, kn, key_prefix) {
+            vs = ls + kn
+            for vs < le and (bytes_get(raw, vs) == 32 or bytes_get(raw, vs) == 9) { vs += 1 }
+            ve = le
+            for ve > vs and ((bytes_get(raw, ve - 1) == 32 or bytes_get(raw, ve - 1) == 9) or bytes_get(raw, ve - 1) == 13) {
+                ve -= 1
+            }
+            out = bytes_new((ve - vs) + 8)
+            for k in vs..ve { bytes_push(out, bytes_get(raw, k)) }
+            return str_slice(out, 0, len(out))
+        }
+    }
+    return ""
+}
+
+fn guide_str_lt(a: str, b: str) bool {
+    na = len(a)
+    nb = len(b)
+    lim = na
+    if nb < lim { lim = nb }
+    for i in 0..lim {
+        ca = str_byte(a, i)
+        cb = str_byte(b, i)
+        if ca != cb { return ca < cb }
+    }
+    return na < nb
+}
+
+fn guide_list_files() [str] {
+    dir = "guide"
+    entries = fs_list_dir(dir)
+    if len(entries) == 0 {
+        sh = env_get("SPAR_HOME") or ""
+        sn = len(sh)
+        for sn > 1 and (str_byte(sh, sn - 1) == 47 or str_byte(sh, sn - 1) == 92) {
+            sn -= 1
+        }
+        if sn > 0 {
+            dir = str_slice(sh, 0, sn) + "/guide"
+            entries = fs_list_dir(dir)
+        }
+    }
+    files: [str] = []
+    for i in 0..len(entries) {
+        name = entries[i]
+        if len(name) > 5 and str_eq(str_slice(name, len(name) - 5, len(name)), ".spar") {
+            push(files, dir + "/" + name)
+        }
+    }
+    # Deterministic lexicographic sort (replaces `/bin/ls` ordering portably across Linux/macOS/Windows)
+    nf = len(files)
+    for i in 1..nf {
+        key = files[i]
+        j = i - 1
+        for j >= 0 and guide_str_lt(key, files[j]) {
+            files[j + 1] = files[j]
+            j -= 1
+        }
+        files[j + 1] = key
+    }
+    return files
+}
+
+fn guide_verify_one(path: str) int {
+    raw_src = fs_read(path)
+    if len(raw_src) < 0 { return 1 }
+    stg = ints_new(1024)
+    ints_set(stg, 61, -1)
+    ints_set(stg, 62, -1)
+    ints_set(stg, 65, 3)
+    ints_set(stg, 80, -1)
+    ints_set(stg, 116, -1)
+    toksg = ints_new(8388608)
+    tblg = ints_new(1671168)
+    strbg = bytes_new(524288)
+    codeg = bytes_new(16777216)
+    srcg = load_and_lower_program(stg, raw_src, strbg, toksg, tblg, path)
+    if stg[23] == 0 {
+        compile_program(stg, srcg, codeg, strbg, toksg, tblg)
+    }
+    if stg[512] == 1 {
+        print("error: call patch table overflow (>= 131072 call sites)")
+        return 1
+    }
+    return stg[23]
+}
+
+fn run_spar_guide(ac: int) int {
+    if ac < 3 {
+        print("Usage: spar guide <list [--json] | search <term> | show <id> | export <id> [--format=llm|--raw|--json] | verify>")
+        return 2
+    }
+    sub = arg_at(2)
+    files = guide_list_files()
+    fcnt = len(files)
+    if fcnt == 0 {
+        print("error: no guide/*.spar recipes found in current directory")
+        return 1
+    }
+
+    if str_eq(sub, "list") {
+        as_json = 0
+        for ai in 3..ac {
+            if str_eq(arg_at(ai), "--json") { as_json = 1 }
+        }
+        out = bytes_new(65536)
+        if as_json == 1 {
+            bytes_push(out, 91)
+            emitted_g = 0
+            for i in 0..fcnt {
+                fpath = files[i]
+                raw = fs_read(fpath)
+                if len(raw) < 0 { continue }
+                gid = guide_extract_meta(raw, "# @guide id:")
+                gtitle = guide_extract_meta(raw, "# @title:")
+                gtags = guide_extract_meta(raw, "# @tags:")
+                gallows = guide_extract_meta(raw, "# @allows:")
+                if emitted_g > 0 { bytes_push(out, 44) }
+                bytes_push(out, 123)
+                buf_push_str(out, "\"id\":")
+                buf_push_json_str(out, gid)
+                buf_push_str(out, ",\"title\":")
+                buf_push_json_str(out, gtitle)
+                buf_push_str(out, ",\"tags\":")
+                buf_push_json_str(out, gtags)
+                buf_push_str(out, ",\"allows\":")
+                buf_push_json_str(out, gallows)
+                buf_push_str(out, ",\"file\":")
+                buf_push_json_str(out, fpath)
+                bytes_push(out, 125)
+                emitted_g += 1
+            }
+            bytes_push(out, 93)
+            bytes_push(out, 10)
+            cli_write_stdout(out)
+            return 0
+        }
+        buf_push_str(out, "ID\tALLOWS\tTITLE\n")
+        for i in 0..fcnt {
+            fpath = files[i]
+            raw = fs_read(fpath)
+            if len(raw) < 0 { continue }
+            gid = guide_extract_meta(raw, "# @guide id:")
+            gtitle = guide_extract_meta(raw, "# @title:")
+            gallows = guide_extract_meta(raw, "# @allows:")
+            buf_push_str(out, gid)
+            bytes_push(out, 9)
+            buf_push_str(out, gallows)
+            bytes_push(out, 9)
+            buf_push_str(out, gtitle)
+            bytes_push(out, 10)
+        }
+        cli_write_stdout(out)
+        return 0
+    }
+
+    if str_eq(sub, "search") {
+        if ac < 4 {
+            print("Usage: spar guide search <term>")
+            return 2
+        }
+        term = arg_at(3)
+        out = bytes_new(32768)
+        hits = 0
+        for i in 0..fcnt {
+            fpath = files[i]
+            raw = fs_read(fpath)
+            if len(raw) < 0 { continue }
+            gid = guide_extract_meta(raw, "# @guide id:")
+            gtitle = guide_extract_meta(raw, "# @title:")
+            gtags = guide_extract_meta(raw, "# @tags:")
+            gallows = guide_extract_meta(raw, "# @allows:")
+            if (str_contains_ci(gid, term) or str_contains_ci(gtitle, term)) or
+               (str_contains_ci(gtags, term) or str_contains_ci(gallows, term)) {
+                buf_push_str(out, gid)
+                bytes_push(out, 9)
+                buf_push_str(out, gtitle)
+                buf_push_str(out, " [")
+                buf_push_str(out, gtags)
+                buf_push_str(out, "]\n")
+                hits += 1
+            }
+        }
+        if hits == 0 {
+            print("No guide recipes matched '{term}'.")
+            return 0
+        }
+        cli_write_stdout(out)
+        return 0
+    }
+
+    if str_eq(sub, "show") or str_eq(sub, "export") {
+        if ac < 4 {
+            print("Usage: spar guide {sub} <id> [--format=llm|--raw|--json]")
+            return 2
+        }
+        want_id = arg_at(3)
+        if len(want_id) == 0 {
+            print("error: guide recipe id must not be empty")
+            return 1
+        }
+        fmt_kind = 0
+        if str_eq(sub, "export") { fmt_kind = 1 }
+        for ai in 4..ac {
+            fa = arg_at(ai)
+            if str_eq(fa, "--format=llm") { fmt_kind = 1 }
+            elif str_eq(fa, "--raw") or str_eq(fa, "--format=raw") { fmt_kind = 0 }
+            elif str_eq(fa, "--json") or str_eq(fa, "--format=json") { fmt_kind = 2 }
+        }
+        for i in 0..fcnt {
+            fpath = files[i]
+            raw = fs_read(fpath)
+            if len(raw) < 0 { continue }
+            gid = guide_extract_meta(raw, "# @guide id:")
+            bname = fpath
+            if str_starts_with(fpath, "guide/") {
+                bname = str_slice(fpath, 6, len(fpath))
+            }
+            bstem = bname
+            if len(bname) > 5 and str_eq(str_slice(bname, len(bname) - 5, len(bname)), ".spar") {
+                bstem = str_slice(bname, 0, len(bname) - 5)
+            }
+            if (str_eq(gid, want_id) or str_eq(fpath, want_id)) or (str_eq(bname, want_id) or str_eq(bstem, want_id)) {
+                if fmt_kind == 0 {
+                    cli_write_stdout(raw)
+                    return 0
+                }
+                gtitle = guide_extract_meta(raw, "# @title:")
+                gtags = guide_extract_meta(raw, "# @tags:")
+                gallows = guide_extract_meta(raw, "# @allows:")
+                ganti = guide_extract_meta(raw, "# @antipattern:")
+                if fmt_kind == 2 {
+                    out = bytes_new((len(raw) * 6) + 4096)
+                    bytes_push(out, 123)
+                    buf_push_str(out, "\"id\":")
+                    buf_push_json_str(out, gid)
+                    buf_push_str(out, ",\"title\":")
+                    buf_push_json_str(out, gtitle)
+                    buf_push_str(out, ",\"tags\":")
+                    buf_push_json_str(out, gtags)
+                    buf_push_str(out, ",\"allows\":")
+                    buf_push_json_str(out, gallows)
+                    buf_push_str(out, ",\"antipattern\":")
+                    buf_push_json_str(out, ganti)
+                    buf_push_str(out, ",\"file\":")
+                    buf_push_json_str(out, fpath)
+                    buf_push_str(out, ",\"source\":")
+                    buf_push_json_str(out, str_slice(raw, 0, len(raw)))
+                    bytes_push(out, 125)
+                    bytes_push(out, 10)
+                    cli_write_stdout(out)
+                    return 0
+                }
+                out = bytes_new(len(raw) + 4096)
+                # --format=llm compact card
+                buf_push_str(out, "# GUIDE ")
+                buf_push_str(out, gid)
+                buf_push_str(out, " | ")
+                buf_push_str(out, gtitle)
+                bytes_push(out, 10)
+                buf_push_str(out, "# ALLOWS: ")
+                buf_push_str(out, gallows)
+                buf_push_str(out, " | TAGS: ")
+                buf_push_str(out, gtags)
+                bytes_push(out, 10)
+                if len(ganti) > 0 {
+                    buf_push_str(out, "# ANTIPATTERN: ")
+                    buf_push_str(out, ganti)
+                    bytes_push(out, 10)
+                }
+                pos = 0
+                rlen = len(raw)
+                for pos < rlen {
+                    ls = pos
+                    for pos < rlen and bytes_get(raw, pos) != 10 { pos += 1 }
+                    le = pos
+                    has_nl = 0
+                    if pos < rlen and bytes_get(raw, pos) == 10 {
+                        has_nl = 1
+                        pos += 1
+                    }
+                    if (le - ls) >= 3 and slice_eq_str(raw, ls, 3, "# @") {
+                        continue
+                    }
+                    for k in ls..le { bytes_push(out, bytes_get(raw, k)) }
+                    if has_nl == 1 { bytes_push(out, 10) }
+                }
+                cli_write_stdout(out)
+                return 0
+            }
+        }
+        print("error: guide recipe '{want_id}' not found")
+        return 1
+    }
+
+    if str_eq(sub, "verify") {
+        passed = 0
+        failed = 0
+        for i in 0..fcnt {
+            fpath = files[i]
+            errs = guide_verify_one(fpath)
+            if errs == 0 {
+                print("PASS {fpath}")
+                passed += 1
+            } else {
+                print("FAIL {fpath} ({errs} error(s))")
+                failed += 1
+            }
+        }
+        print("Guide verify: {passed}/{fcnt} passed")
+        if failed > 0 { return 1 }
+        return 0
+    }
+
+    print("error: unknown guide subcommand '{sub}'")
+    return 2
+}
+
+# =============================================================================
+# Phase B Wave 1 (V2a): `@refines(ref_fn)` Differential Twin Verifier
+#   `spar prove --twin <file.spar> [--samples=N] [--json]`
+# =============================================================================
+
+pure fn twin_push_fn_name(out: bytes, src: bytes, tbl: [int], fid: int) {
+    np = tbl[fid * 6]
+    nl = tbl[(fid * 6) + 1]
+    for k in 0..nl { bytes_push(out, bytes_get(src, np + k)) }
+}
+
+pure fn twin_strip_run_blocks(out: bytes, raw: bytes) {
+    # Copy raw source while commenting out top-level `run { ... }` blocks so our harness `run {}` runs cleanly
+    n = len(raw)
+    i = 0
+    for i < n {
+        c = bytes_get(raw, i)
+        if c == 34 {
+            bytes_push(out, c)
+            i += 1
+            for i < n {
+                sc = bytes_get(raw, i)
+                bytes_push(out, sc)
+                if sc == 92 and (i + 1) < n {
+                    i += 1
+                    bytes_push(out, bytes_get(raw, i))
+                } elif sc == 34 {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if c == 35 {
+            for i < n and bytes_get(raw, i) != 10 {
+                bytes_push(out, bytes_get(raw, i))
+                i += 1
+            }
+            continue
+        }
+        if (c == 114 and ((i + 3) < n and (bytes_get(raw, i + 1) == 117 and bytes_get(raw, i + 2) == 110))) and
+           ((i == 0 or bytes_get(raw, i - 1) == 10) and (bytes_get(raw, i + 3) == 32 or bytes_get(raw, i + 3) == 123)) {
+            j = i + 3
+            for j < n and (bytes_get(raw, j) == 32 or bytes_get(raw, j) == 9) { j += 1 }
+            if j < n and bytes_get(raw, j) == 123 {
+                dep = 1
+                j += 1
+                for j < n and dep > 0 {
+                    bc = bytes_get(raw, j)
+                    if bc == 34 {
+                        j += 1
+                        for j < n {
+                            qc = bytes_get(raw, j)
+                            if qc == 92 { j += 2; continue }
+                            if qc == 34 { j += 1; break }
+                            j += 1
+                        }
+                        continue
+                    }
+                    if bc == 35 {
+                        for j < n and bytes_get(raw, j) != 10 { j += 1 }
+                        continue
+                    }
+                    if bc == 123 { dep += 1 }
+                    elif bc == 125 { dep -= 1 }
+                    j += 1
+                }
+                i = j
+                continue
+            }
+        }
+        bytes_push(out, c)
+        i += 1
+    }
+}
+
+pure fn twin_push_arg_expr(out: bytes, pty: int, pi: int) {
+    if pty == 0 {
+        buf_push_str(out, "_tw_iarg(_tw_s, _tw_k, ")
+        buf_push_int(out, pi)
+        bytes_push(out, 41)
+    } elif pty == 1 {
+        buf_push_str(out, "((_tw_iarg(_tw_s, _tw_k, ")
+        buf_push_int(out, pi)
+        buf_push_str(out, ") & 1) != 0)")
+    } elif pty == 7 {
+        buf_push_str(out, "_tw_farg(_tw_s, _tw_k, ")
+        buf_push_int(out, pi)
+        bytes_push(out, 41)
+    } elif pty == 2 {
+        buf_push_str(out, "_tw_sarg(_tw_s, _tw_k, ")
+        buf_push_int(out, pi)
+        bytes_push(out, 41)
+    } elif pty == 3 {
+        buf_push_str(out, "_tw_barg(_tw_s, _tw_k, ")
+        buf_push_int(out, pi)
+        bytes_push(out, 41)
+    } else {
+        buf_push_str(out, "_tw_iarg(_tw_s, _tw_k, ")
+        buf_push_int(out, pi)
+        bytes_push(out, 41)
+    }
+}
+
+fn run_prove_twin(st: [int], src: bytes, raw_src: bytes, tbl: [int], in_path: str, samples: int, json_mode: int) int {
+    fcnt = st[3]
+    if fcnt > 2048 { fcnt = 2048 }
+    pairs = 0
+    for fid in 0..fcnt {
+        if (tbl[714816 + fid] & 8) != 0 and tbl[716864 + fid] >= 0 {
+            pairs += 1
+        }
+    }
+    if pairs == 0 {
+        if json_mode == 1 {
+            print("\{\"ok\":true,\"pairs\":0,\"checks\":0,\"divergences\":0\}")
+        } else {
+            print("OK --prove --twin: 0 @refines pair(s) in {in_path}")
+        }
+        return 0
+    }
+
+    samp_n = samples
+    if samp_n < 16 { samp_n = 16 }
+    if samp_n > 4096 { samp_n = 4096 }
+
+    # Synthesize self-contained differential harness executing fast_fn vs ref_fn over adversarial + PRNG cases
+    h = bytes_new(len(raw_src) + 8192)
+    buf_push_str(h, "allow stdout\nallow alloc\n")
+    twin_strip_run_blocks(h, raw_src)
+    buf_push_str(h, "\n\npure fn _tw_next(x: int) int \{\n")
+    buf_push_str(h, "    v = x\n    if v == 0 \{ v = 88172645463325252 \}\n")
+    buf_push_str(h, "    v = v ^ (v << 13)\n    v = v ^ ((v >> 7) & 144115188075855871)\n    v = v ^ (v << 17)\n    return v\n\}\n")
+    buf_push_str(h, "pure fn _tw_iarg(s: int, k: int, pi: int) int \{\n")
+    buf_push_str(h, "    idx = k + (pi * 3)\n")
+    buf_push_str(h, "    if k < 22 \{\n")
+    buf_push_str(h, "        m = idx % 22\n")
+    buf_push_str(h, "        if m == 0 \{ return 0 \}\n        if m == 1 \{ return 1 \}\n        if m == 2 \{ return -1 \}\n")
+    buf_push_str(h, "        if m == 3 \{ return 63 \}\n        if m == 4 \{ return 64 \}\n        if m == 5 \{ return 255 \}\n")
+    buf_push_str(h, "        if m == 6 \{ return 16383 \}\n        if m == 7 \{ return 16384 \}\n        if m == 8 \{ return 65535 \}\n")
+    buf_push_str(h, "        if m == 9 \{ return 1073741823 \}\n        if m == 10 \{ return 1073741824 \}\n")
+    buf_push_str(h, "        if m == 11 \{ return 2147483647 \}\n        if m == 12 \{ return -2147483648 \}\n")
+    buf_push_str(h, "        if m == 13 \{ return 16777343 \}\n        if m == 14 \{ return 1000000 \}\n")
+    buf_push_str(h, "        if m == 15 \{ return -1000000 \}\n        if m == 16 \{ return 4611686018427387903 \}\n")
+    buf_push_str(h, "        if m == 17 \{ return -4611686018427387904 \}\n        if m == 18 \{ return 2 \}\n")
+    buf_push_str(h, "        if m == 19 \{ return -2 \}\n        if m == 20 \{ return 7 \}\n        return 128\n")
+    buf_push_str(h, "    \}\n    return ((s ^ (pi *% 2654435761)) % 1000003)\n\}\n")
+    buf_push_str(h, "pure fn _tw_farg(s: int, k: int, pi: int) float \{\n")
+    buf_push_str(h, "    if k < 11 \{\n")
+    buf_push_str(h, "        m = (k + pi) % 11\n")
+    buf_push_str(h, "        if m == 0 \{ return 0.0 \}\n        if m == 1 \{ return -0.0 \}\n        if m == 2 \{ return 1.0 \}\n")
+    buf_push_str(h, "        if m == 3 \{ return -1.0 \}\n        if m == 4 \{ return 0.5 \}\n        if m == 5 \{ return -0.5 \}\n")
+    buf_push_str(h, "        if m == 6 \{ return 1e-6 \}\n        if m == 7 \{ return 1e6 \}\n        if m == 8 \{ return 0.0 / 0.0 \}\n")
+    buf_push_str(h, "        if m == 9 \{ return 1.0 / 0.0 \}\n        return -1.0 / 0.0\n")
+    buf_push_str(h, "    \}\n    iv = ((s ^ (pi *% 1315423911)) & 16383) - 8192\n    return (iv as float) * 0.0125\n\}\n")
+    buf_push_str(h, "pure fn _tw_sarg(s: int, k: int, pi: int) str \{\n")
+    buf_push_str(h, "    m = (k + pi + (s & 15)) % 16\n")
+    buf_push_str(h, "    if m == 0 \{ return \"\" \}\n    if m == 1 \{ return \"0\" \}\n    if m == 2 \{ return \"127.0.0.1\" \}\n")
+    buf_push_str(h, "    if m == 3 \{ return \"0.0.0.0\" \}\n    if m == 4 \{ return \"255.255.255.255\" \}\n")
+    buf_push_str(h, "    if m == 5 \{ return \"01.2.3.4\" \}\n    if m == 6 \{ return \"256.0.0.1\" \}\n")
+    buf_push_str(h, "    if m == 7 \{ return \"1.2.3.4.\" \}\n    if m == 8 \{ return \"1..2.3\" \}\n")
+    buf_push_str(h, "    if m == 9 \{ return \"1.2.3.4.5\" \}\n    if m == 10 \{ return \"10.20.30.40\" \}\n")
+    buf_push_str(h, "    if m == 11 \{ return \"192.168.1.254\" \}\n    if m == 12 \{ return \"1.2.3\" \}\n")
+    buf_push_str(h, "    if m == 13 \{ return \"-1.2.3.4\" \}\n    if m == 14 \{ return \"hello world\" \}\n    return \"999.1.2.3\"\n\}\n")
+    buf_push_str(h, "fn _tw_barg(s: int, k: int, pi: int) bytes \{\n")
+    buf_push_str(h, "    n = 0\n")
+    buf_push_str(h, "    if k == 0 \{ n = 0 \}\n    elif k == 1 \{ n = 1 \}\n    elif k == 2 \{ n = 7 \}\n")
+    buf_push_str(h, "    elif k == 3 \{ n = 15 \}\n    elif k == 4 \{ n = 16 \}\n    elif k == 5 \{ n = 17 \}\n")
+    buf_push_str(h, "    elif k == 6 \{ n = 31 \}\n    elif k == 7 \{ n = 32 \}\n    elif k == 8 \{ n = 33 \}\n")
+    buf_push_str(h, "    elif k == 9 \{ n = 55 \}\n    elif k == 10 \{ n = 56 \}\n    elif k == 11 \{ n = 64 \}\n")
+    buf_push_str(h, "    elif k == 12 \{ n = 65 \}\n    elif k == 13 \{ n = 128 \}\n    elif k == 14 \{ n = 130 \}\n")
+    buf_push_str(h, "    else \{ n = ((s ^ (pi * 97)) & 127) \}\n")
+    buf_push_str(h, "    b = bytes_new(n + 4)\n    v = s ^ ((pi + 1) *% 6364136223846793005)\n")
+    buf_push_str(h, "    mode = k & 3\n")
+    buf_push_str(h, "    for bi in 0..n \{\n        v = _tw_next(v)\n")
+    buf_push_str(h, "        if mode == 1 \{ bytes_push(b, 35 + ((v & 63) % 55)) \}\n")
+    buf_push_str(h, "        elif mode == 2 and (k & 7) == 2 \{ bytes_push(b, 128) \}\n")
+    buf_push_str(h, "        else \{ bytes_push(b, v & 255) \}\n    \}\n    return b\n\}\n")
+    buf_push_str(h, "fn _tw_bclone(src_b: bytes) bytes \{\n    n = len(src_b)\n    out = bytes_new(n + 4)\n")
+    buf_push_str(h, "    for bi in 0..n \{ bytes_push(out, bytes_get(src_b, bi)) \}\n    return out\n\}\n")
+    buf_push_str(h, "fn _tw_f64_eq(a: float, b: float) bool \{\n")
+    buf_push_str(h, "    if a != a and b != b \{ return true \}\n")
+    buf_push_str(h, "    ba = bytes_new(8)\n    bb = bytes_new(8)\n")
+    buf_push_str(h, "    bytes_push_f64(ba, a)\n    bytes_push_f64(bb, b)\n")
+    buf_push_str(h, "    for i in 0..8 \{\n        if bytes_get(ba, i) != bytes_get(bb, i) \{ return false \}\n    \}\n    return true\n\}\n")
+    buf_push_str(h, "pure fn _tw_bytes_eq(a: bytes, b: bytes) bool \{\n")
+    buf_push_str(h, "    if len(a) != len(b) \{ return false \}\n    n = len(a)\n")
+    buf_push_str(h, "    for i in 0..n \{\n        if bytes_get(a, i) != bytes_get(b, i) \{ return false \}\n    \}\n    return true\n\}\n")
+    buf_push_str(h, "run \{\n    _tw_s = 1469598103934665603\n    _tw_checks = 0\n")
+
+    for fid in 0..fcnt {
+        if (tbl[714816 + fid] & 8) == 0 { continue }
+        rfid = tbl[716864 + fid]
+        if rfid < 0 { continue }
+        sb = 720000 + (fid * 8)
+        pc = tbl[sb]
+        rty = tbl[(fid * 6) + 3]
+
+        buf_push_str(h, "    for _tw_k in 0..")
+        buf_push_int(h, samp_n)
+        buf_push_str(h, " \{\n        _tw_s = _tw_next(_tw_s)\n")
+        for pi in 0..pc {
+            buf_push_str(h, "        _ta")
+            buf_push_int(h, pi)
+            buf_push_str(h, " = ")
+            twin_push_arg_expr(h, tbl[sb + 1 + pi], pi)
+            bytes_push(h, 10)
+        }
+        buf_push_str(h, "        _r_fast = ")
+        twin_push_fn_name(h, src, tbl, fid)
+        bytes_push(h, 40)
+        for pi in 0..pc {
+            if pi > 0 { buf_push_str(h, ", ") }
+            if tbl[sb + 1 + pi] == 3 {
+                buf_push_str(h, "_tw_bclone(_ta")
+                buf_push_int(h, pi)
+                bytes_push(h, 41)
+            } else {
+                buf_push_str(h, "_ta")
+                buf_push_int(h, pi)
+            }
+        }
+        buf_push_str(h, ")\n        _r_ref = ")
+        twin_push_fn_name(h, src, tbl, rfid)
+        bytes_push(h, 40)
+        for pi in 0..pc {
+            if pi > 0 { buf_push_str(h, ", ") }
+            if tbl[sb + 1 + pi] == 3 {
+                buf_push_str(h, "_tw_bclone(_ta")
+                buf_push_int(h, pi)
+                bytes_push(h, 41)
+            } else {
+                buf_push_str(h, "_ta")
+                buf_push_int(h, pi)
+            }
+        }
+        buf_push_str(h, ")\n")
+        if rty == 7 {
+            buf_push_str(h, "        if not _tw_f64_eq(_r_fast, _r_ref) \{\n")
+        } elif rty == 3 {
+            buf_push_str(h, "        if not _tw_bytes_eq(_r_fast, _r_ref) \{\n")
+        } else {
+            buf_push_str(h, "        if _r_fast != _r_ref \{\n")
+        }
+        if json_mode == 1 {
+            buf_push_str(h, "            print(\"\\\{\\\"ok\\\":false,\\\"divergences\\\":1,\\\"fast\\\":\\\"")
+            twin_push_fn_name(h, src, tbl, fid)
+            buf_push_str(h, "\\\",\\\"ref\\\":\\\"")
+            twin_push_fn_name(h, src, tbl, rfid)
+            buf_push_str(h, "\\\",\\\"case\\\":\{_tw_k\}\\\}\")\n            exit(1)\n        \}\n        _tw_checks += 1\n    \}\n")
+        } else {
+            buf_push_str(h, "            print(\"TWIN_DIVERGENCE ")
+            twin_push_fn_name(h, src, tbl, fid)
+            buf_push_str(h, " vs ")
+            twin_push_fn_name(h, src, tbl, rfid)
+            buf_push_str(h, " case=\{_tw_k\}\")\n            exit(1)\n        \}\n        _tw_checks += 1\n    \}\n")
+        }
+    }
+    if json_mode == 1 {
+        buf_push_str(h, "    print(\"\\\{\\\"ok\\\":true,\\\"pairs\\\":")
+        buf_push_int(h, pairs)
+        buf_push_str(h, ",\\\"checks\\\":\{_tw_checks\},\\\"divergences\\\":0\\\}\")\n")
+    } else {
+        buf_push_str(h, "    print(\"OK --prove --twin: verified ")
+        buf_push_int(h, pairs)
+        buf_push_str(h, " twin pair(s) (\{_tw_checks\} differential checks, 0 divergences)\")\n")
+    }
+    buf_push_str(h, "\}\n")
+
+    # H8: Place temp harness in dirname(in_path) so relative `use` imports resolve identically!
+    dir_end = -1
+    in_n = len(in_path)
+    for di in 0..in_n {
+        dc = str_byte(in_path, di)
+        if dc == 47 or dc == 92 { dir_end = di }
+    }
+    sp_prefix = ".spar_twin_"
+    if dir_end >= 0 {
+        sp_prefix = str_slice(in_path, 0, dir_end + 1) + ".spar_twin_"
+    }
+    tmp_sp = bytes_new(512)
+    buf_push_str(tmp_sp, sp_prefix)
+    buf_push_int(tmp_sp, sys_getpid())
+    buf_push_str(tmp_sp, ".spar")
+    tmp_bin = make_pid_tmp_path("/tmp/spar_twin_bin_")
+    wrc = fs_write_file(tmp_sp, h)
+    if wrc < 0 {
+        print("error: cannot write temporary twin harness")
+        return 1
+    }
+    self_exe = arg_at(0)
+    lim_t = [0, 0]
+    brc_a = [0]
+    bout = proc_exec(self_exe, [self_exe, "build", tmp_sp, "-o", tmp_bin], lim_t, brc_a)
+    _u1 = sys_unlink(tmp_sp)
+    if brc_a[0] != 0 {
+        print("error: twin harness build failed (rc={brc_a[0]}):")
+        print(bout)
+        _u2 = sys_unlink(tmp_bin)
+        return 1
+    }
+    rrc_a = [0]
+    rout = proc_exec(tmp_bin, [tmp_bin], lim_t, rrc_a)
+    _u3 = sys_unlink(tmp_bin)
+    if len(rout) > 0 {
+        rb = bytes_new(len(rout) + 1)
+        buf_push_str(rb, rout)
+        cli_write_stdout(rb)
+    }
+    if rrc_a[0] != 0 { return 1 }
+    return 0
+}
+
+# =============================================================================
+# Proof-Carrying Executables (PCE — Wave 11B Experiment 2A):
+#   `spar build --embed-proof=<file.sparp>` & `spar verify-binary [--json] <bin>`
+# Trailer layout appended after ELF64 (0 B overhead when --embed-proof omitted):
+#   [proof_bytes (P)] [code_sha256 (32 B)] [proof_sha256 (32 B)]
+#   ["SPARPRF1" (8 B)] [u64 orig_elf_len (8 B)] [u64 proof_len (8 B)]
+# =============================================================================
+
+pure fn pce_read_u16_le(b: bytes, off: int) int {
+    return bytes_get(b, off) | (bytes_get(b, off + 1) << 8)
+}
+
+pure fn pce_read_u32_le(b: bytes, off: int) int {
+    return (bytes_get(b, off) | (bytes_get(b, off + 1) << 8)) |
+           ((bytes_get(b, off + 2) << 16) | (bytes_get(b, off + 3) << 24))
+}
+
+pure fn pce_read_u64_le(b: bytes, off: int) int {
+    lo = pce_read_u32_le(b, off)
+    hi = pce_read_u32_le(b, off + 4)
+    return lo | (hi << 32)
+}
+
+pure fn pce_buf_push_hex(out: bytes, b: bytes, off: int, n: int) {
+    hex = "0123456789abcdef"
+    for i in 0..n {
+        v = bytes_get(b, off + i)
+        bytes_push(out, str_byte(hex, (v >> 4) & 15))
+        bytes_push(out, str_byte(hex, v & 15))
+    }
+}
+
+pure fn pce_is_valid_sparp(pf: bytes) bool {
+    pn = len(pf)
+    if pn < 64 or pn > 1048576 { return false }
+    if not slice_eq_str(pf, 0, 8, "SPARP001") { return false }
+    if pce_read_u32_le(pf, 8) != 1 { return false }
+    return true
+}
+
+fn pce_embed_proof_trailer(elf: bytes, proof_path: str) int {
+    pf = fs_read_nofollow(proof_path, 1048576)
+    if len(pf) < 0 { return -1 }
+    if not pce_is_valid_sparp(pf) { return -2 }
+    orig_len = len(elf)
+    plen = len(pf)
+    if orig_len < 64 { return -3 }
+    sha_k = ints_new(64)
+    sha_w = ints_new(64)
+    sha256_fill_k(sha_k)
+    dig_code = bytes_new(64)
+    dig_proof = bytes_new(64)
+    sha256_append_slice(elf, 0, orig_len, sha_k, sha_w, dig_code)
+    sha256_append_slice(pf, 0, plen, sha_k, sha_w, dig_proof)
+    bytes_copy_slice(elf, pf, 0, plen)
+    bytes_copy_slice(elf, dig_code, 0, 32)
+    bytes_copy_slice(elf, dig_proof, 0, 32)
+    buf_push_str(elf, "SPARPRF1")
+    push_u64(elf, orig_len)
+    push_u64(elf, plen)
+    return plen
+}
+
+fn pce_emit_fail(bin_path: str, json_mode: int, msg: str) int {
+    if json_mode == 1 {
+        out = bytes_new(256)
+        bytes_push(out, 123)
+        buf_push_str(out, "\"ok\":false,\"binary\":")
+        buf_push_json_str(out, bin_path)
+        buf_push_str(out, ",\"error\":")
+        buf_push_json_str(out, msg)
+        bytes_push(out, 125)
+        bytes_push(out, 10)
+        cli_write_stdout(out)
+    } else {
+        print("FAIL verify-binary: {msg} ({bin_path})")
+    }
+    return 1
+}
+
+fn run_spar_verify_binary(bin_path: str, json_mode: int) int {
+    raw = fs_read_nofollow(bin_path, 67108864)
+    n = len(raw)
+    if n < 0 {
+        return pce_emit_fail(bin_path, json_mode, "cannot read binary (missing, symlink, or >64MiB)")
+    }
+    if n < 152 {
+        return pce_emit_fail(bin_path, json_mode, "file too small to contain ELF64 + embedded proof")
+    }
+    foot_off = n - 24
+    if not slice_eq_str(raw, foot_off, 8, "SPARPRF1") {
+        return pce_emit_fail(bin_path, json_mode, "no embedded SPARPRF1 proof trailer found")
+    }
+    orig_len = pce_read_u64_le(raw, foot_off + 8)
+    plen = pce_read_u64_le(raw, foot_off + 16)
+    if (orig_len < 64 or orig_len >= n) or (plen < 64 or plen > 1048576) {
+        return pce_emit_fail(bin_path, json_mode, "invalid embedded proof dimensions")
+    }
+    if ((orig_len + plen) + 88) != n {
+        return pce_emit_fail(bin_path, json_mode, "trailer length mismatch or trailing bytes appended")
+    }
+    if (((bytes_get(raw, 0) != 127 or bytes_get(raw, 1) != 69) or (bytes_get(raw, 2) != 76 or bytes_get(raw, 3) != 70)) or
+        (bytes_get(raw, 4) != 2 or bytes_get(raw, 5) != 1)) or bytes_get(raw, 6) != 1 {
+        return pce_emit_fail(bin_path, json_mode, "not a valid little-endian ELF64 v1 binary")
+    }
+    e_type = pce_read_u16_le(raw, 16)
+    if e_type != 2 and e_type != 3 {
+        return pce_emit_fail(bin_path, json_mode, "ELF64 e_type must be ET_EXEC (2) or ET_DYN (3)")
+    }
+    e_mach = pce_read_u16_le(raw, 18)
+    arch_s = ""
+    if e_mach == 183 { arch_s = "aarch64" }
+    elif e_mach == 62 { arch_s = "x86_64" }
+    else {
+        return pce_emit_fail(bin_path, json_mode, "unsupported ELF64 e_machine (expected aarch64=183 or x86_64=62)")
+    }
+    e_phoff = pce_read_u64_le(raw, 32)
+    e_phent = pce_read_u16_le(raw, 54)
+    e_phnum = pce_read_u16_le(raw, 56)
+    if (e_phent != 56 or e_phnum == 0) or (e_phnum > 32 or e_phoff < 64) {
+        return pce_emit_fail(bin_path, json_mode, "malformed ELF64 program header table")
+    }
+    ph_bytes = e_phnum * 56
+    if e_phoff > orig_len or ph_bytes > (orig_len - e_phoff) {
+        return pce_emit_fail(bin_path, json_mode, "ELF64 program header table out of bounds")
+    }
+    wx_ok = 1
+    load_cnt = 0
+    for pi in 0..e_phnum {
+        po = e_phoff + (pi * 56)
+        p_type = pce_read_u32_le(raw, po)
+        p_flags = pce_read_u32_le(raw, po + 4)
+        p_off = pce_read_u64_le(raw, po + 8)
+        p_filesz = pce_read_u64_le(raw, po + 32)
+        p_memsz = pce_read_u64_le(raw, po + 40)
+        if p_filesz < 0 or p_off < 0 {
+            return pce_emit_fail(bin_path, json_mode, "negative ELF64 program header offset or size")
+        }
+        if p_filesz > 0 and (p_off > orig_len or p_filesz > (orig_len - p_off)) {
+            return pce_emit_fail(bin_path, json_mode, "ELF64 program header extends into proof trailer")
+        }
+        if p_type == 1 {
+            load_cnt += 1
+            if (p_flags & 3) == 3 { wx_ok = 0 }
+            if p_memsz < 0 or p_filesz > p_memsz {
+                return pce_emit_fail(bin_path, json_mode, "ELF64 PT_LOAD has p_filesz > p_memsz")
+            }
+        } elif p_type == 0x6474E551 {
+            # PT_GNU_STACK with PF_X (1) requests executable stack -> violates strict W^X
+            if (p_flags & 1) != 0 { wx_ok = 0 }
+        }
+    }
+    if load_cnt == 0 or wx_ok == 0 {
+        return pce_emit_fail(bin_path, json_mode, "ELF64 failed strict W^X check")
+    }
+    if not slice_eq_str(raw, orig_len, 8, "SPARP001") {
+        return pce_emit_fail(bin_path, json_mode, "embedded proof missing SPARP001 magic")
+    }
+    if pce_read_u32_le(raw, orig_len + 8) != 1 {
+        return pce_emit_fail(bin_path, json_mode, "unsupported embedded .sparp version")
+    }
+    sha_k = ints_new(64)
+    sha_w = ints_new(64)
+    sha256_fill_k(sha_k)
+    got_code = bytes_new(64)
+    got_proof = bytes_new(64)
+    sha256_append_slice(raw, 0, orig_len, sha_k, sha_w, got_code)
+    sha256_append_slice(raw, orig_len, plen, sha_k, sha_w, got_proof)
+    exp_code_off = orig_len + plen
+    exp_proof_off = exp_code_off + 32
+    diff_c = 0
+    diff_p = 0
+    for bi in 0..32 {
+        diff_c = diff_c | (bytes_get(got_code, bi) ^ bytes_get(raw, exp_code_off + bi))
+        diff_p = diff_p | (bytes_get(got_proof, bi) ^ bytes_get(raw, exp_proof_off + bi))
+    }
+    if diff_c != 0 {
+        return pce_emit_fail(bin_path, json_mode, "code SHA-256 mismatch (executable tampered)")
+    }
+    if diff_p != 0 {
+        return pce_emit_fail(bin_path, json_mode, "proof SHA-256 mismatch (embedded .sparp tampered)")
+    }
+    if json_mode == 1 {
+        out = bytes_new(512)
+        bytes_push(out, 123)
+        buf_push_str(out, "\"ok\":true,\"binary\":")
+        buf_push_json_str(out, bin_path)
+        buf_push_str(out, ",\"arch\":")
+        buf_push_json_str(out, arch_s)
+        buf_push_str(out, ",\"orig_elf_bytes\":")
+        buf_push_int(out, orig_len)
+        buf_push_str(out, ",\"proof_bytes\":")
+        buf_push_int(out, plen)
+        buf_push_str(out, ",\"wx_strict\":true,\"code_sha256\":\"")
+        pce_buf_push_hex(out, got_code, 0, 32)
+        buf_push_str(out, "\",\"proof_sha256\":\"")
+        pce_buf_push_hex(out, got_proof, 0, 32)
+        buf_push_str(out, "\"\}\n")
+        cli_write_stdout(out)
+    } else {
+        out_h = bytes_new(256)
+        buf_push_str(out_h, "OK verify-binary: ")
+        buf_push_str(out_h, bin_path)
+        buf_push_str(out_h, " (arch=")
+        buf_push_str(out_h, arch_s)
+        buf_push_str(out_h, ", elf=")
+        buf_push_int(out_h, orig_len)
+        buf_push_str(out_h, "B, sparp=")
+        buf_push_int(out_h, plen)
+        buf_push_str(out_h, "B, W^X=strict, code_sha256=")
+        pce_buf_push_hex(out_h, got_code, 0, 8)
+        buf_push_str(out_h, "...)\n")
+        cli_write_stdout(out_h)
+    }
+    return 0
+}
+
+# =============================================================================
+# Wave 16C: Supply-Chain Capability-Escalation Lock (`spar.lock` -> E0414)
+# =============================================================================
+# Verifies every imported module against `spar.lock` (auto-discovered beside the
+# entry file when st[115] > 0, or explicitly passed via `--lockfile=<path>`):
+#   Format: `<rel_path> <caps_csv_or_pure> <sha256_64hex>`
+# Fails closed with E0414 on:
+#   - symlink / unreadable / oversized / malformed `spar.lock`
+#   - unpinned imported module (not listed in `spar.lock`)
+#   - capability escalation: `(decl_mask | granted_mask) & ~pinned_mask != 0`
+#   - SHA-256 content tampering (raw on-disk bytes hashed in `lower.spar` before lowering)
+
+pure fn lock_hex_nibble(c: int) int {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 97 and c <= 102 { return (c - 97) + 10 }
+    return -1
+}
+
+pure fn lock_scan_mod_decl_mask(src: bytes, toks: [int], t_start: int, t_end: int) int {
+    dmask = 0
+    i = t_start
+    for i < t_end {
+        k = toks[i * 4]
+        if k == 76 {
+            for (i < t_end and toks[i * 4] != 1) and toks[i * 4] != 0 { i += 1 }
+            continue
+        }
+        if k == 10 {
+            if (i + 1) < t_end and toks[(i + 1) * 4] == 60 {
+                i += 1
+                continue
+            }
+            i += 1
+            for i < t_end and toks[i * 4] == 2 {
+                p1 = toks[(i * 4) + 1]
+                l1 = toks[(i * 4) + 2]
+                p2 = 0
+                l2 = 0
+                i += 1
+                if (i + 1) < t_end and toks[i * 4] == 66 {
+                    i += 1
+                    p2 = toks[(i * 4) + 1]
+                    l2 = toks[(i * 4) + 2]
+                    i += 1
+                }
+                bit = effect_bit(src, p1, l1, p2, l2)
+                dmask = dmask | bit
+                if bit == 32 and (i < t_end and toks[i * 4] == 3) { i += 1 }
+                if i < t_end and toks[i * 4] == 60 {
+                    for i < t_end and toks[i * 4] != 61 { i += 1 }
+                    if i < t_end and toks[i * 4] == 61 { i += 1 }
+                }
+                if i < t_end and toks[i * 4] == 67 {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        i += 1
+    }
+    return dmask
+}
+
+fn verify_spar_lock(st: [int], src: bytes, strb: bytes, toks: [int], tbl: [int], in_path: str, lock_override: str) {
+    mod_cnt = st[115]
+    explicit = 0
+    lpath = ""
+    if len(lock_override) > 0 {
+        explicit = 1
+        lpath = lock_override
+    } elif mod_cnt > 0 {
+        in_l = len(in_path)
+        dlen = 0
+        for k in 0..in_l {
+            if str_byte(in_path, k) == 47 or str_byte(in_path, k) == 92 { dlen = k + 1 }
+        }
+        pb = bytes_new(dlen + 16)
+        for k in 0..dlen { bytes_push(pb, str_byte(in_path, k)) }
+        bytes_push_str(pb, "spar.lock")
+        lpath = bytes_take_str(pb)
+    } else {
+        return
+    }
+
+    lraw = fs_read_nofollow(lpath, 1048576)
+    lerr = fs_last_errno()
+    if lerr != 0 {
+        if lerr == 2 and explicit == 0 { return }
+        add_diag(st, tbl, 414, 4, 0, 1)
+        return
+    }
+    ln = len(lraw)
+    # Reject embedded NUL bytes anywhere in lockfile
+    for ni in 0..ln {
+        if bytes_get(lraw, ni) == 0 {
+            add_diag(st, tbl, 414, 4, 0, 1)
+            return
+        }
+    }
+
+    # Parse lock entries (max 256): each entry stores (poff, plen, cap_mask, h0, h1, h2, h3)
+    ent_cnt = 0
+    ent_poff = ints_new(256)
+    ent_plen = ints_new(256)
+    ent_mask = ints_new(256)
+    ent_h = ints_new(1024)
+
+    p = 0
+    for p < ln {
+        ls = p
+        for p < ln and bytes_get(lraw, p) != 10 { p += 1 }
+        le = p
+        if p < ln { p += 1 }
+        if le > ls and bytes_get(lraw, le - 1) == 13 { le -= 1 }
+        # Skip empty lines and '#' comments
+        if le == ls { continue }
+        if bytes_get(lraw, ls) == 35 { continue }
+        # Strict 3 space-separated tokens: <mod_path> <caps> <sha256_64hex>
+        if ent_cnt >= 256 {
+            add_diag(st, tbl, 414, 4, 0, 1)
+            return
+        }
+        q = ls
+        f0s = q
+        for q < le and bytes_get(lraw, q) != 32 {
+            bc = bytes_get(lraw, q)
+            if bc < 33 or bc > 126 {
+                add_diag(st, tbl, 414, 4, 0, 1)
+                return
+            }
+            q += 1
+        }
+        f0e = q
+        if f0e <= f0s or q >= le {
+            add_diag(st, tbl, 414, 4, 0, 1)
+            return
+        }
+        # Reject leading '/', backslash, or '..' path traversal in lockfile key
+        if bytes_get(lraw, f0s) == 47 {
+            add_diag(st, tbl, 414, 4, 0, 1)
+            return
+        }
+        for pi in f0s..f0e {
+            bc = bytes_get(lraw, pi)
+            if bc == 92 {
+                add_diag(st, tbl, 414, 4, 0, 1)
+                return
+            }
+            if bc == 46 and ((pi + 1) < f0e and bytes_get(lraw, pi + 1) == 46) {
+                add_diag(st, tbl, 414, 4, 0, 1)
+                return
+            }
+        }
+        q += 1 # single space separator
+        f1s = q
+        for q < le and bytes_get(lraw, q) != 32 { q += 1 }
+        f1e = q
+        if f1e <= f1s or q >= le {
+            add_diag(st, tbl, 414, 4, 0, 1)
+            return
+        }
+        pmask = parse_lock_caps_strict(lraw, f1s, f1e)
+        if pmask < 0 {
+            add_diag(st, tbl, 414, 4, 0, 1)
+            return
+        }
+        q += 1 # single space separator
+        f2s = q
+        f2e = le
+        if (f2e - f2s) != 64 {
+            add_diag(st, tbl, 414, 4, 0, 1)
+            return
+        }
+        # Parse 64 lowercase hex chars into 4 big-endian 64-bit words
+        for wi in 0..4 {
+            wv = 0
+            for hi in 0..16 {
+                nib = lock_hex_nibble(bytes_get(lraw, f2s + (wi * 16) + hi))
+                if nib < 0 {
+                    add_diag(st, tbl, 414, 4, 0, 1)
+                    return
+                }
+                wv = (wv << 4) | nib
+            }
+            ints_set(ent_h, (ent_cnt * 4) + wi, wv)
+        }
+        # Reject duplicate module path entries in lockfile
+        f0l = f0e - f0s
+        for di in 0..ent_cnt {
+            if ent_plen[di] == f0l {
+                deq = 1
+                doff = ent_poff[di]
+                for k in 0..f0l {
+                    if bytes_get(lraw, doff + k) != bytes_get(lraw, f0s + k) {
+                        deq = 0
+                        break
+                    }
+                }
+                if deq == 1 {
+                    add_diag(st, tbl, 414, 4, 0, 1)
+                    return
+                }
+            }
+        }
+        ints_set(ent_poff, ent_cnt, f0s)
+        ints_set(ent_plen, ent_cnt, f0l)
+        ints_set(ent_mask, ent_cnt, pmask)
+        ent_cnt += 1
+    }
+
+    # Verify every imported module against parsed lockfile entries
+    for mi in 0..mod_cnt {
+        mb = 147456 + (mi * 8)
+        m_poff = tbl[778640 + (mi * 2)]
+        m_plen = tbl[778640 + (mi * 2) + 1]
+        m_upos = tbl[778704 + mi]
+        m_decl = lock_scan_mod_decl_mask(src, toks, tbl[mb + 3], tbl[mb + 4])
+        m_eff = m_decl | tbl[mb + 2]
+        m_hb = 778512 + (mi * 4)
+
+        found = -1
+        for ei in 0..ent_cnt {
+            if ent_plen[ei] == m_plen {
+                meq = 1
+                eoff = ent_poff[ei]
+                for k in 0..m_plen {
+                    if bytes_get(lraw, eoff + k) != bytes_get(strb, m_poff + k) {
+                        meq = 0
+                        break
+                    }
+                }
+                if meq == 1 {
+                    found = ei
+                    break
+                }
+            }
+        }
+        if found < 0 {
+            add_diag(st, tbl, 414, 4, m_upos, 3)
+            continue
+        }
+        pin_m = ent_mask[found]
+        if (m_eff & (~pin_m)) != 0 {
+            add_diag(st, tbl, 414, 4, m_upos, 3)
+            continue
+        }
+        ehb = found * 4
+        if ((tbl[m_hb] != ent_h[ehb] or tbl[m_hb + 1] != ent_h[ehb + 1]) or
+            (tbl[m_hb + 2] != ent_h[ehb + 2] or tbl[m_hb + 3] != ent_h[ehb + 3])) {
+            add_diag(st, tbl, 414, 4, m_upos, 3)
+            continue
+        }
+    }
+}

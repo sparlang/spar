@@ -1,0 +1,1507 @@
+# tools/spar_bootstrap_verify.spar — Pure-SparLang Native Bootstrap & Verification Engine
+# Zero C, Zero LLVM, Zero Xcode, Zero Python, Zero Perl, Zero otool/readelf/ldd/od/shasum.
+# Lives strictly outside `bin/spar` (0 B compiler bloat).
+#
+# Replaces the verification, 3-stage fixed-point hashing, atomic install, native smoke,
+# and live Darwin Seatbelt / Linux W^X verification logic of:
+#   - scripts/bootstrap_macos_arm64.sh
+#   - scripts/bootstrap_x86_64.sh
+#
+# Modes (mutually exclusive):
+#   --seed=<path> [--target=macos-arm64|x86_64|aarch64] [--install=<path> | --verify-only]
+#                 [--work-dir=<path>] [--allow-stage4] [--skip-smokes]
+#   --check-macho=<path>   (cross-platform structural Mach-O 64 verifier; full bootstrap also runs codesign --strict)
+#   --check-elf=<path> [--target=x86_64|aarch64]
+
+allow stdout
+allow fs.read
+allow fs.write
+allow alloc
+allow proc
+allow env
+allow clock
+allow rand
+
+use tools/spar_principles_core
+use std/crypto allow alloc
+use std/path_safe
+
+# ---- Pure String & Path Helpers (0 allow) ----
+
+pure fn bv_str_eq(a: str, b: str) bool {
+    if len(a) != len(b) { return false }
+    for i in 0..len(a) {
+        if str_byte(a, i) != str_byte(b, i) { return false }
+    }
+    return true
+}
+
+pure fn bv_starts_with(s: str, prefix: str) bool {
+    pn = len(prefix)
+    if len(s) < pn { return false }
+    for i in 0..pn {
+        if str_byte(s, i) != str_byte(prefix, i) { return false }
+    }
+    return true
+}
+
+pure fn bv_ends_with(s: str, suffix: str) bool {
+    sn = len(s)
+    xn = len(suffix)
+    if sn < xn { return false }
+    off = sn - xn
+    for i in 0..xn {
+        if str_byte(s, off + i) != str_byte(suffix, i) { return false }
+    }
+    return true
+}
+
+pure fn bv_str_contains(hay: str, needle: str) bool {
+    hn = len(hay)
+    nn = len(needle)
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    c0 = str_byte(needle, 0)
+    lim = hn - nn + 1
+    for i in 0..lim {
+        if str_byte(hay, i) == c0 {
+            ok = true
+            for j in 1..nn {
+                if str_byte(hay, i + j) != str_byte(needle, j) {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return true }
+        }
+    }
+    return false
+}
+
+pure fn bv_trim_crlf(s: str) str {
+    n = len(s)
+    for n > 0 {
+        c = str_byte(s, n - 1)
+        if c == 10 or c == 13 { n -= 1 }
+        else { break }
+    }
+    return str_slice(s, 0, n)
+}
+
+pure fn bv_first_line(s: str) str {
+    n = len(s)
+    for i in 0..n {
+        c = str_byte(s, i)
+        if c == 10 or c == 13 {
+            return str_slice(s, 0, i)
+        }
+    }
+    return s
+}
+
+pure fn bv_trim_trailing_seps(p: str) str {
+    n = len(p)
+    for n > 1 {
+        c = str_byte(p, n - 1)
+        if c == 47 or c == 92 { n -= 1 }
+        else { break }
+    }
+    return str_slice(p, 0, n)
+}
+
+pure fn bv_join(dir: str, name: str) str {
+    t = bv_trim_trailing_seps(dir)
+    if bv_str_eq(t, "/") { return "/" + name }
+    return t + "/" + name
+}
+
+pure fn bv_parent_dir(p: str) str {
+    trimmed = bv_trim_trailing_seps(p)
+    n = len(trimmed)
+    idx = n - 1
+    for idx >= 0 {
+        c = str_byte(trimmed, idx)
+        if c == 47 or c == 92 {
+            if idx == 0 { return "/" }
+            return str_slice(trimmed, 0, idx)
+        }
+        idx -= 1
+    }
+    return "."
+}
+
+# Validate a path that will be interpolated inside a generated Spar double-quoted string literal
+# AND passed to Seatbelt `allow fs.read("...")` (`sbpl_validate_path`).
+# Rejects `"`, `\`, `{`, `}`, control chars, root `"/"`, `"//"`, `"/./"` / trailing `"/."`,
+# and any path_cli_is_safe / blocked-sys-root failure.
+pure fn bv_is_safe_spar_literal_path(p: str) bool {
+    if not path_cli_is_safe(p) { return false }
+    if path_is_blocked_sys_root(p) { return false }
+    t = bv_trim_trailing_seps(p)
+    n = len(t)
+    if n == 0 or n > 1024 { return false }
+    if bv_str_eq(t, "/") or bv_str_eq(t, ".") { return false }
+    for i in 0..n {
+        c = str_byte(t, i)
+        if c == 34 or c == 92 { return false }
+        if c == 123 or c == 125 { return false }
+        if c < 32 or c == 127 { return false }
+        if c == 47 and (i + 1) < n and str_byte(t, i + 1) == 47 { return false }
+    }
+    if bv_str_contains(t, "/./") or bv_ends_with(t, "/.") or bv_starts_with(t, "./") { return false }
+    return true
+}
+
+# Validate any host path argument (allows safe absolute/relative paths; blocks control/UNC/traversal/sys roots).
+pure fn bv_is_safe_host_path(p: str) bool {
+    if not path_cli_is_safe(p) { return false }
+    if path_is_blocked_sys_root(p) { return false }
+    return true
+}
+
+# Target codes: 0 = unknown, 1 = aarch64 (Linux), 2 = x86_64 (Linux), 3 = macos-arm64
+pure fn bv_parse_target(s: str) int {
+    if bv_str_eq(s, "aarch64") or bv_str_eq(s, "linux-aarch64") { return 1 }
+    if bv_str_eq(s, "x86_64") or bv_str_eq(s, "linux-x86_64") { return 2 }
+    if bv_str_eq(s, "macos-arm64") { return 3 }
+    return 0
+}
+
+pure fn bv_detect_target_from_bytes(b: bytes) int {
+    if len(b) >= 20 and bytes_get(b, 0) == 0x7F and bytes_get(b, 1) == 69 and bytes_get(b, 2) == 76 and bytes_get(b, 3) == 70 {
+        em = pr_u16_le(b, 18)
+        if em == 183 { return 1 }
+        if em == 62 { return 2 }
+    }
+    if len(b) >= 8 and pr_u32_le(b, 0) == 0xFEEDFACF and pr_u32_le(b, 4) == 0x0100000C {
+        return 3
+    }
+    return 0
+}
+
+pure fn bv_target_flag(tgt: int) str {
+    if tgt == 1 { return "--target=aarch64" }
+    if tgt == 2 { return "--target=x86_64" }
+    if tgt == 3 { return "--target=macos-arm64" }
+    return ""
+}
+
+pure fn bv_target_label(tgt: int) str {
+    if tgt == 1 { return "aarch64" }
+    if tgt == 2 { return "x86_64" }
+    if tgt == 3 { return "macos-arm64" }
+    return "unknown"
+}
+
+pure fn bv_elf_machine_for_target(tgt: int) int {
+    if tgt == 1 { return 183 }
+    if tgt == 2 { return 62 }
+    return 0
+}
+
+pure fn bv_min_hello_floor_bytes(tgt: int) int {
+    if tgt == 1 { return 680 }
+    if tgt == 2 { return 568 }
+    return 0
+}
+
+pure fn bv_is_bin_spar_tail(p: str) bool {
+    if bv_str_eq(p, "bin/spar") or bv_str_eq(p, "./bin/spar") { return true }
+    if bv_ends_with(p, "/bin/spar") { return true }
+    return false
+}
+
+pure fn bv_macho_err_text(code: int) str {
+    if code == 201 { return "Not Mach-O 64 (bad MH_MAGIC_64 or truncated header)" }
+    if code == 202 { return "Not arm64 MH_EXECUTE Mach-O" }
+    if code == 203 { return "Invalid Mach-O load command table header" }
+    if code == 204 { return "Corrupt or misaligned Mach-O load command" }
+    if code == 205 { return "Unexpected dynamic library dependency (expected ONLY /usr/lib/libSystem.B.dylib)" }
+    if code == 206 { return "Mach-O W^X violation or invalid LC_SEGMENT_64" }
+    if code == 207 { return "Missing __text or forbidden raw svc #imm16 instruction in executable section" }
+    if code == 208 { return "Missing or invalid LC_CODE_SIGNATURE" }
+    if code == 209 { return "Invalid LC_CODE_SIGNATURE SuperBlob" }
+    if code == 210 { return "Missing CSSLOT_CODEDIRECTORY in LC_CODE_SIGNATURE" }
+    if code == 211 { return "Unexpected _sandbox_init bloat in non-sandboxed binary" }
+    if code == 212 { return "Missing Seatbelt SBPL / _sandbox_init in --sandbox binary" }
+    return "Mach-O verification failed"
+}
+
+pure fn bv_elf_err_text(code: int) str {
+    if code == 101 { return "Not ELF64 (bad magic or truncated header)" }
+    if code == 102 { return "Not little-endian ELF64 ET_EXEC" }
+    if code == 103 { return "Unexpected ELF e_machine architecture" }
+    if code == 104 { return "Invalid ELF program header table" }
+    if code == 105 { return "Forbidden PT_INTERP dynamic loader segment" }
+    if code == 106 { return "Forbidden PT_DYNAMIC segment (binary is dynamically linked)" }
+    if code == 107 { return "Strict W^X violation (RWE segment or executable PT_GNU_STACK)" }
+    return "ELF64 verification failed"
+}
+
+# ---- Impure I/O, Process, Hashing, Cleanup & Verification Helpers ----
+
+fn bv_str_bytes(s: str) bytes {
+    b = bytes_new(len(s))
+    bytes_push_str(b, s)
+    return b
+}
+
+fn bv_rand_hex16() str {
+    rb = bytes_new(16)
+    got = rand_bytes(rb, 16)
+    if got != 16 or len(rb) != 16 { return "" }
+    return bytes_to_hex(rb)
+}
+
+fn bv_bound_path_env(path_s: str, max_len: int) str {
+    if len(path_s) <= max_len { return path_s }
+    cut = max_len
+    for cut > 0 {
+        if str_byte(path_s, cut) == 58 { break }
+        cut -= 1
+    }
+    if cut <= 0 { return str_slice(path_s, 0, max_len) }
+    return str_slice(path_s, 0, cut)
+}
+
+fn bv_build_child_env()[str] {
+    path_raw = sanitize(env_get("PATH") or "")
+    path_env = bv_bound_path_env(path_raw, 4080)
+    home_env = sanitize(env_get("HOME") or "")
+    spar_home_env = sanitize(env_get("SPAR_HOME") or "")
+    if len(home_env) > 0 and len(home_env) <= 4000 {
+        if len(spar_home_env) > 0 and len(spar_home_env) <= 4000 {
+            return ["PATH=" + path_env, "HOME=" + home_env, "SPAR_HOME=" + spar_home_env]
+        }
+        return ["PATH=" + path_env, "HOME=" + home_env]
+    }
+    if len(spar_home_env) > 0 and len(spar_home_env) <= 4000 {
+        return ["PATH=" + path_env, "SPAR_HOME=" + spar_home_env]
+    }
+    return ["PATH=" + path_env]
+}
+
+fn bv_run(bin: str, argv: [str], envp: [str], timeout_s: int, rc_out: [int]) str {
+    ints_set(rc_out, 0, -1)
+    raw = proc_exec_env(bin, argv, envp, [0, timeout_s], rc_out)
+    return sanitize(raw)
+}
+
+fn bv_read_bin_nofollow(path: str, max_sz: int) bytes {
+    raw = fs_read_nofollow(path, max_sz)
+    if len(raw) <= 0 { return bytes_new(0) }
+    return sanitize(raw)
+}
+
+fn bv_sha256_hex_bytes(data: bytes) str {
+    return bytes_to_hex(sha256_bytes(data))
+}
+
+fn bv_cleanup_flat_dir(dir_path: str) {
+    if len(dir_path) <= 1 or fs_is_symlink(dir_path) { return }
+    entries = fs_list_dir(dir_path)
+    for i in 0..len(entries) {
+        name = entries[i]
+        if path_child_name_is_safe(name) {
+            _ = fs_unlink(bv_join(dir_path, name))
+        }
+    }
+    _ = fs_rmdir(dir_path)
+}
+
+fn bv_verify_codesign(bin_path: str, envp: [str], rc_out: [int]) int {
+    cs_out = bv_run("/usr/bin/codesign", ["/usr/bin/codesign", "--verify", "--strict", "--verbose", "--", bin_path], envp, 30, rc_out)
+    if rc_out[0] != 0 {
+        print("[ERROR] codesign --verify --strict failed for " + bin_path + " (rc=" + int_to_str(rc_out[0]) + "): " + bv_first_line(cs_out))
+        return 1
+    }
+    return 0
+}
+
+fn bv_verify_macho_bytes(data: bytes, label: str, check_sandbox: int, check_nosb_bloat: int) int {
+    if len(data) <= 0 {
+        print("[ERROR] Empty or unreadable Mach-O data for " + label)
+        return 1
+    }
+    mrc = pr_verify_macho_arm64(data, check_sandbox, check_nosb_bloat)
+    if mrc != 0 {
+        print("[ERROR] Mach-O structural verification failed for " + label + " (code=" + int_to_str(mrc) + "): " + bv_macho_err_text(mrc))
+        return 1
+    }
+    return 0
+}
+
+fn bv_verify_macho_file(bin_path: str, check_sandbox: int, check_nosb_bloat: int, envp: [str], rc_out: [int]) int {
+    data = bv_read_bin_nofollow(bin_path, 33554432)
+    if len(data) <= 0 {
+        print("[ERROR] Failed to read Mach-O (missing, unreadable, symlink, or >32 MiB): " + bin_path)
+        return 1
+    }
+    if bv_verify_macho_bytes(data, bin_path, check_sandbox, check_nosb_bloat) != 0 { return 1 }
+    return bv_verify_codesign(bin_path, envp, rc_out)
+}
+
+fn bv_verify_elf_bytes(data: bytes, label: str, expected_mach: int) int {
+    if len(data) <= 0 {
+        print("[ERROR] Empty or unreadable ELF64 data for " + label)
+        return 1
+    }
+    erc = pr_verify_elf64(data, expected_mach)
+    if erc != 0 {
+        print("[ERROR] ELF64 structural verification failed for " + label + " (code=" + int_to_str(erc) + "): " + bv_elf_err_text(erc))
+        return 1
+    }
+    return 0
+}
+
+fn bv_verify_elf_file(bin_path: str, expected_mach: int) int {
+    data = bv_read_bin_nofollow(bin_path, 33554432)
+    if len(data) <= 0 {
+        print("[ERROR] Failed to read ELF64 (missing, unreadable, symlink, or >32 MiB): " + bin_path)
+        return 1
+    }
+    return bv_verify_elf_bytes(data, bin_path, expected_mach)
+}
+
+fn bv_write_src_excl(path: str, content: str) int {
+    b = bv_str_bytes(content)
+    wr = fs_create_excl_nofollow(path, b)
+    if wr != len(b) {
+        print("[ERROR] Failed to create source file (O_EXCL|O_NOFOLLOW): " + path)
+        return 1
+    }
+    return 0
+}
+
+fn bv_build_and_verify_mac(compiler: str, src_path: str, out_bin: str, sandbox: int, check_nosb_bloat: int, envp: [str], rc_out: [int]) int {
+    out = ""
+    if sandbox == 1 {
+        out = bv_run(compiler, [compiler, "build", src_path, "--target=macos-arm64", "--sandbox", "-o", out_bin], envp, 120, rc_out)
+    } else {
+        out = bv_run(compiler, [compiler, "build", src_path, "--target=macos-arm64", "-o", out_bin], envp, 120, rc_out)
+    }
+    if rc_out[0] != 0 {
+        print("[ERROR] Build failed for " + src_path + " (rc=" + int_to_str(rc_out[0]) + "): " + bv_first_line(out))
+        return 1
+    }
+    return bv_verify_macho_file(out_bin, sandbox, check_nosb_bloat, envp, rc_out)
+}
+
+fn bv_run_mac_smoke(compiler: str, label: str, src_path: str, work_dir: str, run_id: str, envp: [str], rc_out: [int]) int {
+    out_bin = bv_join(work_dir, label + "_" + run_id)
+    if bv_build_and_verify_mac(compiler, src_path, out_bin, 0, 1, envp, rc_out) != 0 {
+        _ = fs_unlink(out_bin)
+        return 1
+    }
+    sz = fs_stat_size(out_bin)
+    run_out = bv_run(out_bin, [out_bin], envp, 60, rc_out)
+    _ = fs_unlink(out_bin)
+    if rc_out[0] != 0 {
+        print("[ERROR] Smoke " + label + " exited rc=" + int_to_str(rc_out[0]) + ": " + bv_first_line(run_out))
+        return 1
+    }
+    print("[spar-macos-arm64] PASS: " + label + " (" + int_to_str(sz) + " B Mach-O) -> " + bv_first_line(run_out))
+    return 0
+}
+
+fn bv_run_mac_smokes(compiler: str, work_dir: str, run_id: str, envp: [str], rc_out: [int]) int {
+    print("")
+    print("[spar-macos-arm64] Running native Apple Silicon example smoke tests...")
+    if bv_run_mac_smoke(compiler, "ex_floats_and_math", "examples/floats_and_math.spar", work_dir, run_id, envp, rc_out) != 0 { return 1 }
+    if bv_run_mac_smoke(compiler, "ex_records_and_packing", "examples/records_and_packing.spar", work_dir, run_id, envp, rc_out) != 0 { return 1 }
+    if bv_run_mac_smoke(compiler, "ex_algorithms", "examples/algorithms.spar", work_dir, run_id, envp, rc_out) != 0 { return 1 }
+
+    print("")
+    print("[spar-macos-arm64] Running native Apple Silicon stdlib smoke tests (crypto, x509, kv, provenance)...")
+
+    # std/crypto (SHA-256 + BLAKE3 + ML-DSA-65)
+    src_crypto = bv_join(work_dir, "smoke_crypto_" + run_id + ".spar")
+    code_crypto = "allow stdout\nallow alloc\nuse std/crypto allow alloc\n\nrun \{\n" +
+        "    h = sha256_hex(\"spar-macos\")\n" +
+        "    b = blake3_hex(\"spar-macos\")\n" +
+        "    xi = sha256_str(\"seed-ml-dsa-65\")\n" +
+        "    rnd = bytes_new(32)\n" +
+        "    for i in 0..32 \{ bytes_push(rnd, 0) \}\n" +
+        "    pk = bytes_new(1952)\n" +
+        "    sk = bytes_new(4032)\n" +
+        "    rc = ml_dsa_65_keygen(xi, pk, sk)\n" +
+        "    if (rc != 0) or ((len(pk) != 1952) or (len(sk) != 4032)) \{ exit(1) \}\n" +
+        "    msg = str_to_bytes(\"hello-pqc-macos\")\n" +
+        "    ctx = bytes_new(0)\n" +
+        "    sig = ml_dsa_65_sign(sk, msg, ctx, rnd) catch e \{ bytes_new(0) \}\n" +
+        "    if (len(sig) != 3309) or (not ml_dsa_65_verify(pk, msg, ctx, sig)) \{ exit(2) \}\n" +
+        "    print(\"std/crypto OK: sha256=\" + int_to_str(len(h)) + \" blake3=\" + int_to_str(len(b)) + \" ml-dsa-65=\" + int_to_str(len(sig)))\n" +
+        "\}\n"
+    if bv_write_src_excl(src_crypto, code_crypto) != 0 { return 1 }
+    r1 = bv_run_mac_smoke(compiler, "std_crypto", src_crypto, work_dir, run_id, envp, rc_out)
+    _ = fs_unlink(src_crypto)
+    if r1 != 0 { return 1 }
+
+    # std/x509
+    src_x509 = bv_join(work_dir, "smoke_x509_" + run_id + ".spar")
+    code_x509 = "allow stdout\nallow alloc\nuse std/x509 allow alloc\n\nrun \{\n" +
+        "    raw = x509_b64_decode(\"U3Bhcg==\") catch e \{ bytes_new(0) \}\n" +
+        "    if len(raw) != 4 \{ exit(1) \}\n" +
+        "    packed = bytes_new(64)\n" +
+        "    x509_pack_push_der(packed, raw)\n" +
+        "    cnt = x509_pack_count(packed) catch e \{ -1 \}\n" +
+        "    if cnt != 1 \{ exit(2) \}\n" +
+        "    got = x509_pack_get(packed, 0) catch e \{ bytes_new(0) \}\n" +
+        "    if len(got) != 4 \{ exit(3) \}\n" +
+        "    print(\"std/x509 OK: b64_len=\" + int_to_str(len(raw)) + \" pack_count=\" + int_to_str(cnt))\n" +
+        "\}\n"
+    if bv_write_src_excl(src_x509, code_x509) != 0 { return 1 }
+    r2 = bv_run_mac_smoke(compiler, "std_x509", src_x509, work_dir, run_id, envp, rc_out)
+    _ = fs_unlink(src_x509)
+    if r2 != 0 { return 1 }
+
+    # std/kv
+    kv_dir = bv_join(work_dir, "kv_db_" + run_id)
+    if fs_mkdir(kv_dir) != 0 {
+        print("[ERROR] Failed to create kv_db dir: " + kv_dir)
+        return 1
+    }
+    _ = fs_chmod(kv_dir, 448)
+    src_kv = bv_join(work_dir, "smoke_kv_" + run_id + ".spar")
+    code_kv = "allow stdout\nallow alloc\nallow fs.read\nallow fs.write\nuse std/kv allow alloc, fs.read, fs.write\n\nrun \{\n" +
+        "    db = kv_open(\"" + kv_dir + "\") catch e \{ exit(1) \}\n" +
+        "    _p = kv_put(db, \"platform\", \"macos-arm64\")\n" +
+        "    v = kv_get(db, \"platform\") or \"missing\"\n" +
+        "    if v != \"macos-arm64\" \{ exit(2) \}\n" +
+        "    _c = kv_compact(db)\n" +
+        "    print(\"std/kv OK: get=\" + v + \" count=\" + int_to_str(kv_count(db)))\n" +
+        "\}\n"
+    if bv_write_src_excl(src_kv, code_kv) != 0 {
+        bv_cleanup_flat_dir(kv_dir)
+        return 1
+    }
+    r3 = bv_run_mac_smoke(compiler, "std_kv", src_kv, work_dir, run_id, envp, rc_out)
+    _ = fs_unlink(src_kv)
+    bv_cleanup_flat_dir(kv_dir)
+    if r3 != 0 { return 1 }
+
+    # std/provenance
+    art_bin = bv_join(work_dir, "artifact_" + run_id + ".bin")
+    art_json = bv_join(work_dir, "artifact_" + run_id + ".sparprov.json")
+    src_prov = bv_join(work_dir, "smoke_prov_" + run_id + ".spar")
+    code_prov = "allow stdout\nallow alloc\nallow fs.read\nallow fs.write\n" +
+        "use std/crypto allow alloc\nuse std/provenance allow alloc, fs.read, fs.write\n\nrun \{\n" +
+        "    _w = fs_create_excl_nofollow(\"" + art_bin + "\", str_to_bytes(\"spar-macos-artifact-v1\"))\n" +
+        "    h = prov_hash_file(\"" + art_bin + "\") catch e \{ exit(1) \}\n" +
+        "    m = ProvenanceManifest(\n" +
+        "        schema_version: \"spar.provenance/v1\",\n" +
+        "        subject: \"macos-arm64-smoke\",\n" +
+        "        binary_blake3: h,\n" +
+        "        model_blake3: \"\",\n" +
+        "        input_blake3: \"\",\n" +
+        "        output_blake3: \"\",\n" +
+        "        clean_rows: 1,\n" +
+        "        quarantined_rows: 0,\n" +
+        "        sig_alg: \"\",\n" +
+        "        pubkey_hex: \"\",\n" +
+        "        sig_hex: \"\"\n" +
+        "    )\n" +
+        "    xi = sha256_str(\"prov-macos-seed\")\n" +
+        "    rnd = bytes_new(32)\n" +
+        "    for i in 0..32 \{ bytes_push(rnd, 0) \}\n" +
+        "    pk = bytes_new(1952)\n" +
+        "    sk = bytes_new(4032)\n" +
+        "    if ml_dsa_65_keygen(xi, pk, sk) != 0 \{ exit(2) \}\n" +
+        "    signed = prov_sign_ml_dsa_65(m, sk, pk, rnd) catch e \{ exit(3) \}\n" +
+        "    _wr = prov_write_file(\"" + art_json + "\", signed) catch e \{ exit(4) \}\n" +
+        "    verified = prov_verify_file(\"" + art_json + "\", bytes_to_hex(pk), true) catch e \{ exit(5) \}\n" +
+        "    if verified.subject != \"macos-arm64-smoke\" \{ exit(6) \}\n" +
+        "    print(\"std/provenance OK: alg=\" + verified.sig_alg + \" subject=\" + verified.subject)\n" +
+        "\}\n"
+    if bv_write_src_excl(src_prov, code_prov) != 0 { return 1 }
+    r4 = bv_run_mac_smoke(compiler, "std_provenance", src_prov, work_dir, run_id, envp, rc_out)
+    _ = fs_unlink(src_prov)
+    _ = fs_unlink(art_bin)
+    _ = fs_unlink(art_json)
+    if r4 != 0 { return 1 }
+
+    return 0
+}
+
+fn bv_run_mac_seatbelt_tests(compiler: str, work_dir: str, run_id: str, envp: [str], rc_out: [int]) int {
+    print("")
+    print("[spar-macos-arm64] Running LIVE Apple Silicon Darwin Seatbelt (--sandbox) kernel enforcement tests...")
+
+    # Always place Seatbelt /tmp probes inside a private 0700 directory under /tmp/ (never directly in /tmp)
+    sb_base = work_dir
+    created_sb_base = 0
+    if not bv_starts_with(work_dir, "/tmp/") {
+        sb_tag = bv_rand_hex16()
+        if len(sb_tag) != 32 {
+            print("[ERROR] CSPRNG failure creating Seatbelt probe dir")
+            return 1
+        }
+        sb_base = "/tmp/spar_sb_priv_" + sb_tag
+        if fs_mkdir(sb_base) != 0 {
+            print("[ERROR] Failed to create private Seatbelt dir: " + sb_base)
+            return 1
+        }
+        if fs_chmod(sb_base, 448) != 0 {
+            _ = fs_rmdir(sb_base)
+            print("[ERROR] Failed to chmod 0700 private Seatbelt dir: " + sb_base)
+            return 1
+        }
+        created_sb_base = 1
+    }
+
+    # 8a. Sandboxed hello (allow stdout, --sandbox)
+    t8a = bv_rand_hex16()
+    s8a = bv_join(work_dir, "sb_hello_" + t8a + ".spar")
+    b8a = bv_join(work_dir, "sb_hello_bin_" + t8a)
+    if len(t8a) != 32 or bv_write_src_excl(s8a, "allow stdout\nrun \{\n    print(\"hello\")\n\}\n") != 0 {
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        return 1
+    }
+    if bv_build_and_verify_mac(compiler, s8a, b8a, 1, 0, envp, rc_out) != 0 {
+        _ = fs_unlink(s8a)
+        _ = fs_unlink(b8a)
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        return 1
+    }
+    sz8a = fs_stat_size(b8a)
+    o8a = bv_trim_crlf(bv_run(b8a, [b8a], envp, 30, rc_out))
+    _ = fs_unlink(s8a)
+    _ = fs_unlink(b8a)
+    if rc_out[0] != 0 or (not bv_str_eq(o8a, "hello")) {
+        print("[ERROR] Seatbelt sandboxed hello failed (rc=" + int_to_str(rc_out[0]) + ", out='" + o8a + "')")
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        return 1
+    }
+    print("[spar-macos-arm64] PASS: seatbelt_hello (" + int_to_str(sz8a) + " B Mach-O, --sandbox) -> " + o8a)
+
+    # 8b. Sandboxed path-scoped fs.read("/tmp"): reading /tmp succeeds, reading /etc/hosts DENIED
+    t8b = bv_rand_hex16()
+    sb_ok_file = bv_join(sb_base, "spar_sb_ok_" + t8b + ".txt")
+    if len(t8b) != 32 or bv_write_src_excl(sb_ok_file, "seatbelt-ok") != 0 {
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        return 1
+    }
+    s8b = bv_join(work_dir, "sb_fs_read_" + t8b + ".spar")
+    b8b = bv_join(work_dir, "sb_fs_read_bin_" + t8b)
+    code8b = "allow stdout\nallow alloc\nallow fs.read(\"/tmp\")\n\nrun \{\n" +
+        "    ok = fs_read(\"" + sb_ok_file + "\")\n" +
+        "    if len(ok) != 11 \{ exit(11) \}\n" +
+        "    if str_slice(ok, 0, 11) != \"seatbelt-ok\" \{ exit(12) \}\n" +
+        "    denied = fs_read(\"/etc/hosts\")\n" +
+        "    if len(denied) >= 0 \{ exit(13) \}\n" +
+        "    print(\"seatbelt-fs-read OK (allowed=/tmp denied=/etc/hosts)\")\n" +
+        "\}\n"
+    if bv_write_src_excl(s8b, code8b) != 0 {
+        _ = fs_unlink(sb_ok_file)
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        return 1
+    }
+    if bv_build_and_verify_mac(compiler, s8b, b8b, 1, 0, envp, rc_out) != 0 {
+        _ = fs_unlink(s8b)
+        _ = fs_unlink(b8b)
+        _ = fs_unlink(sb_ok_file)
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        return 1
+    }
+    sz8b = fs_stat_size(b8b)
+    o8b = bv_trim_crlf(bv_run(b8b, [b8b], envp, 30, rc_out))
+    _ = fs_unlink(b8b)
+    if rc_out[0] != 0 {
+        _ = fs_unlink(s8b)
+        _ = fs_unlink(sb_ok_file)
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        print("[ERROR] seatbelt_fs_read failed rc=" + int_to_str(rc_out[0]) + ": " + o8b)
+        return 1
+    }
+    print("[spar-macos-arm64] PASS: seatbelt_fs_read (" + int_to_str(sz8b) + " B Mach-O, --sandbox) -> " + o8b)
+
+    # 8h (reusing s8b & sb_ok_file before unlinking). Path-scoped allow fs.read("/tmp") WITHOUT --sandbox
+    b8h = bv_join(work_dir, "nosb_fs_read_bin_" + t8b)
+    if bv_build_and_verify_mac(compiler, s8b, b8h, 0, 0, envp, rc_out) != 0 {
+        _ = fs_unlink(s8b)
+        _ = fs_unlink(b8h)
+        _ = fs_unlink(sb_ok_file)
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        return 1
+    }
+    sz8h = fs_stat_size(b8h)
+    o8h = bv_trim_crlf(bv_run(b8h, [b8h], envp, 30, rc_out))
+    _ = fs_unlink(s8b)
+    _ = fs_unlink(b8h)
+    _ = fs_unlink(sb_ok_file)
+    if rc_out[0] != 0 {
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        print("[ERROR] scoped_fs_read_no_sandbox failed rc=" + int_to_str(rc_out[0]) + ": " + o8h)
+        return 1
+    }
+    print("[spar-macos-arm64] PASS: scoped_fs_read_no_sandbox (" + int_to_str(sz8h) + " B Mach-O, Landlock-parity) -> " + o8h)
+
+    # 8c. Sandboxed path-scoped fs.write("/tmp") + fs.read("/tmp") using O_EXCL|O_NOFOLLOW
+    t8c = bv_rand_hex16()
+    sb_rw_file = bv_join(sb_base, "spar_sb_rw_" + t8c + ".txt")
+    s8c = bv_join(work_dir, "sb_fs_rw_" + t8c + ".spar")
+    b8c = bv_join(work_dir, "sb_fs_rw_bin_" + t8c)
+    code8c = "allow stdout\nallow alloc\nallow fs.read(\"/tmp\")\nallow fs.write(\"/tmp\")\n\nrun \{\n" +
+        "    msg = bytes_new(8)\n" +
+        "    bytes_push(msg, 114)\n" +
+        "    bytes_push(msg, 119)\n" +
+        "    bytes_push(msg, 45)\n" +
+        "    bytes_push(msg, 111)\n" +
+        "    bytes_push(msg, 107)\n" +
+        "    wrc = fs_create_excl_nofollow(\"" + sb_rw_file + "\", msg)\n" +
+        "    if wrc != 5 \{ exit(21) \}\n" +
+        "    got = fs_read(\"" + sb_rw_file + "\")\n" +
+        "    if len(got) != 5 \{ exit(22) \}\n" +
+        "    if str_slice(got, 0, 5) != \"rw-ok\" \{ exit(23) \}\n" +
+        "    denied = fs_read(\"/etc/hosts\")\n" +
+        "    if len(denied) >= 0 \{ exit(24) \}\n" +
+        "    print(\"seatbelt-fs-rw OK (wrote+read /tmp, denied=/etc/hosts)\")\n" +
+        "\}\n"
+    if len(t8c) != 32 or bv_write_src_excl(s8c, code8c) != 0 {
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        return 1
+    }
+    if bv_build_and_verify_mac(compiler, s8c, b8c, 1, 0, envp, rc_out) != 0 {
+        _ = fs_unlink(s8c)
+        _ = fs_unlink(b8c)
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        return 1
+    }
+    sz8c = fs_stat_size(b8c)
+    o8c = bv_trim_crlf(bv_run(b8c, [b8c], envp, 30, rc_out))
+    _ = fs_unlink(s8c)
+    _ = fs_unlink(b8c)
+    _ = fs_unlink(sb_rw_file)
+    if rc_out[0] != 0 {
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        print("[ERROR] seatbelt_fs_rw failed rc=" + int_to_str(rc_out[0]) + ": " + o8c)
+        return 1
+    }
+    print("[spar-macos-arm64] PASS: seatbelt_fs_rw (" + int_to_str(sz8c) + " B Mach-O, --sandbox) -> " + o8c)
+
+    # 8d. Sandboxed nested subdir under /tmp symlink
+    t8d = bv_rand_hex16()
+    sb_sub_dir = bv_join(sb_base, "spar_sb_sub_" + t8d)
+    if len(t8d) != 32 or fs_mkdir(sb_sub_dir) != 0 {
+        print("[ERROR] Failed to create Seatbelt nested dir: " + sb_sub_dir)
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        return 1
+    }
+    _ = fs_chmod(sb_sub_dir, 448)
+    sb_sub_file = bv_join(sb_sub_dir, "ok.txt")
+    if bv_write_src_excl(sb_sub_file, "nested-ok") != 0 {
+        bv_cleanup_flat_dir(sb_sub_dir)
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        return 1
+    }
+    s8d = bv_join(work_dir, "sb_fs_nested_" + t8d + ".spar")
+    b8d = bv_join(work_dir, "sb_fs_nested_bin_" + t8d)
+    code8d = "allow stdout\nallow alloc\nallow fs.read(\"" + sb_sub_dir + "\")\n\nrun \{\n" +
+        "    ok = fs_read(\"" + sb_sub_file + "\")\n" +
+        "    if len(ok) != 9 \{ exit(31) \}\n" +
+        "    if str_slice(ok, 0, 9) != \"nested-ok\" \{ exit(32) \}\n" +
+        "    denied = fs_read(\"/etc/hosts\")\n" +
+        "    if len(denied) >= 0 \{ exit(33) \}\n" +
+        "    print(\"seatbelt-fs-nested OK (allowed=" + sb_sub_dir + ", denied=/etc/hosts)\")\n" +
+        "\}\n"
+    if bv_write_src_excl(s8d, code8d) != 0 {
+        bv_cleanup_flat_dir(sb_sub_dir)
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        return 1
+    }
+    if bv_build_and_verify_mac(compiler, s8d, b8d, 1, 0, envp, rc_out) != 0 {
+        _ = fs_unlink(s8d)
+        _ = fs_unlink(b8d)
+        bv_cleanup_flat_dir(sb_sub_dir)
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        return 1
+    }
+    sz8d = fs_stat_size(b8d)
+    o8d = bv_trim_crlf(bv_run(b8d, [b8d], envp, 30, rc_out))
+    _ = fs_unlink(s8d)
+    _ = fs_unlink(b8d)
+    bv_cleanup_flat_dir(sb_sub_dir)
+    if rc_out[0] != 0 {
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        print("[ERROR] seatbelt_fs_nested failed rc=" + int_to_str(rc_out[0]) + ": " + o8d)
+        return 1
+    }
+    print("[spar-macos-arm64] PASS: seatbelt_fs_nested (" + int_to_str(sz8d) + " B Mach-O, --sandbox) -> " + o8d)
+
+    # 8e. Sandboxed unscoped fs.write WITHOUT fs.read (inside private 0700 dir with fresh CSPRNG name)
+    t8e = bv_rand_hex16()
+    sb_wonly_file = bv_join(sb_base, "spar_sb_wonly_" + t8e + ".txt")
+    s8e = bv_join(work_dir, "sb_wonly_" + t8e + ".spar")
+    b8e = bv_join(work_dir, "sb_wonly_bin_" + t8e)
+    code8e = "allow stdout\nallow alloc\nallow fs.write\n\nrun \{\n" +
+        "    msg = bytes_new(4)\n" +
+        "    bytes_push(msg, 119)\n" +
+        "    bytes_push(msg, 111)\n" +
+        "    bytes_push(msg, 107)\n" +
+        "    wrc = fs_write_file(\"" + sb_wonly_file + "\", msg)\n" +
+        "    if wrc != 3 \{ exit(41) \}\n" +
+        "    print(\"seatbelt-write-only OK (wrote " + sb_wonly_file + ")\")\n" +
+        "\}\n"
+    if len(t8e) != 32 or bv_write_src_excl(s8e, code8e) != 0 {
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        return 1
+    }
+    if bv_build_and_verify_mac(compiler, s8e, b8e, 1, 0, envp, rc_out) != 0 {
+        _ = fs_unlink(s8e)
+        _ = fs_unlink(b8e)
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        return 1
+    }
+    sz8e = fs_stat_size(b8e)
+    o8e = bv_trim_crlf(bv_run(b8e, [b8e], envp, 30, rc_out))
+    wonly_read = bv_read_bin_nofollow(sb_wonly_file, 64)
+    _ = fs_unlink(s8e)
+    _ = fs_unlink(b8e)
+    _ = fs_unlink(sb_wonly_file)
+    if rc_out[0] != 0 or len(wonly_read) != 3 or (not bv_str_eq(str_slice(wonly_read, 0, 3), "wok")) {
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        print("[ERROR] seatbelt_write_only failed (rc=" + int_to_str(rc_out[0]) + ", bytes=" + int_to_str(len(wonly_read)) + ")")
+        return 1
+    }
+    print("[spar-macos-arm64] PASS: seatbelt_write_only (" + int_to_str(sz8e) + " B Mach-O, --sandbox) -> " + o8e)
+
+    # 8f. Sandboxed sys_cores() and sys_ram_mb() (sysctl-read)
+    t8f = bv_rand_hex16()
+    s8f = bv_join(work_dir, "sb_sysinfo_" + t8f + ".spar")
+    b8f = bv_join(work_dir, "sb_sysinfo_bin_" + t8f)
+    code8f = "allow stdout\n\nrun \{\n" +
+        "    c = sys_cores()\n" +
+        "    m = sys_ram_mb()\n" +
+        "    if c <= 0 \{ exit(51) \}\n" +
+        "    if m <= 0 \{ exit(52) \}\n" +
+        "    print(\"seatbelt-sysinfo OK (cores=\" + int_to_str(c) + \" ram_mb=\" + int_to_str(m) + \")\")\n" +
+        "\}\n"
+    if len(t8f) != 32 or bv_write_src_excl(s8f, code8f) != 0 {
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        return 1
+    }
+    if bv_build_and_verify_mac(compiler, s8f, b8f, 1, 0, envp, rc_out) != 0 {
+        _ = fs_unlink(s8f)
+        _ = fs_unlink(b8f)
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        return 1
+    }
+    sz8f = fs_stat_size(b8f)
+    o8f = bv_trim_crlf(bv_run(b8f, [b8f], envp, 30, rc_out))
+    _ = fs_unlink(s8f)
+    _ = fs_unlink(b8f)
+    if rc_out[0] != 0 {
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        print("[ERROR] seatbelt_sysinfo failed rc=" + int_to_str(rc_out[0]) + ": " + o8f)
+        return 1
+    }
+    print("[spar-macos-arm64] PASS: seatbelt_sysinfo (" + int_to_str(sz8f) + " B Mach-O, --sandbox) -> " + o8f)
+
+    # 8g. Sandboxed scoped allow proc("/bin/echo")
+    t8g = bv_rand_hex16()
+    s8g = bv_join(work_dir, "sb_proc_echo_" + t8g + ".spar")
+    b8g = bv_join(work_dir, "sb_proc_echo_bin_" + t8g)
+    code8g = "allow stdout\nallow alloc\nallow proc(\"/bin/echo\")\n\nrun \{\n" +
+        "    lim = ints_new(2)\n" +
+        "    ints_set(lim, 0, 0)\n" +
+        "    ints_set(lim, 1, 5)\n" +
+        "    rc_box = ints_new(1)\n" +
+        "    out = proc_exec(\"/bin/echo\", [\"echo\", \"seatbelt-proc-ok\"], lim, rc_box)\n" +
+        "    if rc_box[0] != 0 \{ exit(61) \}\n" +
+        "    if len(out) < 16 \{ exit(62) \}\n" +
+        "    if str_slice(out, 0, 16) != \"seatbelt-proc-ok\" \{ exit(63) \}\n" +
+        "    print(\"seatbelt-proc-echo OK (\" + str_slice(out, 0, 16) + \")\")\n" +
+        "\}\n"
+    if len(t8g) != 32 or bv_write_src_excl(s8g, code8g) != 0 {
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        return 1
+    }
+    if bv_build_and_verify_mac(compiler, s8g, b8g, 1, 0, envp, rc_out) != 0 {
+        _ = fs_unlink(s8g)
+        _ = fs_unlink(b8g)
+        if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+        return 1
+    }
+    sz8g = fs_stat_size(b8g)
+    o8g = bv_trim_crlf(bv_run(b8g, [b8g], envp, 30, rc_out))
+    _ = fs_unlink(s8g)
+    _ = fs_unlink(b8g)
+    if created_sb_base == 1 { bv_cleanup_flat_dir(sb_base) }
+    if rc_out[0] != 0 {
+        print("[ERROR] seatbelt_proc_echo failed rc=" + int_to_str(rc_out[0]) + ": " + o8g)
+        return 1
+    }
+    print("[spar-macos-arm64] PASS: seatbelt_proc_echo (" + int_to_str(sz8g) + " B Mach-O, --sandbox) -> " + o8g)
+
+    return 0
+}
+
+fn bv_run_linux_smokes(compiler: str, tgt: int, work_dir: str, run_id: str, envp: [str], rc_out: [int]) int {
+    tgt_flag = bv_target_flag(tgt)
+    tgt_lbl = bv_target_label(tgt)
+    want_mach = bv_elf_machine_for_target(tgt)
+    want_sz = bv_min_hello_floor_bytes(tgt)
+
+    min_src = "benchmarks/site_bench/hello_bench/hello.spar"
+    created_tmp_src = 0
+    if fs_stat_size(min_src) <= 0 {
+        min_src = bv_join(work_dir, "min_hello_" + run_id + ".spar")
+        if bv_write_src_excl(min_src, "allow stdout\n\nrun \{\n    print(\"hello\")\n\}\n") != 0 { return 1 }
+        created_tmp_src = 1
+    }
+    min_bin = bv_join(work_dir, "min_hello_bin_" + run_id)
+    b_out = bv_run(compiler, [compiler, "build", min_src, tgt_flag, "-o", min_bin], envp, 60, rc_out)
+    if created_tmp_src == 1 { _ = fs_unlink(min_src) }
+    if rc_out[0] != 0 {
+        _ = fs_unlink(min_bin)
+        print("[ERROR] Minimal hello build failed rc=" + int_to_str(rc_out[0]) + ": " + bv_first_line(b_out))
+        return 1
+    }
+    h_data = bv_read_bin_nofollow(min_bin, 1048576)
+    h_sz = len(h_data)
+    if want_sz > 0 and h_sz != want_sz {
+        _ = fs_unlink(min_bin)
+        print("[ERROR] Minimal " + tgt_lbl + " hello size mismatch: expected " + int_to_str(want_sz) + " B, got " + int_to_str(h_sz) + " B")
+        return 1
+    }
+    erc = pr_verify_elf64(h_data, want_mach)
+    if erc != 0 {
+        _ = fs_unlink(min_bin)
+        print("[ERROR] Minimal hello ELF64 check failed (code=" + int_to_str(erc) + "): " + bv_elf_err_text(erc))
+        return 1
+    }
+    h_out = bv_trim_crlf(bv_run(min_bin, [min_bin], envp, 30, rc_out))
+    _ = fs_unlink(min_bin)
+    if rc_out[0] != 0 or (not bv_str_eq(h_out, "hello")) {
+        print("[ERROR] Minimal hello exec failed (rc=" + int_to_str(rc_out[0]) + ", out='" + h_out + "')")
+        return 1
+    }
+    print("[spar-" + tgt_lbl + "] PASS: Minimal " + tgt_lbl + " hello verified (" + int_to_str(h_sz) + " B, static zero-libc, strict W^X, output='hello')")
+    return 0
+}
+
+fn bv_maybe_backup_existing_bin_spar(install_path: str, tgt: int) int {
+    if not bv_is_bin_spar_tail(install_path) { return 0 }
+    # Only back up when installing inside a Spar repo checkout (parent of bin/ contains stage1/spar1.spar)
+    bin_dir = bv_parent_dir(install_path)
+    repo_dir = bv_parent_dir(bin_dir)
+    if fs_stat_size(bv_join(repo_dir, "stage1/spar1.spar")) <= 0 { return 0 }
+    if fs_is_symlink(install_path) {
+        print("[ERROR] Refusing to overwrite symlink install path: " + install_path)
+        return 1
+    }
+    existing = bv_read_bin_nofollow(install_path, 33554432)
+    if len(existing) < 20 { return 0 }
+    is_elf = bytes_get(existing, 0) == 0x7F and bytes_get(existing, 1) == 69 and bytes_get(existing, 2) == 76 and bytes_get(existing, 3) == 70
+    if not is_elf { return 0 }
+    prev_mach = pr_u16_le(existing, 18)
+    bak_path = ""
+    if tgt == 3 and prev_mach == 183 {
+        bak_path = bv_join(bin_dir, "spar.linux-aarch64.bak")
+    } elif tgt == 3 and prev_mach == 62 {
+        bak_path = bv_join(bin_dir, "spar.linux-x86_64.bak")
+    } elif tgt == 2 and prev_mach == 183 {
+        bak_path = bv_join(bin_dir, "spar.aarch64.bak")
+    } elif tgt == 1 and prev_mach == 62 {
+        bak_path = bv_join(bin_dir, "spar.x86_64.bak")
+    }
+    if len(bak_path) == 0 { return 0 }
+    # Atomic O_CREAT|O_EXCL|O_NOFOLLOW write (eliminates pre-check TOCTOU & 0-byte abort)
+    wr = fs_create_excl_nofollow(bak_path, existing)
+    if wr == -5 or wr == -2 {
+        print("[spar-" + bv_target_label(tgt) + "] Keeping existing backup " + bak_path)
+        return 0
+    }
+    if wr != len(existing) {
+        print("[ERROR] Failed to write no-clobber backup: " + bak_path)
+        return 1
+    }
+    _ = fs_chmod(bak_path, 493)
+    print("[spar-" + bv_target_label(tgt) + "] Backed up previous bin/spar -> " + bak_path)
+    return 0
+}
+
+fn bv_print_usage() {
+    print("usage: spar-bootstrap-verify --seed=<path> [--target=macos-arm64|x86_64|aarch64] [--install=<path> | --verify-only] [--work-dir=<path>] [--allow-stage4] [--skip-smokes]")
+    print("       spar-bootstrap-verify --check-macho=<path>   (cross-platform structural Mach-O 64 check; bootstrap mode also runs codesign --strict)")
+    print("       spar-bootstrap-verify --check-elf=<path> [--target=x86_64|aarch64]")
+}
+
+# ---- Pure Unit Examples (`spar test --sandbox tools/spar_bootstrap_verify.spar`) ----
+
+example bv_str_eq {
+    bv_str_eq("macos-arm64", "macos-arm64") == true
+    bv_str_eq("macos-arm64", "x86_64") == false
+}
+
+example bv_parse_target {
+    bv_parse_target("aarch64") == 1
+    bv_parse_target("x86_64") == 2
+    bv_parse_target("macos-arm64") == 3
+    bv_parse_target("invalid") == 0
+}
+
+example bv_parent_dir {
+    bv_str_eq(bv_parent_dir("/tmp/a/b"), "/tmp/a") == true
+    bv_str_eq(bv_parent_dir("bin/spar"), "bin") == true
+    bv_str_eq(bv_parent_dir("spar"), ".") == true
+    bv_str_eq(bv_parent_dir("/spar"), "/") == true
+}
+
+example bv_join {
+    bv_str_eq(bv_join("/", "spar"), "/spar") == true
+    bv_str_eq(bv_join("/tmp/work/", "s1"), "/tmp/work/s1") == true
+}
+
+example bv_is_safe_spar_literal_path {
+    bv_is_safe_spar_literal_path("/tmp/spar_mac_boot_abc123") == true
+    bv_is_safe_spar_literal_path("/") == false
+    bv_is_safe_spar_literal_path("/tmp/./foo") == false
+    bv_is_safe_spar_literal_path("/tmp/a//b") == false
+    bv_is_safe_spar_literal_path("/tmp/bad\"quote") == false
+    bv_is_safe_spar_literal_path("/tmp/bad\{brace\}") == false
+    bv_is_safe_spar_literal_path("/tmp/../etc/passwd") == false
+    bv_is_safe_spar_literal_path("/dev/null") == false
+}
+
+example bv_is_bin_spar_tail {
+    bv_is_bin_spar_tail("bin/spar") == true
+    bv_is_bin_spar_tail("./bin/spar") == true
+    bv_is_bin_spar_tail("/repo/bin/spar") == true
+    bv_is_bin_spar_tail("bin/spar-macos-arm64") == false
+}
+
+run {
+    t0 = clock_ns()
+    seed_path = ""
+    install_path = ""
+    work_dir_arg = ""
+    check_macho_path = ""
+    check_elf_path = ""
+    tgt = 0
+    verify_only = 0
+    allow_stage4 = 0
+    skip_smokes = 0
+    has_seed = 0
+    has_install = 0
+    has_macho = 0
+    has_elf = 0
+
+    ac = arg_count()
+    i = 1
+    for i < ac {
+        a = sanitize(arg_at(i))
+        if bv_str_eq(a, "--help") or bv_str_eq(a, "-h") {
+            bv_print_usage()
+            exit(0)
+        } elif bv_str_eq(a, "--verify-only") {
+            verify_only = 1
+        } elif bv_str_eq(a, "--allow-stage4") {
+            allow_stage4 = 1
+        } elif bv_str_eq(a, "--skip-smokes") {
+            skip_smokes = 1
+        } elif bv_starts_with(a, "--seed=") {
+            seed_path = str_slice(a, 7, len(a))
+            if len(seed_path) == 0 {
+                print("[ERROR] Empty value for --seed=")
+                exit(2)
+            }
+            has_seed = 1
+        } elif bv_starts_with(a, "--install=") {
+            install_path = str_slice(a, 10, len(a))
+            if len(install_path) == 0 {
+                print("[ERROR] Empty value for --install=")
+                exit(2)
+            }
+            has_install = 1
+        } elif bv_starts_with(a, "--work-dir=") {
+            work_dir_arg = str_slice(a, 11, len(a))
+            if len(work_dir_arg) == 0 {
+                print("[ERROR] Empty value for --work-dir=")
+                exit(2)
+            }
+        } elif bv_starts_with(a, "--target=") {
+            t_str = str_slice(a, 9, len(a))
+            tgt = bv_parse_target(t_str)
+            if tgt == 0 {
+                print("[ERROR] Unknown --target value: " + t_str)
+                exit(2)
+            }
+        } elif bv_starts_with(a, "--check-macho=") {
+            check_macho_path = str_slice(a, 14, len(a))
+            if len(check_macho_path) == 0 {
+                print("[ERROR] Empty value for --check-macho=")
+                exit(2)
+            }
+            has_macho = 1
+        } elif bv_starts_with(a, "--check-elf=") {
+            check_elf_path = str_slice(a, 12, len(a))
+            if len(check_elf_path) == 0 {
+                print("[ERROR] Empty value for --check-elf=")
+                exit(2)
+            }
+            has_elf = 1
+        } else {
+            print("[ERROR] Unknown argument: " + a)
+            bv_print_usage()
+            exit(2)
+        }
+        i += 1
+    }
+
+    mode_cnt = has_seed + has_macho + has_elf
+    if mode_cnt > 1 {
+        print("[ERROR] Conflicting modes: specify only one of --seed=, --check-macho=, or --check-elf=")
+        exit(2)
+    }
+    if verify_only == 1 and has_install == 1 {
+        print("[ERROR] Conflicting flags: --install= and --verify-only are mutually exclusive")
+        exit(2)
+    }
+
+    # Mode A: Standalone cross-platform pure-SparLang structural Mach-O 64 verifier
+    if has_macho == 1 {
+        if not bv_is_safe_host_path(check_macho_path) {
+            print("[ERROR] Unsafe --check-macho path: " + check_macho_path)
+            exit(2)
+        }
+        mb = bv_read_bin_nofollow(check_macho_path, 33554432)
+        if len(mb) <= 0 {
+            print("[ERROR] Cannot read Mach-O file (missing, unreadable, symlink, or >32 MiB): " + check_macho_path)
+            exit(1)
+        }
+        mrc = pr_verify_macho_arm64(mb, 0, 0)
+        if mrc != 0 {
+            print("[ERROR] " + bv_macho_err_text(mrc) + " (code=" + int_to_str(mrc) + ")")
+            exit(1)
+        }
+        print("/usr/lib/libSystem.B.dylib")
+        exit(0)
+    }
+
+    # Mode B: Standalone pure-SparLang structural ELF64 verifier
+    if has_elf == 1 {
+        if not bv_is_safe_host_path(check_elf_path) {
+            print("[ERROR] Unsafe --check-elf path: " + check_elf_path)
+            exit(2)
+        }
+        eb = bv_read_bin_nofollow(check_elf_path, 33554432)
+        if len(eb) <= 0 {
+            print("[ERROR] Cannot read ELF file (missing, unreadable, symlink, or >32 MiB): " + check_elf_path)
+            exit(1)
+        }
+        want_m = bv_elf_machine_for_target(tgt)
+        erc = pr_verify_elf64(eb, want_m)
+        if erc != 0 {
+            print("[ERROR] " + bv_elf_err_text(erc) + " (code=" + int_to_str(erc) + ")")
+            exit(1)
+        }
+        print("ELF64 OK (static zero-libc, strict W^X, " + int_to_str(len(eb)) + " B)")
+        exit(0)
+    }
+
+    # Mode C: Full 3-stage bootstrap, verification, durable atomic install & native smokes
+    if has_seed == 0 {
+        print("[ERROR] Missing required --seed=<path>")
+        bv_print_usage()
+        exit(2)
+    }
+    if not bv_is_safe_host_path(seed_path) {
+        print("[ERROR] Unsafe --seed path: " + seed_path)
+        exit(2)
+    }
+    if has_install == 1 {
+        if (not bv_is_safe_host_path(install_path)) or bv_str_eq(install_path, "/") or bv_ends_with(install_path, "/") {
+            print("[ERROR] Unsafe --install path: " + install_path)
+            exit(2)
+        }
+    }
+    if fs_stat_size("stage1/spar1.spar") <= 0 {
+        print("[ERROR] Missing stage1/spar1.spar — run from the Spar repository root.")
+        exit(1)
+    }
+
+    envp = bv_build_child_env()
+    rc_buf = ints_new(2)
+
+    # Read & verify seed bytes IN MEMORY (eliminating seed read-vs-exec TOCTOU)
+    seed_bytes = bv_read_bin_nofollow(seed_path, 33554432)
+    if len(seed_bytes) <= 0 {
+        print("[ERROR] Seed binary missing, unreadable, symlink, or >32 MiB: " + seed_path)
+        exit(1)
+    }
+    det_tgt = bv_detect_target_from_bytes(seed_bytes)
+    if tgt == 0 {
+        tgt = det_tgt
+    }
+    if tgt == 0 {
+        print("[ERROR] Cannot detect target from seed binary: " + seed_path)
+        exit(1)
+    }
+    if det_tgt != tgt {
+        print("[ERROR] Seed binary format does not match --target=" + bv_target_label(tgt) + ": " + seed_path)
+        exit(1)
+    }
+    tgt_lbl = bv_target_label(tgt)
+    tgt_flag = bv_target_flag(tgt)
+
+    if tgt == 3 {
+        print("[spar-macos-arm64] Verifying seed Mach-O signature and dylib purity: " + seed_path)
+        if bv_verify_macho_bytes(seed_bytes, seed_path, 0, 0) != 0 { exit(1) }
+    } else {
+        if bv_verify_elf_bytes(seed_bytes, seed_path, bv_elf_machine_for_target(tgt)) != 0 { exit(1) }
+    }
+
+    # Prepare CSPRNG run_id & private 0700 scratch directory
+    run_id = bv_rand_hex16()
+    if len(run_id) != 32 {
+        print("[ERROR] CSPRNG failure generating temp run_id")
+        exit(2)
+    }
+    work_dir = ""
+    created_work_dir = 0
+    if len(work_dir_arg) > 0 {
+        if not bv_is_safe_spar_literal_path(work_dir_arg) {
+            print("[ERROR] Unsafe --work-dir path (invalid chars, root, dot/slash, or traversal): " + work_dir_arg)
+            exit(2)
+        }
+        work_dir = bv_trim_trailing_seps(work_dir_arg)
+        if fs_is_symlink(work_dir) {
+            print("[ERROR] Refusing symlink --work-dir: " + work_dir)
+            exit(2)
+        }
+        if not fs_is_dir(work_dir) {
+            print("[ERROR] --work-dir does not exist or is not a directory: " + work_dir)
+            exit(2)
+        }
+    } else {
+        work_dir = "/tmp/spar_boot_" + run_id
+        if fs_mkdir(work_dir) != 0 {
+            print("[ERROR] Failed to create private work dir: " + work_dir)
+            exit(1)
+        }
+        if fs_chmod(work_dir, 448) != 0 {
+            _ = fs_rmdir(work_dir)
+            print("[ERROR] Failed to chmod 0700 private work dir: " + work_dir)
+            exit(1)
+        }
+        created_work_dir = 1
+    }
+
+    # Stage verified seed_bytes into private 0700 work_dir and codesign-verify before execution
+    staged_seed = bv_join(work_dir, "spar_seed_" + run_id)
+    if fs_write_nofollow_mode(staged_seed, seed_bytes, 448) != len(seed_bytes) {
+        _ = fs_unlink(staged_seed)
+        if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+        print("[ERROR] Failed to stage verified seed binary in private work dir")
+        exit(1)
+    }
+    if tgt == 3 {
+        if bv_verify_codesign(staged_seed, envp, rc_buf) != 0 {
+            _ = fs_unlink(staged_seed)
+            if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+            exit(1)
+        }
+        print("[spar-macos-arm64] PASS: Seed verified (" + int_to_str(len(seed_bytes)) + " B, valid ad-hoc LC_CODE_SIGNATURE, ONLY /usr/lib/libSystem.B.dylib)")
+    } else {
+        print("[spar-" + tgt_lbl + "] PASS: Seed verified (" + int_to_str(len(seed_bytes)) + " B, static zero-libc, strict W^X ELF64)")
+    }
+
+    # 3-stage exact fixed-point bootstrap
+    s1 = bv_join(work_dir, "spar_s1_" + run_id)
+    s2 = bv_join(work_dir, "spar_s2_" + run_id)
+    s3 = bv_join(work_dir, "spar_s3_" + run_id)
+    s4 = bv_join(work_dir, "spar_s4_" + run_id)
+
+    print("[spar-" + tgt_lbl + "] Stage 1: " + seed_path + " build stage1/spar1.spar " + tgt_flag + " -o " + s1)
+    o1 = bv_run(staged_seed, [staged_seed, "build", "stage1/spar1.spar", tgt_flag, "-o", s1], envp, 180, rc_buf)
+    _ = fs_unlink(staged_seed)
+    if rc_buf[0] != 0 {
+        print("[ERROR] Stage 1 build failed (rc=" + int_to_str(rc_buf[0]) + "): " + bv_first_line(o1))
+        _ = fs_unlink(s1)
+        if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+        exit(1)
+    }
+
+    print("[spar-" + tgt_lbl + "] Stage 2: " + s1 + " build stage1/spar1.spar " + tgt_flag + " -o " + s2)
+    o2 = bv_run(s1, [s1, "build", "stage1/spar1.spar", tgt_flag, "-o", s2], envp, 180, rc_buf)
+    if rc_buf[0] != 0 {
+        print("[ERROR] Stage 2 build failed (rc=" + int_to_str(rc_buf[0]) + "): " + bv_first_line(o2))
+        _ = fs_unlink(s1)
+        _ = fs_unlink(s2)
+        if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+        exit(1)
+    }
+
+    print("[spar-" + tgt_lbl + "] Stage 3: " + s2 + " build stage1/spar1.spar " + tgt_flag + " -o " + s3)
+    o3 = bv_run(s2, [s2, "build", "stage1/spar1.spar", tgt_flag, "-o", s3], envp, 180, rc_buf)
+    if rc_buf[0] != 0 {
+        print("[ERROR] Stage 3 build failed (rc=" + int_to_str(rc_buf[0]) + "): " + bv_first_line(o3))
+        _ = fs_unlink(s1)
+        _ = fs_unlink(s2)
+        _ = fs_unlink(s3)
+        if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+        exit(1)
+    }
+
+    b1 = bv_read_bin_nofollow(s1, 33554432)
+    b2 = bv_read_bin_nofollow(s2, 33554432)
+    b3 = bv_read_bin_nofollow(s3, 33554432)
+    if len(b1) <= 0 or len(b2) <= 0 or len(b3) <= 0 {
+        print("[ERROR] Failed to read stage output binaries")
+        _ = fs_unlink(s1)
+        _ = fs_unlink(s2)
+        _ = fs_unlink(s3)
+        if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+        exit(1)
+    }
+    sha1 = bv_sha256_hex_bytes(b1)
+    sha2 = bv_sha256_hex_bytes(b2)
+    sha3 = bv_sha256_hex_bytes(b3)
+
+    print("[spar-" + tgt_lbl + "] Stage 1 sha256: " + sha1 + " (" + int_to_str(len(b1)) + " B)")
+    print("[spar-" + tgt_lbl + "] Stage 2 sha256: " + sha2 + " (" + int_to_str(len(b2)) + " B)")
+    print("[spar-" + tgt_lbl + "] Stage 3 sha256: " + sha3 + " (" + int_to_str(len(b3)) + " B)")
+
+    final_bin = s3
+    final_bytes = b3
+    final_sha = sha3
+    built_s4 = 0
+
+    if bv_str_eq(sha1, sha2) and bv_str_eq(sha2, sha3) {
+        print("[spar-" + tgt_lbl + "] PASS: Exact 3-stage " + tgt_lbl + " bootstrap fixed point verified (s1 == s2 == s3, sha256=" + final_sha + ")")
+    } elif allow_stage4 == 1 and bv_str_eq(sha2, sha3) {
+        print("[spar-" + tgt_lbl + "] Stage 1 != Stage 2 (codegen updated); running Stage 4 confirmation...")
+        o4 = bv_run(s3, [s3, "build", "stage1/spar1.spar", tgt_flag, "-o", s4], envp, 180, rc_buf)
+        if rc_buf[0] != 0 {
+            print("[ERROR] Stage 4 build failed (rc=" + int_to_str(rc_buf[0]) + "): " + bv_first_line(o4))
+            _ = fs_unlink(s1)
+            _ = fs_unlink(s2)
+            _ = fs_unlink(s3)
+            _ = fs_unlink(s4)
+            if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+            exit(1)
+        }
+        built_s4 = 1
+        b4 = bv_read_bin_nofollow(s4, 33554432)
+        if len(b4) <= 0 {
+            print("[ERROR] Failed to read Stage 4 output binary: " + s4)
+            _ = fs_unlink(s1)
+            _ = fs_unlink(s2)
+            _ = fs_unlink(s3)
+            _ = fs_unlink(s4)
+            if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+            exit(1)
+        }
+        sha4 = bv_sha256_hex_bytes(b4)
+        print("[spar-" + tgt_lbl + "] Stage 4 sha256: " + sha4 + " (" + int_to_str(len(b4)) + " B)")
+        if not bv_str_eq(sha2, sha4) {
+            print("[ERROR] 3-stage bootstrap fixed point FAILED! (s2 != s4)")
+            _ = fs_unlink(s1)
+            _ = fs_unlink(s2)
+            _ = fs_unlink(s3)
+            _ = fs_unlink(s4)
+            if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+            exit(1)
+        }
+        final_bin = s4
+        final_bytes = b4
+        final_sha = sha4
+        print("[spar-" + tgt_lbl + "] PASS: Exact 3-stage " + tgt_lbl + " bootstrap fixed point verified (s2 == s3 == s4, sha256=" + final_sha + ")")
+    } else {
+        print("[ERROR] 3-stage bootstrap fixed point FAILED! Hashes diverge (s1=" + sha1 + ", s2=" + sha2 + ", s3=" + sha3 + ").")
+        _ = fs_unlink(s1)
+        _ = fs_unlink(s2)
+        _ = fs_unlink(s3)
+        if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+        exit(1)
+    }
+
+    # Verify final_bytes IN MEMORY + codesign on final_bin
+    if tgt == 3 {
+        if bv_verify_macho_bytes(final_bytes, final_bin, 0, 0) != 0 or bv_verify_codesign(final_bin, envp, rc_buf) != 0 {
+            _ = fs_unlink(s1)
+            _ = fs_unlink(s2)
+            _ = fs_unlink(s3)
+            if built_s4 == 1 { _ = fs_unlink(s4) }
+            if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+            exit(1)
+        }
+    } else {
+        if bv_verify_elf_bytes(final_bytes, final_bin, bv_elf_machine_for_target(tgt)) != 0 {
+            _ = fs_unlink(s1)
+            _ = fs_unlink(s2)
+            _ = fs_unlink(s3)
+            if built_s4 == 1 { _ = fs_unlink(s4) }
+            if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+            exit(1)
+        }
+    }
+
+    # Durable atomic install: fsync + verify tmp_inst BEFORE rename, then verify SHA-256 after rename
+    active_spar = final_bin
+    installed = 0
+    if verify_only == 0 and has_install == 1 {
+        if fs_is_symlink(install_path) {
+            print("[ERROR] Refusing to overwrite symlink install path: " + install_path)
+            _ = fs_unlink(s1)
+            _ = fs_unlink(s2)
+            _ = fs_unlink(s3)
+            if built_s4 == 1 { _ = fs_unlink(s4) }
+            if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+            exit(1)
+        }
+        if bv_maybe_backup_existing_bin_spar(install_path, tgt) != 0 {
+            _ = fs_unlink(s1)
+            _ = fs_unlink(s2)
+            _ = fs_unlink(s3)
+            if built_s4 == 1 { _ = fs_unlink(s4) }
+            if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+            exit(1)
+        }
+        inst_dir = bv_parent_dir(install_path)
+        tmp_inst = bv_join(inst_dir, ".spar.tmp." + run_id)
+        wr_inst = fs_write_file_sync_mode(tmp_inst, final_bytes, 493)
+        if wr_inst != len(final_bytes) {
+            _ = fs_unlink(tmp_inst)
+            print("[ERROR] Failed to write/fsync staged install binary: " + tmp_inst)
+            _ = fs_unlink(s1)
+            _ = fs_unlink(s2)
+            _ = fs_unlink(s3)
+            if built_s4 == 1 { _ = fs_unlink(s4) }
+            if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+            exit(1)
+        }
+        # Verify staged temp binary BEFORE atomic rename so an existing install_path is never broken
+        staged_read = bv_read_bin_nofollow(tmp_inst, 33554432)
+        if len(staged_read) != len(final_bytes) or (not bv_str_eq(bv_sha256_hex_bytes(staged_read), final_sha)) {
+            _ = fs_unlink(tmp_inst)
+            print("[ERROR] Staged install SHA-256 verification failed before rename: " + tmp_inst)
+            _ = fs_unlink(s1)
+            _ = fs_unlink(s2)
+            _ = fs_unlink(s3)
+            if built_s4 == 1 { _ = fs_unlink(s4) }
+            if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+            exit(1)
+        }
+        if tgt == 3 and bv_verify_codesign(tmp_inst, envp, rc_buf) != 0 {
+            _ = fs_unlink(tmp_inst)
+            _ = fs_unlink(s1)
+            _ = fs_unlink(s2)
+            _ = fs_unlink(s3)
+            if built_s4 == 1 { _ = fs_unlink(s4) }
+            if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+            exit(1)
+        }
+        ren_rc = fs_rename(tmp_inst, install_path)
+        if ren_rc != 0 {
+            _ = fs_unlink(tmp_inst)
+            print("[ERROR] Atomic rename failed (" + tmp_inst + " -> " + install_path + ", rc=" + int_to_str(ren_rc) + ")")
+            _ = fs_unlink(s1)
+            _ = fs_unlink(s2)
+            _ = fs_unlink(s3)
+            if built_s4 == 1 { _ = fs_unlink(s4) }
+            if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+            exit(1)
+        }
+        _ = fs_unlink(s1)
+        _ = fs_unlink(s2)
+        _ = fs_unlink(s3)
+        if built_s4 == 1 { _ = fs_unlink(s4) }
+        active_spar = install_path
+        installed = 1
+        print("[spar-" + tgt_lbl + "] Atomically installed native " + tgt_lbl + " compiler -> " + install_path + " (" + int_to_str(len(final_bytes)) + " B)")
+        inst_read = bv_read_bin_nofollow(install_path, 33554432)
+        if len(inst_read) != len(final_bytes) or (not bv_str_eq(bv_sha256_hex_bytes(inst_read), final_sha)) {
+            print("[ERROR] Post-install SHA-256 mismatch on " + install_path)
+            if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+            exit(1)
+        }
+        if tgt == 3 {
+            if bv_verify_macho_bytes(inst_read, install_path, 0, 0) != 0 or bv_verify_codesign(install_path, envp, rc_buf) != 0 {
+                if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+                exit(1)
+            }
+        } else {
+            if bv_verify_elf_bytes(inst_read, install_path, bv_elf_machine_for_target(tgt)) != 0 {
+                if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+                exit(1)
+            }
+        }
+    } else {
+        _ = fs_unlink(s1)
+        _ = fs_unlink(s2)
+        if built_s4 == 1 { _ = fs_unlink(s3) }
+    }
+
+    # Run examples/hello.spar directly via active compiler
+    print("[spar-" + tgt_lbl + "] Running " + active_spar + " run examples/hello.spar ...")
+    hello_out = bv_trim_crlf(bv_run(active_spar, [active_spar, "run", "examples/hello.spar"], envp, 60, rc_buf))
+    if rc_buf[0] != 0 or (not bv_str_contains(hello_out, "Port=8080")) {
+        print("[ERROR] examples/hello.spar failed (rc=" + int_to_str(rc_buf[0]) + "): " + hello_out)
+        if installed == 0 { _ = fs_unlink(active_spar) }
+        if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+        exit(1)
+    }
+    print("  -> " + hello_out)
+    print("[spar-" + tgt_lbl + "] PASS: " + active_spar + " run examples/hello.spar succeeded")
+
+    # Post-bootstrap native smokes
+    if skip_smokes == 0 {
+        if tgt == 3 {
+            if bv_run_mac_smokes(active_spar, work_dir, run_id, envp, rc_buf) != 0 {
+                if installed == 0 { _ = fs_unlink(active_spar) }
+                if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+                exit(1)
+            }
+            if bv_run_mac_seatbelt_tests(active_spar, work_dir, run_id, envp, rc_buf) != 0 {
+                if installed == 0 { _ = fs_unlink(active_spar) }
+                if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+                exit(1)
+            }
+        } else {
+            if bv_run_linux_smokes(active_spar, tgt, work_dir, run_id, envp, rc_buf) != 0 {
+                if installed == 0 { _ = fs_unlink(active_spar) }
+                if created_work_dir == 1 { bv_cleanup_flat_dir(work_dir) }
+                exit(1)
+            }
+        }
+    }
+
+    if installed == 0 {
+        _ = fs_unlink(active_spar)
+    }
+    if created_work_dir == 1 {
+        bv_cleanup_flat_dir(work_dir)
+    }
+
+    dt_ms = (clock_ns() - t0) / 1000000
+    if dt_ms < 0 { dt_ms = 0 }
+    print("")
+    print("========================================================================")
+    print("SPAR " + tgt_lbl + " PURE-SPARLANG NATIVE BRING-UP SUMMARY")
+    print("========================================================================")
+    if installed == 1 {
+        print("  Installed Binary:  " + install_path + " (" + int_to_str(len(final_bytes)) + " B)")
+    } else {
+        print("  Verified Binary:   --verify-only (" + int_to_str(len(final_bytes)) + " B)")
+    }
+    print("  3-Stage Fixed Pt:  PASS (sha256=" + final_sha + ")")
+    if tgt == 3 {
+        print("  Binary Purity:     PASS (Mach-O 64, ONLY /usr/lib/libSystem.B.dylib, 0 svc, codesign --strict OK)")
+    } else {
+        print("  Binary Purity:     PASS (ELF64, static zero-libc, strict W^X)")
+    }
+    print("  examples/hello:    PASS (" + hello_out + ")")
+    if skip_smokes == 0 {
+        if tgt == 3 {
+            print("  Native Smokes:     PASS (7/7: floats, records, algorithms, crypto, x509, kv, provenance)")
+            print("  Seatbelt Sandbox:  PASS (8/8 live Darwin kernel tests)")
+        } else {
+            print("  Minimal Hello:     PASS (" + int_to_str(bv_min_hello_floor_bytes(tgt)) + " B static W^X ELF64)")
+        }
+    }
+    print("  Elapsed:           " + int_to_str(dt_ms) + " ms (100% Pure SparLang, zero Python/Perl/otool/readelf)")
+    print("========================================================================")
+    exit(0)
+}

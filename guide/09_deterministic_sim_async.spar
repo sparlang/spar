@@ -1,0 +1,66 @@
+# @guide id: deterministic_sim_async
+# @title: Structured Scope Timeouts & Deterministic Fault-Injected Network Simulation
+# @tags: async, sim, scope, timeout, epoll, deterministic, testing
+# @allows: stdout, alloc, clock
+# @antipattern: Never rely on wall-clock sleeps or unseeded randomness in distributed tests; use `scope timeout` + `std/async` `SimNet` under `spar sim --seed=42`
+
+allow stdout
+allow alloc
+allow clock
+
+use std/async allow alloc, clock
+
+run {
+    # 1. Structured lexical timeout scope (virtualized under `spar sim`, timerfd under `--sandbox`)
+    exp_before = false
+    exp_after = false
+    scope timeout(30) {
+        exp_before = scope_expired()
+        async_sleep_ms(40)
+        exp_after = scope_expired()
+    }
+
+    # 2. FoundationDB-style deterministic fault-injected message bus (`SimNet`)
+    net = SimNet(
+        drop_pct: 0,
+        max_jitter_ms: 0,
+        part_node: -1,
+        sent: 0,
+        dropped: 0,
+        delivered: 0,
+        q_deliver: ints_new(1),
+        q_src: ints_new(1),
+        q_dst: ints_new(1),
+        q_val: ints_new(1),
+        q_active: ints_new(1)
+    )
+    if sim_is_active() {
+        net.init(20, 15)
+    } else {
+        net.init(0, 0)
+    }
+
+    # Partition node 2 briefly, verify packet drop, then heal and send batch
+    net.set_partition(2)
+    part_dropped = not net.send(0, 2, 999, 10)
+    net.heal_partition()
+    for i in 1..13 {
+        _s = net.send(i % 3, (i + 1) % 3, i * 10, 5)
+    }
+
+    # Drain all scheduled events in virtual time (0 ms wall-clock wait)
+    msg = ints_new(3)
+    checksum = 0
+    for net.advance_to_next_event() >= 0 {
+        for net.poll_next(msg) {
+            checksum = ((checksum * 31) + msg[2] + sim_now_ms()) % 1000000007
+        }
+    }
+
+    ok = (not exp_before) and (exp_after and (part_dropped and ((net.sent == 13) and (net.delivered > 0))))
+    if not ok {
+        print("sim verification failed")
+        exit(1)
+    }
+    print("sim_active={sim_is_active()} scope_ok=true sent={net.sent} delivered={net.delivered} dropped={net.dropped} checksum={checksum}")
+}

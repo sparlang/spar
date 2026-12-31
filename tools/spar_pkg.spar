@@ -1,0 +1,2769 @@
+# tools/spar_pkg.spar — Standalone Zero-Authority Package Manager & Signed Lockfile CLI
+# Enforces zero ambient authority, static/transitive capability ceilings (`--max-allow` / E0409),
+# deterministic BLAKE3 content-addressed lockfiles, full local module tree hashing, and
+# post-quantum NIST FIPS 204 ML-DSA-65 package provenance outside `bin/spar` (0 B compiler bloat).
+#
+# Security Scope Note (P1-1):
+#   `allow proc("bin/spar")` is scoped to the trusted repository root (matching
+#   `tools/spar_mcp.spar`). Always invoke `spar_pkg` from the repository root; manifests
+#   whose dependency paths target `.` or `bin` are rejected fail-closed.
+#
+# Usage:
+#   spar_pkg init <dir> <name> [version]
+#   spar_pkg pack [--dev-seed] <pkg_dir> <entry_rel> <pkg_name> <pkg_version> <out_prov_json> <out_pub_hex>
+#   spar_pkg audit <manifest_path> [--json] [--require-signed]
+#   spar_pkg lock <manifest_path> [--require-signed]
+#   spar_pkg verify <manifest_path> [--require-signed]
+#   spar_pkg tree <manifest_path> [--json]
+
+allow stdout
+allow env
+allow alloc
+allow fs.read
+allow fs.write
+allow proc("bin/spar")
+
+use std/crypto allow alloc
+use std/json
+use std/path
+use std/proc allow proc, alloc
+use std/provenance allow alloc, fs.read, fs.write
+
+# =============================================================================
+# 1. Records & Core Constants
+# =============================================================================
+
+record JsonCapArray {
+    mask: int
+    next_pos: int
+}
+
+record PkgDep {
+    name: str
+    version: str
+    path: str
+    entry: str
+    allow_mask: int
+    pubkey_hex: str
+}
+
+record DepParseRes {
+    dep: PkgDep
+    next_pos: int
+}
+
+record PkgManifest {
+    schema: str
+    name: str
+    version: str
+    entry: str
+    max_allow_mask: int
+    dep_count: int
+    dep_names: [str]
+    dep_versions: [str]
+    dep_paths: [str]
+    dep_entries: [str]
+    dep_allow_masks: [int]
+    dep_pubkeys: [str]
+}
+
+record LockDep {
+    name: str
+    version: str
+    path: str
+    entry: str
+    entry_blake3: str
+    granted_mask: int
+    inspected_mask: int
+    provenance: str
+    pubkey_blake3: str
+}
+
+record LockDepParseRes {
+    dep: LockDep
+    next_pos: int
+}
+
+record PkgLock {
+    schema: str
+    name: str
+    version: str
+    entry: str
+    max_allow_mask: int
+    lock_blake3: str
+    dep_count: int
+    dep_names: [str]
+    dep_versions: [str]
+    dep_paths: [str]
+    dep_entries: [str]
+    dep_blake3: [str]
+    dep_granted_masks: [int]
+    dep_inspected_masks: [int]
+    dep_provenance: [str]
+    dep_pubkey_blake3: [str]
+}
+
+record AuditReport {
+    ok: bool
+    root_ok: bool
+    root_code: str
+    root_reason: str
+    dep_count: int
+    fail_count: int
+    dep_names: [str]
+    dep_versions: [str]
+    dep_paths: [str]
+    dep_entries: [str]
+    dep_blake3: [str]
+    dep_granted_masks: [int]
+    dep_inspected_masks: [int]
+    dep_provenance: [str]
+    dep_pubkey_blake3: [str]
+    dep_ok: [int]
+    dep_codes: [str]
+    dep_reasons: [str]
+    lock_blake3: str
+}
+
+record StrScanRes {
+    next_pos: int
+    entered_interp: bool
+}
+
+record UsePathRes {
+    path: str
+    next_pos: int
+}
+
+record AllowScanRes {
+    mask: int
+    next_pos: int
+}
+
+record SparScanRes {
+    uses: [str]
+    has_example: bool
+    example_has_effect: bool
+    declared_cap_mask: int
+}
+
+record PkgTreeInfo {
+    digest: str
+    file_count: int
+    has_example: bool
+    example_has_effect: bool
+    declared_cap_mask: int
+}
+
+pure fn spar_bin_path() str {
+    return "bin/spar"
+}
+
+pure fn pkg_schema_v1() str {
+    return "spar.pkg/v1"
+}
+
+pure fn lock_schema_v1() str {
+    return "spar.lock/v1"
+}
+
+# =============================================================================
+# 2. Byte Buffers, Zeroization, Safe String & Path Validation
+# =============================================================================
+
+fn buf_push_str(buf: bytes, s: str) {
+    n = len(s)
+    for i in 0..n {
+        bytes_push(buf, str_byte(s, i))
+    }
+}
+
+fn buf_to_str(buf: bytes) str {
+    return str_slice(buf, 0, len(buf))
+}
+
+fn zero_bytes(b: bytes) {
+    for i in 0..len(b) {
+        bytes_set(b, i, 0)
+    }
+}
+
+pure fn has_nul_str(s: str) bool {
+    for i in 0..len(s) {
+        if str_byte(s, i) == 0 { return true }
+    }
+    return false
+}
+
+pure fn str_lt(a: str, b: str) bool {
+    na = len(a)
+    nb = len(b)
+    lim = na
+    if nb < lim { lim = nb }
+    for i in 0..lim {
+        ca = str_byte(a, i)
+        cb = str_byte(b, i)
+        if ca < cb { return true }
+        if ca > cb { return false }
+    }
+    return na < nb
+}
+
+pure fn is_hex_lower_char(c: int) bool {
+    return ((c >= 48) and (c <= 57)) or ((c >= 97) and (c <= 102))
+}
+
+pure fn is_hex_any_char(c: int) bool {
+    return (((c >= 48) and (c <= 57)) or ((c >= 97) and (c <= 102))) or ((c >= 65) and (c <= 70))
+}
+
+pure fn is_valid_blake3_hex(s: str) bool {
+    if len(s) != 64 { return false }
+    for i in 0..64 {
+        if not is_hex_lower_char(str_byte(s, i)) { return false }
+    }
+    return true
+}
+
+pure fn is_valid_pubkey_hex(s: str) bool {
+    if len(s) != 3904 { return false }
+    for i in 0..3904 {
+        if not is_hex_any_char(str_byte(s, i)) { return false }
+    }
+    return true
+}
+
+pure fn is_valid_pkg_name(name: str) bool {
+    n = len(name)
+    if (n == 0) or (n > 64) { return false }
+    c0 = str_byte(name, 0)
+    ok0 = ((c0 >= 97) and (c0 <= 122)) or ((c0 >= 48) and (c0 <= 57))
+    if not ok0 { return false }
+    for i in 0..n {
+        c = str_byte(name, i)
+        is_lo = (c >= 97) and (c <= 122)
+        is_dig = (c >= 48) and (c <= 57)
+        is_sep = (c == 45) or (c == 95)
+        if (not is_lo) and ((not is_dig) and (not is_sep)) {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn is_valid_version(ver: str) bool {
+    n = len(ver)
+    if (n == 0) or (n > 64) { return false }
+    c0 = str_byte(ver, 0)
+    if (c0 == 46) or (c0 == 45) { return false }
+    for i in 0..n {
+        c = str_byte(ver, i)
+        is_lo = (c >= 97) and (c <= 122)
+        is_hi = (c >= 65) and (c <= 90)
+        is_dig = (c >= 48) and (c <= 57)
+        is_sym = ((c == 46) or (c == 45)) or ((c == 43) or (c == 95))
+        if (not is_lo) and ((not is_hi) and ((not is_dig) and (not is_sym))) {
+            return false
+        }
+        if (c == 46) and (((i + 1) < n) and (str_byte(ver, i + 1) == 46)) {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn path_has_dotdot_segment(p: str) bool {
+    n = len(p)
+    seg_start = 0
+    for i in 0..n {
+        if str_byte(p, i) == 47 {
+            if (i - seg_start) == 2 {
+                if (str_byte(p, seg_start) == 46) and (str_byte(p, seg_start + 1) == 46) {
+                    return true
+                }
+            }
+            seg_start = i + 1
+        }
+    }
+    if (n - seg_start) == 2 {
+        if (str_byte(p, seg_start) == 46) and (str_byte(p, seg_start + 1) == 46) {
+            return true
+        }
+    }
+    return false
+}
+
+pure fn is_safe_host_path(p: str) bool {
+    n = len(p)
+    if (n == 0) or (n > 4000) { return false }
+    if str_byte(p, 0) == 45 { return false }
+    for i in 0..n {
+        c = str_byte(p, i)
+        if ((c < 32) or (c == 127)) or (c == 92) {
+            return false
+        }
+    }
+    if path_has_dotdot_segment(p) { return false }
+    return true
+}
+
+pure fn is_safe_dep_rel_path(p: str) bool {
+    n = len(p)
+    if (n == 0) or (n > 1024) { return false }
+    if str_byte(p, 0) == 45 { return false }
+    if not path_is_safe_rel(p) { return false }
+    for i in 0..n {
+        c = str_byte(p, i)
+        if (c <= 32) or (c >= 127) { return false }
+    }
+    return true
+}
+
+pure fn is_safe_spar_entry(p: str) bool {
+    if not is_safe_dep_rel_path(p) { return false }
+    return path_ext(p) == ".spar"
+}
+
+pure fn _pkg_starts_with(s: str, prefix: str) bool {
+    ns = len(s)
+    np = len(prefix)
+    if ns < np { return false }
+    for i in 0..np {
+        if str_byte(s, i) != str_byte(prefix, i) { return false }
+    }
+    return true
+}
+
+pure fn _is_ident_start(c: int) bool {
+    return (((c >= 97) and (c <= 122)) or ((c >= 65) and (c <= 90))) or (c == 95)
+}
+
+pure fn _is_ident_cont(c: int) bool {
+    return _is_ident_start(c) or ((c >= 48) and (c <= 57))
+}
+
+pure fn is_safe_mod_import_path(p: str) bool {
+    n = len(p)
+    if (n == 0) or (n > 256) { return false }
+    if (str_byte(p, 0) == 47) or (str_byte(p, n - 1) == 47) { return false }
+    seg_len = 0
+    for i in 0..n {
+        c = str_byte(p, i)
+        if c == 47 {
+            if seg_len == 0 { return false }
+            seg_len = 0
+        } else {
+            if seg_len == 0 {
+                if not _is_ident_start(c) { return false }
+            } else {
+                if not _is_ident_cont(c) { return false }
+            }
+            seg_len += 1
+        }
+    }
+    return seg_len > 0
+}
+
+fn path_clean(p: str) str {
+    n = len(p)
+    if n == 0 { return "." }
+    is_abs = str_byte(p, 0) == 47
+    segs = seq_new(16)
+    i = 0
+    for i < n {
+        for (i < n) and (str_byte(p, i) == 47) {
+            i += 1
+        }
+        start = i
+        for (i < n) and (str_byte(p, i) != 47) {
+            i += 1
+        }
+        if i > start {
+            seg = str_slice(p, start, i)
+            if seg != "." {
+                push(segs, seg)
+            }
+        }
+    }
+    if len(segs) == 0 {
+        if is_abs { return "/" }
+        return "."
+    }
+    out = bytes_new(n + 8)
+    if is_abs {
+        bytes_push(out, 47)
+    }
+    for k in 0..len(segs) {
+        if k > 0 {
+            bytes_push(out, 47)
+        }
+        buf_push_str(out, segs[k])
+    }
+    return buf_to_str(out)
+}
+
+fn pubkey_blake3_of(pub_hex: str) str {
+    if len(pub_hex) == 0 { return "" }
+    return bytes_to_hex(blake3_bytes(str_to_bytes(pub_hex)))
+}
+
+fn read_text_strict(path: str) str ! str {
+    if not is_safe_host_path(path) {
+        fail "invalid input path: " + path
+    }
+    raw = fs_read(path)
+    n = len(raw)
+    if n < 0 {
+        fail "cannot read file: " + path
+    }
+    for i in 0..n {
+        if bytes_get(raw, i) == 0 {
+            fail "file contains NUL byte: " + path
+        }
+    }
+    return str_slice(raw, 0, n)
+}
+
+fn write_text_atomic(path: str, content: str) int ! str {
+    if not is_safe_host_path(path) {
+        fail "invalid output path: " + path
+    }
+    if (len(path) + 4) > 4095 {
+        fail "output path exceeds 4091-byte atomic .tmp limit"
+    }
+    buf = str_to_bytes(content)
+    tmp = path + ".tmp"
+    rc = fs_write_file_sync(tmp, buf)
+    if (rc < 0) or (rc != len(buf)) {
+        fail "cannot write temporary file: " + tmp
+    }
+    if fs_rename(tmp, path) < 0 {
+        fail "cannot atomically rename file: " + path
+    }
+    return rc
+}
+
+# =============================================================================
+# 3. Capability Bitmask Helpers (Strict Allowlist — 0 Ambient Authority)
+# =============================================================================
+
+pure fn cap_name_to_bit(name: str) int {
+    if name == "stdout" { return 1 }
+    if name == "stderr" { return 2 }
+    if name == "stdin" { return 4 }
+    if name == "fs.read" { return 8 }
+    if name == "fs.write" { return 16 }
+    if name == "alloc" { return 32 }
+    if name == "clock" { return 64 }
+    if name == "env" { return 256 }
+    if name == "net.listen" { return 512 }
+    if name == "net.connect" { return 1024 }
+    if name == "ffi" { return 4096 }
+    if name == "proc" { return 8192 }
+    return 0
+}
+
+fn _append_cap_tok(buf: bytes, mask: int, bit: int, name: str, first: bool, quoted: bool) bool {
+    if (mask & bit) == 0 { return first }
+    if not first {
+        bytes_push(buf, 44)
+    }
+    if quoted {
+        buf_push_str(buf, json_str(name))
+    } else {
+        buf_push_str(buf, name)
+    }
+    return false
+}
+
+fn cap_mask_to_csv(mask: int) str {
+    if mask == 0 { return "" }
+    buf = bytes_new(128)
+    first = true
+    first = _append_cap_tok(buf, mask, 1, "stdout", first, false)
+    first = _append_cap_tok(buf, mask, 2, "stderr", first, false)
+    first = _append_cap_tok(buf, mask, 4, "stdin", first, false)
+    first = _append_cap_tok(buf, mask, 8, "fs.read", first, false)
+    first = _append_cap_tok(buf, mask, 16, "fs.write", first, false)
+    first = _append_cap_tok(buf, mask, 32, "alloc", first, false)
+    first = _append_cap_tok(buf, mask, 64, "clock", first, false)
+    first = _append_cap_tok(buf, mask, 256, "env", first, false)
+    first = _append_cap_tok(buf, mask, 512, "net.listen", first, false)
+    first = _append_cap_tok(buf, mask, 1024, "net.connect", first, false)
+    first = _append_cap_tok(buf, mask, 4096, "ffi", first, false)
+    _last = _append_cap_tok(buf, mask, 8192, "proc", first, false)
+    return buf_to_str(buf)
+}
+
+fn cap_mask_to_display(mask: int) str {
+    if mask == 0 { return "pure" }
+    return cap_mask_to_csv(mask)
+}
+
+fn cap_mask_to_json_array(mask: int) str {
+    buf = bytes_new(160)
+    bytes_push(buf, 91)
+    first = true
+    first = _append_cap_tok(buf, mask, 1, "stdout", first, true)
+    first = _append_cap_tok(buf, mask, 2, "stderr", first, true)
+    first = _append_cap_tok(buf, mask, 4, "stdin", first, true)
+    first = _append_cap_tok(buf, mask, 8, "fs.read", first, true)
+    first = _append_cap_tok(buf, mask, 16, "fs.write", first, true)
+    first = _append_cap_tok(buf, mask, 32, "alloc", first, true)
+    first = _append_cap_tok(buf, mask, 64, "clock", first, true)
+    first = _append_cap_tok(buf, mask, 256, "env", first, true)
+    first = _append_cap_tok(buf, mask, 512, "net.listen", first, true)
+    first = _append_cap_tok(buf, mask, 1024, "net.connect", first, true)
+    first = _append_cap_tok(buf, mask, 4096, "ffi", first, true)
+    _last = _append_cap_tok(buf, mask, 8192, "proc", first, true)
+    bytes_push(buf, 93)
+    return buf_to_str(buf)
+}
+
+pure fn parse_inspect_allowed_str(s: str) int ! str {
+    trimmed = str_trim(s)
+    if (len(trimmed) == 0) or (trimmed == "pure") {
+        return 0
+    }
+    mask = 0
+    n = len(trimmed)
+    i = 0
+    for i < n {
+        for (i < n) and ((str_byte(trimmed, i) == 32) or ((str_byte(trimmed, i) == 9) or (str_byte(trimmed, i) == 44))) {
+            i += 1
+        }
+        start = i
+        for (i < n) and (str_byte(trimmed, i) != 44) {
+            i += 1
+        }
+        end = i
+        for (end > start) and ((str_byte(trimmed, end - 1) == 32) or (str_byte(trimmed, end - 1) == 9)) {
+            end -= 1
+        }
+        if end > start {
+            tok = str_slice(trimmed, start, end)
+            bit = cap_name_to_bit(tok)
+            if bit == 0 {
+                fail "unknown capability in compiler inspect output: " + tok
+            }
+            mask = mask | bit
+        }
+        i += 1
+    }
+    return mask
+}
+
+# =============================================================================
+# 4. Strict Single-Pass JSON Parsers for Manifest & Lockfile
+# =============================================================================
+
+pure fn parse_cap_array_json(doc: str, pos: int) JsonCapArray ! str {
+    n = len(doc)
+    p = _json_skip_ws(doc, pos)
+    if (p >= n) or (str_byte(doc, p) != 91) {
+        fail "expected JSON array of capability strings"
+    }
+    p = _json_skip_ws(doc, p + 1)
+    if (p < n) and (str_byte(doc, p) == 93) {
+        np = try _json_after_field(doc, p + 1)
+        return JsonCapArray(mask: 0, next_pos: np)
+    }
+    mask = 0
+    for p < n {
+        p = _json_skip_ws(doc, p)
+        if (p >= n) or (str_byte(doc, p) != 34) {
+            fail "expected string element in capability array"
+        }
+        se = _json_skip_str(doc, p)
+        if se < 0 {
+            fail "unterminated capability string in array"
+        }
+        cap = try _json_unescape(doc, p + 1, se - 1) with "unescaping capability string"
+        bit = cap_name_to_bit(cap)
+        if bit == 0 {
+            fail "unknown or invalid capability name: " + cap
+        }
+        if (mask & bit) != 0 {
+            fail "duplicate capability name in array: " + cap
+        }
+        mask = mask | bit
+        p = _json_skip_ws(doc, se)
+        if p >= n {
+            fail "unterminated capability array"
+        }
+        c = str_byte(doc, p)
+        if c == 93 {
+            np = try _json_after_field(doc, p + 1)
+            return JsonCapArray(mask: mask, next_pos: np)
+        }
+        if c != 44 {
+            fail "expected ',' or ']' in capability array"
+        }
+        p += 1
+    }
+    fail "unterminated capability array"
+}
+
+pure fn parse_manifest_dep_obj(doc: str, pos: int) DepParseRes ! str {
+    n = len(doc)
+    p = _json_skip_ws(doc, pos)
+    if (p >= n) or (str_byte(doc, p) != 123) {
+        fail "expected dependency object '\{'"
+    }
+    p = _json_skip_ws(doc, p + 1)
+    if (p < n) and (str_byte(doc, p) == 125) {
+        fail "empty dependency object in manifest"
+    }
+    seen = 0
+    d_name = ""
+    d_ver = ""
+    d_path = ""
+    d_entry = ""
+    d_allow = 0
+    d_pub = ""
+    closed = false
+
+    for p < n {
+        p = _json_skip_ws(doc, p)
+        if (p < n) and (str_byte(doc, p) == 125) {
+            p += 1
+            closed = true
+            break
+        }
+        k = try json_obj_next_key(doc, p) with "reading dependency key"
+        if try json_key_is(doc, k, "name") {
+            if (seen & 1) != 0 { fail "duplicate key 'name' in dependency" }
+            seen = seen | 1
+            sv = try json_read_str(doc, k.val_pos) with "reading dependency name"
+            d_name = sv.val
+            p = sv.next_pos
+        } elif try json_key_is(doc, k, "version") {
+            if (seen & 2) != 0 { fail "duplicate key 'version' in dependency" }
+            seen = seen | 2
+            sv = try json_read_str(doc, k.val_pos) with "reading dependency version"
+            d_ver = sv.val
+            p = sv.next_pos
+        } elif try json_key_is(doc, k, "path") {
+            if (seen & 4) != 0 { fail "duplicate key 'path' in dependency" }
+            seen = seen | 4
+            sv = try json_read_str(doc, k.val_pos) with "reading dependency path"
+            d_path = sv.val
+            p = sv.next_pos
+        } elif try json_key_is(doc, k, "entry") {
+            if (seen & 8) != 0 { fail "duplicate key 'entry' in dependency" }
+            seen = seen | 8
+            sv = try json_read_str(doc, k.val_pos) with "reading dependency entry"
+            d_entry = sv.val
+            p = sv.next_pos
+        } elif try json_key_is(doc, k, "allow") {
+            if (seen & 16) != 0 { fail "duplicate key 'allow' in dependency" }
+            seen = seen | 16
+            cv = try parse_cap_array_json(doc, k.val_pos) with "reading dependency allow array"
+            d_allow = cv.mask
+            p = cv.next_pos
+        } elif try json_key_is(doc, k, "pubkey_hex") {
+            if (seen & 32) != 0 { fail "duplicate key 'pubkey_hex' in dependency" }
+            seen = seen | 32
+            sv = try json_read_str(doc, k.val_pos) with "reading dependency pubkey_hex"
+            d_pub = sv.val
+            p = sv.next_pos
+        } else {
+            kname = try json_key_str(doc, k)
+            fail "unknown key in dependency object: " + kname
+        }
+    }
+    if not closed {
+        fail "unterminated dependency object"
+    }
+    if seen != 63 {
+        fail "missing required field(s) in dependency object (need name, version, path, entry, allow, pubkey_hex)"
+    }
+    if not is_valid_pkg_name(d_name) {
+        fail "invalid dependency package name: " + d_name
+    }
+    if not is_valid_version(d_ver) {
+        fail "invalid dependency version: " + d_ver
+    }
+    if not is_safe_dep_rel_path(d_path) {
+        fail "unsafe dependency path (must be clean relative path without '..' or leading '/'): " + d_path
+    }
+    if not is_safe_spar_entry(d_entry) {
+        fail "unsafe dependency entry (must be safe relative .spar path): " + d_entry
+    }
+    if (len(d_pub) > 0) and (not is_valid_pubkey_hex(d_pub)) {
+        fail "invalid ML-DSA-65 pubkey_hex for dependency: " + d_name
+    }
+    dep = PkgDep(
+        name: d_name,
+        version: d_ver,
+        path: d_path,
+        entry: d_entry,
+        allow_mask: d_allow,
+        pubkey_hex: d_pub
+    )
+    return DepParseRes(dep: dep, next_pos: p)
+}
+
+fn parse_manifest_json(raw: str) PkgManifest ! str {
+    if has_nul_str(raw) {
+        fail "manifest contains NUL byte"
+    }
+    _valid = try json_validate_obj(raw) with "validating manifest json"
+    n = len(raw)
+    p = try json_obj_begin(raw) with "opening manifest object"
+    if (p < n) and (str_byte(raw, p) == 125) {
+        fail "empty manifest json object"
+    }
+
+    seen = 0
+    m_schema = ""
+    m_name = ""
+    m_ver = ""
+    m_entry = ""
+    m_max_allow = 0
+    d_names = seq_new(16)
+    d_vers = seq_new(16)
+    d_paths = seq_new(16)
+    d_entries = seq_new(16)
+    d_allows = seq_new(16)
+    d_pubs = seq_new(16)
+
+    for p < n {
+        if try json_obj_end(raw, p) { break }
+        k = try json_obj_next_key(raw, p) with "reading manifest key"
+        if try json_key_is(raw, k, "schema") {
+            if (seen & 1) != 0 { fail "duplicate key 'schema' in manifest" }
+            seen = seen | 1
+            sv = try json_read_str(raw, k.val_pos) with "reading manifest schema"
+            m_schema = sv.val
+            p = sv.next_pos
+        } elif try json_key_is(raw, k, "name") {
+            if (seen & 2) != 0 { fail "duplicate key 'name' in manifest" }
+            seen = seen | 2
+            sv = try json_read_str(raw, k.val_pos) with "reading manifest name"
+            m_name = sv.val
+            p = sv.next_pos
+        } elif try json_key_is(raw, k, "version") {
+            if (seen & 4) != 0 { fail "duplicate key 'version' in manifest" }
+            seen = seen | 4
+            sv = try json_read_str(raw, k.val_pos) with "reading manifest version"
+            m_ver = sv.val
+            p = sv.next_pos
+        } elif try json_key_is(raw, k, "entry") {
+            if (seen & 8) != 0 { fail "duplicate key 'entry' in manifest" }
+            seen = seen | 8
+            sv = try json_read_str(raw, k.val_pos) with "reading manifest entry"
+            m_entry = sv.val
+            p = sv.next_pos
+        } elif try json_key_is(raw, k, "max_allow") {
+            if (seen & 16) != 0 { fail "duplicate key 'max_allow' in manifest" }
+            seen = seen | 16
+            cv = try parse_cap_array_json(raw, k.val_pos) with "reading manifest max_allow"
+            m_max_allow = cv.mask
+            p = cv.next_pos
+        } elif try json_key_is(raw, k, "dependencies") {
+            if (seen & 32) != 0 { fail "duplicate key 'dependencies' in manifest" }
+            seen = seen | 32
+            ap = _json_skip_ws(raw, k.val_pos)
+            if (ap >= n) or (str_byte(raw, ap) != 91) {
+                fail "expected JSON array for 'dependencies'"
+            }
+            ap = _json_skip_ws(raw, ap + 1)
+            if (ap < n) and (str_byte(raw, ap) == 93) {
+                p = try _json_after_field(raw, ap + 1)
+            } else {
+                arr_done = false
+                for ap < n {
+                    dr = try parse_manifest_dep_obj(raw, ap) with "parsing dependency entry"
+                    d = dr.dep
+                    for ei in 0..len(d_names) {
+                        if d_names[ei] == d.name {
+                            fail "duplicate dependency name in manifest: " + d.name
+                        }
+                    }
+                    push(d_names, d.name)
+                    push(d_vers, d.version)
+                    push(d_paths, d.path)
+                    push(d_entries, d.entry)
+                    push(d_allows, d.allow_mask)
+                    push(d_pubs, d.pubkey_hex)
+                    ap = _json_skip_ws(raw, dr.next_pos)
+                    if ap >= n { fail "unterminated dependencies array" }
+                    sep = str_byte(raw, ap)
+                    if sep == 93 {
+                        p = try _json_after_field(raw, ap + 1)
+                        arr_done = true
+                        break
+                    }
+                    if sep != 44 {
+                        fail "expected ',' or ']' in dependencies array"
+                    }
+                    ap += 1
+                }
+                if not arr_done {
+                    fail "unterminated dependencies array"
+                }
+            }
+        } else {
+            kname = try json_key_str(raw, k)
+            fail "unknown key in manifest: " + kname
+        }
+    }
+
+    if seen != 63 {
+        fail "missing required field(s) in manifest (need schema, name, version, entry, max_allow, dependencies)"
+    }
+    if m_schema != pkg_schema_v1() {
+        fail "unsupported manifest schema: " + m_schema
+    }
+    if not is_valid_pkg_name(m_name) {
+        fail "invalid manifest package name: " + m_name
+    }
+    if not is_valid_version(m_ver) {
+        fail "invalid manifest version: " + m_ver
+    }
+    if not is_safe_spar_entry(m_entry) {
+        fail "invalid manifest entry path: " + m_entry
+    }
+    return PkgManifest(
+        schema: m_schema,
+        name: m_name,
+        version: m_ver,
+        entry: m_entry,
+        max_allow_mask: m_max_allow,
+        dep_count: len(d_names),
+        dep_names: d_names,
+        dep_versions: d_vers,
+        dep_paths: d_paths,
+        dep_entries: d_entries,
+        dep_allow_masks: d_allows,
+        dep_pubkeys: d_pubs
+    )
+}
+
+pure fn parse_lock_dep_obj(doc: str, pos: int) LockDepParseRes ! str {
+    n = len(doc)
+    p = _json_skip_ws(doc, pos)
+    if (p >= n) or (str_byte(doc, p) != 123) {
+        fail "expected lock dependency object '\{'"
+    }
+    p = _json_skip_ws(doc, p + 1)
+    if (p < n) and (str_byte(doc, p) == 125) {
+        fail "empty lock dependency object"
+    }
+    seen = 0
+    d_name = ""
+    d_ver = ""
+    d_path = ""
+    d_entry = ""
+    d_b3 = ""
+    d_granted = 0
+    d_inspected = 0
+    d_prov = ""
+    d_pkb3 = ""
+    closed = false
+
+    for p < n {
+        p = _json_skip_ws(doc, p)
+        if (p < n) and (str_byte(doc, p) == 125) {
+            p += 1
+            closed = true
+            break
+        }
+        k = try json_obj_next_key(doc, p) with "reading lock dependency key"
+        if try json_key_is(doc, k, "name") {
+            if (seen & 1) != 0 { fail "duplicate key 'name' in lock dependency" }
+            seen = seen | 1
+            sv = try json_read_str(doc, k.val_pos)
+            d_name = sv.val
+            p = sv.next_pos
+        } elif try json_key_is(doc, k, "version") {
+            if (seen & 2) != 0 { fail "duplicate key 'version' in lock dependency" }
+            seen = seen | 2
+            sv = try json_read_str(doc, k.val_pos)
+            d_ver = sv.val
+            p = sv.next_pos
+        } elif try json_key_is(doc, k, "path") {
+            if (seen & 4) != 0 { fail "duplicate key 'path' in lock dependency" }
+            seen = seen | 4
+            sv = try json_read_str(doc, k.val_pos)
+            d_path = sv.val
+            p = sv.next_pos
+        } elif try json_key_is(doc, k, "entry") {
+            if (seen & 8) != 0 { fail "duplicate key 'entry' in lock dependency" }
+            seen = seen | 8
+            sv = try json_read_str(doc, k.val_pos)
+            d_entry = sv.val
+            p = sv.next_pos
+        } elif try json_key_is(doc, k, "entry_blake3") {
+            if (seen & 16) != 0 { fail "duplicate key 'entry_blake3' in lock dependency" }
+            seen = seen | 16
+            sv = try json_read_str(doc, k.val_pos)
+            d_b3 = sv.val
+            p = sv.next_pos
+        } elif try json_key_is(doc, k, "granted_allow") {
+            if (seen & 32) != 0 { fail "duplicate key 'granted_allow' in lock dependency" }
+            seen = seen | 32
+            cv = try parse_cap_array_json(doc, k.val_pos)
+            d_granted = cv.mask
+            p = cv.next_pos
+        } elif try json_key_is(doc, k, "inspected_allow") {
+            if (seen & 64) != 0 { fail "duplicate key 'inspected_allow' in lock dependency" }
+            seen = seen | 64
+            cv = try parse_cap_array_json(doc, k.val_pos)
+            d_inspected = cv.mask
+            p = cv.next_pos
+        } elif try json_key_is(doc, k, "provenance") {
+            if (seen & 128) != 0 { fail "duplicate key 'provenance' in lock dependency" }
+            seen = seen | 128
+            sv = try json_read_str(doc, k.val_pos)
+            d_prov = sv.val
+            p = sv.next_pos
+        } elif try json_key_is(doc, k, "pubkey_blake3") {
+            if (seen & 256) != 0 { fail "duplicate key 'pubkey_blake3' in lock dependency" }
+            seen = seen | 256
+            sv = try json_read_str(doc, k.val_pos)
+            d_pkb3 = sv.val
+            p = sv.next_pos
+        } else {
+            kname = try json_key_str(doc, k)
+            fail "unknown key in lock dependency object: " + kname
+        }
+    }
+    if not closed {
+        fail "unterminated lock dependency object"
+    }
+    if seen != 511 {
+        fail "missing required field(s) in lock dependency object"
+    }
+    if not is_valid_pkg_name(d_name) {
+        fail "invalid dependency name in lockfile: " + d_name
+    }
+    if not is_valid_version(d_ver) {
+        fail "invalid dependency version in lockfile: " + d_ver
+    }
+    if not is_safe_dep_rel_path(d_path) {
+        fail "unsafe dependency path in lockfile: " + d_path
+    }
+    if not is_safe_spar_entry(d_entry) {
+        fail "unsafe dependency entry in lockfile: " + d_entry
+    }
+    if not is_valid_blake3_hex(d_b3) {
+        fail "invalid entry_blake3 in lockfile for: " + d_name
+    }
+    if (d_prov != "ml-dsa-65-verified") and (d_prov != "unsigned-local") {
+        fail "invalid provenance status in lockfile: " + d_prov
+    }
+    if (len(d_pkb3) > 0) and (not is_valid_blake3_hex(d_pkb3)) {
+        fail "invalid pubkey_blake3 in lockfile for: " + d_name
+    }
+    if (d_prov == "ml-dsa-65-verified") and (len(d_pkb3) == 0) {
+        fail "signed lockfile dependency missing pubkey_blake3: " + d_name
+    }
+    if (d_prov == "unsigned-local") and (len(d_pkb3) > 0) {
+        fail "unsigned lockfile dependency must have empty pubkey_blake3: " + d_name
+    }
+    ld = LockDep(
+        name: d_name,
+        version: d_ver,
+        path: d_path,
+        entry: d_entry,
+        entry_blake3: d_b3,
+        granted_mask: d_granted,
+        inspected_mask: d_inspected,
+        provenance: d_prov,
+        pubkey_blake3: d_pkb3
+    )
+    return LockDepParseRes(dep: ld, next_pos: p)
+}
+
+fn parse_lock_json(raw: str) PkgLock ! str {
+    if has_nul_str(raw) {
+        fail "lockfile contains NUL byte"
+    }
+    _valid = try json_validate_obj(raw) with "validating lockfile json"
+    n = len(raw)
+    p = try json_obj_begin(raw) with "opening lockfile object"
+    if (p < n) and (str_byte(raw, p) == 125) {
+        fail "empty lockfile json object"
+    }
+
+    seen = 0
+    l_schema = ""
+    l_name = ""
+    l_ver = ""
+    l_entry = ""
+    l_max_allow = 0
+    l_b3 = ""
+    d_names = seq_new(16)
+    d_vers = seq_new(16)
+    d_paths = seq_new(16)
+    d_entries = seq_new(16)
+    d_b3 = seq_new(16)
+    d_granted = seq_new(16)
+    d_inspected = seq_new(16)
+    d_provs = seq_new(16)
+    d_pkb3 = seq_new(16)
+
+    for p < n {
+        if try json_obj_end(raw, p) { break }
+        k = try json_obj_next_key(raw, p) with "reading lockfile key"
+        if try json_key_is(raw, k, "schema") {
+            if (seen & 1) != 0 { fail "duplicate key 'schema' in lockfile" }
+            seen = seen | 1
+            sv = try json_read_str(raw, k.val_pos)
+            l_schema = sv.val
+            p = sv.next_pos
+        } elif try json_key_is(raw, k, "name") {
+            if (seen & 2) != 0 { fail "duplicate key 'name' in lockfile" }
+            seen = seen | 2
+            sv = try json_read_str(raw, k.val_pos)
+            l_name = sv.val
+            p = sv.next_pos
+        } elif try json_key_is(raw, k, "version") {
+            if (seen & 4) != 0 { fail "duplicate key 'version' in lockfile" }
+            seen = seen | 4
+            sv = try json_read_str(raw, k.val_pos)
+            l_ver = sv.val
+            p = sv.next_pos
+        } elif try json_key_is(raw, k, "entry") {
+            if (seen & 8) != 0 { fail "duplicate key 'entry' in lockfile" }
+            seen = seen | 8
+            sv = try json_read_str(raw, k.val_pos)
+            l_entry = sv.val
+            p = sv.next_pos
+        } elif try json_key_is(raw, k, "max_allow") {
+            if (seen & 16) != 0 { fail "duplicate key 'max_allow' in lockfile" }
+            seen = seen | 16
+            cv = try parse_cap_array_json(raw, k.val_pos) with "reading lockfile max_allow"
+            l_max_allow = cv.mask
+            p = cv.next_pos
+        } elif try json_key_is(raw, k, "lock_blake3") {
+            if (seen & 32) != 0 { fail "duplicate key 'lock_blake3' in lockfile" }
+            seen = seen | 32
+            sv = try json_read_str(raw, k.val_pos)
+            l_b3 = sv.val
+            p = sv.next_pos
+        } elif try json_key_is(raw, k, "dependencies") {
+            if (seen & 64) != 0 { fail "duplicate key 'dependencies' in lockfile" }
+            seen = seen | 64
+            ap = _json_skip_ws(raw, k.val_pos)
+            if (ap >= n) or (str_byte(raw, ap) != 91) {
+                fail "expected JSON array for 'dependencies' in lockfile"
+            }
+            ap = _json_skip_ws(raw, ap + 1)
+            if (ap < n) and (str_byte(raw, ap) == 93) {
+                p = try _json_after_field(raw, ap + 1)
+            } else {
+                arr_done = false
+                for ap < n {
+                    lr = try parse_lock_dep_obj(raw, ap) with "parsing lockfile dependency"
+                    ld = lr.dep
+                    for ei in 0..len(d_names) {
+                        if d_names[ei] == ld.name {
+                            fail "duplicate dependency name in lockfile: " + ld.name
+                        }
+                    }
+                    push(d_names, ld.name)
+                    push(d_vers, ld.version)
+                    push(d_paths, ld.path)
+                    push(d_entries, ld.entry)
+                    push(d_b3, ld.entry_blake3)
+                    push(d_granted, ld.granted_mask)
+                    push(d_inspected, ld.inspected_mask)
+                    push(d_provs, ld.provenance)
+                    push(d_pkb3, ld.pubkey_blake3)
+                    ap = _json_skip_ws(raw, lr.next_pos)
+                    if ap >= n { fail "unterminated lockfile dependencies array" }
+                    sep = str_byte(raw, ap)
+                    if sep == 93 {
+                        p = try _json_after_field(raw, ap + 1)
+                        arr_done = true
+                        break
+                    }
+                    if sep != 44 {
+                        fail "expected ',' or ']' in lockfile dependencies array"
+                    }
+                    ap += 1
+                }
+                if not arr_done {
+                    fail "unterminated lockfile dependencies array"
+                }
+            }
+        } else {
+            kname = try json_key_str(raw, k)
+            fail "unknown key in lockfile: " + kname
+        }
+    }
+    if seen != 127 {
+        fail "missing required field(s) in lockfile"
+    }
+    if l_schema != lock_schema_v1() {
+        fail "unsupported lockfile schema: " + l_schema
+    }
+    if not is_valid_pkg_name(l_name) {
+        fail "invalid lockfile package name: " + l_name
+    }
+    if not is_valid_version(l_ver) {
+        fail "invalid lockfile version: " + l_ver
+    }
+    if not is_safe_spar_entry(l_entry) {
+        fail "invalid lockfile entry path: " + l_entry
+    }
+    if not is_valid_blake3_hex(l_b3) {
+        fail "invalid lock_blake3 digest in lockfile"
+    }
+    return PkgLock(
+        schema: l_schema,
+        name: l_name,
+        version: l_ver,
+        entry: l_entry,
+        max_allow_mask: l_max_allow,
+        lock_blake3: l_b3,
+        dep_count: len(d_names),
+        dep_names: d_names,
+        dep_versions: d_vers,
+        dep_paths: d_paths,
+        dep_entries: d_entries,
+        dep_blake3: d_b3,
+        dep_granted_masks: d_granted,
+        dep_inspected_masks: d_inspected,
+        dep_provenance: d_provs,
+        dep_pubkey_blake3: d_pkb3
+    )
+}
+
+# =============================================================================
+# 5. Deterministic Sorting & Content-Addressed Lock Digest
+# =============================================================================
+
+fn sort_dep_order(names: [str], n: int)[int] {
+    order = ints_new(n + 1)
+    for i in 0..n {
+        ints_set(order, i, i)
+    }
+    for i in 1..n {
+        key_idx = order[i]
+        key_name = names[key_idx]
+        j = i - 1
+        for j >= 0 {
+            prev_idx = order[j]
+            if str_lt(key_name, names[prev_idx]) {
+                ints_set(order, j + 1, prev_idx)
+                j -= 1
+            } else {
+                break
+            }
+        }
+        ints_set(order, j + 1, key_idx)
+    }
+    return order
+}
+
+fn _push_lp_seg(buf: bytes, s: str) {
+    buf_push_str(buf, int_to_str(len(s)))
+    bytes_push(buf, 58)
+    buf_push_str(buf, s)
+}
+
+fn compute_lock_blake3(lk: PkgLock) str {
+    n = lk.dep_count
+    order = sort_dep_order(lk.dep_names, n)
+    cap_need = 256 + len(lk.name) + len(lk.version) + len(lk.entry)
+    for k in 0..n {
+        cap_need += len(lk.dep_names[k]) + len(lk.dep_versions[k]) + len(lk.dep_paths[k]) + len(lk.dep_entries[k]) + len(lk.dep_blake3[k]) + len(lk.dep_provenance[k]) + len(lk.dep_pubkey_blake3[k]) + 256
+    }
+    buf = bytes_new(cap_need)
+    buf_push_str(buf, "spar.lock.digest/v2\n")
+    _push_lp_seg(buf, lk.name)
+    bytes_push(buf, 124)
+    _push_lp_seg(buf, lk.version)
+    bytes_push(buf, 124)
+    _push_lp_seg(buf, lk.entry)
+    bytes_push(buf, 124)
+    _push_lp_seg(buf, cap_mask_to_csv(lk.max_allow_mask))
+    bytes_push(buf, 10)
+    for k in 0..n {
+        idx = order[k]
+        _push_lp_seg(buf, lk.dep_names[idx])
+        bytes_push(buf, 124)
+        _push_lp_seg(buf, lk.dep_versions[idx])
+        bytes_push(buf, 124)
+        _push_lp_seg(buf, lk.dep_paths[idx])
+        bytes_push(buf, 124)
+        _push_lp_seg(buf, lk.dep_entries[idx])
+        bytes_push(buf, 124)
+        _push_lp_seg(buf, lk.dep_blake3[idx])
+        bytes_push(buf, 124)
+        _push_lp_seg(buf, cap_mask_to_csv(lk.dep_granted_masks[idx]))
+        bytes_push(buf, 124)
+        _push_lp_seg(buf, cap_mask_to_csv(lk.dep_inspected_masks[idx]))
+        bytes_push(buf, 124)
+        _push_lp_seg(buf, lk.dep_provenance[idx])
+        bytes_push(buf, 124)
+        _push_lp_seg(buf, lk.dep_pubkey_blake3[idx])
+        bytes_push(buf, 10)
+    }
+    return bytes_to_hex(blake3_bytes(buf))
+}
+
+# =============================================================================
+# 5b. Local Module Tree Scanner & Deterministic BLAKE3 Tree Hashing (P0-2/P0-3)
+# =============================================================================
+
+pure fn _is_effectful_builtin(name: str) bool {
+    if (name == "print") or ((name == "eprint") or (name == "exit")) { return true }
+    if (name == "arg_count") or (name == "arg_at") { return true }
+    if ((name == "bytes_new") or (name == "ints_new")) or ((name == "seq_new") or (name == "str_to_bytes")) {
+        return true
+    }
+    if ((name == "par_map") or (name == "parallel")) or (name == "arena") { return true }
+    if (name == "sleep_ms") or (name == "sleep_ns") { return true }
+    if (_pkg_starts_with(name, "fs_") or _pkg_starts_with(name, "sys_")) or _pkg_starts_with(name, "proc_") {
+        return true
+    }
+    if (_pkg_starts_with(name, "tcp_") or _pkg_starts_with(name, "udp_")) or _pkg_starts_with(name, "net_") {
+        return true
+    }
+    if (_pkg_starts_with(name, "tls_") or _pkg_starts_with(name, "http_")) or _pkg_starts_with(name, "dns_") {
+        return true
+    }
+    if (_pkg_starts_with(name, "env_") or _pkg_starts_with(name, "clock_")) or _pkg_starts_with(name, "rand_") {
+        return true
+    }
+    if (_pkg_starts_with(name, "stdin_") or _pkg_starts_with(name, "stdout_")) or _pkg_starts_with(name, "stderr_") {
+        return true
+    }
+    if (_pkg_starts_with(name, "ffi_") or _pkg_starts_with(name, "dl_")) or _pkg_starts_with(name, "os_") {
+        return true
+    }
+    return false
+}
+
+pure fn _scan_spar_str_chunk(src: str, pos: int) StrScanRes {
+    n = len(src)
+    p = pos
+    for p < n {
+        c = str_byte(src, p)
+        if c == 34 {
+            return StrScanRes(next_pos: p + 1, entered_interp: false)
+        }
+        if c == 123 {
+            return StrScanRes(next_pos: p + 1, entered_interp: true)
+        }
+        if c == 92 {
+            p += 2
+        } else {
+            p += 1
+        }
+    }
+    return StrScanRes(next_pos: n, entered_interp: false)
+}
+
+fn _read_use_path(src: str, pos: int) UsePathRes {
+    n = len(src)
+    p = pos
+    for (p < n) and ((str_byte(src, p) == 32) or ((str_byte(src, p) == 9) or (str_byte(src, p) == 13))) {
+        p += 1
+    }
+    mbuf = bytes_new(128)
+    for p < n {
+        mc = str_byte(src, p)
+        if (((mc == 32) or (mc == 9)) or ((mc == 10) or (mc == 13))) or ((mc == 35) or (mc == 59)) {
+            look = p
+            for (look < n) and ((str_byte(src, look) == 32) or ((str_byte(src, look) == 9) or (str_byte(src, look) == 13))) {
+                look += 1
+            }
+            if (look < n) and (str_byte(src, look) == 47) {
+                bytes_push(mbuf, 47)
+                p = look + 1
+                for (p < n) and ((str_byte(src, p) == 32) or ((str_byte(src, p) == 9) or (str_byte(src, p) == 13))) {
+                    p += 1
+                }
+                continue
+            }
+            break
+        }
+        bytes_push(mbuf, mc)
+        p += 1
+    }
+    return UsePathRes(path: buf_to_str(mbuf), next_pos: p)
+}
+
+pure fn _read_allow_caps(src: str, pos: int) AllowScanRes {
+    n = len(src)
+    p = pos
+    mask = 0
+    for p < n {
+        for (p < n) and ((str_byte(src, p) == 32) or ((str_byte(src, p) == 9) or (str_byte(src, p) == 13))) {
+            p += 1
+        }
+        if p >= n { break }
+        c = str_byte(src, p)
+        if ((c == 10) or (c == 35)) or ((c == 59) or (c == 123)) {
+            break
+        }
+        if _is_ident_start(c) {
+            sp = p
+            p += 1
+            for (p < n) and _is_ident_cont(str_byte(src, p)) {
+                p += 1
+            }
+            if ((p + 1) < n) and ((str_byte(src, p) == 46) and _is_ident_start(str_byte(src, p + 1))) {
+                p += 2
+                for (p < n) and _is_ident_cont(str_byte(src, p)) {
+                    p += 1
+                }
+            }
+            cname = str_slice(src, sp, p)
+            bit = cap_name_to_bit(cname)
+            if bit != 0 {
+                mask = mask | bit
+            }
+            for (p < n) and ((str_byte(src, p) == 32) or (str_byte(src, p) == 9)) {
+                p += 1
+            }
+            if (p < n) and (str_byte(src, p) == 40) {
+                pdepth = 1
+                p += 1
+                for (p < n) and (pdepth > 0) {
+                    pc = str_byte(src, p)
+                    if pc == 34 {
+                        sr = _scan_spar_str_chunk(src, p + 1)
+                        p = sr.next_pos
+                    } elif pc == 40 {
+                        pdepth += 1
+                        p += 1
+                    } elif pc == 41 {
+                        pdepth -= 1
+                        p += 1
+                    } else {
+                        p += 1
+                    }
+                }
+            }
+            for (p < n) and ((str_byte(src, p) == 32) or (str_byte(src, p) == 9)) {
+                p += 1
+            }
+            if (p < n) and (str_byte(src, p) == 44) {
+                p += 1
+                continue
+            }
+            break
+        }
+        break
+    }
+    return AllowScanRes(mask: mask, next_pos: p)
+}
+
+fn scan_spar_file(src: str) SparScanRes ! str {
+    if has_nul_str(src) {
+        fail "source file contains NUL byte"
+    }
+    n = len(src)
+    p = 0
+    brace_depth = 0
+    interp = 0
+    pending_example = false
+    in_example = false
+    has_example = false
+    example_has_effect = false
+    declared_cap_mask = 0
+    prev_was_dot = false
+    uses = seq_new(8)
+
+    for p < n {
+        c = str_byte(src, p)
+        if ((c == 32) or (c == 9)) or ((c == 10) or (c == 13)) {
+            p += 1
+            continue
+        }
+        if c == 35 {
+            for (p < n) and (str_byte(src, p) != 10) {
+                p += 1
+            }
+            continue
+        }
+        if c == 34 {
+            prev_was_dot = false
+            sr = _scan_spar_str_chunk(src, p + 1)
+            p = sr.next_pos
+            if sr.entered_interp {
+                interp += 1
+            }
+            continue
+        }
+        if c == 125 {
+            prev_was_dot = false
+            if interp > 0 {
+                interp -= 1
+                sr = _scan_spar_str_chunk(src, p + 1)
+                p = sr.next_pos
+                if sr.entered_interp {
+                    interp += 1
+                }
+            } else {
+                p += 1
+                if brace_depth > 0 {
+                    brace_depth -= 1
+                }
+                if in_example and (brace_depth == 0) {
+                    in_example = false
+                }
+            }
+            continue
+        }
+        if c == 123 {
+            prev_was_dot = false
+            p += 1
+            if interp == 0 {
+                brace_depth += 1
+                if pending_example and (brace_depth == 1) {
+                    pending_example = false
+                    in_example = true
+                }
+            }
+            continue
+        }
+        if c == 46 {
+            prev_was_dot = true
+            p += 1
+            continue
+        }
+        if _is_ident_start(c) {
+            sp = p
+            p += 1
+            for (p < n) and _is_ident_cont(str_byte(src, p)) {
+                p += 1
+            }
+            ident = str_slice(src, sp, p)
+            was_dot = prev_was_dot
+            prev_was_dot = false
+
+            if in_example {
+                if _is_effectful_builtin(ident) {
+                    example_has_effect = true
+                }
+            }
+
+            if (not was_dot) and (interp == 0) {
+                if ident == "use" {
+                    ur = _read_use_path(src, p)
+                    p = ur.next_pos
+                    if len(ur.path) == 0 {
+                        fail "malformed use declaration: missing module path"
+                    }
+                    push(uses, ur.path)
+                } elif (ident == "allow") and (brace_depth == 0) {
+                    ar = _read_allow_caps(src, p)
+                    declared_cap_mask = declared_cap_mask | ar.mask
+                    p = ar.next_pos
+                } elif (ident == "example") and (brace_depth == 0) {
+                    has_example = true
+                    pending_example = true
+                }
+            }
+            continue
+        }
+        prev_was_dot = false
+        p += 1
+    }
+    return SparScanRes(
+        uses: uses,
+        has_example: has_example,
+        example_has_effect: example_has_effect,
+        declared_cap_mask: declared_cap_mask
+    )
+}
+
+fn scan_and_hash_pkg_tree(dep_dir: str, entry_rel: str) PkgTreeInfo ! str {
+    if not is_safe_host_path(dep_dir) {
+        fail "invalid package directory: " + dep_dir
+    }
+    if not is_safe_spar_entry(entry_rel) {
+        fail "invalid package entry path: " + entry_rel
+    }
+    clean_entry = path_clean(entry_rel)
+    entry_base_dir = path_dirname(clean_entry)
+    files = seq_new(32)
+    push(files, clean_entry)
+
+    q_idx = 0
+    any_example = false
+    any_example_eff = false
+    all_decl_caps = 0
+    for q_idx < len(files) {
+        cur_rel = files[q_idx]
+        q_idx += 1
+        cur_full = path_join(dep_dir, cur_rel)
+        src = try read_text_strict(cur_full) with ("reading package module " + cur_rel)
+        sr = try scan_spar_file(src) with ("scanning package module " + cur_rel)
+        if sr.has_example { any_example = true }
+        if sr.example_has_effect { any_example_eff = true }
+        all_decl_caps = all_decl_caps | sr.declared_cap_mask
+
+        for u in 0..len(sr.uses) {
+            mod_path = sr.uses[u]
+            if not is_safe_mod_import_path(mod_path) {
+                fail (("unsafe module import path '" + mod_path) + "' in ") + cur_rel
+            }
+            mod_rel = mod_path + ".spar"
+            if entry_base_dir != "." {
+                mod_rel = path_join(entry_base_dir, mod_rel)
+            }
+            if not is_safe_spar_entry(mod_rel) {
+                fail (("unsafe resolved module path '" + mod_rel) + "' in ") + cur_rel
+            }
+            full_mod = path_join(dep_dir, mod_rel)
+            if _pkg_starts_with(mod_path, "std/") {
+                shadow_probe = fs_read(full_mod)
+                if len(shadow_probe) >= 0 {
+                    fail ("dependency must not shadow stdlib module: " + mod_path)
+                }
+                continue
+            }
+            probe = fs_read(full_mod)
+            if len(probe) < 0 {
+                fail (("unresolved local module import '" + mod_path) + "' in ") + (cur_rel + " (must exist inside package directory)")
+            }
+            seen_mod = false
+            for fi in 0..len(files) {
+                if files[fi] == mod_rel {
+                    seen_mod = true
+                    break
+                }
+            }
+            if not seen_mod {
+                if len(files) >= 256 {
+                    fail "package exceeds maximum 256 local modules"
+                }
+                push(files, mod_rel)
+            }
+        }
+    }
+
+    fcnt = len(files)
+    if fcnt == 1 {
+        entry_full = path_join(dep_dir, files[0])
+        h1 = try prov_hash_file(entry_full) with "hashing package entry"
+        return PkgTreeInfo(
+            digest: h1,
+            file_count: 1,
+            has_example: any_example,
+            example_has_effect: any_example_eff,
+            declared_cap_mask: all_decl_caps
+        )
+    }
+
+    order = sort_dep_order(files, fcnt)
+    tbuf = bytes_new(64 + (fcnt * 256))
+    buf_push_str(tbuf, "spar.pkg.tree/v1\n")
+    for k in 0..fcnt {
+        idx = order[k]
+        rel = files[idx]
+        full = path_join(dep_dir, rel)
+        fh = try prov_hash_file(full) with ("hashing package module " + rel)
+        _push_lp_seg(tbuf, rel)
+        bytes_push(tbuf, 124)
+        buf_push_str(tbuf, fh)
+        bytes_push(tbuf, 10)
+    }
+    return PkgTreeInfo(
+        digest: bytes_to_hex(blake3_bytes(tbuf)),
+        file_count: fcnt,
+        has_example: any_example,
+        example_has_effect: any_example_eff,
+        declared_cap_mask: all_decl_caps
+    )
+}
+
+fn hash_pkg_tree(dep_dir: str, entry_rel: str) str ! str {
+    info = try scan_and_hash_pkg_tree(dep_dir, entry_rel)
+    return info.digest
+}
+
+# =============================================================================
+# 6. Compiler Introspection & Static Capability Ceiling Subprocess Gates
+# =============================================================================
+
+pure fn _json_array_nonempty(doc: str, arr_pos: int) bool ! str {
+    n = len(doc)
+    p = _json_skip_ws(doc, arr_pos)
+    if (p >= n) or (str_byte(doc, p) != 91) {
+        fail "expected JSON array"
+    }
+    p = _json_skip_ws(doc, p + 1)
+    if p >= n { fail "unterminated JSON array" }
+    return str_byte(doc, p) != 93
+}
+
+pure fn _scan_inspect_functions_effects(doc: str, arr_pos: int) int ! str {
+    n = len(doc)
+    p = _json_skip_ws(doc, arr_pos)
+    if (p >= n) or (str_byte(doc, p) != 91) {
+        fail "expected functions JSON array in inspect output"
+    }
+    p = _json_skip_ws(doc, p + 1)
+    if (p < n) and (str_byte(doc, p) == 93) {
+        return 0
+    }
+    eff_mask = 0
+    for p < n {
+        p = _json_skip_ws(doc, p)
+        if (p >= n) or (str_byte(doc, p) != 123) {
+            fail "expected function object in inspect output"
+        }
+        fp = _json_skip_ws(doc, p + 1)
+        f_closed = false
+        for fp < n {
+            fp = _json_skip_ws(doc, fp)
+            if (fp < n) and (str_byte(doc, fp) == 125) {
+                fp += 1
+                f_closed = true
+                break
+            }
+            fk = try json_obj_next_key(doc, fp) with "reading inspect function key"
+            if try json_key_is(doc, fk, "effects") {
+                sv = try json_read_str(doc, fk.val_pos) with "reading function effects"
+                fm = try parse_inspect_allowed_str(sv.val) with "parsing function effects"
+                eff_mask = eff_mask | fm
+                fp = sv.next_pos
+            } else {
+                fp = try json_skip_field(doc, fk.val_pos) with "skipping inspect function field"
+            }
+        }
+        if not f_closed {
+            fail "unterminated function object in inspect output"
+        }
+        p = _json_skip_ws(doc, fp)
+        if p >= n { fail "unterminated functions array in inspect output" }
+        sep = str_byte(doc, p)
+        if sep == 93 {
+            return eff_mask
+        }
+        if sep != 44 {
+            fail "expected ',' or ']' in inspect functions array"
+        }
+        p += 1
+    }
+    fail "unterminated functions array in inspect output"
+}
+
+pure fn clip_diag(s: str, max_len: int) str {
+    if len(s) <= max_len { return s }
+    return str_slice(s, 0, max_len) + "..."
+}
+
+fn run_spar_inspect_caps(entry_path: str) int ! str {
+    if not is_safe_host_path(entry_path) {
+        fail "unsafe entry path for spar inspect: " + entry_path
+    }
+    rc_box = ints_new(1)
+    argv = seq_new(8)
+    push(argv, "spar")
+    push(argv, "inspect")
+    push(argv, "--json")
+    push(argv, entry_path)
+    out = try proc_run_code(spar_bin_path(), argv, 512, 15, rc_box) with "running bin/spar inspect"
+    trimmed = str_trim(out)
+    if rc_box[0] != 0 {
+        fail (("bin/spar inspect failed (exit " + int_to_str(rc_box[0])) + "): ") + clip_diag(trimmed, 480)
+    }
+    _ok = try json_validate_obj(trimmed) with "validating spar inspect json"
+    allowed_str = try json_get_str(trimmed, "allowed") with "reading 'allowed' from spar inspect"
+    mask = try parse_inspect_allowed_str(allowed_str) with "parsing 'allowed' capabilities"
+
+    # Defense-in-depth: also aggregate function effects, ffi_libs, and proc_bins
+    n = len(trimmed)
+    p = try json_obj_begin(trimmed)
+    for p < n {
+        if try json_obj_end(trimmed, p) { break }
+        k = try json_obj_next_key(trimmed, p)
+        if try json_key_is(trimmed, k, "functions") {
+            fmask = try _scan_inspect_functions_effects(trimmed, k.val_pos)
+            mask = mask | fmask
+            p = try json_skip_field(trimmed, k.val_pos)
+        } elif try json_key_is(trimmed, k, "ffi_libs") {
+            if try _json_array_nonempty(trimmed, k.val_pos) {
+                mask = mask | 4096
+            }
+            p = try json_skip_field(trimmed, k.val_pos)
+        } elif try json_key_is(trimmed, k, "proc_bins") {
+            if try _json_array_nonempty(trimmed, k.val_pos) {
+                mask = mask | 8192
+            }
+            p = try json_skip_field(trimmed, k.val_pos)
+        } else {
+            p = try json_skip_field(trimmed, k.val_pos)
+        }
+    }
+    return mask
+}
+
+fn run_spar_check_ceiling(entry_path: str, cap_mask: int, tree_declared_mask: int) bool ! str {
+    if not is_safe_host_path(entry_path) {
+        fail "unsafe entry path for spar check: " + entry_path
+    }
+    if (tree_declared_mask & (~cap_mask)) != 0 {
+        fail (("declared/transitive module capabilities [" + cap_mask_to_display(tree_declared_mask)) + "] exceed allowed ceiling [") +
+            (cap_mask_to_display(cap_mask) + "]")
+    }
+    rc_box = ints_new(1)
+    argv = seq_new(8)
+    push(argv, "spar")
+    push(argv, "check")
+    push(argv, "--max-allow=" + cap_mask_to_csv(cap_mask))
+    push(argv, entry_path)
+    out = try proc_run_code(spar_bin_path(), argv, 512, 15, rc_box) with "running bin/spar check"
+    if rc_box[0] == 0 {
+        return true
+    }
+    # Pure modules importing pure stdlib (e.g. `std/path`) with string concatenation set
+    # stage1's internal B10 ring bit (`used_eff |= alloc`) under `--max-allow=` despite 0 `allow`.
+    # Only when `tree_declared_mask` contains zero `alloc` grants (verified above), re-run with
+    # `cap_mask | alloc`; any real `allow alloc`, `use ... allow alloc`, E0401, E0406, or other
+    # E0409 still fails closed.
+    if (cap_mask & 32) == 0 {
+        rc_box2 = ints_new(1)
+        argv2 = seq_new(8)
+        push(argv2, "spar")
+        push(argv2, "check")
+        push(argv2, "--max-allow=" + cap_mask_to_csv(cap_mask | 32))
+        push(argv2, entry_path)
+        _out2 = try proc_run_code(spar_bin_path(), argv2, 512, 15, rc_box2) with "running bin/spar check (pure-str)"
+        if rc_box2[0] == 0 {
+            return true
+        }
+    }
+    fail (("bin/spar check failed (exit " + int_to_str(rc_box[0])) + "): ") + clip_diag(str_trim(out), 480)
+}
+
+# =============================================================================
+# 7. Core Zero-Authority Audit Engine
+# =============================================================================
+
+fn audit_manifest(m: PkgManifest, manifest_dir: str, require_signed: bool) AuditReport {
+    n = m.dep_count
+    r_names = seq_new(n + 1)
+    r_vers = seq_new(n + 1)
+    r_paths = seq_new(n + 1)
+    r_entries = seq_new(n + 1)
+    r_b3 = seq_new(n + 1)
+    r_granted = seq_new(n + 1)
+    r_inspected = seq_new(n + 1)
+    r_provs = seq_new(n + 1)
+    r_pkb3 = seq_new(n + 1)
+    r_ok = seq_new(n + 1)
+    r_codes = seq_new(n + 1)
+    r_reasons = seq_new(n + 1)
+
+    fails = 0
+
+    # P1-2: Audit root manifest.entry against manifest.max_allow if present on disk
+    root_ok = true
+    root_code = "OK"
+    root_reason = ""
+    root_entry_full = path_join(manifest_dir, m.entry)
+    root_probe = fs_read(root_entry_full)
+    if len(root_probe) >= 0 {
+        root_src = read_text_strict(root_entry_full) catch e {
+            root_ok = false
+            root_code = "E_IO"
+            root_reason = e
+            fails += 1
+            ""
+        }
+        if root_ok {
+            rsr = scan_spar_file(root_src) catch e {
+                root_ok = false
+                root_code = "E_IO"
+                root_reason = e
+                fails += 1
+                SparScanRes(uses: seq_new(1), has_example: false, example_has_effect: false, declared_cap_mask: 0)
+            }
+            if root_ok {
+                _rchk = run_spar_check_ceiling(root_entry_full, m.max_allow_mask, rsr.declared_cap_mask) catch e {
+                    root_ok = false
+                    root_code = "E_CAP_CEILING"
+                    root_reason = (("root entry '" + m.entry) + "' violates max_allow ceiling: ") + e
+                    fails += 1
+                    false
+                }
+            }
+        }
+    }
+
+    for i in 0..n {
+        d_name = m.dep_names[i]
+        d_ver = m.dep_versions[i]
+        d_path = m.dep_paths[i]
+        d_entry = m.dep_entries[i]
+        d_allow = m.dep_allow_masks[i]
+        d_pub = m.dep_pubkeys[i]
+
+        dep_dir = path_join(manifest_dir, d_path)
+        entry_full = path_join(dep_dir, d_entry)
+
+        dep_b3 = ""
+        dep_insp = 0
+        dep_prov = "unsigned-local"
+        dep_pkb3 = pubkey_blake3_of(d_pub)
+        ok = true
+        code = "OK"
+        reason = ""
+
+        # P1-1: Refuse dependencies targeting repo root or bin/ (compiler executable scope)
+        clean_dep_dir = path_clean(dep_dir)
+        if ((clean_dep_dir == ".") or (clean_dep_dir == "bin")) or (path_clean(entry_full) == "bin/spar") {
+            ok = false
+            code = "E_MANIFEST"
+            reason = "dependency path must not target repository root or bin/ directory: " + d_path
+        }
+
+        # Layer 1: Root capability ceiling check (dep.allow must be subset of manifest.max_allow)
+        if ok and ((d_allow & (~m.max_allow_mask)) != 0) {
+            ok = false
+            code = "E_CAP_CEILING"
+            reason = (("dependency '" + d_name) + "' requests [") +
+                ((cap_mask_to_display(d_allow) + "] exceeding root max_allow [") +
+                (cap_mask_to_display(m.max_allow_mask) + "]"))
+        }
+
+        # Step 2 (P0-2/P0-3/P1-3): Pre-audit full local module tree scan & BLAKE3 hash
+        h_before = ""
+        tree_decl_mask = 0
+        if ok {
+            tpre = scan_and_hash_pkg_tree(dep_dir, d_entry) catch e {
+                ok = false
+                code = "E_IO"
+                reason = e
+                PkgTreeInfo(digest: "", file_count: 0, has_example: false, example_has_effect: false, declared_cap_mask: 0)
+            }
+            if ok {
+                h_before = tpre.digest
+                dep_b3 = h_before
+                tree_decl_mask = tpre.declared_cap_mask
+                if tpre.example_has_effect or (tpre.has_example and (d_allow == 0)) {
+                    ok = false
+                    code = "E_CAP_ESCALATION"
+                    reason = "dependency contains unchecked top-level example block; keep examples outside library entry modules"
+                }
+            }
+        }
+
+        # Layer 2a: Static compiler introspection (`bin/spar inspect --json`)
+        if ok {
+            im = run_spar_inspect_caps(entry_full) catch e {
+                ok = false
+                code = "E_CAP_ESCALATION"
+                reason = e
+                -1
+            }
+            if ok {
+                dep_insp = im
+                if d_allow == 0 {
+                    if dep_insp != 0 {
+                        ok = false
+                        code = "E_CAP_ESCALATION"
+                        reason = (("pure dependency '" + d_name) + "' declares/uses capabilities [") +
+                            (cap_mask_to_display(dep_insp) + "] (zero authority required)")
+                    }
+                } else {
+                    if (dep_insp & (~d_allow)) != 0 {
+                        ok = false
+                        code = "E_CAP_ESCALATION"
+                        reason = (("dependency '" + d_name) + "' requires [") +
+                            ((cap_mask_to_display(dep_insp) + "] exceeding granted allow [") +
+                            (cap_mask_to_display(d_allow) + "]"))
+                    }
+                }
+                if ok and ((dep_insp & (~m.max_allow_mask)) != 0) {
+                    ok = false
+                    code = "E_CAP_CEILING"
+                    reason = (("dependency '" + d_name) + "' inspected capabilities [") +
+                        ((cap_mask_to_display(dep_insp) + "] exceed root max_allow [") +
+                        (cap_mask_to_display(m.max_allow_mask) + "]"))
+                }
+            }
+        }
+
+        # Layer 2b: Transitive compiler ceiling check (`bin/spar check --max-allow=...`)
+        if ok {
+            _chk = run_spar_check_ceiling(entry_full, d_allow, tree_decl_mask) catch e {
+                ok = false
+                code = "E_CAP_ESCALATION"
+                reason = e
+                false
+            }
+        }
+
+        # Step 4 (P1-3): Post-audit TOCTOU tree hash verification
+        if ok {
+            tpost = scan_and_hash_pkg_tree(dep_dir, d_entry) catch e {
+                ok = false
+                code = "E_TOCTOU"
+                reason = e
+                PkgTreeInfo(digest: "", file_count: 0, has_example: false, example_has_effect: false, declared_cap_mask: 0)
+            }
+            if ok {
+                if not ct_eq_bytes(str_to_bytes(h_before), str_to_bytes(tpost.digest)) {
+                    ok = false
+                    code = "E_TOCTOU"
+                    reason = "TOCTOU tamper detected: dependency files modified during audit: " + d_name
+                } elif tpost.example_has_effect or (tpost.has_example and (d_allow == 0)) {
+                    ok = false
+                    code = "E_CAP_ESCALATION"
+                    reason = "dependency contains unchecked top-level example block; keep examples outside library entry modules"
+                } else {
+                    dep_b3 = tpost.digest
+                }
+            }
+        }
+
+        # Layer 3: Post-quantum FIPS 204 ML-DSA-65 provenance & strict subject verification (P0-1)
+        if ok {
+            if (len(d_pub) > 0) or require_signed {
+                if len(d_pub) == 0 {
+                    ok = false
+                    code = "E_PROVENANCE"
+                    reason = ("--require-signed set but dependency '" + d_name) + "' has no pubkey_hex"
+                } else {
+                    prov_path = path_join(dep_dir, "package.sparprov.json")
+                    pm = prov_verify_file(prov_path, d_pub, true) catch e {
+                        ok = false
+                        code = "E_PROVENANCE"
+                        reason = e
+                        ProvenanceManifest()
+                    }
+                    if ok {
+                        exp_subj = (d_name + "@") + d_ver
+                        dev_subj = exp_subj + " [dev-seed]"
+                        if require_signed {
+                            if pm.subject != exp_subj {
+                                ok = false
+                                code = "E_PROVENANCE"
+                                reason = ((("provenance subject mismatch under --require-signed: expected '" + exp_subj) + "', got '") + pm.subject) + "'"
+                            }
+                        } else {
+                            if (pm.subject != exp_subj) and (pm.subject != dev_subj) {
+                                ok = false
+                                code = "E_PROVENANCE"
+                                reason = ((("provenance subject mismatch: expected '" + exp_subj) + "', got '") + pm.subject) + "'"
+                            }
+                        }
+                    }
+                    if ok {
+                        if not ct_eq_bytes(str_to_bytes(dep_b3), str_to_bytes(pm.binary_blake3)) {
+                            ok = false
+                            code = "E_PROVENANCE"
+                            reason = (("BLAKE3 digest mismatch between " + entry_full) + " and ") + prov_path
+                        } else {
+                            dep_prov = "ml-dsa-65-verified"
+                        }
+                    }
+                }
+            }
+        }
+
+        if not ok {
+            fails += 1
+        }
+        push(r_names, d_name)
+        push(r_vers, d_ver)
+        push(r_paths, d_path)
+        push(r_entries, d_entry)
+        push(r_b3, dep_b3)
+        push(r_granted, d_allow)
+        push(r_inspected, dep_insp)
+        push(r_provs, dep_prov)
+        push(r_pkb3, dep_pkb3)
+        if ok {
+            push(r_ok, 1)
+        } else {
+            push(r_ok, 0)
+        }
+        push(r_codes, code)
+        push(r_reasons, reason)
+    }
+
+    lb3 = ""
+    if fails == 0 {
+        tmp_lk = PkgLock(
+            schema: lock_schema_v1(),
+            name: m.name,
+            version: m.version,
+            entry: m.entry,
+            max_allow_mask: m.max_allow_mask,
+            lock_blake3: "",
+            dep_count: n,
+            dep_names: r_names,
+            dep_versions: r_vers,
+            dep_paths: r_paths,
+            dep_entries: r_entries,
+            dep_blake3: r_b3,
+            dep_granted_masks: r_granted,
+            dep_inspected_masks: r_inspected,
+            dep_provenance: r_provs,
+            dep_pubkey_blake3: r_pkb3
+        )
+        lb3 = compute_lock_blake3(tmp_lk)
+    }
+    return AuditReport(
+        ok: fails == 0,
+        root_ok: root_ok,
+        root_code: root_code,
+        root_reason: root_reason,
+        dep_count: n,
+        fail_count: fails,
+        dep_names: r_names,
+        dep_versions: r_vers,
+        dep_paths: r_paths,
+        dep_entries: r_entries,
+        dep_blake3: r_b3,
+        dep_granted_masks: r_granted,
+        dep_inspected_masks: r_inspected,
+        dep_provenance: r_provs,
+        dep_pubkey_blake3: r_pkb3,
+        dep_ok: r_ok,
+        dep_codes: r_codes,
+        dep_reasons: r_reasons,
+        lock_blake3: lb3
+    )
+}
+
+# =============================================================================
+# 8. Subcommand Implementations (init, pack, audit, lock, verify, tree)
+# =============================================================================
+
+fn cmd_init(dir: str, name: str, version: str) str ! str {
+    if not is_safe_host_path(dir) {
+        fail "invalid target directory: " + dir
+    }
+    if not is_valid_pkg_name(name) {
+        fail "invalid package name (must match [a-z0-9][a-z0-9_-]*, max 64 chars): " + name
+    }
+    if not is_valid_version(version) {
+        fail "invalid package version: " + version
+    }
+    buf = bytes_new(512)
+    buf_push_str(buf, "\{\n")
+    buf_push_str(buf, "  " + json_kv_str("schema", pkg_schema_v1()) + ",\n")
+    buf_push_str(buf, "  " + json_kv_str("name", name) + ",\n")
+    buf_push_str(buf, "  " + json_kv_str("version", version) + ",\n")
+    buf_push_str(buf, "  " + json_kv_str("entry", "src/main.spar") + ",\n")
+    buf_push_str(buf, "  \"max_allow\": [],\n")
+    buf_push_str(buf, "  \"dependencies\": []\n")
+    buf_push_str(buf, "\}\n")
+    doc = buf_to_str(buf)
+    _ok = try json_validate_obj(doc) with "validating generated spar.pkg.json"
+    out_path = path_join(dir, "spar.pkg.json")
+    _w = try write_text_atomic(out_path, doc) with "writing spar.pkg.json"
+    return (("INIT " + name) + "@") + ((version + " -> ") + out_path)
+}
+
+fn cmd_pack(
+    pkg_dir: str,
+    entry_rel: str,
+    pkg_name: str,
+    pkg_version: str,
+    out_prov_json: str,
+    out_pub_hex: str,
+    allow_dev_seed: bool
+) str ! str {
+    if not is_safe_host_path(pkg_dir) {
+        fail "invalid pkg_dir path: " + pkg_dir
+    }
+    if not is_safe_spar_entry(entry_rel) {
+        fail "invalid entry_rel path (must be safe relative .spar path): " + entry_rel
+    }
+    if not is_valid_pkg_name(pkg_name) {
+        fail "invalid package name: " + pkg_name
+    }
+    if not is_valid_version(pkg_version) {
+        fail "invalid package version: " + pkg_version
+    }
+    if not is_safe_host_path(out_prov_json) {
+        fail "invalid out_prov_json path: " + out_prov_json
+    }
+    if not is_safe_host_path(out_pub_hex) {
+        fail "invalid out_pub_hex path: " + out_pub_hex
+    }
+    if path_clean(out_prov_json) == path_clean(out_pub_hex) {
+        fail "out_prov_json and out_pub_hex must be distinct paths"
+    }
+
+    # P0-1: Fail closed unless SPAR_PKG_SIGN_SEED is set OR --dev-seed is explicitly passed
+    seed_env = str_trim(env_get("SPAR_PKG_SIGN_SEED") or "")
+    if (len(seed_env) == 0) and (not allow_dev_seed) {
+        fail "refusing to sign without key material: set SPAR_PKG_SIGN_SEED env var for production signing, or pass --dev-seed for local development"
+    }
+
+    # P0-2 + P1-3: Pre-check full local module tree hash before running bin/spar
+    tpre = try scan_and_hash_pkg_tree(pkg_dir, entry_rel) with "hashing package tree (pre)"
+    h_before = tpre.digest
+
+    entry_full = path_join(pkg_dir, entry_rel)
+    req_mask = try run_spar_inspect_caps(entry_full) with "inspecting package entry"
+    _chk = try run_spar_check_ceiling(entry_full, req_mask, tpre.declared_cap_mask) with "checking package entry"
+
+    # P1-3: Post-check full local module tree hash after bin/spar (catches TOCTOU tampering)
+    h_after = try hash_pkg_tree(pkg_dir, entry_rel) with "hashing package tree (post)"
+    if not ct_eq_bytes(str_to_bytes(h_before), str_to_bytes(h_after)) {
+        fail "TOCTOU tamper detected: package files modified during pack"
+    }
+    h_entry = h_after
+
+    base_subject = (pkg_name + "@") + pkg_version
+    final_subject = base_subject
+    xi = bytes_new(32)
+    rnd = bytes_new(32)
+    if len(seed_env) > 0 {
+        kmsg = bytes_new(64 + len(seed_env))
+        buf_push_str(kmsg, "sparlang.pkg.mldsa65.keygen.v1:")
+        buf_push_str(kmsg, seed_env)
+        xi = blake3_bytes(kmsg)
+        zero_bytes(kmsg)
+
+        smsg = bytes_new(96 + len(seed_env) + len(final_subject) + len(h_entry))
+        buf_push_str(smsg, "sparlang.pkg.mldsa65.sign.v1:")
+        buf_push_str(smsg, int_to_str(len(seed_env)))
+        bytes_push(smsg, 58)
+        buf_push_str(smsg, seed_env)
+        bytes_push(smsg, 58)
+        buf_push_str(smsg, int_to_str(len(final_subject)))
+        bytes_push(smsg, 58)
+        buf_push_str(smsg, final_subject)
+        bytes_push(smsg, 58)
+        buf_push_str(smsg, h_entry)
+        rnd = blake3_bytes(smsg)
+        zero_bytes(smsg)
+    } else {
+        final_subject = base_subject + " [dev-seed]"
+        kmsg = bytes_new(64 + len(final_subject))
+        buf_push_str(kmsg, "sparlang.pkg.dev.mldsa65.keygen.v1:")
+        buf_push_str(kmsg, int_to_str(len(final_subject)))
+        bytes_push(kmsg, 58)
+        buf_push_str(kmsg, final_subject)
+        xi = blake3_bytes(kmsg)
+        zero_bytes(kmsg)
+
+        smsg = bytes_new(96 + len(final_subject) + len(h_entry))
+        buf_push_str(smsg, "sparlang.pkg.dev.mldsa65.sign.v1:")
+        buf_push_str(smsg, int_to_str(len(final_subject)))
+        bytes_push(smsg, 58)
+        buf_push_str(smsg, final_subject)
+        bytes_push(smsg, 58)
+        buf_push_str(smsg, h_entry)
+        rnd = blake3_bytes(smsg)
+        zero_bytes(smsg)
+    }
+
+    pk = bytes_new(1952)
+    sk = bytes_new(4032)
+    krc = ml_dsa_65_keygen(xi, pk, sk)
+    zero_bytes(xi)
+    if (krc != 0) or ((len(pk) != 1952) or (len(sk) != 4032)) {
+        zero_bytes(sk)
+        zero_bytes(rnd)
+        fail "ML-DSA-65 keygen failed"
+    }
+
+    base = ProvenanceManifest(
+        schema_version: "spar.provenance/v1",
+        subject: final_subject,
+        binary_blake3: h_entry
+    )
+    signed = prov_sign_ml_dsa_65(base, sk, pk, rnd) catch e {
+        zero_bytes(sk)
+        zero_bytes(rnd)
+        fail "signing ML-DSA-65 package provenance: " + e
+        ProvenanceManifest()
+    }
+    zero_bytes(sk)
+    zero_bytes(rnd)
+
+    _ok_json = try json_validate_obj(prov_to_json(signed)) with "validating signed provenance json"
+    _w_prov = try prov_write_file(out_prov_json, signed) with "writing package provenance json"
+    _w_pub = try write_text_atomic(out_pub_hex, bytes_to_hex(pk) + "\n") with "writing ML-DSA-65 pubkey hex"
+
+    pack_cap = 512 + ((len(final_subject) + len(pkg_name) + len(pkg_version) + len(entry_rel) + len(h_entry) + len(out_prov_json) + len(out_pub_hex)) * 6)
+    out = bytes_new(pack_cap)
+    buf_push_str(out, "\{")
+    buf_push_str(out, json_kv_str("subject", final_subject) + ",")
+    buf_push_str(out, json_kv_str("name", pkg_name) + ",")
+    buf_push_str(out, json_kv_str("version", pkg_version) + ",")
+    buf_push_str(out, json_kv_str("entry", entry_rel) + ",")
+    buf_push_str(out, json_kv_str("blake3", h_entry) + ",")
+    buf_push_str(out, "\"required_allow\":" + cap_mask_to_json_array(req_mask) + ",")
+    buf_push_str(out, json_kv_str("sig_alg", "ml-dsa-65") + ",")
+    buf_push_str(out, json_kv_str("prov_json", out_prov_json) + ",")
+    buf_push_str(out, json_kv_str("pub_hex", out_pub_hex))
+    buf_push_str(out, "\}")
+    return buf_to_str(out)
+}
+
+fn format_audit_json(manifest_path: str, m: PkgManifest, rep: AuditReport) str {
+    cap_need = 768 + ((len(manifest_path) + len(m.name) + len(m.version) + len(rep.lock_blake3) + len(rep.root_code) + len(rep.root_reason)) * 6)
+    for i in 0..rep.dep_count {
+        cap_need += 640 + ((len(rep.dep_names[i]) + len(rep.dep_versions[i]) + len(rep.dep_paths[i]) + len(rep.dep_entries[i]) + len(rep.dep_blake3[i]) + len(rep.dep_provenance[i]) + len(rep.dep_pubkey_blake3[i]) + len(rep.dep_codes[i]) + len(rep.dep_reasons[i])) * 6)
+    }
+    out = bytes_new(cap_need)
+    buf_push_str(out, "\{")
+    buf_push_str(out, json_kv_bool("ok", rep.ok) + ",")
+    buf_push_str(out, json_kv_bool("root_ok", rep.root_ok) + ",")
+    buf_push_str(out, json_kv_str("root_code", rep.root_code) + ",")
+    buf_push_str(out, json_kv_str("root_reason", rep.root_reason) + ",")
+    buf_push_str(out, json_kv_str("manifest", manifest_path) + ",")
+    buf_push_str(out, json_kv_str("name", m.name) + ",")
+    buf_push_str(out, json_kv_str("version", m.version) + ",")
+    buf_push_str(out, "\"max_allow\":" + cap_mask_to_json_array(m.max_allow_mask) + ",")
+    buf_push_str(out, json_kv_int("dep_count", rep.dep_count) + ",")
+    buf_push_str(out, json_kv_int("fail_count", rep.fail_count) + ",")
+    buf_push_str(out, json_kv_str("lock_blake3", rep.lock_blake3) + ",")
+    buf_push_str(out, "\"dependencies\":[")
+    for i in 0..rep.dep_count {
+        if i > 0 { bytes_push(out, 44) }
+        buf_push_str(out, "\{")
+        buf_push_str(out, json_kv_str("name", rep.dep_names[i]) + ",")
+        buf_push_str(out, json_kv_str("version", rep.dep_versions[i]) + ",")
+        buf_push_str(out, json_kv_str("path", rep.dep_paths[i]) + ",")
+        buf_push_str(out, json_kv_str("entry", rep.dep_entries[i]) + ",")
+        buf_push_str(out, json_kv_str("entry_blake3", rep.dep_blake3[i]) + ",")
+        buf_push_str(out, "\"granted_allow\":" + cap_mask_to_json_array(rep.dep_granted_masks[i]) + ",")
+        buf_push_str(out, "\"inspected_allow\":" + cap_mask_to_json_array(rep.dep_inspected_masks[i]) + ",")
+        buf_push_str(out, json_kv_str("provenance", rep.dep_provenance[i]) + ",")
+        buf_push_str(out, json_kv_str("pubkey_blake3", rep.dep_pubkey_blake3[i]) + ",")
+        buf_push_str(out, json_kv_bool("ok", rep.dep_ok[i] == 1) + ",")
+        buf_push_str(out, json_kv_str("code", rep.dep_codes[i]) + ",")
+        buf_push_str(out, json_kv_str("reason", rep.dep_reasons[i]))
+        buf_push_str(out, "\}")
+    }
+    buf_push_str(out, "]\}")
+    return buf_to_str(out)
+}
+
+fn format_audit_text(m: PkgManifest, rep: AuditReport) str {
+    cap_need = 512 + len(m.name) + len(m.version) + len(m.entry) + len(rep.root_code) + len(rep.root_reason)
+    for i in 0..rep.dep_count {
+        cap_need += 320 + len(rep.dep_names[i]) + len(rep.dep_versions[i]) + len(rep.dep_provenance[i]) + len(rep.dep_codes[i]) + len(rep.dep_reasons[i])
+    }
+    out = bytes_new(cap_need)
+    status = "PASS"
+    if not rep.ok { status = "FAIL" }
+    buf_push_str(out, "AUDIT " + status + " " + m.name + "@" + m.version)
+    buf_push_str(out, " [max_allow: " + cap_mask_to_display(m.max_allow_mask) + "]")
+    buf_push_str(out, " deps=" + int_to_str(rep.dep_count) + " fails=" + int_to_str(rep.fail_count))
+    if not rep.root_ok {
+        bytes_push(out, 10)
+        buf_push_str(out, "  [FAIL] <root> (" + m.entry + ") code=" + rep.root_code + " reason=" + rep.root_reason)
+    }
+    for i in 0..rep.dep_count {
+        bytes_push(out, 10)
+        if rep.dep_ok[i] == 1 {
+            buf_push_str(out, "  [OK]   ")
+        } else {
+            buf_push_str(out, "  [FAIL] ")
+        }
+        buf_push_str(out, rep.dep_names[i] + "@" + rep.dep_versions[i])
+        buf_push_str(out, " allow=[" + cap_mask_to_display(rep.dep_granted_masks[i]) + "]")
+        buf_push_str(out, " inspected=[" + cap_mask_to_display(rep.dep_inspected_masks[i]) + "]")
+        buf_push_str(out, " prov=" + rep.dep_provenance[i])
+        if rep.dep_ok[i] != 1 {
+            buf_push_str(out, " code=" + rep.dep_codes[i] + " reason=" + rep.dep_reasons[i])
+        }
+    }
+    return buf_to_str(out)
+}
+
+fn cmd_audit(manifest_path: str, as_json: bool, require_signed: bool) int {
+    raw = read_text_strict(manifest_path) catch e {
+        if as_json {
+            print("\{" + json_kv_bool("ok", false) + "," + json_kv_str("code", "E_MANIFEST") + "," + json_kv_str("reason", e) + "\}")
+        } else {
+            print("AUDIT FAIL E_MANIFEST: " + e)
+        }
+        return 1
+    }
+    m = parse_manifest_json(raw) catch e {
+        if as_json {
+            print("\{" + json_kv_bool("ok", false) + "," + json_kv_str("code", "E_MANIFEST") + "," + json_kv_str("reason", e) + "\}")
+        } else {
+            print("AUDIT FAIL E_MANIFEST: " + e)
+        }
+        return 1
+    }
+    manifest_dir = path_dirname(manifest_path)
+    rep = audit_manifest(m, manifest_dir, require_signed)
+    if as_json {
+        print(format_audit_json(manifest_path, m, rep))
+    } else {
+        print(format_audit_text(m, rep))
+    }
+    if rep.ok { return 0 }
+    return 1
+}
+
+fn serialize_lock_json(m: PkgManifest, rep: AuditReport) str {
+    n = rep.dep_count
+    order = sort_dep_order(rep.dep_names, n)
+    cap_need = 768 + ((len(m.name) + len(m.version) + len(m.entry) + len(rep.lock_blake3)) * 6)
+    for i in 0..n {
+        cap_need += 640 + ((len(rep.dep_names[i]) + len(rep.dep_versions[i]) + len(rep.dep_paths[i]) + len(rep.dep_entries[i]) + len(rep.dep_blake3[i]) + len(rep.dep_provenance[i]) + len(rep.dep_pubkey_blake3[i])) * 6)
+    }
+    out = bytes_new(cap_need)
+    buf_push_str(out, "\{\n")
+    buf_push_str(out, "  " + json_kv_str("schema", lock_schema_v1()) + ",\n")
+    buf_push_str(out, "  " + json_kv_str("name", m.name) + ",\n")
+    buf_push_str(out, "  " + json_kv_str("version", m.version) + ",\n")
+    buf_push_str(out, "  " + json_kv_str("entry", m.entry) + ",\n")
+    buf_push_str(out, "  \"max_allow\": " + cap_mask_to_json_array(m.max_allow_mask) + ",\n")
+    buf_push_str(out, "  " + json_kv_str("lock_blake3", rep.lock_blake3) + ",\n")
+    buf_push_str(out, "  \"dependencies\": [")
+    for k in 0..n {
+        idx = order[k]
+        if k > 0 { bytes_push(out, 44) }
+        buf_push_str(out, "\n    \{\n")
+        buf_push_str(out, "      " + json_kv_str("name", rep.dep_names[idx]) + ",\n")
+        buf_push_str(out, "      " + json_kv_str("version", rep.dep_versions[idx]) + ",\n")
+        buf_push_str(out, "      " + json_kv_str("path", rep.dep_paths[idx]) + ",\n")
+        buf_push_str(out, "      " + json_kv_str("entry", rep.dep_entries[idx]) + ",\n")
+        buf_push_str(out, "      " + json_kv_str("entry_blake3", rep.dep_blake3[idx]) + ",\n")
+        buf_push_str(out, "      \"granted_allow\": " + cap_mask_to_json_array(rep.dep_granted_masks[idx]) + ",\n")
+        buf_push_str(out, "      \"inspected_allow\": " + cap_mask_to_json_array(rep.dep_inspected_masks[idx]) + ",\n")
+        buf_push_str(out, "      " + json_kv_str("provenance", rep.dep_provenance[idx]) + ",\n")
+        buf_push_str(out, "      " + json_kv_str("pubkey_blake3", rep.dep_pubkey_blake3[idx]) + "\n")
+        buf_push_str(out, "    \}")
+    }
+    if n > 0 {
+        buf_push_str(out, "\n  ")
+    }
+    buf_push_str(out, "]\n\}\n")
+    return buf_to_str(out)
+}
+
+fn cmd_lock(manifest_path: str, require_signed: bool) str ! str {
+    raw = try read_text_strict(manifest_path) with "reading manifest"
+    m = try parse_manifest_json(raw) with "parsing manifest"
+    manifest_dir = path_dirname(manifest_path)
+    rep = audit_manifest(m, manifest_dir, require_signed)
+    if not rep.ok {
+        print(format_audit_text(m, rep))
+        fail "refusing to write spar.lock.json: zero-authority audit failed (" + int_to_str(rep.fail_count) + " violation(s))"
+    }
+    doc = serialize_lock_json(m, rep)
+    _ok = try json_validate_obj(doc) with "validating generated spar.lock.json"
+    lock_path = path_join(manifest_dir, "spar.lock.json")
+    _w = try write_text_atomic(lock_path, doc) with "writing spar.lock.json"
+    return (((("LOCKED " + m.name) + "@") + m.version) + (" deps=" + int_to_str(rep.dep_count))) + (" lock_blake3=" + rep.lock_blake3)
+}
+
+pure fn _find_lock_dep_idx(lk: PkgLock, name: str) int {
+    for i in 0..lk.dep_count {
+        if lk.dep_names[i] == name { return i }
+    }
+    return -1
+}
+
+fn cmd_verify(manifest_path: str, require_signed: bool) str ! str {
+    raw_m = try read_text_strict(manifest_path) with "reading manifest"
+    m = try parse_manifest_json(raw_m) with "parsing manifest"
+    manifest_dir = path_dirname(manifest_path)
+    lock_path = path_join(manifest_dir, "spar.lock.json")
+    raw_l = try read_text_strict(lock_path) with "reading spar.lock.json"
+    lk = try parse_lock_json(raw_l) with "parsing spar.lock.json"
+
+    if lk.name != m.name {
+        fail ("lockfile package name mismatch: lock=" + lk.name) + (", manifest=" + m.name)
+    }
+    if lk.version != m.version {
+        fail ("lockfile package version mismatch: lock=" + lk.version) + (", manifest=" + m.version)
+    }
+    if lk.entry != m.entry {
+        fail ("lockfile root entry mismatch: lock=" + lk.entry) + (", manifest=" + m.entry)
+    }
+    if lk.max_allow_mask != m.max_allow_mask {
+        fail (("lockfile root max_allow drift: lock=[" + cap_mask_to_display(lk.max_allow_mask)) + "], manifest=[") + (cap_mask_to_display(m.max_allow_mask) + "]")
+    }
+    if lk.dep_count != m.dep_count {
+        fail ("lockfile dependency count mismatch: lock=" + int_to_str(lk.dep_count)) + (", manifest=" + int_to_str(m.dep_count))
+    }
+
+    # Verify lockfile internal integrity first (catches tampering of lockfile itself)
+    recomputed_lk = compute_lock_blake3(lk)
+    if not ct_eq_bytes(str_to_bytes(recomputed_lk), str_to_bytes(lk.lock_blake3)) {
+        fail "lockfile integrity failure: lock_blake3 does not match locked entries"
+    }
+
+    # Re-run live zero-authority audit (hashes module trees, verifies ML-DSA-65 & subject, runs spar check + inspect)
+    rep = audit_manifest(m, manifest_dir, require_signed)
+    if not rep.ok {
+        print(format_audit_text(m, rep))
+        fail "live verification audit failed (" + int_to_str(rep.fail_count) + " violation(s))"
+    }
+
+    for i in 0..rep.dep_count {
+        d_name = rep.dep_names[i]
+        li = _find_lock_dep_idx(lk, d_name)
+        if li < 0 {
+            fail "dependency missing from spar.lock.json: " + d_name
+        }
+        if lk.dep_versions[li] != rep.dep_versions[i] {
+            fail "dependency version drift vs lockfile for: " + d_name
+        }
+        if (lk.dep_paths[li] != rep.dep_paths[i]) or (lk.dep_entries[li] != rep.dep_entries[i]) {
+            fail "dependency path/entry drift vs lockfile for: " + d_name
+        }
+        if lk.dep_granted_masks[li] != rep.dep_granted_masks[i] {
+            fail "granted_allow drift vs lockfile for: " + d_name
+        }
+        if lk.dep_inspected_masks[li] != rep.dep_inspected_masks[i] {
+            fail "inspected_allow capability creep vs lockfile for: " + d_name
+        }
+        if not ct_eq_bytes(str_to_bytes(rep.dep_blake3[i]), str_to_bytes(lk.dep_blake3[li])) {
+            fail "BLAKE3 content tamper detected for dependency: " + d_name
+        }
+        if (lk.dep_provenance[li] == "ml-dsa-65-verified") and (rep.dep_provenance[i] != "ml-dsa-65-verified") {
+            fail "signature downgrade detected for locked signed dependency: " + d_name
+        }
+        if lk.dep_provenance[li] != rep.dep_provenance[i] {
+            fail "provenance status mismatch vs lockfile for: " + d_name
+        }
+        if not ct_eq_bytes(str_to_bytes(rep.dep_pubkey_blake3[i]), str_to_bytes(lk.dep_pubkey_blake3[li])) {
+            fail "signer pubkey_blake3 swap detected for dependency: " + d_name
+        }
+    }
+
+    if not ct_eq_bytes(str_to_bytes(rep.lock_blake3), str_to_bytes(lk.lock_blake3)) {
+        fail "overall lock_blake3 mismatch between workspace and spar.lock.json"
+    }
+    return (((("VERIFIED " + m.name) + "@") + m.version) + (" deps=" + int_to_str(rep.dep_count))) + (" lock_blake3=" + lk.lock_blake3)
+}
+
+fn cmd_tree(manifest_path: str, as_json: bool) str ! str {
+    raw_m = try read_text_strict(manifest_path) with "reading manifest"
+    m = try parse_manifest_json(raw_m) with "parsing manifest"
+    manifest_dir = path_dirname(manifest_path)
+    lock_path = path_join(manifest_dir, "spar.lock.json")
+
+    # lock_state: 0 = unlocked (no file), 1 = valid lockfile, 2 = invalid/tampered lockfile
+    lock_state = 0
+    lk = PkgLock(
+        schema: "",
+        name: "",
+        version: "",
+        entry: "",
+        max_allow_mask: 0,
+        lock_blake3: "",
+        dep_count: 0,
+        dep_names: seq_new(1),
+        dep_versions: seq_new(1),
+        dep_paths: seq_new(1),
+        dep_entries: seq_new(1),
+        dep_blake3: seq_new(1),
+        dep_granted_masks: seq_new(1),
+        dep_inspected_masks: seq_new(1),
+        dep_provenance: seq_new(1),
+        dep_pubkey_blake3: seq_new(1)
+    )
+    lock_probe = fs_read(lock_path)
+    if len(lock_probe) >= 0 {
+        lock_state = 2
+        raw_l = read_text_strict(lock_path) catch _e { "" }
+        if len(raw_l) > 0 {
+            parsed_lk = parse_lock_json(raw_l) catch _e { lk }
+            if len(parsed_lk.schema) > 0 {
+                recomp = compute_lock_blake3(parsed_lk)
+                root_match = ((parsed_lk.name == m.name) and (parsed_lk.version == m.version)) and
+                    ((parsed_lk.entry == m.entry) and (parsed_lk.max_allow_mask == m.max_allow_mask))
+                if root_match and ct_eq_bytes(str_to_bytes(recomp), str_to_bytes(parsed_lk.lock_blake3)) {
+                    lk = parsed_lk
+                    lock_state = 1
+                }
+            }
+        }
+    }
+    has_lock = lock_state == 1
+
+    order = sort_dep_order(m.dep_names, m.dep_count)
+    if as_json {
+        cap_need = 512 + ((len(m.name) + len(m.version) + len(m.entry) + len(lk.lock_blake3)) * 6)
+        for k in 0..m.dep_count {
+            cap_need += 512 + ((len(m.dep_names[k]) + len(m.dep_versions[k]) + len(m.dep_paths[k]) + len(m.dep_entries[k])) * 6)
+        }
+        out = bytes_new(cap_need)
+        buf_push_str(out, "\{")
+        buf_push_str(out, json_kv_str("name", m.name) + ",")
+        buf_push_str(out, json_kv_str("version", m.version) + ",")
+        buf_push_str(out, json_kv_str("entry", m.entry) + ",")
+        buf_push_str(out, "\"max_allow\":" + cap_mask_to_json_array(m.max_allow_mask) + ",")
+        buf_push_str(out, json_kv_bool("locked", has_lock) + ",")
+        buf_push_str(out, json_kv_bool("lock_invalid", lock_state == 2) + ",")
+        out_lb3 = ""
+        if has_lock { out_lb3 = lk.lock_blake3 }
+        buf_push_str(out, json_kv_str("lock_blake3", out_lb3) + ",")
+        buf_push_str(out, "\"dependencies\":[")
+        for k in 0..m.dep_count {
+            idx = order[k]
+            if k > 0 { bytes_push(out, 44) }
+            b3 = ""
+            prov = "unlocked"
+            if lock_state == 2 {
+                prov = "lock-invalid"
+            } elif has_lock {
+                li = _find_lock_dep_idx(lk, m.dep_names[idx])
+                if li >= 0 {
+                    dpkb3 = pubkey_blake3_of(m.dep_pubkeys[idx])
+                    if (lk.dep_versions[li] == m.dep_versions[idx]) and ct_eq_bytes(str_to_bytes(lk.dep_pubkey_blake3[li]), str_to_bytes(dpkb3)) {
+                        b3 = lk.dep_blake3[li]
+                        prov = lk.dep_provenance[li]
+                    } else {
+                        prov = "lock-invalid"
+                    }
+                } else {
+                    prov = "lock-invalid"
+                }
+            } elif len(m.dep_pubkeys[idx]) > 0 {
+                prov = "pubkey-pinned"
+            }
+            buf_push_str(out, "\{")
+            buf_push_str(out, json_kv_str("name", m.dep_names[idx]) + ",")
+            buf_push_str(out, json_kv_str("version", m.dep_versions[idx]) + ",")
+            buf_push_str(out, json_kv_str("path", m.dep_paths[idx]) + ",")
+            buf_push_str(out, json_kv_str("entry", m.dep_entries[idx]) + ",")
+            buf_push_str(out, "\"allow\":" + cap_mask_to_json_array(m.dep_allow_masks[idx]) + ",")
+            buf_push_str(out, json_kv_str("blake3", b3) + ",")
+            buf_push_str(out, json_kv_str("provenance", prov) + ",")
+            buf_push_str(out, json_kv_bool("pubkey_pinned", len(m.dep_pubkeys[idx]) > 0))
+            buf_push_str(out, "\}")
+        }
+        buf_push_str(out, "]\}")
+        return buf_to_str(out)
+    }
+
+    cap_txt = 512 + len(m.name) + len(m.version)
+    for k in 0..m.dep_count {
+        cap_txt += 256 + len(m.dep_names[k]) + len(m.dep_versions[k])
+    }
+    out = bytes_new(cap_txt)
+    buf_push_str(out, m.name + "@" + m.version + " [max_allow: " + cap_mask_to_display(m.max_allow_mask) + "]")
+    if has_lock {
+        buf_push_str(out, " [locked:" + str_slice(lk.lock_blake3, 0, 12) + "]")
+    } elif lock_state == 2 {
+        buf_push_str(out, " [lock-invalid]")
+    } else {
+        buf_push_str(out, " [unlocked]")
+    }
+    for k in 0..m.dep_count {
+        idx = order[k]
+        bytes_push(out, 10)
+        if k == (m.dep_count - 1) {
+            buf_push_str(out, "`-- ")
+        } else {
+            buf_push_str(out, "|-- ")
+        }
+        buf_push_str(out, m.dep_names[idx] + "@" + m.dep_versions[idx])
+        buf_push_str(out, " [allow: " + cap_mask_to_display(m.dep_allow_masks[idx]) + "]")
+        b3_short = "unlocked"
+        badge = "unlocked"
+        if lock_state == 2 {
+            b3_short = "lock-invalid"
+            badge = "lock-invalid"
+        } elif has_lock {
+            li = _find_lock_dep_idx(lk, m.dep_names[idx])
+            if li >= 0 {
+                dpkb3 = pubkey_blake3_of(m.dep_pubkeys[idx])
+                if (lk.dep_versions[li] == m.dep_versions[idx]) and ct_eq_bytes(str_to_bytes(lk.dep_pubkey_blake3[li]), str_to_bytes(dpkb3)) {
+                    b3_short = str_slice(lk.dep_blake3[li], 0, 12)
+                    badge = lk.dep_provenance[li]
+                } else {
+                    b3_short = "lock-invalid"
+                    badge = "lock-invalid"
+                }
+            } else {
+                b3_short = "lock-invalid"
+                badge = "lock-invalid"
+            }
+        } elif len(m.dep_pubkeys[idx]) > 0 {
+            badge = "pubkey-pinned"
+        }
+        buf_push_str(out, " [blake3: " + b3_short + "] [" + badge + "]")
+    }
+    return buf_to_str(out)
+}
+
+# =============================================================================
+# 9. CLI Entrypoint
+# =============================================================================
+
+fn print_usage() {
+    print("Usage:")
+    print("  spar_pkg init <dir> <name> [version]")
+    print("  spar_pkg pack [--dev-seed] <pkg_dir> <entry_rel> <pkg_name> <pkg_version> <out_prov_json> <out_pub_hex>")
+    print("  spar_pkg audit <manifest_path> [--json] [--require-signed]")
+    print("  spar_pkg lock <manifest_path> [--require-signed]")
+    print("  spar_pkg verify <manifest_path> [--require-signed]")
+    print("  spar_pkg tree <manifest_path> [--json]")
+}
+
+run {
+    ac = arg_count()
+    if ac < 2 {
+        print_usage()
+        exit(2)
+    }
+    cmd = arg_at(1)
+    if cmd == "init" {
+        if (ac != 4) and (ac != 5) {
+            print("ERROR: init requires <dir> <name> [version]")
+            exit(2)
+        }
+        ver = "0.1.0"
+        if ac == 5 { ver = arg_at(4) }
+        msg = cmd_init(arg_at(2), arg_at(3), ver) catch e {
+            print("ERROR: " + e)
+            exit(1)
+            ""
+        }
+        print(msg)
+        exit(0)
+    } elif cmd == "pack" {
+        dev_seed = false
+        pargs = seq_new(8)
+        for i in 2..ac {
+            a = arg_at(i)
+            if a == "--dev-seed" {
+                dev_seed = true
+            } elif (len(a) > 0) and (str_byte(a, 0) == 45) {
+                print("ERROR: unknown flag for pack: " + a)
+                exit(2)
+            } else {
+                push(pargs, a)
+            }
+        }
+        if len(pargs) != 6 {
+            print("ERROR: pack requires 6 arguments: [--dev-seed] <pkg_dir> <entry_rel> <pkg_name> <pkg_version> <out_prov_json> <out_pub_hex>")
+            exit(2)
+        }
+        msg = cmd_pack(pargs[0], pargs[1], pargs[2], pargs[3], pargs[4], pargs[5], dev_seed) catch e {
+            print("ERROR: " + e)
+            exit(1)
+            ""
+        }
+        print(msg)
+        exit(0)
+    } elif cmd == "audit" {
+        as_json = false
+        req_signed = false
+        mpath = ""
+        for i in 2..ac {
+            a = arg_at(i)
+            if a == "--json" {
+                as_json = true
+            } elif a == "--require-signed" {
+                req_signed = true
+            } elif (len(a) > 0) and (str_byte(a, 0) == 45) {
+                print("ERROR: unknown flag for audit: " + a)
+                exit(2)
+            } elif len(mpath) == 0 {
+                mpath = a
+            } else {
+                print("ERROR: unexpected extra argument for audit: " + a)
+                exit(2)
+            }
+        }
+        if len(mpath) == 0 {
+            print("ERROR: audit requires <manifest_path>")
+            exit(2)
+        }
+        rc = cmd_audit(mpath, as_json, req_signed)
+        exit(rc)
+    } elif cmd == "lock" {
+        req_signed = false
+        mpath = ""
+        for i in 2..ac {
+            a = arg_at(i)
+            if a == "--require-signed" {
+                req_signed = true
+            } elif (len(a) > 0) and (str_byte(a, 0) == 45) {
+                print("ERROR: unknown flag for lock: " + a)
+                exit(2)
+            } elif len(mpath) == 0 {
+                mpath = a
+            } else {
+                print("ERROR: unexpected extra argument for lock: " + a)
+                exit(2)
+            }
+        }
+        if len(mpath) == 0 {
+            print("ERROR: lock requires <manifest_path>")
+            exit(2)
+        }
+        msg = cmd_lock(mpath, req_signed) catch e {
+            print("ERROR: " + e)
+            exit(1)
+            ""
+        }
+        print(msg)
+        exit(0)
+    } elif cmd == "verify" {
+        req_signed = false
+        mpath = ""
+        for i in 2..ac {
+            a = arg_at(i)
+            if a == "--require-signed" {
+                req_signed = true
+            } elif (len(a) > 0) and (str_byte(a, 0) == 45) {
+                print("ERROR: unknown flag for verify: " + a)
+                exit(2)
+            } elif len(mpath) == 0 {
+                mpath = a
+            } else {
+                print("ERROR: unexpected extra argument for verify: " + a)
+                exit(2)
+            }
+        }
+        if len(mpath) == 0 {
+            print("ERROR: verify requires <manifest_path>")
+            exit(2)
+        }
+        msg = cmd_verify(mpath, req_signed) catch e {
+            print("ERROR: " + e)
+            exit(1)
+            ""
+        }
+        print(msg)
+        exit(0)
+    } elif cmd == "tree" {
+        as_json = false
+        mpath = ""
+        for i in 2..ac {
+            a = arg_at(i)
+            if a == "--json" {
+                as_json = true
+            } elif (len(a) > 0) and (str_byte(a, 0) == 45) {
+                print("ERROR: unknown flag for tree: " + a)
+                exit(2)
+            } elif len(mpath) == 0 {
+                mpath = a
+            } else {
+                print("ERROR: unexpected extra argument for tree: " + a)
+                exit(2)
+            }
+        }
+        if len(mpath) == 0 {
+            print("ERROR: tree requires <manifest_path>")
+            exit(2)
+        }
+        msg = cmd_tree(mpath, as_json) catch e {
+            print("ERROR: " + e)
+            exit(1)
+            ""
+        }
+        print(msg)
+        exit(0)
+    } else {
+        print("ERROR: unknown command: " + cmd)
+        print_usage()
+        exit(2)
+    }
+}

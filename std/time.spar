@@ -1,0 +1,1295 @@
+# std/time.spar — Pure Proleptic Gregorian Calendar, Unix Epoch & RFC 3339 Time Utilities
+# Zero C, Zero clock/ambient authority — import with: `use std/time` (ZERO `allow`)
+
+record DateTime {
+    year: int
+    month: int
+    day: int
+    hour: int
+    minute: int
+    second: int
+    offset_sec: int
+}
+
+# -----------------------------------------------------------------------------
+# 1. Internal Arithmetic & Digit Helpers
+# -----------------------------------------------------------------------------
+
+pure fn _time_floor_div(a: int, b: int) int {
+    q = a / b
+    r = a % b
+    if (r != 0) and ((r < 0) != (b < 0)) {
+        q -= 1
+    }
+    return q
+}
+
+pure fn _time_floor_mod(a: int, b: int) int {
+    r = a % b
+    if (r != 0) and ((r < 0) != (b < 0)) {
+        r += b
+    }
+    return r
+}
+
+pure fn _time_d2(n: int) str {
+    if n <= 49 {
+        if n <= 24 {
+            if n <= 12 {
+                if n <= 6 {
+                    if n <= 3 {
+                        if n <= 1 {
+                            if n == 0 {
+                                return "00"
+                            }
+                            return "01"
+                        }
+                        if n == 2 {
+                            return "02"
+                        }
+                        return "03"
+                    }
+                    if n <= 5 {
+                        if n == 4 {
+                            return "04"
+                        }
+                        return "05"
+                    }
+                    return "06"
+                }
+                if n <= 9 {
+                    if n <= 8 {
+                        if n == 7 {
+                            return "07"
+                        }
+                        return "08"
+                    }
+                    return "09"
+                }
+                if n <= 11 {
+                    if n == 10 {
+                        return "10"
+                    }
+                    return "11"
+                }
+                return "12"
+            }
+            if n <= 18 {
+                if n <= 15 {
+                    if n <= 14 {
+                        if n == 13 {
+                            return "13"
+                        }
+                        return "14"
+                    }
+                    return "15"
+                }
+                if n <= 17 {
+                    if n == 16 {
+                        return "16"
+                    }
+                    return "17"
+                }
+                return "18"
+            }
+            if n <= 21 {
+                if n <= 20 {
+                    if n == 19 {
+                        return "19"
+                    }
+                    return "20"
+                }
+                return "21"
+            }
+            if n <= 23 {
+                if n == 22 {
+                    return "22"
+                }
+                return "23"
+            }
+            return "24"
+        }
+        if n <= 37 {
+            if n <= 31 {
+                if n <= 28 {
+                    if n <= 26 {
+                        if n == 25 {
+                            return "25"
+                        }
+                        return "26"
+                    }
+                    if n == 27 {
+                        return "27"
+                    }
+                    return "28"
+                }
+                if n <= 30 {
+                    if n == 29 {
+                        return "29"
+                    }
+                    return "30"
+                }
+                return "31"
+            }
+            if n <= 34 {
+                if n <= 33 {
+                    if n == 32 {
+                        return "32"
+                    }
+                    return "33"
+                }
+                return "34"
+            }
+            if n <= 36 {
+                if n == 35 {
+                    return "35"
+                }
+                return "36"
+            }
+            return "37"
+        }
+        if n <= 43 {
+            if n <= 40 {
+                if n <= 39 {
+                    if n == 38 {
+                        return "38"
+                    }
+                    return "39"
+                }
+                return "40"
+            }
+            if n <= 42 {
+                if n == 41 {
+                    return "41"
+                }
+                return "42"
+            }
+            return "43"
+        }
+        if n <= 46 {
+            if n <= 45 {
+                if n == 44 {
+                    return "44"
+                }
+                return "45"
+            }
+            return "46"
+        }
+        if n <= 48 {
+            if n == 47 {
+                return "47"
+            }
+            return "48"
+        }
+        return "49"
+    }
+    if n <= 74 {
+        if n <= 62 {
+            if n <= 56 {
+                if n <= 53 {
+                    if n <= 51 {
+                        if n == 50 {
+                            return "50"
+                        }
+                        return "51"
+                    }
+                    if n == 52 {
+                        return "52"
+                    }
+                    return "53"
+                }
+                if n <= 55 {
+                    if n == 54 {
+                        return "54"
+                    }
+                    return "55"
+                }
+                return "56"
+            }
+            if n <= 59 {
+                if n <= 58 {
+                    if n == 57 {
+                        return "57"
+                    }
+                    return "58"
+                }
+                return "59"
+            }
+            if n <= 61 {
+                if n == 60 {
+                    return "60"
+                }
+                return "61"
+            }
+            return "62"
+        }
+        if n <= 68 {
+            if n <= 65 {
+                if n <= 64 {
+                    if n == 63 {
+                        return "63"
+                    }
+                    return "64"
+                }
+                return "65"
+            }
+            if n <= 67 {
+                if n == 66 {
+                    return "66"
+                }
+                return "67"
+            }
+            return "68"
+        }
+        if n <= 71 {
+            if n <= 70 {
+                if n == 69 {
+                    return "69"
+                }
+                return "70"
+            }
+            return "71"
+        }
+        if n <= 73 {
+            if n == 72 {
+                return "72"
+            }
+            return "73"
+        }
+        return "74"
+    }
+    if n <= 87 {
+        if n <= 81 {
+            if n <= 78 {
+                if n <= 76 {
+                    if n == 75 {
+                        return "75"
+                    }
+                    return "76"
+                }
+                if n == 77 {
+                    return "77"
+                }
+                return "78"
+            }
+            if n <= 80 {
+                if n == 79 {
+                    return "79"
+                }
+                return "80"
+            }
+            return "81"
+        }
+        if n <= 84 {
+            if n <= 83 {
+                if n == 82 {
+                    return "82"
+                }
+                return "83"
+            }
+            return "84"
+        }
+        if n <= 86 {
+            if n == 85 {
+                return "85"
+            }
+            return "86"
+        }
+        return "87"
+    }
+    if n <= 93 {
+        if n <= 90 {
+            if n <= 89 {
+                if n == 88 {
+                    return "88"
+                }
+                return "89"
+            }
+            return "90"
+        }
+        if n <= 92 {
+            if n == 91 {
+                return "91"
+            }
+            return "92"
+        }
+        return "93"
+    }
+    if n <= 96 {
+        if n <= 95 {
+            if n == 94 {
+                return "94"
+            }
+            return "95"
+        }
+        return "96"
+    }
+    if n <= 98 {
+        if n == 97 {
+            return "97"
+        }
+        return "98"
+    }
+    return "99"
+}
+
+pure fn _time_dash_d2(n: int) str {
+    if n <= 16 {
+        if n <= 8 {
+            if n <= 4 {
+                if n <= 2 {
+                    if n == 1 {
+                        return "-01"
+                    }
+                    return "-02"
+                }
+                if n == 3 {
+                    return "-03"
+                }
+                return "-04"
+            }
+            if n <= 6 {
+                if n == 5 {
+                    return "-05"
+                }
+                return "-06"
+            }
+            if n == 7 {
+                return "-07"
+            }
+            return "-08"
+        }
+        if n <= 12 {
+            if n <= 10 {
+                if n == 9 {
+                    return "-09"
+                }
+                return "-10"
+            }
+            if n == 11 {
+                return "-11"
+            }
+            return "-12"
+        }
+        if n <= 14 {
+            if n == 13 {
+                return "-13"
+            }
+            return "-14"
+        }
+        if n == 15 {
+            return "-15"
+        }
+        return "-16"
+    }
+    if n <= 24 {
+        if n <= 20 {
+            if n <= 18 {
+                if n == 17 {
+                    return "-17"
+                }
+                return "-18"
+            }
+            if n == 19 {
+                return "-19"
+            }
+            return "-20"
+        }
+        if n <= 22 {
+            if n == 21 {
+                return "-21"
+            }
+            return "-22"
+        }
+        if n == 23 {
+            return "-23"
+        }
+        return "-24"
+    }
+    if n <= 28 {
+        if n <= 26 {
+            if n == 25 {
+                return "-25"
+            }
+            return "-26"
+        }
+        if n == 27 {
+            return "-27"
+        }
+        return "-28"
+    }
+    if n <= 30 {
+        if n == 29 {
+            return "-29"
+        }
+        return "-30"
+    }
+    return "-31"
+}
+
+pure fn _time_t_d2(n: int) str {
+    if n <= 11 {
+        if n <= 5 {
+            if n <= 2 {
+                if n <= 1 {
+                    if n == 0 {
+                        return "T00"
+                    }
+                    return "T01"
+                }
+                return "T02"
+            }
+            if n <= 4 {
+                if n == 3 {
+                    return "T03"
+                }
+                return "T04"
+            }
+            return "T05"
+        }
+        if n <= 8 {
+            if n <= 7 {
+                if n == 6 {
+                    return "T06"
+                }
+                return "T07"
+            }
+            return "T08"
+        }
+        if n <= 10 {
+            if n == 9 {
+                return "T09"
+            }
+            return "T10"
+        }
+        return "T11"
+    }
+    if n <= 17 {
+        if n <= 14 {
+            if n <= 13 {
+                if n == 12 {
+                    return "T12"
+                }
+                return "T13"
+            }
+            return "T14"
+        }
+        if n <= 16 {
+            if n == 15 {
+                return "T15"
+            }
+            return "T16"
+        }
+        return "T17"
+    }
+    if n <= 20 {
+        if n <= 19 {
+            if n == 18 {
+                return "T18"
+            }
+            return "T19"
+        }
+        return "T20"
+    }
+    if n <= 22 {
+        if n == 21 {
+            return "T21"
+        }
+        return "T22"
+    }
+    return "T23"
+}
+
+pure fn _time_colon_d2(n: int) str {
+    if n <= 29 {
+        if n <= 14 {
+            if n <= 7 {
+                if n <= 3 {
+                    if n <= 1 {
+                        if n == 0 {
+                            return ":00"
+                        }
+                        return ":01"
+                    }
+                    if n == 2 {
+                        return ":02"
+                    }
+                    return ":03"
+                }
+                if n <= 5 {
+                    if n == 4 {
+                        return ":04"
+                    }
+                    return ":05"
+                }
+                if n == 6 {
+                    return ":06"
+                }
+                return ":07"
+            }
+            if n <= 11 {
+                if n <= 9 {
+                    if n == 8 {
+                        return ":08"
+                    }
+                    return ":09"
+                }
+                if n == 10 {
+                    return ":10"
+                }
+                return ":11"
+            }
+            if n <= 13 {
+                if n == 12 {
+                    return ":12"
+                }
+                return ":13"
+            }
+            return ":14"
+        }
+        if n <= 22 {
+            if n <= 18 {
+                if n <= 16 {
+                    if n == 15 {
+                        return ":15"
+                    }
+                    return ":16"
+                }
+                if n == 17 {
+                    return ":17"
+                }
+                return ":18"
+            }
+            if n <= 20 {
+                if n == 19 {
+                    return ":19"
+                }
+                return ":20"
+            }
+            if n == 21 {
+                return ":21"
+            }
+            return ":22"
+        }
+        if n <= 26 {
+            if n <= 24 {
+                if n == 23 {
+                    return ":23"
+                }
+                return ":24"
+            }
+            if n == 25 {
+                return ":25"
+            }
+            return ":26"
+        }
+        if n <= 28 {
+            if n == 27 {
+                return ":27"
+            }
+            return ":28"
+        }
+        return ":29"
+    }
+    if n <= 44 {
+        if n <= 37 {
+            if n <= 33 {
+                if n <= 31 {
+                    if n == 30 {
+                        return ":30"
+                    }
+                    return ":31"
+                }
+                if n == 32 {
+                    return ":32"
+                }
+                return ":33"
+            }
+            if n <= 35 {
+                if n == 34 {
+                    return ":34"
+                }
+                return ":35"
+            }
+            if n == 36 {
+                return ":36"
+            }
+            return ":37"
+        }
+        if n <= 41 {
+            if n <= 39 {
+                if n == 38 {
+                    return ":38"
+                }
+                return ":39"
+            }
+            if n == 40 {
+                return ":40"
+            }
+            return ":41"
+        }
+        if n <= 43 {
+            if n == 42 {
+                return ":42"
+            }
+            return ":43"
+        }
+        return ":44"
+    }
+    if n <= 52 {
+        if n <= 48 {
+            if n <= 46 {
+                if n == 45 {
+                    return ":45"
+                }
+                return ":46"
+            }
+            if n == 47 {
+                return ":47"
+            }
+            return ":48"
+        }
+        if n <= 50 {
+            if n == 49 {
+                return ":49"
+            }
+            return ":50"
+        }
+        if n == 51 {
+            return ":51"
+        }
+        return ":52"
+    }
+    if n <= 56 {
+        if n <= 54 {
+            if n == 53 {
+                return ":53"
+            }
+            return ":54"
+        }
+        if n == 55 {
+            return ":55"
+        }
+        return ":56"
+    }
+    if n <= 58 {
+        if n == 57 {
+            return ":57"
+        }
+        return ":58"
+    }
+    return ":59"
+}
+
+pure fn _time_colon_d2_z(n: int) str {
+    if n <= 29 {
+        if n <= 14 {
+            if n <= 7 {
+                if n <= 3 {
+                    if n <= 1 {
+                        if n == 0 {
+                            return ":00Z"
+                        }
+                        return ":01Z"
+                    }
+                    if n == 2 {
+                        return ":02Z"
+                    }
+                    return ":03Z"
+                }
+                if n <= 5 {
+                    if n == 4 {
+                        return ":04Z"
+                    }
+                    return ":05Z"
+                }
+                if n == 6 {
+                    return ":06Z"
+                }
+                return ":07Z"
+            }
+            if n <= 11 {
+                if n <= 9 {
+                    if n == 8 {
+                        return ":08Z"
+                    }
+                    return ":09Z"
+                }
+                if n == 10 {
+                    return ":10Z"
+                }
+                return ":11Z"
+            }
+            if n <= 13 {
+                if n == 12 {
+                    return ":12Z"
+                }
+                return ":13Z"
+            }
+            return ":14Z"
+        }
+        if n <= 22 {
+            if n <= 18 {
+                if n <= 16 {
+                    if n == 15 {
+                        return ":15Z"
+                    }
+                    return ":16Z"
+                }
+                if n == 17 {
+                    return ":17Z"
+                }
+                return ":18Z"
+            }
+            if n <= 20 {
+                if n == 19 {
+                    return ":19Z"
+                }
+                return ":20Z"
+            }
+            if n == 21 {
+                return ":21Z"
+            }
+            return ":22Z"
+        }
+        if n <= 26 {
+            if n <= 24 {
+                if n == 23 {
+                    return ":23Z"
+                }
+                return ":24Z"
+            }
+            if n == 25 {
+                return ":25Z"
+            }
+            return ":26Z"
+        }
+        if n <= 28 {
+            if n == 27 {
+                return ":27Z"
+            }
+            return ":28Z"
+        }
+        return ":29Z"
+    }
+    if n <= 44 {
+        if n <= 37 {
+            if n <= 33 {
+                if n <= 31 {
+                    if n == 30 {
+                        return ":30Z"
+                    }
+                    return ":31Z"
+                }
+                if n == 32 {
+                    return ":32Z"
+                }
+                return ":33Z"
+            }
+            if n <= 35 {
+                if n == 34 {
+                    return ":34Z"
+                }
+                return ":35Z"
+            }
+            if n == 36 {
+                return ":36Z"
+            }
+            return ":37Z"
+        }
+        if n <= 41 {
+            if n <= 39 {
+                if n == 38 {
+                    return ":38Z"
+                }
+                return ":39Z"
+            }
+            if n == 40 {
+                return ":40Z"
+            }
+            return ":41Z"
+        }
+        if n <= 43 {
+            if n == 42 {
+                return ":42Z"
+            }
+            return ":43Z"
+        }
+        return ":44Z"
+    }
+    if n <= 52 {
+        if n <= 48 {
+            if n <= 46 {
+                if n == 45 {
+                    return ":45Z"
+                }
+                return ":46Z"
+            }
+            if n == 47 {
+                return ":47Z"
+            }
+            return ":48Z"
+        }
+        if n <= 50 {
+            if n == 49 {
+                return ":49Z"
+            }
+            return ":50Z"
+        }
+        if n == 51 {
+            return ":51Z"
+        }
+        return ":52Z"
+    }
+    if n <= 56 {
+        if n <= 54 {
+            if n == 53 {
+                return ":53Z"
+            }
+            return ":54Z"
+        }
+        if n == 55 {
+            return ":55Z"
+        }
+        return ":56Z"
+    }
+    if n <= 58 {
+        if n == 57 {
+            return ":57Z"
+        }
+        return ":58Z"
+    }
+    return ":59Z"
+}
+
+# Howard Hinnant's exact civil-from-days / days-from-civil algorithms
+# (epoch 1970-01-01 == day 0; valid for all proleptic Gregorian dates)
+
+pure fn _time_days_from_civil(y_in: int, m: int, d: int) int {
+    y = y_in
+    if m <= 2 {
+        y -= 1
+    }
+    era = y / 400
+    yoe = y % 400
+    if yoe < 0 {
+        era -= 1
+        yoe += 400
+    }
+    mp = m - 3
+    if m <= 2 {
+        mp = m + 9
+    }
+    doy = (((153 * mp) + 2) / 5) + (d - 1)
+    doe = (((yoe * 365) + (yoe / 4)) - (yoe / 100)) + doy
+    return ((era * 146097) + doe) - 719468
+}
+
+pure fn _time_civil_from_local_unix(local_sec: int, offset_sec: int) DateTime {
+    days = local_sec / 86400
+    sod = local_sec % 86400
+    if sod < 0 {
+        days -= 1
+        sod += 86400
+    }
+    z = days + 719468
+    era = z / 146097
+    doe = z % 146097
+    if doe < 0 {
+        era -= 1
+        doe += 146097
+    }
+    yoe = (((doe - (doe / 1460)) + (doe / 36524)) - (doe / 146096)) / 365
+    y = yoe + (era * 400)
+    doy = doe - (((365 * yoe) + (yoe / 4)) - (yoe / 100))
+    mp = ((5 * doy) + 2) / 153
+    d = (doy - (((153 * mp) + 2) / 5)) + 1
+    m = mp + 3
+    if mp >= 10 {
+        m = mp - 9
+    }
+    if m <= 2 {
+        y += 1
+    }
+    hh = sod / 3600
+    rem = sod % 3600
+    mm = rem / 60
+    ss = rem % 60
+    return DateTime(year: y, month: m, day: d, hour: hh, minute: mm, second: ss, offset_sec: offset_sec)
+}
+
+# -----------------------------------------------------------------------------
+# 2. Calendar Queries & Validation
+# -----------------------------------------------------------------------------
+
+pure fn time_is_leap_year(year: int) bool {
+    return ((year % 4) == 0) and (((year % 100) != 0) or ((year % 400) == 0))
+}
+
+pure fn time_days_in_month(year: int, month: int) int {
+    if (month < 1) or (month > 12) {
+        return 0
+    }
+    if month == 2 {
+        if ((year % 4) == 0) and (((year % 100) != 0) or ((year % 400) == 0)) {
+            return 29
+        }
+        return 28
+    }
+    if ((month == 4) or (month == 6)) or ((month == 9) or (month == 11)) {
+        return 30
+    }
+    return 31
+}
+
+pure fn time_is_valid(dt: DateTime) bool {
+    if (dt.month < 1) or (dt.month > 12) {
+        return false
+    }
+    if (dt.day < 1) or (dt.day > 31) {
+        return false
+    }
+    if dt.day > 28 {
+        if dt.day > time_days_in_month(dt.year, dt.month) {
+            return false
+        }
+    }
+    if (dt.hour < 0) or (dt.hour > 23) {
+        return false
+    }
+    if (dt.minute < 0) or (dt.minute > 59) {
+        return false
+    }
+    if (dt.second < 0) or (dt.second > 59) {
+        return false
+    }
+    if (dt.offset_sec < -86340) or (dt.offset_sec > 86340) {
+        return false
+    }
+    return true
+}
+
+# -----------------------------------------------------------------------------
+# 3. Unix Epoch Conversions & Calendar Indexing
+# -----------------------------------------------------------------------------
+
+pure fn time_from_unix(unix_sec: int) DateTime {
+    return _time_civil_from_local_unix(unix_sec, 0)
+}
+
+pure fn time_from_unix_offset(unix_sec: int, offset_sec: int) DateTime ! str {
+    if (offset_sec < -86340) or (offset_sec > 86340) {
+        fail "timezone offset_sec out of range [-86340, 86340]"
+    }
+    i64_max = 9223372036854775807
+    i64_min = (-9223372036854775807) - 1
+    if (offset_sec > 0) and (unix_sec > (i64_max - offset_sec)) {
+        fail "unix timestamp overflow after applying timezone offset"
+    }
+    if (offset_sec < 0) and (unix_sec < (i64_min - offset_sec)) {
+        fail "unix timestamp underflow after applying timezone offset"
+    }
+    return _time_civil_from_local_unix(unix_sec + offset_sec, offset_sec)
+}
+
+pure fn time_to_unix(dt: DateTime) int ! str {
+    if not time_is_valid(dt) {
+        fail "invalid DateTime"
+    }
+    # Pre-bound year so _time_days_from_civil cannot overflow int64 while preserving
+    # exact round-trip across the full [INT64_MIN, INT64_MAX] range (including timezone offsets).
+    if (dt.year < -292277030000) or (dt.year > 292277030000) {
+        fail "DateTime year out of 64-bit unix timestamp range"
+    }
+    days = _time_days_from_civil(dt.year, dt.month, dt.day)
+    adj = ((dt.hour * 3600) + ((dt.minute * 60) + dt.second)) - dt.offset_sec
+    d = days
+    r = adj
+    if r < 0 {
+        q = r / 86400
+        r = r % 86400
+        if r < 0 {
+            q -= 1
+            r += 86400
+        }
+        d += q
+    } elif r >= 86400 {
+        d += r / 86400
+        r = r % 86400
+    }
+    # INT64_MAX =  9223372036854775807 =  106751991167300 * 86400 + 55807
+    # INT64_MIN = -9223372036854775808 = -106751991167301 * 86400 + 30592
+    max_d = 106751991167300
+    max_r = 55807
+    min_d = -106751991167301
+    min_r = 30592
+    if (d > max_d) or ((d == max_d) and (r > max_r)) {
+        fail "DateTime exceeds INT64_MAX unix timestamp"
+    }
+    if (d < min_d) or ((d == min_d) and (r < min_r)) {
+        fail "DateTime precedes INT64_MIN unix timestamp"
+    }
+    if d == min_d {
+        return ((d + 1) * 86400) + (r - 86400)
+    }
+    return (d * 86400) + r
+}
+
+pure fn time_weekday(unix_sec: int) int {
+    # 1970-01-01 (day 0) was Thursday (4); 0=Sunday .. 6=Saturday
+    days = _time_floor_div(unix_sec, 86400)
+    return _time_floor_mod(days + 4, 7)
+}
+
+pure fn time_day_of_year(year: int, month: int, day: int) int ! str {
+    if (month < 1) or (month > 12) {
+        fail "invalid month"
+    }
+    dim = time_days_in_month(year, month)
+    if (day < 1) or (day > dim) {
+        fail "invalid day for month"
+    }
+    doy = day
+    if month > 1 {
+        doy += 31
+    }
+    if month > 2 {
+        if time_is_leap_year(year) {
+            doy += 29
+        } else {
+            doy += 28
+        }
+    }
+    if month > 3 {
+        doy += 31
+    }
+    if month > 4 {
+        doy += 30
+    }
+    if month > 5 {
+        doy += 31
+    }
+    if month > 6 {
+        doy += 30
+    }
+    if month > 7 {
+        doy += 31
+    }
+    if month > 8 {
+        doy += 31
+    }
+    if month > 9 {
+        doy += 30
+    }
+    if month > 10 {
+        doy += 31
+    }
+    if month > 11 {
+        doy += 30
+    }
+    return doy
+}
+
+# -----------------------------------------------------------------------------
+# 4. RFC 3339 Formatting & Strict Parsing
+# -----------------------------------------------------------------------------
+
+pure fn time_format_rfc3339(dt: DateTime) str ! str {
+    if not time_is_valid(dt) {
+        fail "invalid DateTime"
+    }
+    if (dt.year < 0) or (dt.year > 9999) {
+        fail "RFC 3339 requires 4-digit year in 0000..9999"
+    }
+    if (dt.offset_sec % 60) != 0 {
+        fail "RFC 3339 timezone offset must be a whole number of minutes"
+    }
+    y = _time_d2(dt.year / 100) + _time_d2(dt.year % 100)
+    md = _time_dash_d2(dt.month) + _time_dash_d2(dt.day)
+    hm = _time_t_d2(dt.hour) + _time_colon_d2(dt.minute)
+    if dt.offset_sec == 0 {
+        return (y + md) + (hm + _time_colon_d2_z(dt.second))
+    }
+    sign = "+"
+    off = dt.offset_sec
+    if off < 0 {
+        sign = "-"
+        off = 0 - off
+    }
+    oh = off / 3600
+    om = (off % 3600) / 60
+    tz = (sign + _time_d2(oh)) + _time_colon_d2(om)
+    return ((y + md) + (hm + _time_colon_d2(dt.second))) + tz
+}
+
+pure fn time_parse_rfc3339(s: str) DateTime ! str {
+    n = len(s)
+    if n < 20 {
+        fail "RFC 3339 timestamp too short"
+    }
+    d0 = str_byte(s, 0) - 48
+    d1 = str_byte(s, 1) - 48
+    d2 = str_byte(s, 2) - 48
+    d3 = str_byte(s, 3) - 48
+    if (((((d0 | d1) | (d2 | d3)) < 0) or ((d0 > 9) or (d1 > 9))) or ((d2 > 9) or (d3 > 9))) or (str_byte(s, 4) != 45) {
+        fail "invalid year or '-' separator in RFC 3339 timestamp"
+    }
+    year = (((d0 * 1000) + (d1 * 100)) + (d2 * 10)) + d3
+    d0 = str_byte(s, 5) - 48
+    d1 = str_byte(s, 6) - 48
+    if (((d0 | d1) < 0) or ((d0 > 9) or (d1 > 9))) or (str_byte(s, 7) != 45) {
+        fail "invalid month or '-' separator in RFC 3339 timestamp"
+    }
+    month = (d0 * 10) + d1
+    d0 = str_byte(s, 8) - 48
+    d1 = str_byte(s, 9) - 48
+    if ((d0 | d1) < 0) or ((d0 > 9) or (d1 > 9)) {
+        fail "invalid day in RFC 3339 timestamp"
+    }
+    day = (d0 * 10) + d1
+    sep = str_byte(s, 10)
+    if ((sep != 84) and (sep != 116)) and (sep != 32) {
+        fail "expected 'T', 't', or space separator in RFC 3339 timestamp"
+    }
+    d0 = str_byte(s, 11) - 48
+    d1 = str_byte(s, 12) - 48
+    if (((d0 | d1) < 0) or ((d0 > 9) or (d1 > 9))) or (str_byte(s, 13) != 58) {
+        fail "invalid hour or ':' separator in RFC 3339 timestamp"
+    }
+    hour = (d0 * 10) + d1
+    d0 = str_byte(s, 14) - 48
+    d1 = str_byte(s, 15) - 48
+    if (((d0 | d1) < 0) or ((d0 > 9) or (d1 > 9))) or (str_byte(s, 16) != 58) {
+        fail "invalid minute or ':' separator in RFC 3339 timestamp"
+    }
+    minute = (d0 * 10) + d1
+    d0 = str_byte(s, 17) - 48
+    d1 = str_byte(s, 18) - 48
+    if ((d0 | d1) < 0) or ((d0 > 9) or (d1 > 9)) {
+        fail "invalid second in RFC 3339 timestamp"
+    }
+    second = (d0 * 10) + d1
+    p = 19
+    if (p < n) and (str_byte(s, p) == 46) {
+        p += 1
+        frac_cnt = 0
+        for p < n {
+            c = str_byte(s, p)
+            if (c < 48) or (c > 57) {
+                break
+            }
+            frac_cnt += 1
+            p += 1
+        }
+        if frac_cnt == 0 {
+            fail "expected fractional digits after '.' in RFC 3339 timestamp"
+        }
+    }
+    if p >= n {
+        fail "missing timezone designator in RFC 3339 timestamp"
+    }
+    tz = str_byte(s, p)
+    offset_sec = 0
+    if (tz == 90) or (tz == 122) {
+        p += 1
+    } elif (tz == 43) or (tz == 45) {
+        if (p + 6) > n {
+            fail "truncated timezone offset in RFC 3339 timestamp"
+        }
+        d0 = str_byte(s, p + 1) - 48
+        d1 = str_byte(s, p + 2) - 48
+        if (((d0 | d1) < 0) or ((d0 > 9) or (d1 > 9))) or (str_byte(s, p + 3) != 58) {
+            fail "invalid timezone hour or ':' in RFC 3339 timestamp"
+        }
+        oh = (d0 * 10) + d1
+        d0 = str_byte(s, p + 4) - 48
+        d1 = str_byte(s, p + 5) - 48
+        if ((d0 | d1) < 0) or ((d0 > 9) or (d1 > 9)) {
+            fail "invalid timezone minute in RFC 3339 timestamp"
+        }
+        om = (d0 * 10) + d1
+        if (oh > 23) or (om > 59) {
+            fail "timezone offset hour/minute out of range"
+        }
+        offset_sec = (oh * 3600) + (om * 60)
+        if tz == 45 {
+            offset_sec = 0 - offset_sec
+        }
+        p += 6
+    } else {
+        fail "invalid timezone designator in RFC 3339 timestamp"
+    }
+    if p != n {
+        fail "unexpected trailing characters in RFC 3339 timestamp"
+    }
+    if ((month < 1) or (month > 12)) or ((day < 1) or (day > 31)) {
+        fail "invalid calendar date or time in RFC 3339 timestamp"
+    }
+    if day > 28 {
+        if day > time_days_in_month(year, month) {
+            fail "invalid calendar date or time in RFC 3339 timestamp"
+        }
+    }
+    if ((hour > 23) or (minute > 59)) or (second > 59) {
+        fail "invalid calendar date or time in RFC 3339 timestamp"
+    }
+    return DateTime(year: year, month: month, day: day, hour: hour, minute: minute, second: second, offset_sec: offset_sec)
+}
+
+# -----------------------------------------------------------------------------
+# 5. DateTime Arithmetic & Duration Formatting
+# -----------------------------------------------------------------------------
+
+pure fn time_add_sec(dt: DateTime, delta_sec: int) DateTime ! str {
+    u = try time_to_unix(dt)
+    i64_max = 9223372036854775807
+    i64_min = (-9223372036854775807) - 1
+    if (delta_sec > 0) and (u > (i64_max - delta_sec)) {
+        fail "timestamp overflow in time_add_sec"
+    }
+    if (delta_sec < 0) and (u < (i64_min - delta_sec)) {
+        fail "timestamp underflow in time_add_sec"
+    }
+    return try time_from_unix_offset(u + delta_sec, dt.offset_sec)
+}
+
+pure fn time_diff_sec(a: DateTime, b: DateTime) int ! str {
+    ua = try time_to_unix(a)
+    ub = try time_to_unix(b)
+    i64_max = 9223372036854775807
+    i64_min = (-9223372036854775807) - 1
+    if (ub < 0) and (ua > (i64_max + ub)) {
+        fail "timestamp difference overflow"
+    }
+    if (ub > 0) and (ua < (i64_min + ub)) {
+        fail "timestamp difference underflow"
+    }
+    return ua - ub
+}
+
+pure fn time_format_duration(total_sec: int) str {
+    if total_sec == 0 {
+        return "0s"
+    }
+    neg = total_sec < 0
+    sec = total_sec % 60
+    rem_min = total_sec / 60
+    mins = rem_min % 60
+    hrs = rem_min / 60
+    if neg {
+        sec = 0 - sec
+        mins = 0 - mins
+        hrs = 0 - hrs
+    }
+    prefix = ""
+    if neg {
+        prefix = "-"
+    }
+    if hrs > 0 {
+        return (((((prefix + int_to_str(hrs)) + "h") + int_to_str(mins)) + "m") + int_to_str(sec)) + "s"
+    }
+    if mins > 0 {
+        return (((prefix + int_to_str(mins)) + "m") + int_to_str(sec)) + "s"
+    }
+    return (prefix + int_to_str(sec)) + "s"
+}

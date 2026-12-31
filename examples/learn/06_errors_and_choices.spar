@@ -1,0 +1,52 @@
+# Step 6: Choices, exhaustive match, fallible functions, and LIFO defer
+allow stdout
+
+choice OrderStatus {
+    Pending(int)
+    Shipped(int)
+    Cancelled(int)
+}
+
+pure fn describe_status(status: OrderStatus) str {
+    match status {
+        Pending(mins) { return "pending ({mins} min in queue)" }
+        Shipped(code) { return "shipped (tracking #{code})" }
+        Cancelled(reason) { return "cancelled (code {reason})" }
+    }
+    return "unknown"
+}
+
+pure fn check_quantity(qty: int) int ! str {
+    if qty <= 0 { fail "quantity must be positive" }
+    if qty > 50 { fail "maximum 50 items per order" }
+    return qty
+}
+
+pure fn prepare_order(qty: int) int ! str {
+    valid_qty = try check_quantity(qty) with "preparing customer order"
+    return valid_qty * 25
+}
+
+fn process_checkout(qty: int) int {
+    defer { print("  [cleanup] released checkout lock (runs last)") }
+    defer { print("  [cleanup] flushed audit log (runs first, LIFO)") }
+
+    total = prepare_order(qty) catch err {
+        print("  checkout rejected: {err_root(err)}")
+        0
+    }
+    return total
+}
+
+run {
+    print("Statuses:")
+    print("  1) {describe_status(Pending(5))}")
+    print("  2) {describe_status(Shipped(8842))}")
+    print("  3) {describe_status(Cancelled(409))}")
+
+    ok_total = process_checkout(4)
+    print("Valid order total: ${ok_total}")
+
+    bad_total = process_checkout(99)
+    print("Invalid order fallback total: ${bad_total}")
+}

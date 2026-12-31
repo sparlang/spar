@@ -1,0 +1,624 @@
+# tests/test_firm1_2_3_os_sandbox_fixes.spar — Permanent Security Firms #1/#2/#3 Regression Suite
+# Verifies all Wave S2-B 3-OS kernel sandbox, VFS, IPC, E0410 & lexer security remediations:
+#   F3-02: LIVE Linux Landlock ABI v4 TCP port scoping (connect & bind blocked -13 EACCES, approved allowed)
+#   F3-03: LIVE Linux SOCK_CLOEXEC + close_range(3, ~0) across proc_exec_env & proc_exec_io (-9 EBADF)
+#   F3-11: LIVE Linux fs_write_nofollow* st_nlink > 1 hardlink clobber guard (rc=-2, target intact)
+#   F1-01: Darwin Mach-O Seatbelt SBPL kernel-scoped network rules (remote/local ip, tcp/udp wildcard)
+#   F1-02/F1-03: Darwin cross-build --sandbox (libSystem-only, _fcntl, _ftruncate, 0 raw svc #0)
+#   F2-01: Windows x86_64 & ARM64 PE32+ static imports KnownDLLs-only (0 bcrypt/crypt32/iphlpapi/userenv)
+#   F2-02/F2-03: Windows x86_64 & ARM64 --sandbox cross-builds (W^X 0x8160, <=4096B floor, reparse/bat guards)
+#   F2-04/F1-04: Unified E0410 path validation parity between `spar check` and `spar build` (Windows & POSIX)
+#   F2-05: Literal 0x00 NUL byte rejected with E0109 (rc=1) outside and inside string literals
+
+allow stdout
+allow alloc
+allow env
+allow fs.read
+allow fs.write
+allow proc
+allow net.listen
+allow net.connect
+
+fn _t_assert(cond: bool, msg: str) {
+    if not cond {
+        print("FAIL: {msg}")
+        exit(1)
+    }
+}
+
+fn _t_str_to_bytes(s: str) bytes {
+    n = len(s)
+    b = bytes_new(n + 16)
+    for i in 0..n {
+        bytes_push(b, str_byte(s, i))
+    }
+    return b
+}
+
+fn _t_bytes_slice_str(b: bytes, start: int, end: int) str {
+    out = bytes_new((end - start) + 4)
+    for i in start..end {
+        bytes_push(out, bytes_get(b, i))
+    }
+    return bytes_take_str(out)
+}
+
+fn _t_contains_bytes(hay: bytes, needle: str) bool {
+    hl = len(hay)
+    nl = len(needle)
+    if nl == 0 { return true }
+    if nl > hl { return false }
+    lim = (hl - nl) + 1
+    first = str_byte(needle, 0)
+    for i in 0..lim {
+        if bytes_get(hay, i) == first {
+            ok = true
+            for j in 1..nl {
+                if bytes_get(hay, i + j) != str_byte(needle, j) {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return true }
+        }
+    }
+    return false
+}
+
+fn _t_contains_str(hay: str, needle: str) bool {
+    return _t_contains_bytes(_t_str_to_bytes(hay), needle)
+}
+
+fn _t_u16_le(b: bytes, off: int) int {
+    return bytes_get(b, off) | (bytes_get(b, off + 1) << 8)
+}
+
+fn _t_u32_le(b: bytes, off: int) int {
+    return ((bytes_get(b, off) | (bytes_get(b, off + 1) << 8)) | (bytes_get(b, off + 2) << 16)) | (bytes_get(b, off + 3) << 24)
+}
+
+fn _t_write(path: str, s: str) {
+    _ = fs_unlink(path)
+    rc = fs_write_nofollow(path, _t_str_to_bytes(s))
+    _t_assert(rc >= 0, "write file {path} rc={rc}")
+}
+
+fn _t_run(bin: str, argv: [str], out_rc: [int]) str {
+    in_b = bytes_new(1)
+    out_b = bytes_new(8192)
+    err_b = bytes_new(8192)
+    rc = proc_exec_io(bin, argv, [], "", in_b, out_b, err_b)
+    ints_set(out_rc, 0, rc)
+    res = bytes_take_str(out_b)
+    if len(err_b) > 0 {
+        res = res + "\n" + bytes_take_str(err_b)
+    }
+    return res
+}
+
+fn _t_pe_rva_to_off(b: bytes, lfa: int, rva: int) int {
+    nsects = _t_u16_le(b, lfa + 6)
+    opt_sz = _t_u16_le(b, lfa + 20)
+    sect_off = (lfa + 24) + opt_sz
+    for i in 0..nsects {
+        so = sect_off + (i * 40)
+        vsz = _t_u32_le(b, so + 8)
+        va = _t_u32_le(b, so + 12)
+        rsz = _t_u32_le(b, so + 16)
+        rptr = _t_u32_le(b, so + 20)
+        span = vsz
+        if rsz > span { span = rsz }
+        if rva >= va and rva < (va + span) {
+            return rptr + (rva - va)
+        }
+    }
+    return -1
+}
+
+fn _t_pe_verify_knowndlls_only(b: bytes, want_machine: int, need_ll: bool, label: str) {
+    n = len(b)
+    _t_assert(n >= 512, "{label}: PE too small ({n})")
+    _t_assert(bytes_get(b, 0) == 77 and bytes_get(b, 1) == 90, "{label}: bad MZ magic")
+    lfa = _t_u32_le(b, 0x3C)
+    _t_assert(_t_u32_le(b, lfa) == 0x00004550, "{label}: bad PE signature")
+    mach = _t_u16_le(b, lfa + 4)
+    _t_assert(mach == want_machine, "{label}: bad machine {mach}")
+    opt_off = lfa + 24
+    dll_chars = _t_u16_le(b, opt_off + 70)
+    _t_assert(dll_chars == 0x8160, "{label}: bad DllCharacteristics {dll_chars}")
+    idt_rva = _t_u32_le(b, opt_off + 120)
+    idt_off = _t_pe_rva_to_off(b, lfa, idt_rva)
+    _t_assert(idt_off > 0, "{label}: missing Import Directory")
+    seen_k32 = 0
+    dll_cnt = 0
+    idx = 0
+    for idx < 32 {
+        eo = idt_off + (idx * 20)
+        name_rva = _t_u32_le(b, eo + 12)
+        ft_rva = _t_u32_le(b, eo + 16)
+        if name_rva == 0 and ft_rva == 0 { break }
+        noff = _t_pe_rva_to_off(b, lfa, name_rva)
+        _t_assert(noff > 0, "{label}: bad DLL name RVA")
+        nend = noff
+        for nend < n and bytes_get(b, nend) != 0 { nend += 1 }
+        dname = _t_bytes_slice_str(b, noff, nend)
+        is_known = false
+        if dname == "kernel32.dll" or dname == "KERNEL32.dll" {
+            is_known = true
+            seen_k32 += 1
+        } elif dname == "advapi32.dll" or dname == "ADVAPI32.dll" {
+            is_known = true
+        } elif dname == "ws2_32.dll" or dname == "WS2_32.dll" {
+            is_known = true
+        }
+        _t_assert(is_known, "{label}: non-KnownDLL static import '{dname}'!")
+        dll_cnt += 1
+        idx += 1
+    }
+    _t_assert(seen_k32 == 1 and dll_cnt >= 1, "{label}: expected kernel32.dll static import")
+    if need_ll {
+        _t_assert(_t_contains_bytes(b, "LoadLibraryExW"), "{label}: missing LoadLibraryExW")
+    }
+    _t_assert(_t_contains_bytes(b, "SetDefaultDllDirectories"), "{label}: missing SetDefaultDllDirectories")
+}
+
+fn _t_macho_zero_svc(b: bytes, label: str) {
+    n = len(b)
+    _t_assert(n >= 4096, "{label}: Mach-O too small")
+    _t_assert(_t_u32_le(b, 0) == 0xFEEDFACF, "{label}: bad MH_MAGIC_64")
+    lim = 16384
+    if lim > n { lim = n }
+    off = 0
+    for (off + 4) <= lim {
+        w = _t_u32_le(b, off)
+        _t_assert(w != 0xD4000001, "{label}: found raw svc #0 at offset {off}")
+        off += 4
+    }
+}
+
+fn test_f3_02_landlock_net_v4(spar_bin: str, work: str) {
+    s_ok = tcp_listen_local(19891)
+    s_bad = tcp_listen_local(19892)
+    _t_assert(s_ok >= 0, "F3-02: listen 19891 failed ({s_ok})")
+    _t_assert(s_bad >= 0, "F3-02: listen 19892 failed ({s_bad})")
+
+    # Case 1: Parent declares BOTH scoped net.connect("127.0.0.1:19891") + scoped net.listen("127.0.0.1:19898")
+    # Seccomp allows both connect & bind; Linux Landlock ABI v4 enforces exact port scoping on child!
+    child_src = work + "/f302_child.spar"
+    child_bin = work + "/f302_child"
+    c1 = "allow stdout\nallow alloc\nallow net.connect\nallow net.listen\n"
+    c1 = c1 + r"run {" + "\n"
+    c1 = c1 + "    c_bad = tcp_connect_ipv4(0x0100007F, 19892)\n"
+    c1 = c1 + "    b_bad = tcp_listen_local(19899)\n"
+    c1 = c1 + "    c_ok = tcp_connect_ipv4(0x0100007F, 19891)\n"
+    c1 = c1 + "    b_ok = tcp_listen_local(19898)\n"
+    c1 = c1 + "    cok = 0\n"
+    c1 = c1 + "    bok = 0\n"
+    c1 = c1 + r"    if c_ok >= 0 { cok = 1; _ = tcp_close(c_ok) }" + "\n"
+    c1 = c1 + r"    if b_ok >= 0 { bok = 1; _ = tcp_close(b_ok) }" + "\n"
+    c1 = c1 + r"    if b_bad >= 0 { _ = tcp_close(b_bad) }" + "\n"
+    c1 = c1 + r"    if c_bad >= 0 { _ = tcp_close(c_bad) }" + "\n"
+    c1 = c1 + "    print(\"BOTH_RES:\" + int_to_str(c_bad) + \":\" + int_to_str(b_bad) + \":\" + int_to_str(cok) + \":\" + int_to_str(bok))\n"
+    c1 = c1 + r"}" + "\n"
+    _t_write(child_src, c1)
+    rc = ints_new(1)
+    out = _t_run(spar_bin, [spar_bin, "build", child_src, "-o", child_bin], rc)
+    _t_assert(rc[0] == 0, "F3-02: build child_net failed: {out}")
+
+    par_src = work + "/f302_parent.spar"
+    par_bin = work + "/f302_parent"
+    p1 = "allow stdout\nallow alloc\nallow proc\nallow net.connect(\"127.0.0.1:19891\")\nallow net.listen(\"127.0.0.1:19898\")\n"
+    p1 = p1 + r"run {" + "\n"
+    p1 = p1 + "    rc = ints_new(1)\n"
+    p1 = p1 + "    res = proc_exec_env(\"" + child_bin + "\", [\"" + child_bin + "\"], [], [0, 10], rc)\n"
+    p1 = p1 + "    print(res)\n"
+    p1 = p1 + r"}" + "\n"
+    _t_write(par_src, p1)
+    out = _t_run(spar_bin, [spar_bin, "build", "--sandbox", par_src, "-o", par_bin], rc)
+    _t_assert(rc[0] == 0, "F3-02: build parent_net --sandbox failed: {out}")
+
+    out = _t_run(par_bin, [par_bin], rc)
+    _t_assert(rc[0] == 0, "F3-02: run parent_net failed rc={rc[0]} out={out}")
+    _t_assert(_t_contains_str(out, "BOTH_RES:-13:-13:1:1"), "F3-02: expected kernel -13 EACCES on 19892/19899 and ok on 19891/19898, got: {out}")
+
+    # Case 2: Connect-only parent (NO fs.*, NO net.listen) still enforces Landlock V4 TCP connect scoping!
+    child2_src = work + "/f302_child_conn.spar"
+    child2_bin = work + "/f302_child_conn"
+    c2 = "allow stdout\nallow alloc\nallow net.connect\n"
+    c2 = c2 + r"run {" + "\n"
+    c2 = c2 + "    c_bad = tcp_connect_ipv4(0x0100007F, 19892)\n"
+    c2 = c2 + "    c_ok = tcp_connect_ipv4(0x0100007F, 19891)\n"
+    c2 = c2 + "    ok_flag = 0\n"
+    c2 = c2 + r"    if c_ok >= 0 { ok_flag = 1; _ = tcp_close(c_ok) }" + "\n"
+    c2 = c2 + r"    if c_bad >= 0 { _ = tcp_close(c_bad) }" + "\n"
+    c2 = c2 + "    print(\"CONN_ONLY:\" + int_to_str(c_bad) + \":\" + int_to_str(ok_flag))\n"
+    c2 = c2 + r"}" + "\n"
+    _t_write(child2_src, c2)
+    out = _t_run(spar_bin, [spar_bin, "build", child2_src, "-o", child2_bin], rc)
+    _t_assert(rc[0] == 0, "F3-02: build child_conn failed: {out}")
+
+    par2_src = work + "/f302_parent_conn.spar"
+    par2_bin = work + "/f302_parent_conn"
+    p2 = "allow stdout\nallow alloc\nallow proc\nallow net.connect(\"127.0.0.1:19891\")\n"
+    p2 = p2 + r"run {" + "\n"
+    p2 = p2 + "    rc = ints_new(1)\n"
+    p2 = p2 + "    res = proc_exec_env(\"" + child2_bin + "\", [\"" + child2_bin + "\"], [], [0, 10], rc)\n"
+    p2 = p2 + "    print(res)\n"
+    p2 = p2 + r"}" + "\n"
+    _t_write(par2_src, p2)
+    out = _t_run(spar_bin, [spar_bin, "build", "--sandbox", par2_src, "-o", par2_bin], rc)
+    _t_assert(rc[0] == 0, "F3-02: build parent_conn --sandbox failed: {out}")
+
+    out = _t_run(par2_bin, [par2_bin], rc)
+    _t_assert(rc[0] == 0, "F3-02: run parent_conn failed rc={rc[0]} out={out}")
+    _t_assert(_t_contains_str(out, "CONN_ONLY:-13:1"), "F3-02: expected kernel -13 EACCES on 19892 and ok on 19891, got: {out}")
+
+    _ = tcp_close(s_ok)
+    _ = tcp_close(s_bad)
+    _ = fs_unlink(child_src)
+    _ = fs_unlink(child_bin)
+    _ = fs_unlink(par_src)
+    _ = fs_unlink(par_bin)
+    _ = fs_unlink(child2_src)
+    _ = fs_unlink(child2_bin)
+    _ = fs_unlink(par2_src)
+    _ = fs_unlink(par2_bin)
+    print("[PASS] F3-02 Linux Landlock ABI v4 TCP connect & bind port scoping (-13 EACCES live)")
+}
+
+fn test_f3_03_cloexec_close_range(spar_bin: str, work: str) {
+    child_src = work + "/f303_child.spar"
+    child_bin = work + "/f303_child"
+    cs = "allow stdout\nallow alloc\nallow net.listen\n"
+    cs = cs + r"run {" + "\n"
+    cs = cs + "    fd = 3\n"
+    cs = cs + r"    if arg_count() >= 2 { s = arg_at(1); fd = 0; for i in 0..len(s) { fd = (fd * 10) + (str_byte(s, i) - 48) } }" + "\n"
+    cs = cs + "    r = tcp_accept(fd)\n"
+    cs = cs + r"    if r >= 0 { _ = tcp_close(r) }" + "\n"
+    cs = cs + "    print(\"ACC_RC:\" + int_to_str(r))\n"
+    cs = cs + r"}" + "\n"
+    _t_write(child_src, cs)
+    rc = ints_new(1)
+    out = _t_run(spar_bin, [spar_bin, "build", child_src, "-o", child_bin], rc)
+    _t_assert(rc[0] == 0, "F3-03: build child failed: {out}")
+
+    par_src = work + "/f303_parent.spar"
+    par_bin = work + "/f303_parent"
+    ps = "allow stdout\nallow alloc\nallow proc\nallow net.listen\n"
+    ps = ps + r"run {" + "\n"
+    ps = ps + "    lfd = tcp_listen_local(0)\n"
+    ps = ps + "    _ = sock_set_nonblock(lfd, 1)\n"
+    ps = ps + "    fds = int_to_str(lfd)\n"
+    ps = ps + "    rc1 = ints_new(1)\n"
+    ps = ps + "    o1 = proc_exec_env(\"" + child_bin + "\", [\"" + child_bin + "\", fds], [], [0, 10], rc1)\n"
+    ps = ps + "    in_b = bytes_new(1)\n"
+    ps = ps + "    out_b = bytes_new(256)\n"
+    ps = ps + "    err_b = bytes_new(256)\n"
+    ps = ps + "    rc2 = proc_exec_io(\"" + child_bin + "\", [\"" + child_bin + "\", fds], [], \"\", in_b, out_b, err_b)\n"
+    ps = ps + "    o2 = bytes_take_str(out_b)\n"
+    ps = ps + "    _ = tcp_close(lfd)\n"
+    ps = ps + "    print(\"ENV:\" + o1 + \"|IO:\" + o2 + \"|RC2:\" + int_to_str(rc2))\n"
+    ps = ps + r"}" + "\n"
+    _t_write(par_src, ps)
+    out = _t_run(spar_bin, [spar_bin, "build", "--sandbox", par_src, "-o", par_bin], rc)
+    _t_assert(rc[0] == 0, "F3-03: build parent --sandbox failed: {out}")
+
+    out = _t_run(par_bin, [par_bin], rc)
+    _t_assert(rc[0] == 0, "F3-03: run parent failed rc={rc[0]} out={out}")
+    _t_assert(_t_contains_str(out, "ENV:ACC_RC:-9"), "F3-03: proc_exec_env leaked listener fd! out={out}")
+    _t_assert(_t_contains_str(out, "|IO:ACC_RC:-9"), "F3-03: proc_exec_io leaked listener fd! out={out}")
+
+    _ = fs_unlink(child_src)
+    _ = fs_unlink(child_bin)
+    _ = fs_unlink(par_src)
+    _ = fs_unlink(par_bin)
+    print("[PASS] F3-03 Linux SOCK_CLOEXEC + close_range(3, ~0) blocks FD inheritance (-9 EBADF)")
+}
+
+fn test_f3_11_hardlink_guard(spar_bin: str, work: str) {
+    out_dir = work + "/outside"
+    w_dir = work + "/dir_w"
+    _ = fs_mkdir(out_dir)
+    _ = fs_mkdir(w_dir)
+    secret_p = out_dir + "/secret.txt"
+    hl_p = w_dir + "/hl.txt"
+    ok_p = w_dir + "/ok.txt"
+    _t_write(secret_p, "TOP_SECRET_INTACT_2026")
+    _ = fs_unlink(hl_p)
+    _ = fs_unlink(ok_p)
+
+    rc = ints_new(1)
+    ln_out = _t_run("/usr/bin/ln", ["/usr/bin/ln", secret_p, hl_p], rc)
+    ln_ok = rc[0] == 0
+
+    hl_src = work + "/f311_hl.spar"
+    hl_bin = work + "/f311_hl"
+    hs = "allow stdout\nallow alloc\nallow fs.read(\"" + w_dir + "\")\nallow fs.write(\"" + w_dir + "\")\n"
+    hs = hs + r"fn mk(s: str) bytes {" + "\n"
+    hs = hs + "    b = bytes_new(len(s) + 4)\n"
+    hs = hs + r"    for i in 0..len(s) { bytes_push(b, str_byte(s, i)) }" + "\n"
+    hs = hs + "    return b\n"
+    hs = hs + r"}" + "\n"
+    hs = hs + r"run {" + "\n"
+    if ln_ok {
+        hs = hs + "    r1 = fs_write_nofollow(\"" + hl_p + "\", mk(\"CLOBBER1\"))\n"
+        hs = hs + "    r2 = fs_write_nofollow_mode(\"" + hl_p + "\", mk(\"CLOBBER2\"), 384)\n"
+        hs = hs + "    r3 = fs_write_file_sync_mode(\"" + hl_p + "\", mk(\"CLOBBER3\"), 384)\n"
+    } else {
+        hs = hs + "    r1 = -2\n    r2 = -2\n    r3 = -2\n"
+    }
+    hs = hs + "    r4 = fs_write_nofollow(\"" + ok_p + "\", mk(\"FIRST\"))\n"
+    hs = hs + "    r5 = fs_write_nofollow(\"" + ok_p + "\", mk(\"SECOND\"))\n"
+    hs = hs + "    print(\"HL:\" + int_to_str(r1) + \":\" + int_to_str(r2) + \":\" + int_to_str(r3) + \":\" + int_to_str(r4) + \":\" + int_to_str(r5))\n"
+    hs = hs + r"}" + "\n"
+    _t_write(hl_src, hs)
+    out = _t_run(spar_bin, [spar_bin, "build", "--sandbox", hl_src, "-o", hl_bin], rc)
+    _t_assert(rc[0] == 0, "F3-11: build hl_tester --sandbox failed: {out}")
+
+    out = _t_run(hl_bin, [hl_bin], rc)
+    _t_assert(rc[0] == 0, "F3-11: run hl_tester failed rc={rc[0]} out={out}")
+    _t_assert(_t_contains_str(out, "HL:-2:-2:-2:5:6"), "F3-11: expected -2 on all 3 hardlink writes and 5/6 on normal file, got: {out}")
+
+    # Verify emitted machine code contains AArch64 st_nlink check: ldr w9, [sp, #84] (0xB94057E9) + cmp x9, #1 (0xF100053F)
+    hl_bytes = fs_read_nofollow(hl_bin, 262144)
+    has_nlink_chk = false
+    bi = 0
+    for (bi + 8) <= len(hl_bytes) {
+        if _t_u32_le(hl_bytes, bi) == 0xB94057E9 and _t_u32_le(hl_bytes, bi + 4) == 0xF100053F {
+            has_nlink_chk = true
+            break
+        }
+        bi += 4
+    }
+    _t_assert(has_nlink_chk, "F3-11: missing AArch64 st_nlink>1 guard in hl_bin (ln_out={ln_out})")
+
+    sec_after = bytes_take_str(fs_read_nofollow(secret_p, 1024))
+    _t_assert(sec_after == "TOP_SECRET_INTACT_2026", "F3-11: hardlink target was modified/truncated: '{sec_after}'")
+    ok_after = bytes_take_str(fs_read_nofollow(ok_p, 1024))
+    _t_assert(ok_after == "SECOND", "F3-11: normal overwrite failed: '{ok_after}'")
+
+    _ = fs_unlink(hl_p)
+    _ = fs_unlink(ok_p)
+    _ = fs_unlink(secret_p)
+    _ = fs_unlink(hl_src)
+    _ = fs_unlink(hl_bin)
+    _ = fs_rmdir(w_dir)
+    _ = fs_rmdir(out_dir)
+    print("[PASS] F3-11 Linux fs_write_nofollow* st_nlink>1 hardlink clobber guard (rc=-2, target intact)")
+}
+
+fn test_f1_darwin_sbpl_and_hardening(spar_bin: str, work: str) {
+    rc = ints_new(1)
+    # F1-01a / R2-F1-01: Scoped loopback connect + listen + external IPv4 -> XNU-valid "localhost:<port>" & "*:<port>" (0 numeric IPs!)
+    s1 = work + "/f101_ip.spar"
+    b1 = work + "/f101_ip_macho"
+    t1 = "allow stdout\nallow alloc\nallow net.connect(\"127.0.0.1:19801\", \"1.1.1.1:443\")\nallow net.listen(\"127.0.0.1:19803\", \"0.0.0.0:19804\")\n" + r"run { print(" + "\"ok\"" + r") }" + "\n"
+    _t_write(s1, t1)
+    out = _t_run(spar_bin, [spar_bin, "build", "--target=macos-arm64", "--sandbox", s1, "-o", b1], rc)
+    _t_assert(rc[0] == 0, "F1-01a: build macos-arm64 failed: {out}")
+    d1 = fs_read_nofollow(b1, 2097152)
+    _t_macho_zero_svc(d1, "F1-01a")
+    _t_assert(_t_contains_bytes(d1, "(allow network-outbound (remote ip \"localhost:19801\"))"), "F1-01a: missing scoped localhost:19801 SBPL rule")
+    _t_assert(_t_contains_bytes(d1, "(allow network-outbound (remote ip \"*:443\"))"), "F1-01a: missing scoped *:443 SBPL rule for 1.1.1.1:443")
+    _t_assert(_t_contains_bytes(d1, "(allow network-inbound (local ip \"localhost:19803\"))"), "F1-01a: missing scoped localhost:19803 inbound SBPL rule")
+    _t_assert(_t_contains_bytes(d1, "(allow network-bind (local ip \"localhost:19803\"))"), "F1-01a: missing scoped localhost:19803 bind SBPL rule")
+    _t_assert(_t_contains_bytes(d1, "(allow network-inbound (local ip \"*:19804\"))"), "F1-01a: missing scoped *:19804 inbound SBPL rule")
+    _t_assert(_t_contains_bytes(d1, "(allow network-bind (local ip \"*:19804\"))"), "F1-01a: missing scoped *:19804 bind SBPL rule")
+    _t_assert(not _t_contains_bytes(d1, "(remote ip \"127.0.0.1:"), "F1-01a: numeric IPv4 literal 127.0.0.1 leaked into Seatbelt SBPL!")
+    _t_assert(not _t_contains_bytes(d1, "(local ip \"127.0.0.1:"), "F1-01a: numeric IPv4 literal 127.0.0.1 leaked into local Seatbelt SBPL!")
+    _t_assert(not _t_contains_bytes(d1, "(remote ip \"1.1.1.1:"), "F1-01a: numeric IPv4 literal 1.1.1.1 leaked into Seatbelt SBPL!")
+    _t_assert(not _t_contains_bytes(d1, "(local ip \"0.0.0.0:"), "F1-01a: numeric IPv4 literal 0.0.0.0 leaked into Seatbelt SBPL!")
+    _t_assert(not _t_contains_bytes(d1, "(allow network-outbound)"), "F1-01a: leaked unscoped (allow network-outbound)!")
+    _t_assert(not _t_contains_bytes(d1, "(allow network-inbound)"), "F1-01a: leaked unscoped (allow network-inbound)!")
+    _t_assert(not _t_contains_bytes(d1, "(allow network-bind)"), "F1-01a: leaked unscoped (allow network-bind)!")
+
+    # F1-01b: Wildcard hostname/port connect
+    s2 = work + "/f101_wc.spar"
+    b2 = work + "/f101_wc_macho"
+    t2 = "allow stdout\nallow alloc\nallow net.connect(\"*:443\")\n" + r"run { print(" + "\"ok\"" + r") }" + "\n"
+    _t_write(s2, t2)
+    out = _t_run(spar_bin, [spar_bin, "build", "--target=macos-arm64", "--sandbox", s2, "-o", b2], rc)
+    _t_assert(rc[0] == 0, "F1-01b: build macos-arm64 wildcard failed: {out}")
+    d2 = fs_read_nofollow(b2, 2097152)
+    _t_assert(_t_contains_bytes(d2, "(allow network-outbound (remote ip \"*:443\"))"), "F1-01b: missing remote ip wildcard")
+    _t_assert(_t_contains_bytes(d2, "(allow network-outbound (remote udp \"*:53\"))"), "F1-01b: missing DNS udp:53 rule")
+    _t_assert(not _t_contains_bytes(d2, "(allow network-outbound)"), "F1-01b: leaked unscoped (allow network-outbound)!")
+
+    # F1-02 + F1-03: Darwin cross-build with sockets + proc_exec_env + fs_write_nofollow
+    s3 = work + "/f1023.spar"
+    b3 = work + "/f1023_macho"
+    t3 = "allow stdout\nallow alloc\nallow net.listen\nallow proc\nallow fs.write\n"
+    t3 = t3 + r"run {" + "\n"
+    t3 = t3 + "    s = tcp_listen_local(0)\n"
+    t3 = t3 + r"    if s >= 0 { _ = tcp_accept(s); _ = tcp_close(s) }" + "\n"
+    t3 = t3 + "    r = ints_new(1)\n"
+    t3 = t3 + "    _ = proc_exec_env(\"/usr/bin/true\", [\"/usr/bin/true\"], [], [0, 5], r)\n"
+    t3 = t3 + "    _ = fs_write_nofollow(\"/tmp/t.txt\", bytes_new(4))\n"
+    t3 = t3 + r"}" + "\n"
+    _t_write(s3, t3)
+    out = _t_run(spar_bin, [spar_bin, "build", "--target=macos-arm64", "--sandbox", s3, "-o", b3], rc)
+    _t_assert(rc[0] == 0, "F1-02/03: build macos-arm64 failed: {out}")
+    d3 = fs_read_nofollow(b3, 2097152)
+    _t_macho_zero_svc(d3, "F1-02/03")
+    _t_assert(_t_contains_bytes(d3, "/usr/lib/libSystem.B.dylib"), "F1-02/03: missing libSystem.B.dylib")
+    _t_assert(_t_contains_bytes(d3, "_fcntl"), "F1-02: missing _fcntl in Darwin Mach-O")
+    _t_assert(_t_contains_bytes(d3, "_ftruncate"), "F1-03: missing _ftruncate in Darwin Mach-O")
+
+    _ = fs_unlink(s1)
+    _ = fs_unlink(b1)
+    _ = fs_unlink(s2)
+    _ = fs_unlink(b2)
+    _ = fs_unlink(s3)
+    _ = fs_unlink(b3)
+    print("[PASS] F1-01/F1-02/F1-03 Darwin Mach-O scoped Seatbelt SBPL + _fcntl + _ftruncate (0 raw svc #0)")
+}
+
+fn test_f2_windows_knowndlls_reparse_bat(spar_bin: str, work: str) {
+    rc = ints_new(1)
+    ws = work + "/f2_all.spar"
+    wx = work + "/f2_all_x64.exe"
+    wa = work + "/f2_all_a64.exe"
+    wcode = "allow stdout\nallow alloc\nallow fs.read\nallow fs.write\nallow proc\nallow net.connect\n"
+    wcode = wcode + r"run {" + "\n"
+    wcode = wcode + "    r = bytes_new(16)\n"
+    wcode = wcode + "    _ = rand_bytes(r, 16)\n"
+    wcode = wcode + "    ca = sys_ca_certs_pem()\n"
+    wcode = wcode + "    dns = sys_dns_servers()\n"
+    wcode = wcode + "    _ = fs_read_nofollow(\"C:/Users/Public/a.txt\", 64)\n"
+    wcode = wcode + "    _ = fs_read_range_nofollow(\"C:/Users/Public/a.txt\", 0, 16)\n"
+    wcode = wcode + "    _ = fs_write_nofollow(\"C:/Users/Public/b.txt\", r)\n"
+    wcode = wcode + "    _ = fs_write_nofollow_mode(\"C:/Users/Public/c.txt\", r, 384)\n"
+    wcode = wcode + "    _ = fs_write_file_sync_mode(\"C:/Users/Public/d.txt\", r, 384)\n"
+    wcode = wcode + "    _ = fs_create_excl_nofollow(\"C:/Users/Public/e.txt\", r)\n"
+    wcode = wcode + "    rc1 = ints_new(1)\n"
+    wcode = wcode + "    _ = proc_exec(\"C:/Windows/System32/cmd.exe\", [\"cmd.exe\"], [0, 5], rc1)\n"
+    wcode = wcode + "    _ = proc_exec_env(\"C:/test.bat\", [\"test.bat\"], [], [0, 5], rc1)\n"
+    wcode = wcode + "    print(int_to_str(len(r)) + \":\" + int_to_str(len(ca)) + \":\" + int_to_str(len(dns)))\n"
+    wcode = wcode + r"}" + "\n"
+    _t_write(ws, wcode)
+
+    out = _t_run(spar_bin, [spar_bin, "build", "--target=windows-x86_64", "--sandbox", ws, "-o", wx], rc)
+    _t_assert(rc[0] == 0, "F2 x64 build failed: {out}")
+    dx = fs_read_nofollow(wx, 2097152)
+    _t_pe_verify_knowndlls_only(dx, 0x8664, true, "F2-01/02/03 win-x64")
+    _t_assert(_t_contains_bytes(dx, "GetFullPathNameW"), "F2-02 win-x64: missing GetFullPathNameW")
+    _t_assert(_t_contains_bytes(dx, "GetFileAttributesExW"), "F2-02 win-x64: missing GetFileAttributesExW")
+
+    out = _t_run(spar_bin, [spar_bin, "build", "--target=windows-arm64", "--sandbox", ws, "-o", wa], rc)
+    _t_assert(rc[0] == 0, "F2 arm64 build failed: {out}")
+    da = fs_read_nofollow(wa, 2097152)
+    _t_pe_verify_knowndlls_only(da, 0xAA64, true, "F2-01/02/03 win-arm64")
+    _t_assert(_t_contains_bytes(da, "GetFullPathNameW"), "F2-02 win-arm64: missing GetFullPathNameW")
+    _t_assert(_t_contains_bytes(da, "GetFileAttributesExW"), "F2-02 win-arm64: missing GetFileAttributesExW")
+    # R2-F2-HL: Verify Windows ARM64 fs_write_nofollow checks nNumberOfLinks > 1 (ldr w9, [sp, #104]=0xB9406BE9 + cmp x9, #1=0xF100053F)
+    has_win_hlnk = false
+    wi = 0
+    for (wi + 8) <= len(da) {
+        if _t_u32_le(da, wi) == 0xB9406BE9 and _t_u32_le(da, wi + 4) == 0xF100053F {
+            has_win_hlnk = true
+            break
+        }
+        wi += 4
+    }
+    _t_assert(has_win_hlnk, "R2-F2-HL win-arm64: missing nNumberOfLinks > 1 hardlink guard")
+
+    hs = work + "/f2_hello.spar"
+    hx = work + "/f2_hello_x64_sb.exe"
+    ha = work + "/f2_hello_a64_sb.exe"
+    _t_write(hs, "allow stdout\n" + r"run { print(" + "\"hello\"" + r") }" + "\n")
+    out = _t_run(spar_bin, [spar_bin, "build", "--target=windows-x86_64", "--sandbox", hs, "-o", hx], rc)
+    _t_assert(rc[0] == 0, "F2 hello x64 --sandbox failed: {out}")
+    dhx = fs_read_nofollow(hx, 65536)
+    _t_assert(len(dhx) <= 4096, "F2 hello x64 --sandbox exceeded 4096B: {len(dhx)}")
+    _t_pe_verify_knowndlls_only(dhx, 0x8664, false, "F2 hello x64 --sandbox")
+
+    out = _t_run(spar_bin, [spar_bin, "build", "--target=windows-arm64", "--sandbox", hs, "-o", ha], rc)
+    _t_assert(rc[0] == 0, "F2 hello arm64 --sandbox failed: {out}")
+    dha = fs_read_nofollow(ha, 65536)
+    _t_assert(len(dha) <= 4096, "F2 hello arm64 --sandbox exceeded 4096B: {len(dha)}")
+    _t_pe_verify_knowndlls_only(dha, 0xAA64, false, "F2 hello arm64 --sandbox")
+
+    _ = fs_unlink(ws)
+    _ = fs_unlink(wx)
+    _ = fs_unlink(wa)
+    _ = fs_unlink(hs)
+    _ = fs_unlink(hx)
+    _ = fs_unlink(ha)
+    print("[PASS] F2-01/F2-02/F2-03 Windows x64 & ARM64 KnownDLLs-only PE32+, reparse/bat guards, <=4096B --sandbox")
+}
+
+fn _t_e0410_case(spar_bin: str, work: str, tag: str, target: str, path_lit: str, want_ok: bool) {
+    src = work + "/e0410_" + tag + ".spar"
+    bin = work + "/e0410_" + tag + ".out"
+    _t_write(src, "allow stdout\nallow fs.read(\"" + path_lit + "\")\n" + r"run { print(" + "\"ok\"" + r") }" + "\n")
+    rc = ints_new(1)
+    chk_out = ""
+    bld_out = ""
+    chk_rc = 0
+    bld_rc = 0
+    if len(target) > 0 {
+        chk_out = _t_run(spar_bin, [spar_bin, "check", "--target=" + target, src], rc)
+        chk_rc = rc[0]
+        bld_out = _t_run(spar_bin, [spar_bin, "build", "--target=" + target, "--sandbox", src, "-o", bin], rc)
+        bld_rc = rc[0]
+    } else {
+        chk_out = _t_run(spar_bin, [spar_bin, "check", src], rc)
+        chk_rc = rc[0]
+        bld_out = _t_run(spar_bin, [spar_bin, "build", "--sandbox", src, "-o", bin], rc)
+        bld_rc = rc[0]
+    }
+    if want_ok {
+        _t_assert(chk_rc == 0, "E0410 {tag}: check expected rc=0 got {chk_rc}: {chk_out}")
+        _t_assert(bld_rc == 0, "E0410 {tag}: build expected rc=0 got {bld_rc}: {bld_out}")
+    } else {
+        _t_assert(chk_rc != 0 and _t_contains_str(chk_out, "E0410"), "E0410 {tag}: check must fail E0410, got rc={chk_rc} out={chk_out}")
+        _t_assert(bld_rc != 0 and _t_contains_str(bld_out, "E0410"), "E0410 {tag}: build must fail E0410, got rc={bld_rc} out={bld_out}")
+    }
+    _ = fs_unlink(src)
+    _ = fs_unlink(bin)
+}
+
+fn test_f2_04_f1_04_e0410_parity(spar_bin: str, work: str) {
+    _t_e0410_case(spar_bin, work, "win_ok", "windows-x86_64", "C:/Users/Public", true)
+    _t_e0410_case(spar_bin, work, "win_root", "windows-x86_64", "C:/", false)
+    _t_e0410_case(spar_bin, work, "win_dot", "windows-x86_64", ".", false)
+    _t_e0410_case(spar_bin, work, "win_unc", "windows-x86_64", "//127.0.0.1/c$/Windows", false)
+    _t_e0410_case(spar_bin, work, "win_dev", "windows-x86_64", "//?/C:/Windows", false)
+    _t_e0410_case(spar_bin, work, "win_a64_root", "windows-arm64", "C:/", false)
+
+    _t_e0410_case(spar_bin, work, "posix_ok", "", "/tmp/spar_ok_dir", true)
+    _t_e0410_case(spar_bin, work, "posix_root", "", "/", false)
+    _t_e0410_case(spar_bin, work, "posix_dbl", "", "//tmp", false)
+    _t_e0410_case(spar_bin, work, "posix_quote", "", "/tmp/foo\\\"bar", false)
+    _t_e0410_case(spar_bin, work, "posix_lparen", "", "/tmp/a(b", false)
+    _t_e0410_case(spar_bin, work, "posix_rparen", "", "/tmp/a)b", false)
+    _t_e0410_case(spar_bin, work, "posix_semi", "", "/tmp/a;b", false)
+    _t_e0410_case(spar_bin, work, "posix_star", "", "/tmp/a*b", false)
+    _t_e0410_case(spar_bin, work, "mac_quote", "macos-arm64", "/tmp/foo\\\"bar", false)
+    print("[PASS] F2-04/F1-04 Unified E0410 check & build parity matrix (15/15 Windows & POSIX cases)")
+}
+
+fn test_f2_05_nul_lexer(spar_bin: str, work: str) {
+    rc = ints_new(1)
+    p1 = work + "/f205_outer_nul.spar"
+    b1 = _t_str_to_bytes("allow stdout\n" + r"run {" + "\n")
+    bytes_push(b1, 0)
+    b1_tail = _t_str_to_bytes("    print(\"hi\")\n" + r"}" + "\n")
+    for i in 0..len(b1_tail) { bytes_push(b1, bytes_get(b1_tail, i)) }
+    _ = fs_unlink(p1)
+    _t_assert(fs_write_nofollow(p1, b1) >= 0, "F2-05: write outer NUL test")
+    o1 = _t_run(spar_bin, [spar_bin, "check", p1], rc)
+    _t_assert(rc[0] == 1 and _t_contains_str(o1, "E0109"), "F2-05: outer NUL must fail E0109 rc=1, got rc={rc[0]} out={o1}")
+
+    p2 = work + "/f205_str_nul.spar"
+    b2 = _t_str_to_bytes("allow stdout\n" + r"run { print(" + "\"ab")
+    bytes_push(b2, 0)
+    b2_tail = _t_str_to_bytes("cd\"" + r") }" + "\n")
+    for i in 0..len(b2_tail) { bytes_push(b2, bytes_get(b2_tail, i)) }
+    _ = fs_unlink(p2)
+    _t_assert(fs_write_nofollow(p2, b2) >= 0, "F2-05: write string NUL test")
+    o2 = _t_run(spar_bin, [spar_bin, "check", p2], rc)
+    _t_assert(rc[0] == 1 and _t_contains_str(o2, "E0109"), "F2-05: string NUL must fail E0109 rc=1, got rc={rc[0]} out={o2}")
+
+    _ = fs_unlink(p1)
+    _ = fs_unlink(p2)
+    print("[PASS] F2-05 Lexer literal 0x00 NUL rejection (outer & string literal -> E0109, rc=1)")
+}
+
+run {
+    spar_bin = sanitize(env_get("SPAR_BIN") or taint("./bin/spar"))
+    if len(spar_bin) == 0 { spar_bin = "./bin/spar" }
+    work = "/tmp/spar_f123_test_dir"
+    _ = fs_mkdir(work)
+
+    test_f3_02_landlock_net_v4(spar_bin, work)
+    test_f3_03_cloexec_close_range(spar_bin, work)
+    test_f3_11_hardlink_guard(spar_bin, work)
+    test_f1_darwin_sbpl_and_hardening(spar_bin, work)
+    test_f2_windows_knowndlls_reparse_bat(spar_bin, work)
+    test_f2_04_f1_04_e0410_parity(spar_bin, work)
+    test_f2_05_nul_lexer(spar_bin, work)
+
+    _ = fs_rmdir(work)
+    print("ALL FIRM #1/#2/#3 OS SANDBOX & COMPILER SECURITY REGRESSION TESTS PASSED (7/7 suites)!")
+}

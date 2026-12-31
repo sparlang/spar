@@ -1,0 +1,760 @@
+# tools/spar_lock.spar — Standalone Zero-C `spar.lock` Generator & Capability-Escalation Diff Tool
+# Copyright (c) 2026 Kirtan Desai (@kirtandesai) | SPDX-License-Identifier: Apache-2.0 OR MIT
+#
+# Standalone utility (`0 B` compiler bloat inside `bin/spar`):
+#   spar-lock generate <entry.spar> [-o <spar.lock>]
+#   spar-lock diff <old.lock> <new.lock>   (exit 1 on any capability escalation!)
+
+allow stdout
+allow stderr
+allow fs.read
+allow fs.write
+allow alloc
+allow env
+
+use std/crypto allow alloc
+
+pure fn sl_is_id_start(c: int) bool {
+    return ((c >= 65) and (c <= 90)) or (((c >= 97) and (c <= 122)) or (c == 95))
+}
+
+pure fn sl_is_id_cont(c: int) bool {
+    return sl_is_id_start(c) or ((c >= 48) and (c <= 57))
+}
+
+pure fn sl_eq_slice(b: bytes, s: int, l: int, lit: str) bool {
+    if l != len(lit) { return false }
+    for i in 0..l {
+        if bytes_get(b, s + i) != str_byte(lit, i) { return false }
+    }
+    return true
+}
+
+pure fn sl_cap_bit(b: bytes, s: int, l: int) int {
+    if sl_eq_slice(b, s, l, "stdout") { return 1 }
+    if sl_eq_slice(b, s, l, "stderr") { return 2 }
+    if sl_eq_slice(b, s, l, "stdin") { return 4 }
+    if sl_eq_slice(b, s, l, "fs.read") { return 8 }
+    if sl_eq_slice(b, s, l, "fs.write") { return 16 }
+    if sl_eq_slice(b, s, l, "alloc") { return 32 }
+    if sl_eq_slice(b, s, l, "clock") { return 64 }
+    if sl_eq_slice(b, s, l, "env") { return 256 }
+    if sl_eq_slice(b, s, l, "net.listen") { return 512 }
+    if sl_eq_slice(b, s, l, "net.connect") { return 1024 }
+    if sl_eq_slice(b, s, l, "ffi") { return 4096 }
+    if sl_eq_slice(b, s, l, "proc") { return 8192 }
+    if sl_eq_slice(b, s, l, "mem.lock") { return 16384 }
+    if sl_eq_slice(b, s, l, "unix") { return 32768 }
+    return 0
+}
+
+fn sl_format_caps(mask: int) str {
+    if mask == 0 { return "pure" }
+    out = bytes_new(128)
+    first = 1
+    names = ["stdout", "stderr", "stdin", "fs.read", "fs.write", "alloc", "clock", "env", "net.listen", "net.connect", "ffi", "proc", "mem.lock", "unix"]
+    bits = [1, 2, 4, 8, 16, 32, 64, 256, 512, 1024, 4096, 8192, 16384, 32768]
+    for i in 0..14 {
+        if (mask & bits[i]) != 0 {
+            if first == 0 { bytes_push(out, 44) }
+            bytes_push_str(out, names[i])
+            first = 0
+        }
+    }
+    return bytes_take_str(out)
+}
+
+fn sl_parse_caps(b: bytes, s: int, e: int) int {
+    if e <= s { return -1 }
+    if sl_eq_slice(b, s, e - s, "pure") { return 0 }
+    mask = 0
+    i = s
+    for i < e {
+        ts = i
+        for i < e and bytes_get(b, i) != 44 { i += 1 }
+        tl = i - ts
+        if tl <= 0 { return -1 }
+        bit = sl_cap_bit(b, ts, tl)
+        if bit == 0 { return -1 }
+        mask = mask | bit
+        if i < e {
+            if (i + 1) >= e { return -1 }
+            i += 1
+        }
+    }
+    return mask
+}
+
+fn sl_norm_path(p: str) str {
+    n = len(p)
+    out = bytes_new(n + 8)
+    is_abs = 0
+    if n > 0 and (str_byte(p, 0) == 47 or str_byte(p, 0) == 92) { is_abs = 1 }
+    seg_s = ints_new(64)
+    seg_l = ints_new(64)
+    sc = 0
+    i = 0
+    for i < n {
+        for i < n and (str_byte(p, i) == 47 or str_byte(p, i) == 92) { i += 1 }
+        if i >= n { break }
+        s = i
+        for i < n and (str_byte(p, i) != 47 and str_byte(p, i) != 92) { i += 1 }
+        sl = i - s
+        if sl == 1 and str_byte(p, s) == 46 { continue }
+        if sl == 2 and (str_byte(p, s) == 46 and str_byte(p, s + 1) == 46) {
+            if sc > 0 {
+                pl = seg_l[sc - 1]
+                ps = seg_s[sc - 1]
+                if not (pl == 2 and (str_byte(p, ps) == 46 and str_byte(p, ps + 1) == 46)) {
+                    sc -= 1
+                    continue
+                }
+            }
+            if is_abs == 1 { continue }
+        }
+        if sc < 64 {
+            ints_set(seg_s, sc, s)
+            ints_set(seg_l, sc, sl)
+            sc += 1
+        }
+    }
+    if is_abs == 1 { bytes_push(out, 47) }
+    for k in 0..sc {
+        if k > 0 { bytes_push(out, 47) }
+        bs = seg_s[k]
+        bl = seg_l[k]
+        for j in 0..bl { bytes_push(out, str_byte(p, bs + j)) }
+    }
+    return bytes_take_str(out)
+}
+
+fn sl_dir_of(p: str) str {
+    n = len(p)
+    dl = 0
+    for i in 0..n {
+        if str_byte(p, i) == 47 or str_byte(p, i) == 92 { dl = i + 1 }
+    }
+    if dl == 0 { return "" }
+    return str_slice(p, 0, dl)
+}
+
+pure fn sl_str_eq(a: str, b: str) int {
+    if a == b { return 1 }
+    return 0
+}
+
+pure fn sl_str_lt(a: str, b: str) int {
+    if a < b { return 1 }
+    return 0
+}
+
+fn sl_hex_sha256(raw: bytes) str {
+    dig = sha256_bytes(raw)
+    hex = "0123456789abcdef"
+    out = bytes_new(64)
+    for i in 0..32 {
+        bv = bytes_get(dig, i)
+        bytes_push(out, str_byte(hex, (bv >> 4) & 15))
+        bytes_push(out, str_byte(hex, bv & 15))
+    }
+    return bytes_take_str(out)
+}
+
+# Shared strict lock-key validator (exact parity with compiler verify_spar_lock in stage1/cli.spar).
+pure fn sl_valid_key_bytes(raw: bytes, ks: int, ke: int) int {
+    if ke <= ks { return 0 }
+    if bytes_get(raw, ks) == 47 { return 0 }
+    for i in ks..ke {
+        c = bytes_get(raw, i)
+        if c < 33 or c > 126 { return 0 }
+        if c == 92 { return 0 }
+        if c == 46 and ((i + 1) < ke and bytes_get(raw, i + 1) == 46) {
+            prev_ok = 0
+            if i == ks or bytes_get(raw, i - 1) == 47 { prev_ok = 1 }
+            next_ok = 0
+            if (i + 2) == ke or bytes_get(raw, i + 2) == 47 { next_ok = 1 }
+            if prev_ok == 1 and next_ok == 1 { return 0 }
+        }
+    }
+    return 1
+}
+
+pure fn sl_valid_key_str(s: str) int {
+    n = len(s)
+    if n == 0 or str_byte(s, 0) == 47 { return 0 }
+    for i in 0..n {
+        c = str_byte(s, i)
+        if c < 33 or c > 126 { return 0 }
+        if c == 92 { return 0 }
+        if c == 46 and ((i + 1) < n and str_byte(s, i + 1) == 46) {
+            prev_ok = 0
+            if i == 0 or str_byte(s, i - 1) == 47 { prev_ok = 1 }
+            next_ok = 0
+            if (i + 2) == n or str_byte(s, i + 2) == 47 { next_ok = 1 }
+            if prev_ok == 1 and next_ok == 1 { return 0 }
+        }
+    }
+    return 1
+}
+
+# Advance past a balanced `(...)` argument list (respecting quoted strings & backslash escapes).
+pure fn sl_skip_parens(raw: bytes, q_in: int, n: int) int {
+    q = q_in
+    if q >= n or bytes_get(raw, q) != 40 { return q }
+    pd = 0
+    ins = 0
+    esc = 0
+    for q < n {
+        c = bytes_get(raw, q)
+        q += 1
+        if ins == 1 {
+            if esc == 1 {
+                esc = 0
+            } elif c == 92 {
+                esc = 1
+            } elif c == 34 {
+                ins = 0
+            }
+        } else {
+            if c == 34 {
+                ins = 1
+            } elif c == 35 {
+                for q < n and bytes_get(raw, q) != 10 { q += 1 }
+            } elif c == 40 {
+                pd += 1
+            } elif c == 41 {
+                pd -= 1
+                if pd == 0 { return q }
+            }
+        }
+    }
+    return q
+}
+
+# Parse a capability list starting right after `allow ` (handles numeric alloc cap, scoped `(...)`,
+# comments, and trailing `,` newline continuations). Stores ending byte offset in `end_out[0]`.
+pure fn sl_parse_allow_clause(raw: bytes, q_in: int, n: int, end_out: [int]) int {
+    q = q_in
+    mask = 0
+    need_next = 1
+    for q < n {
+        for q < n and (bytes_get(raw, q) == 32 or (bytes_get(raw, q) == 9 or bytes_get(raw, q) == 13)) { q += 1 }
+        if q >= n { break }
+        c = bytes_get(raw, q)
+        if c == 35 {
+            for q < n and bytes_get(raw, q) != 10 { q += 1 }
+            if q >= n { break }
+            c = bytes_get(raw, q)
+        }
+        if c == 10 {
+            if need_next == 1 {
+                q += 1
+                continue
+            }
+            break
+        }
+        if c == 44 {
+            need_next = 1
+            q += 1
+            continue
+        }
+        if not sl_is_id_start(c) { break }
+        ts = q
+        for q < n and (sl_is_id_cont(bytes_get(raw, q)) or bytes_get(raw, q) == 46) { q += 1 }
+        bit = sl_cap_bit(raw, ts, q - ts)
+        mask = mask | bit
+        need_next = 0
+        for q < n and (bytes_get(raw, q) == 32 or (bytes_get(raw, q) == 9 or bytes_get(raw, q) == 13)) { q += 1 }
+        if q < n and (bytes_get(raw, q) >= 48 and bytes_get(raw, q) <= 57) {
+            for q < n {
+                dc = bytes_get(raw, q)
+                if dc == 44 or (dc == 32 or (dc == 9 or (dc == 10 or (dc == 13 or dc == 35)))) { break }
+                q += 1
+            }
+        } elif q < n and bytes_get(raw, q) == 40 {
+            q = sl_skip_parens(raw, q, n)
+        }
+    }
+    ints_set(end_out, 0, q)
+    return mask
+}
+
+# Scan top-level `allow ...` declarations in raw Spar source bytes (proper string/escape/multi-line tracking).
+fn sl_scan_decl_caps(raw: bytes) int {
+    n = len(raw)
+    mask = 0
+    p = 0
+    brace_d = 0
+    in_str = 0
+    esc = 0
+    end_out = ints_new(1)
+    for p < n {
+        ls = p
+        for p < n and bytes_get(raw, p) != 10 { p += 1 }
+        le = p
+        if p < n { p += 1 }
+        if in_str == 0 and brace_d == 0 {
+            q = ls
+            for q < le and (bytes_get(raw, q) == 32 or bytes_get(raw, q) == 9) { q += 1 }
+            if (q + 6) <= le and sl_eq_slice(raw, q, 5, "allow") {
+                c5 = bytes_get(raw, q + 5)
+                if c5 == 32 or c5 == 9 {
+                    mask = mask | sl_parse_allow_clause(raw, q + 6, n, end_out)
+                    p = end_out[0]
+                    if p < n and bytes_get(raw, p) == 10 { p += 1 }
+                    continue
+                }
+            }
+        }
+        # Track persistent string state (with `\"` escapes) and brace depth across lines
+        i = ls
+        for i < le {
+            c = bytes_get(raw, i)
+            if in_str == 1 {
+                if esc == 1 {
+                    esc = 0
+                } elif c == 92 {
+                    esc = 1
+                } elif c == 34 {
+                    in_str = 0
+                }
+            } else {
+                if c == 35 { break }
+                if c == 34 {
+                    in_str = 1
+                    esc = 0
+                } elif c == 123 {
+                    brace_d += 1
+                } elif c == 125 and brace_d > 0 {
+                    brace_d -= 1
+                }
+            }
+            i += 1
+        }
+        if in_str == 1 { esc = 0 }
+    }
+    return mask
+}
+
+fn sl_canon_key(norm_p: str, root_dir_norm: str, sh_norm: str) str {
+    npl = len(norm_p)
+    rdl = len(root_dir_norm)
+    if rdl == 1 and (str_byte(root_dir_norm, 0) == 47 and (npl > 1 and str_byte(norm_p, 0) == 47)) {
+        return str_slice(norm_p, 1, npl)
+    }
+    if rdl > 0 and npl > (rdl + 1) {
+        if str_starts_with(norm_p, root_dir_norm) and str_byte(norm_p, rdl) == 47 {
+            return str_slice(norm_p, rdl + 1, npl)
+        }
+    }
+    shl = len(sh_norm)
+    if shl == 1 and (str_byte(sh_norm, 0) == 47 and (npl > 1 and str_byte(norm_p, 0) == 47)) {
+        return str_slice(norm_p, 1, npl)
+    }
+    if shl > 0 and npl > (shl + 1) {
+        if str_starts_with(norm_p, sh_norm) and str_byte(norm_p, shl) == 47 {
+            return str_slice(norm_p, shl + 1, npl)
+        }
+    }
+    return norm_p
+}
+
+fn sl_cmd_generate(entry: str, out_path: str) int {
+    rdir = sl_dir_of(entry)
+    rdir_norm = ""
+    if len(rdir) > 0 { rdir_norm = sl_norm_path(rdir) }
+    sh = env_get("SPAR_HOME") or ""
+    sh_norm = ""
+    if len(sh) > 0 { sh_norm = sl_norm_path(sh) }
+
+    # BFS queue of files to scan (index 0 = entry, 1.. = imported modules)
+    q_paths: [str] = []
+    q_grants = ints_new(64)
+    push(q_paths, entry)
+    ints_set(q_grants, 0, -1)
+
+    mod_keys: [str] = []
+    mod_caps = ints_new(64)
+    mod_hashes: [str] = []
+    mod_norms: [str] = []
+    mod_cnt = 0
+    end_out = ints_new(1)
+
+    qi = 0
+    for qi < len(q_paths) {
+        cur_p = q_paths[qi]
+        parent_g = q_grants[qi]
+        raw = fs_read_nofollow(cur_p, 4194304)
+        if fs_last_errno() != 0 {
+            if qi == 0 {
+                eprint("spar-lock: cannot read entry file: " + cur_p)
+            } else {
+                eprint("spar-lock: cannot read module: " + cur_p)
+            }
+            return 2
+        }
+        cur_dir = sl_dir_of(cur_p)
+        n = len(raw)
+        p = 0
+        in_str = 0
+        esc = 0
+        for p < n {
+            ls = p
+            for p < n and bytes_get(raw, p) != 10 { p += 1 }
+            le = p
+            if p < n { p += 1 }
+            if in_str == 1 {
+                i = ls
+                for i < le {
+                    c = bytes_get(raw, i)
+                    if in_str == 1 {
+                        if esc == 1 { esc = 0 }
+                        elif c == 92 { esc = 1 }
+                        elif c == 34 { in_str = 0 }
+                    } else {
+                        if c == 35 { break }
+                        if c == 34 {
+                            in_str = 1
+                            esc = 0
+                        }
+                    }
+                    i += 1
+                }
+                if in_str == 1 { esc = 0 }
+                continue
+            }
+            q = ls
+            for q < le and (bytes_get(raw, q) == 32 or bytes_get(raw, q) == 9) { q += 1 }
+            is_use = 0
+            if (q + 4) <= le and sl_eq_slice(raw, q, 3, "use") {
+                c3 = bytes_get(raw, q + 3)
+                if c3 == 32 or c3 == 9 { is_use = 1 }
+            }
+            if is_use == 0 {
+                i = ls
+                for i < le {
+                    c = bytes_get(raw, i)
+                    if in_str == 1 {
+                        if esc == 1 { esc = 0 }
+                        elif c == 92 { esc = 1 }
+                        elif c == 34 { in_str = 0 }
+                    } else {
+                        if c == 35 { break }
+                        if c == 34 {
+                            in_str = 1
+                            esc = 0
+                        }
+                    }
+                    i += 1
+                }
+                if in_str == 1 { esc = 0 }
+                continue
+            }
+            q += 4
+            for q < le and (bytes_get(raw, q) == 32 or bytes_get(raw, q) == 9) { q += 1 }
+            ms = q
+            for q < le and ((bytes_get(raw, q) != 32 and bytes_get(raw, q) != 9) and (bytes_get(raw, q) != 13 and bytes_get(raw, q) != 35)) { q += 1 }
+            me = q
+            if me <= ms { continue }
+            rel_b = bytes_new((me - ms) + 8)
+            has_parent = 0
+            for k in ms..me {
+                ch = bytes_get(raw, k)
+                if ch == 46 and ((k + 1) < me and bytes_get(raw, k + 1) == 46) { has_parent = 1 }
+                bytes_push(rel_b, ch)
+            }
+            bytes_push_str(rel_b, ".spar")
+            rel_s = bytes_take_str(rel_b)
+
+            # Parse optional `as <alias>` and `allow ...` (supports numeric caps, scoped `(...)`, multi-line `,`)
+            gmask = 0
+            for q < le and (bytes_get(raw, q) == 32 or bytes_get(raw, q) == 9) { q += 1 }
+            if (q + 3) <= le and sl_eq_slice(raw, q, 2, "as") {
+                if bytes_get(raw, q + 2) == 32 or bytes_get(raw, q + 2) == 9 {
+                    q += 3
+                    for q < le and (bytes_get(raw, q) == 32 or bytes_get(raw, q) == 9) { q += 1 }
+                    for q < le and (bytes_get(raw, q) != 32 and bytes_get(raw, q) != 9) { q += 1 }
+                    for q < le and (bytes_get(raw, q) == 32 or bytes_get(raw, q) == 9) { q += 1 }
+                }
+            }
+            if (q + 6) <= le and sl_eq_slice(raw, q, 5, "allow") {
+                if bytes_get(raw, q + 5) == 32 or bytes_get(raw, q + 5) == 9 {
+                    gmask = sl_parse_allow_clause(raw, q + 6, n, end_out)
+                    p = end_out[0]
+                    if p < n and bytes_get(raw, p) == 10 { p += 1 }
+                }
+            }
+            if parent_g >= 0 { gmask = gmask & parent_g }
+
+            # Resolve module path (fail closed immediately on ELOOP/EACCES/EISDIR/EFBIG; only fall through on ENOENT==2)
+            cand = cur_dir + rel_s
+            mraw = fs_read_nofollow(cand, 4194304)
+            err = fs_last_errno()
+            if err == 2 and (len(rdir) > 0 and has_parent == 0) {
+                cand = rdir + rel_s
+                mraw = fs_read_nofollow(cand, 4194304)
+                err = fs_last_errno()
+            }
+            if err == 2 and (len(cur_dir) > 0 and has_parent == 0) {
+                cand = rel_s
+                mraw = fs_read_nofollow(cand, 4194304)
+                err = fs_last_errno()
+            }
+            if err == 2 and (len(sh) > 0 and has_parent == 0) {
+                sep = "/"
+                sh_last = str_byte(sh, len(sh) - 1)
+                if sh_last == 47 or sh_last == 92 { sep = "" }
+                cand = sh + sep + rel_s
+                mraw = fs_read_nofollow(cand, 4194304)
+                err = fs_last_errno()
+            }
+            if err != 0 {
+                if err == 40 {
+                    eprint("spar-lock: refusing symlinked module: " + cand)
+                } else {
+                    eprint("spar-lock: cannot resolve module: " + rel_s + " (errno=" + int_to_str(err) + ")")
+                }
+                return 2
+            }
+            np = sl_norm_path(cand)
+            dup_i = -1
+            for di in 0..mod_cnt {
+                if sl_str_eq(mod_norms[di], np) == 1 {
+                    dup_i = di
+                    break
+                }
+            }
+            if dup_i >= 0 {
+                # Match compiler first-visit semantics (stage1/lower.spar:390-399)
+                continue
+            }
+            if mod_cnt >= 32 {
+                eprint("spar-lock: too many imported modules (> 32)")
+                return 2
+            }
+            dmask = sl_scan_decl_caps(mraw)
+            ckey = sl_canon_key(np, rdir_norm, sh_norm)
+            if sl_valid_key_str(ckey) == 0 {
+                eprint("spar-lock: unsafe/outside-root canonical module key: " + ckey)
+                return 2
+            }
+            for di2 in 0..mod_cnt {
+                if sl_str_eq(mod_keys[di2], ckey) == 1 {
+                    eprint("spar-lock: duplicate canonical module key collision: " + ckey)
+                    return 2
+                }
+            }
+            hhex = sl_hex_sha256(mraw)
+            push(mod_norms, np)
+            push(mod_keys, ckey)
+            ints_set(mod_caps, mod_cnt, dmask | gmask)
+            push(mod_hashes, hhex)
+            push(q_paths, cand)
+            ints_set(q_grants, len(q_paths) - 1, gmask)
+            mod_cnt += 1
+        }
+        qi += 1
+    }
+
+    # Deterministic lexicographical sort by canonical key
+    order = ints_new(mod_cnt + 1)
+    for i in 0..mod_cnt { ints_set(order, i, i) }
+    for i in 0..mod_cnt {
+        for j in (i + 1)..mod_cnt {
+            if sl_str_lt(mod_keys[order[j]], mod_keys[order[i]]) == 1 {
+                tmp = order[i]
+                ints_set(order, i, order[j])
+                ints_set(order, j, tmp)
+            }
+        }
+    }
+
+    out = bytes_new(4096)
+    bytes_push_str(out, "# spar.lock v1\n")
+    for i in 0..mod_cnt {
+        idx = order[i]
+        bytes_push_str(out, mod_keys[idx])
+        bytes_push(out, 32)
+        bytes_push_str(out, sl_format_caps(mod_caps[idx]))
+        bytes_push(out, 32)
+        bytes_push_str(out, mod_hashes[idx])
+        bytes_push(out, 10)
+    }
+    if len(out_path) > 0 {
+        rc = fs_write_nofollow(out_path, out)
+        if rc != len(out) {
+            eprint("spar-lock: failed to write " + out_path)
+            return 2
+        }
+        print("Wrote " + out_path + " (" + int_to_str(mod_cnt) + " modules pinned)")
+    } else {
+        stdout_write_bytes(out)
+    }
+    return 0
+}
+
+record LockFile {
+    cnt: int
+    keys: [str]
+    caps: [int]
+    hashes: [str]
+}
+
+fn sl_load_lock(path: str) LockFile {
+    keys: [str] = []
+    caps = ints_new(256)
+    hashes: [str] = []
+    raw = fs_read_nofollow(path, 1048576)
+    if fs_last_errno() != 0 { return LockFile(cnt: -1, keys: keys, caps: caps, hashes: hashes) }
+    n = len(raw)
+    # Reject embedded NUL bytes anywhere in lockfile (parity with verify_spar_lock)
+    for ni in 0..n {
+        if bytes_get(raw, ni) == 0 { return LockFile(cnt: -1, keys: keys, caps: caps, hashes: hashes) }
+    }
+    cnt = 0
+    p = 0
+    for p < n {
+        ls = p
+        for p < n and bytes_get(raw, p) != 10 { p += 1 }
+        le = p
+        if p < n { p += 1 }
+        if le > ls and bytes_get(raw, le - 1) == 13 { le -= 1 }
+        if le == ls or bytes_get(raw, ls) == 35 { continue }
+        q = ls
+        f0s = q
+        for q < le and bytes_get(raw, q) != 32 { q += 1 }
+        f0e = q
+        if f0e <= f0s or q >= le { return LockFile(cnt: -1, keys: keys, caps: caps, hashes: hashes) }
+        if sl_valid_key_bytes(raw, f0s, f0e) == 0 { return LockFile(cnt: -1, keys: keys, caps: caps, hashes: hashes) }
+        q += 1
+        f1s = q
+        for q < le and bytes_get(raw, q) != 32 { q += 1 }
+        f1e = q
+        if f1e <= f1s or q >= le { return LockFile(cnt: -1, keys: keys, caps: caps, hashes: hashes) }
+        pm = sl_parse_caps(raw, f1s, f1e)
+        if pm < 0 { return LockFile(cnt: -1, keys: keys, caps: caps, hashes: hashes) }
+        q += 1
+        if (le - q) != 64 { return LockFile(cnt: -1, keys: keys, caps: caps, hashes: hashes) }
+        for hi in q..le {
+            hc = bytes_get(raw, hi)
+            if not ((hc >= 48 and hc <= 57) or (hc >= 97 and hc <= 102)) {
+                return LockFile(cnt: -1, keys: keys, caps: caps, hashes: hashes)
+            }
+        }
+        if cnt >= 256 { return LockFile(cnt: -1, keys: keys, caps: caps, hashes: hashes) }
+        kb = bytes_new(f0e - f0s)
+        for i in f0s..f0e { bytes_push(kb, bytes_get(raw, i)) }
+        kstr = bytes_take_str(kb)
+        # Reject duplicate module keys (parity with verify_spar_lock)
+        for di in 0..cnt {
+            if sl_str_eq(keys[di], kstr) == 1 { return LockFile(cnt: -1, keys: keys, caps: caps, hashes: hashes) }
+        }
+        hb = bytes_new(64)
+        for i in q..le { bytes_push(hb, bytes_get(raw, i)) }
+        push(keys, kstr)
+        ints_set(caps, cnt, pm)
+        push(hashes, bytes_take_str(hb))
+        cnt += 1
+    }
+    return LockFile(cnt: cnt, keys: keys, caps: caps, hashes: hashes)
+}
+
+fn sl_cmd_diff(old_p: str, new_p: str) int {
+    olf = sl_load_lock(old_p)
+    if olf.cnt < 0 {
+        eprint("spar-lock: invalid lockfile: " + old_p)
+        return 2
+    }
+    nlf = sl_load_lock(new_p)
+    if nlf.cnt < 0 {
+        eprint("spar-lock: invalid lockfile: " + new_p)
+        return 2
+    }
+    ocnt = olf.cnt
+    okeys = olf.keys
+    ocaps = olf.caps
+    ohash = olf.hashes
+    ncnt = nlf.cnt
+    nkeys = nlf.keys
+    ncaps = nlf.caps
+    nhash = nlf.hashes
+    escalations = 0
+    for i in 0..ncnt {
+        nk = nkeys[i]
+        nc = ncaps[i]
+        nh = nhash[i]
+        oi = -1
+        for j in 0..ocnt {
+            if sl_str_eq(okeys[j], nk) == 1 {
+                oi = j
+                break
+            }
+        }
+        if oi < 0 {
+            if nc != 0 {
+                print("ESCALATION ADDED " + nk + " +" + sl_format_caps(nc))
+                escalations += 1
+            } else {
+                print("ADDED " + nk + " pure")
+            }
+        } else {
+            oc = ocaps[oi]
+            added_bits = nc & (~oc)
+            if added_bits != 0 {
+                print("ESCALATION " + nk + " " + sl_format_caps(oc) + " -> " + sl_format_caps(nc) + " (+" + sl_format_caps(added_bits) + ")")
+                escalations += 1
+            } elif sl_str_eq(nh, ohash[oi]) == 0 {
+                print("CHANGED_HASH " + nk + " " + sl_format_caps(nc))
+            }
+        }
+    }
+    for j in 0..ocnt {
+        ok = okeys[j]
+        found = 0
+        for i in 0..ncnt {
+            if sl_str_eq(nkeys[i], ok) == 1 {
+                found = 1
+                break
+            }
+        }
+        if found == 0 {
+            print("REMOVED " + ok)
+        }
+    }
+    if escalations > 0 {
+        print("CAPABILITY_ESCALATIONS=" + int_to_str(escalations))
+        return 1
+    }
+    print("OK_NO_ESCALATIONS")
+    return 0
+}
+
+run {
+    ac = arg_count()
+    if ac < 3 {
+        eprint("usage: spar-lock generate <entry.spar> [-o <spar.lock>] | diff <old.lock> <new.lock>")
+        exit(2)
+    }
+    cmd = arg_at(1)
+    if cmd == "generate" {
+        entry = arg_at(2)
+        out_p = ""
+        if ac == 3 {
+            out_p = ""
+        } elif ac == 5 and arg_at(3) == "-o" {
+            out_p = arg_at(4)
+        } else {
+            eprint("usage: spar-lock generate <entry.spar> [-o <spar.lock>]")
+            exit(2)
+        }
+        exit(sl_cmd_generate(entry, out_p))
+    } elif cmd == "diff" {
+        if ac != 4 {
+            eprint("usage: spar-lock diff <old.lock> <new.lock>")
+            exit(2)
+        }
+        exit(sl_cmd_diff(arg_at(2), arg_at(3)))
+    }
+    eprint("spar-lock: unknown subcommand: " + cmd)
+    exit(2)
+}

@@ -1,0 +1,101 @@
+# Spar Flagship Linux Showcase:
+# < 16 KB, Zero-Libc, Kernel-Sandboxed (Seccomp-BPF + Landlock LSM) HTTP/JSON Service
+# Combines: declarative `allow` boundaries, `choice`/`match`, `try ... with` causal
+# error traces, `err_json`, deterministic `defer` cleanup, and direct Linux sockets.
+
+allow stdout
+allow alloc
+allow env
+allow net.listen
+allow fs.read("/tmp")
+
+choice HttpRoute {
+    Health
+    Calc(str)
+    Shutdown
+    NotFound(str)
+}
+
+pure fn parse_positive_int(raw: str) int ! str {
+    n = str_to_int(str_trim(raw)) or -1
+    if n <= 0 or n > 100000 {
+        fail "value must be in 1..100000"
+    }
+    return n
+}
+
+pure fn compute_square(raw: str) int ! str {
+    n = try parse_positive_int(raw) with "parsing /calc argument"
+    return n * n
+}
+
+pure fn parse_route(req: str) HttpRoute {
+    lines = str_split(req, "\r\n")
+    if len(lines) == 0 { return NotFound("/") }
+    parts = str_split(lines[0], " ")
+    if len(parts) < 2 { return NotFound("/") }
+    path = parts[1]
+    if path == "/health" { return Health }
+    if path == "/shutdown" { return Shutdown }
+    if str_starts_with(path, "/calc/") {
+        return Calc(path[6..len(path)])
+    }
+    return NotFound(path)
+}
+
+fn handle_client(cfd: int) bool {
+    defer { tcp_close(cfd) }
+    req = tcp_read(cfd, 2048)
+    if len(req) == 0 { return false }
+    rt = parse_route(req)
+    match rt {
+        Health {
+            body = "\{\"status\":\"ok\",\"runtime\":\"spar-zero-libc\",\"sandbox\":\"seccomp+landlock\"\}"
+            resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n" + body
+            tcp_write(cfd, resp)
+            return false
+        }
+        Calc(arg) {
+            sq = compute_square(arg) catch err {
+                ej = err_json(err)
+                resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n" + ej
+                tcp_write(cfd, resp)
+                return false
+            }
+            body = "\{\"input\":\"{arg}\",\"squared\":{sq}\}"
+            resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n" + body
+            tcp_write(cfd, resp)
+            return false
+        }
+        Shutdown {
+            resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n\{\"bye\":true\}"
+            tcp_write(cfd, resp)
+            return true
+        }
+        NotFound(p) {
+            body = "\{\"error\":\"not_found\",\"path\":\"{p}\"\}"
+            resp = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n" + body
+            tcp_write(cfd, resp)
+            return false
+        }
+    }
+    return false
+}
+
+run {
+    port_s = env_get("SPAR_HTTP_PORT") or "18765"
+    port = str_to_int(port_s) or 18765
+    srv = tcp_listen(port)
+    if srv < 0 {
+        print("failed to listen on port {port}")
+        exit(1)
+    }
+    defer { tcp_close(srv) }
+    print("READY:{port}")
+    for {
+        cfd = tcp_accept(srv)
+        if cfd < 0 { break }
+        stop = handle_client(cfd)
+        if stop { break }
+    }
+}

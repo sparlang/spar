@@ -1,0 +1,301 @@
+# tests/test_seclab_hardening.spar — Permanent Security-Lab Hardening Regression Suite
+# Permanently verifies SL-01 through SL-05 compiler and runtime security fixes:
+#   SL-01: allow fs.read/write path traversal, relative path, empty & control-byte rejection (E0410)
+#   SL-02: Arena bytes_new(0) initialized [b+24] & >=32B allocation (dirty re-entry + page-end OOB)
+#   SL-03: Zero compiler trap[103] crashes on keywords / truncated declarations at EOF
+#   SL-04: Signed overflow trap[101] on INT64_MIN / -1 and unary -INT64_MIN (and INT64_MIN % -1 == 0)
+#   SL-05: Explicit E0112 on record field table overflow (> 4096) & E0801 on malformed `use` paths
+
+allow stdout
+allow alloc
+allow env
+allow fs.read
+allow fs.write
+allow proc
+
+fn _sh_assert(cond: bool, msg: str) {
+    if not cond {
+        print("FAIL: {msg}")
+        exit(1)
+    }
+}
+
+fn _sh_str_to_bytes(s: str) bytes {
+    n = len(s)
+    b = bytes_new(n + 16)
+    for i in 0..n {
+        bytes_push(b, str_byte(s, i))
+    }
+    return b
+}
+
+fn _sh_contains(hay: str, needle: str) bool {
+    hl = len(hay)
+    nl = len(needle)
+    if nl == 0 { return true }
+    if nl > hl { return false }
+    lim = (hl - nl) + 1
+    for i in 0..lim {
+        ok = true
+        for j in 0..nl {
+            if str_byte(hay, i + j) != str_byte(needle, j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+fn _sh_write(path: str, s: str) {
+    _ = fs_unlink(path)
+    rc = fs_write_nofollow(path, _sh_str_to_bytes(s))
+    _sh_assert(rc >= 0, "write temp file {path}")
+}
+
+fn _sh_run_cmd(bin: str, argv: [str], out_rc: [int]) str {
+    limits = ints_new(2)
+    ints_set(limits, 0, 512 * 1048576)
+    ints_set(limits, 1, 10)
+    ints_set(out_rc, 0, 0)
+    return sanitize(proc_exec(bin, argv, limits, out_rc))
+}
+
+fn _sh_strip_trailing_slash(s: str) str {
+    n = len(s)
+    if (n > 1) and ((str_byte(s, n - 1) == 47) or (str_byte(s, n - 1) == 92)) {
+        return str_slice(s, 0, n - 1)
+    }
+    return s
+}
+
+fn _sh_check_src(spar_bin: str, work: str, name: str, src: str, out_rc: [int]) str {
+    p = "{work}/{name}.spar"
+    _sh_write(p, src)
+    out = _sh_run_cmd(spar_bin, [spar_bin, "check", p], out_rc)
+    _ = fs_unlink(p)
+    return out
+}
+
+fn _sh_build_and_run(spar_bin: str, work: str, name: str, src: str, out_rc: [int]) str {
+    sp = "{work}/{name}.spar"
+    bp = "{work}/{name}.bin"
+    _sh_write(sp, src)
+    _ = fs_unlink(bp)
+    brc = ints_new(1)
+    bout = _sh_run_cmd(spar_bin, [spar_bin, "build", sp, "-o", bp], brc)
+    _ = fs_unlink(sp)
+    _sh_assert(brc[0] == 0, "build {name} failed (rc={brc[0]}): {bout}")
+    rout = _sh_run_cmd(bp, [bp], out_rc)
+    _ = fs_unlink(bp)
+    return rout
+}
+
+fn test_sl01_fs_scope_paths(spar_bin: str, work: str) {
+    rc = ints_new(1)
+    bad_cases = [
+        "allow stdout\nallow fs.read(\"/tmp/../etc\")\nrun \{\n    print(\"x\")\n\}\n",
+        "allow stdout\nallow fs.write(\"/tmp/../etc\")\nrun \{\n    print(\"x\")\n\}\n",
+        "allow stdout\nallow fs.read(\"/tmp/..\")\nrun \{\n    print(\"x\")\n\}\n",
+        "allow stdout\nallow fs.read(\"../etc\")\nrun \{\n    print(\"x\")\n\}\n",
+        "allow stdout\nallow fs.read(\"relative/dir\")\nrun \{\n    print(\"x\")\n\}\n",
+        "allow stdout\nallow fs.read(\"\")\nrun \{\n    print(\"x\")\n\}\n",
+        "allow stdout\nallow fs.read(\"/tmp/..\\\\etc\")\nrun \{\n    print(\"x\")\n\}\n",
+        "allow stdout\nallow fs.read(\"/tmp/\\n/etc\")\nrun \{\n    print(\"x\")\n\}\n"
+    ]
+    for i in 0..len(bad_cases) {
+        out = _sh_check_src(spar_bin, work, "sl01_bad_{i}", bad_cases[i], rc)
+        _sh_assert(rc[0] == 1, "SL-01 bad case {i} expected rc=1, got {rc[0]}")
+        _sh_assert(_sh_contains(out, "E0410"), "SL-01 bad case {i} expected E0410, got: {out}")
+    }
+    valid_scope = "/tmp"
+    if host_is_windows() == 1 {
+        valid_scope = "C:/Users/Public"
+    }
+    good = "allow stdout\nallow fs.read(\"{valid_scope}\")\nrun \{\n    print(\"ok\")\n\}\n"
+    out_ok = _sh_check_src(spar_bin, work, "sl01_good", good, rc)
+    _sh_assert(rc[0] == 0, "SL-01 valid {valid_scope} failed: {out_ok}")
+    print("  [PASS] SL-01: allow fs.read/write traversal/relative/empty/ctrl E0410 (8/8 rejected, valid {valid_scope} accepted)")
+}
+
+fn test_sl02_arena_bytes_new0(spar_bin: str, work: str) {
+    # 1. In-process dirty re-entered arena: bytes_new(0) must zero [b+24] and grow cleanly
+    arena 64KB {
+        dirty = bytes_new(4096)
+        for i in 0..4096 {
+            bytes_push(dirty, 0xFF)
+        }
+    }
+    arena 64KB {
+        b = bytes_new(0)
+        sentinel = bytes_new(64)
+        for i in 0..64 {
+            bytes_push(sentinel, 0xAA)
+        }
+        for i in 0..256 {
+            bytes_push(b, (i * 7) & 255)
+        }
+        _sh_assert(len(b) == 256, "SL-02 dirty arena bytes_new(0) len")
+        for i in 0..256 {
+            _sh_assert(bytes_get(b, i) == ((i * 7) & 255), "SL-02 dirty arena data mismatch")
+        }
+        for i in 0..64 {
+            _sh_assert(bytes_get(sentinel, i) == 0xAA, "SL-02 sentinel corrupted")
+        }
+    }
+
+    # 2. Sub-process near-page-end 4KB arena: bytes_new(0) must cleanly trap 104 (never SIGSEGV/OOB)
+    rc = ints_new(1)
+    src_end = "allow stdout\nallow alloc\nrun \{\n    arena 4KB \{\n        pad = bytes_new(4048)\n        b = bytes_new(0)\n        bytes_push(b, 42)\n        print(int_to_str(len(pad) + len(b)))\n    \}\n\}\n"
+    _ = _sh_build_and_run(spar_bin, work, "sl02_page_end", src_end, rc)
+    _sh_assert(rc[0] == 104, "SL-02 page-end 4KB arena expected trap 104, got {rc[0]}")
+    print("  [PASS] SL-02: arena bytes_new(0) dirty re-entry + sentinel intact + 4KB page-end trap[104]")
+}
+
+fn test_sl03_keyword_eof(spar_bin: str, work: str) {
+    rc = ints_new(1)
+    cases = [
+        "fn",
+        "pure",
+        "pure fn",
+        "record",
+        "choice",
+        "allow",
+        "use",
+        "const",
+        "type",
+        "trait",
+        "impl",
+        "if",
+        "elif",
+        "else",
+        "for",
+        "match",
+        "return",
+        "fail",
+        "try",
+        "defer",
+        "arena",
+        "parallel",
+        "scope",
+        "given",
+        "ensure",
+        "run",
+        "example",
+        "tool",
+        "priv",
+        "pub",
+        "extern",
+        "record R \{ fn",
+        "record R \{ pure",
+        "record R \{ pure fn",
+        "priv fn",
+        "priv pure"
+    ]
+    for i in 0..len(cases) {
+        _ = _sh_check_src(spar_bin, work, "sl03_kw_{i}", cases[i], rc)
+        r = rc[0]
+        _sh_assert((r == 0) or (r == 1), "SL-03 keyword case {i} crashed with rc={r}")
+    }
+    print("  [PASS] SL-03: 36 keyword/truncated-EOF cases exited cleanly (0 trap[103] crashes)")
+}
+
+fn test_sl04_signed_overflow(spar_bin: str, work: str) {
+    # Safe in-process boundary checks
+    min_plus1 = -9223372036854775807
+    _sh_assert(-min_plus1 == 9223372036854775807, "SL-04 safe unary negation of -INT64_MAX")
+    _sh_assert(-0 == 0, "SL-04 -0 == 0")
+    neg_one = -1
+    _sh_assert((42 / neg_one) == -42, "SL-04 42 / -1 == -42")
+
+    # Sub-process traps: INT64_MIN / -1 -> trap 101, INT64_MIN % -1 -> 0, -INT64_MIN -> trap 101
+    rc = ints_new(1)
+    src_div = "allow stdout\nfn id(x: int) int \{ return x + (arg_count() & 0) \}\nrun \{\n    a = id(-9223372036854775807) - id(1)\n    b = id(-1)\n    c = a / b\n    print(int_to_str(c))\n\}\n"
+    _ = _sh_build_and_run(spar_bin, work, "sl04_div", src_div, rc)
+    _sh_assert(rc[0] == 101, "SL-04 INT64_MIN / -1 expected trap 101, got {rc[0]}")
+
+    src_div_c = "allow stdout\nfn id(x: int) int \{ return x + (arg_count() & 0) \}\nrun \{\n    a = id(-9223372036854775807) - id(1)\n    c = a / -1\n    print(int_to_str(c))\n\}\n"
+    _ = _sh_build_and_run(spar_bin, work, "sl04_div_c", src_div_c, rc)
+    _sh_assert(rc[0] == 101, "SL-04 INT64_MIN / -1 (const) expected trap 101, got {rc[0]}")
+
+    src_mod = "allow stdout\nfn id(x: int) int \{ return x + (arg_count() & 0) \}\nrun \{\n    a = id(-9223372036854775807) - id(1)\n    b = id(-1)\n    c = a % b\n    print(int_to_str(c))\n\}\n"
+    out_mod = _sh_build_and_run(spar_bin, work, "sl04_mod", src_mod, rc)
+    _sh_assert(rc[0] == 0, "SL-04 INT64_MIN % -1 expected rc=0, got {rc[0]}")
+    _sh_assert(_sh_contains(out_mod, "0"), "SL-04 INT64_MIN % -1 expected 0")
+
+    src_neg = "allow stdout\nfn id(x: int) int \{ return x + (arg_count() & 0) \}\nrun \{\n    a = id(-9223372036854775807) - id(1)\n    c = -a\n    print(int_to_str(c))\n\}\n"
+    _ = _sh_build_and_run(spar_bin, work, "sl04_neg", src_neg, rc)
+    _sh_assert(rc[0] == 101, "SL-04 unary -INT64_MIN expected trap 101, got {rc[0]}")
+
+    src_neg_paren = "allow stdout\nfn id(x: int) int \{ return x + (arg_count() & 0) \}\nrun \{\n    a = id(-9223372036854775807) - id(1)\n    c = (-a)\n    print(int_to_str(c))\n\}\n"
+    _ = _sh_build_and_run(spar_bin, work, "sl04_neg_paren", src_neg_paren, rc)
+    _sh_assert(rc[0] == 101, "SL-04 parenthesized (-INT64_MIN) expected trap 101, got {rc[0]}")
+
+    src_neg_leaf = "allow stdout\nfn id(x: int) int \{ return x + (arg_count() & 0) \}\nfn neg(x: int) int \{ return -x \}\nrun \{\n    a = id(-9223372036854775807) - id(1)\n    c = neg(a)\n    print(int_to_str(c))\n\}\n"
+    _ = _sh_build_and_run(spar_bin, work, "sl04_neg_leaf", src_neg_leaf, rc)
+    _sh_assert(rc[0] == 101, "SL-04 leaf-inlined neg(INT64_MIN) expected trap 101, got {rc[0]}")
+    print("  [PASS] SL-04: INT64_MIN / -1 -> trap[101], -INT64_MIN / (-a) / neg(a) -> trap[101], INT64_MIN % -1 == 0")
+}
+
+fn test_sl05_table_overflow_and_bad_use(spar_bin: str, work: str) {
+    rc = ints_new(1)
+    # 1. > 4,096 record fields must fail explicitly with E0112 (never silently drop)
+    b = bytes_new(131072)
+    bytes_push_str(b, "record HugeRec \{\n")
+    for f in 0..4120 {
+        bytes_push_str(b, "    f{f}: int = 0\n")
+    }
+    bytes_push_str(b, "\}\nrun \{\n    x = 1\n    _ = x\n\}\n")
+    p_rec = "{work}/sl05_4120_fields.spar"
+    _ = fs_unlink(p_rec)
+    _ = fs_write_nofollow(p_rec, b)
+    out_rec = _sh_run_cmd(spar_bin, [spar_bin, "check", p_rec], rc)
+    _ = fs_unlink(p_rec)
+    _sh_assert(rc[0] == 1, "SL-05 >4096 fields expected rc=1, got {rc[0]}")
+    _sh_assert(_sh_contains(out_rec, "E0112"), "SL-05 >4096 fields expected E0112, got: {out_rec}")
+
+    # 2. Malformed `use` paths must fail with E0801
+    bad_uses = [
+        "use \"/etc/passwd\"\nrun \{\n    x = 1\n    _ = x\n\}\n",
+        "use \"../../../etc/passwd\"\nrun \{\n    x = 1\n    _ = x\n\}\n",
+        "use /etc/passwd\nrun \{\n    x = 1\n    _ = x\n\}\n",
+        "use a/../b\nrun \{\n    x = 1\n    _ = x\n\}\n",
+        "use a/\nrun \{\n    x = 1\n    _ = x\n\}\n",
+        "use"
+    ]
+    for i in 0..len(bad_uses) {
+        out_u = _sh_check_src(spar_bin, work, "sl05_use_{i}", bad_uses[i], rc)
+        _sh_assert(rc[0] == 1, "SL-05 malformed use {i} expected rc=1, got {rc[0]}")
+        _sh_assert(_sh_contains(out_u, "E0801"), "SL-05 malformed use {i} expected E0801, got: {out_u}")
+    }
+    print("  [PASS] SL-05: >4096 record fields -> E0112 & 6/6 malformed `use` paths -> E0801")
+}
+
+run {
+    env_bin = sanitize(env_get("SPAR_BIN") or "")
+    spar_bin = "./bin/spar"
+    if len(env_bin) > 0 {
+        spar_bin = env_bin
+    }
+    env_tmp = sanitize(env_get("TMPDIR") or "")
+    if len(env_tmp) == 0 {
+        env_tmp = sanitize(env_get("TEMP") or "")
+    }
+    tmp_root = "/tmp"
+    if len(env_tmp) > 0 {
+        tmp_root = _sh_strip_trailing_slash(env_tmp)
+    }
+    work = "{tmp_root}/spar_seclab_hardening"
+    _ = fs_mkdir(work)
+    _sh_assert(fs_stat_size(spar_bin) > 0, "{spar_bin} must exist")
+    _sh_assert(fs_is_dir(work), "temp work dir must exist")
+    print("=== SparLang Security-Lab Hardening Regression Suite (SL-01..SL-05) ===")
+    test_sl01_fs_scope_paths(spar_bin, work)
+    test_sl02_arena_bytes_new0(spar_bin, work)
+    test_sl03_keyword_eof(spar_bin, work)
+    test_sl04_signed_overflow(spar_bin, work)
+    test_sl05_table_overflow_and_bad_use(spar_bin, work)
+    _ = fs_rmdir(work)
+    print("ALL 5 SECURITY-LAB HARDENING TESTS PASSED!")
+}

@@ -1,0 +1,50 @@
+---
+description: SparLang (.spar) principles-first coding rules, exact syntax guardrails, anti-patterns, and verification loop.
+globs: ["**/*.spar"]
+alwaysApply: false
+---
+
+# SparLang Cursor Rules (`spar 0.9.5 — SparLang (self-hosted zero-C, created by Kirtan Desai)`)
+
+Follow these non-negotiable SparLang rules on every `.spar` file (full context: [llms-full.txt](../../llms-full.txt), skill: [skills/sparlang/SKILL.md](../../skills/sparlang/SKILL.md), constitution: [PRINCIPLES.md](../../PRINCIPLES.md)).
+
+## 1. Non-Negotiable Principles
+- **Zero-C / Zero-External-Toolchain:** Never emit C shims, `extern fn` FFI, `libc` calls, or shell commands (`sh -c`). Use SparLang's 50 pure-SparLang `std/*` modules (100% pure `0 allow` core: `std/codec`, `std/dfa`, `std/dpor`, `std/fixed`, `std/json`, `std/math`, `std/mem`, `std/net_wire`, `std/path`, `std/path_safe`, `std/test`, `std/time`).
+- **Least-Privilege `allow`:** Default to `pure fn` (`0 allow`). Declare only minimal capabilities: prefer `allow fs.read("/exact/dir")`, `allow fs.write("/exact/dir")`, `allow proc("/usr/bin/exact")`, `allow alloc 16MB`, and attenuated imports (`use std/fs allow fs.read, fs.write, alloc`). Never silence `E0401`/`E0406`/`E0407`/`E0408`/`E0409`/`E0410` with blanket `allow` or `@suppress`.
+- **Contracts, Concurrency & Semantic Types:** Encode invariants in ranged ints (`1024..65535`), `record` `check`, `given`/`ensure`, exhaustive `choice`/`match` (`E0701`), `T ! E` (`E0703`) + `try expr with "ctx"`, LIFO `defer`, `arena` in hot loops (`P2002`), `Secret` + `secret_zero` (`E0407`), compile-time `json_decode<T>`, lock-free MPMC `Chan` (`chan_new`/`chan_send`/`chan_recv`/`chan_close`) with persistent `parallel {}`, pure `bit_{popcount,clz,ctz,rotl,rotr}`, and native `fs_list_dir`/`fs_is_dir`/`fs_stat_size`/`eprint`.
+
+## 2. Exact Syntax Guardrails & Anti-Patterns
+- **Do NOT write:** `let`/`var`/`mut`, semicolons `;`, `&&`/`||`/`!`, `while`, `def`/`func`/`->`, `import`, `null`/`nil`/`None`, `try/except`, implicit `int + float`, chained comparisons `a < b < c`, unparenthesized `a & b == 0` or `a and b or c`, unescaped `"{` in JSON literals, or `s = s + x` in loops (`P2001`).
+- **DO write:** `x = 1`, `and`/`or`/`not`, `for i in 0..n` / `for x in xs` / `for cond`, `pure fn f(x: int) int { return x }`, `use std/json`, explicit `x as float`, explicit parens `((a & b) == 0)`, `\{`/`\}` for literal braces in strings, and `bytes_new` + `bytes_push` + `str_slice(buf, 0, len(buf))` for loop string building.
+
+```spar
+allow stdout
+allow alloc 16MB
+
+use std/json
+
+record Health {
+    code: 100..599 = 200
+    status: str
+    check code >= 100
+}
+
+pure fn parse_health(raw: str) Health ! str {
+    return try json_decode<Health>(raw) with "parsing health payload"
+}
+
+run {
+    payload = "\{" + json_kv_int("code", 200) + "," + json_kv_str("status", "ok") + "\}"
+    arena 16384 {
+        h = parse_health(payload) catch _e { Health(code: 500, status: "err") }
+        print("code={h.code} status={h.status}")
+    }
+}
+```
+
+## 3. Mandatory Verification Loop
+Before concluding any `.spar` change:
+1. `spar fmt --check <file_or_dir>` (or `spar fmt -w <file_or_dir>` for recursive canonical formatting)
+2. `spar check --strict --strict-fmt --format=agent [--max-allow=<csv>] <file.spar>` (`W1008` enforces canonical format; add `--prove` for `given`/`ensure`)
+3. `spar test --sandbox <file.spar>` (or `spar run --sandbox <file.spar>`)
+4. When `spar_mcp` is connected, use its 7 live tools (`spar_principles`, `spar_stdlib_doc`, `spar_guide_list`, `spar_guide_get`, `spar_explain`, `spar_check`, `spar_verify_code`) rather than guessing stdlib signatures.

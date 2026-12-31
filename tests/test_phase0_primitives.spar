@@ -1,0 +1,358 @@
+# tests/test_phase0_primitives.spar — Pure-SparLang Test Suite for Dogfooding Phase 0 Primitives
+# Tests BOTH default AND `--sandbox` modes using a pure-SparLang static child binary (0 /bin/sh needed!):
+#   - fs_rmdir (empty, non-empty, missing, invalid)
+#   - fs_chmod (0o600, 0o755, reject setuid/negative, reject symlink -ELOOP)
+#   - fs_symlink (create, fs_is_symlink, duplicate EEXIST, invalid)
+#   - proc_exec_io (separate stdout/stderr, exit code 42, stdin pipe, >64KiB 128 KiB cat,
+#     simultaneous 96 KiB stdout + 96 KiB stderr deadlock-free ppoll, early-exit SIGPIPE immunity,
+#     cwd chdir, clean env_kv, bad cwd=126, missing bin=127, invalid env=-22, aliased out==err=-22)
+#   - std/harness.spar (h_mktemp_dir, h_rmtree symlink-safe cleanup, assertions)
+
+allow stdout
+allow fs.read
+allow fs.write
+allow alloc
+allow proc
+allow rand
+allow clock
+allow env
+
+use std/harness allow stdout, fs.read, fs.write, alloc, proc, rand, clock
+
+run {
+    s = h_new_suite()
+    root = h_mktemp_dir("/tmp", "spar_p0")
+    h_check(s, "h_mktemp_dir created", len(root) > 10 and fs_is_dir(root), root)
+
+    # ---- 1. fs_mkdir + fs_rmdir ----
+    sub = root + "/empty_dir"
+    h_assert_eq(s, "fs_mkdir empty_dir", fs_mkdir(sub), 0)
+    h_check(s, "fs_is_dir before rmdir", fs_is_dir(sub), "expected dir")
+    h_assert_eq(s, "fs_rmdir empty_dir", fs_rmdir(sub), 0)
+    h_check(s, "fs_is_dir after rmdir", not fs_is_dir(sub), "expected removed")
+    h_check(s, "fs_rmdir missing returns <0", fs_rmdir(sub) < 0, "expected -ENOENT")
+    h_assert_eq(s, "fs_rmdir empty path -> -22", fs_rmdir(""), -22)
+
+    nonempty = root + "/nonempty"
+    h_assert_eq(s, "fs_mkdir nonempty", fs_mkdir(nonempty), 0)
+    h_assert_eq(s, "write inside nonempty", h_write_excl(nonempty + "/a.txt", "hello"), 0)
+    h_assert_eq(s, "fs_rmdir nonempty -> -ENOTEMPTY", fs_rmdir(nonempty), -39)
+
+    # ---- 2. fs_symlink + fs_chmod (symlink-safe + mode bounds) ----
+    target_f = root + "/target.txt"
+    link_f = root + "/link.txt"
+    h_assert_eq(s, "create target.txt", h_write_excl(target_f, "secret-data"), 0)
+    h_assert_eq(s, "fs_symlink create", fs_symlink(target_f, link_f), 0)
+    h_check(s, "fs_is_symlink == true", fs_is_symlink(link_f), "expected symlink")
+    h_check(s, "fs_symlink duplicate fails", fs_symlink(target_f, link_f) < 0, "expected -EEXIST")
+    h_assert_eq(s, "fs_symlink empty target -> -22", fs_symlink("", root + "/bad_l"), -22)
+
+    h_assert_eq(s, "fs_chmod 0o600", fs_chmod(target_f, 384), 0)
+    st_f = fs_lstat(target_f)
+    h_assert_eq(s, "fs_lstat mode == 0o600", st_f[4] & 0x1FF, 384)
+    h_assert_eq(s, "fs_chmod 0o755", fs_chmod(target_f, 493), 0)
+    st_f2 = fs_lstat(target_f)
+    h_assert_eq(s, "fs_lstat mode == 0o755", st_f2[4] & 0x1FF, 493)
+    h_assert_eq(s, "fs_chmod reject setuid 0o4755", fs_chmod(target_f, 2541), -22)
+    h_assert_eq(s, "fs_chmod reject negative", fs_chmod(target_f, -1), -22)
+    h_assert_eq(s, "fs_chmod reject symlink (-ELOOP)", fs_chmod(link_f, 384), -40)
+
+    # ---- 3. Build a tiny static SparLang child helper (works identically in default AND --sandbox!) ----
+    child_src = root + "/child.spar"
+    child_bin = root + "/child_bin"
+    c_src = "allow stdout\nallow stderr\nallow stdin\nallow fs.read\nallow alloc\nallow env\n"
+    c_src = c_src + "fn mk_b(n: int, v: int) bytes \{ b = bytes_new(n); for i in 0..n \{ bytes_push(b, v) \}; return b \}\n"
+    c_src = c_src + "run \{\n"
+    c_src = c_src + "    m = arg_at(1)\n"
+    c_src = c_src + "    c0 = 0\n"
+    c_src = c_src + "    if len(m) > 0 \{ c0 = str_byte(m, 0) \}\n"
+    c_src = c_src + "    if c0 == 49 \{\n"
+    c_src = c_src + "        b = bytes_new(8); bytes_push_str(b, \"OUT_OK\"); _ = stdout_write_bytes(b)\n"
+    c_src = c_src + "        _ = stderr_write(\"ERR_OK\")\n"
+    c_src = c_src + "        exit(42)\n"
+    c_src = c_src + "    \} elif c0 == 50 \{\n"
+    c_src = c_src + "        inp = stdin_read_max(262144)\n"
+    c_src = c_src + "        _ = stdout_write_bytes(inp)\n"
+    c_src = c_src + "        exit(0)\n"
+    c_src = c_src + "    \} elif c0 == 51 \{\n"
+    c_src = c_src + "        ev = env_get(\"FOO_K\") or \"\"\n"
+    c_src = c_src + "        f = fs_read_nofollow(\"marker.txt\", 64)\n"
+    c_src = c_src + "        out = bytes_new(64); bytes_push_str(out, ev); bytes_push_str(out, \"|\")\n"
+    c_src = c_src + "        for i in 0..len(f) \{ bytes_push(out, bytes_get(f, i)) \}\n"
+    c_src = c_src + "        _ = stdout_write_bytes(out)\n"
+    c_src = c_src + "        exit(0)\n"
+    c_src = c_src + "    \} elif c0 == 52 \{\n"
+    c_src = c_src + "        ob = mk_b(98304, 79)\n"
+    c_src = c_src + "        eb = mk_b(98304, 69)\n"
+    c_src = c_src + "        _ = stdout_write_bytes(ob)\n"
+    c_src = c_src + "        _ = stderr_write(bytes_take_str(eb))\n"
+    c_src = c_src + "        exit(0)\n"
+    c_src = c_src + "    \} elif c0 == 53 \{\n"
+    c_src = c_src + "        ob = mk_b(300000, 88)\n"
+    c_src = c_src + "        bytes_set(ob, 0, 83)\n"
+    c_src = c_src + "        bytes_set(ob, 299999, 90)\n"
+    c_src = c_src + "        _ = stdout_write_bytes(ob)\n"
+    c_src = c_src + "        exit(0)\n"
+    c_src = c_src + "    \} elif c0 == 54 \{\n"
+    c_src = c_src + "        ob = mk_b(65536, 65)\n"
+    c_src = c_src + "        bytes_set(ob, 65535, 90)\n"
+    c_src = c_src + "        _ = stdout_write_bytes(ob)\n"
+    c_src = c_src + "        exit(0)\n"
+    c_src = c_src + "    \} elif c0 == 55 \{\n"
+    c_src = c_src + "        ob = mk_b(65537, 66)\n"
+    c_src = c_src + "        bytes_set(ob, 65536, 89)\n"
+    c_src = c_src + "        _ = stdout_write_bytes(ob)\n"
+    c_src = c_src + "        exit(0)\n"
+    c_src = c_src + "    \} elif c0 == 56 \{\n"
+    c_src = c_src + "        ch = mk_b(65536, 81)\n"
+    c_src = c_src + "        for k in 0..272 \{ _ = stdout_write_bytes(ch) \}\n"
+    c_src = c_src + "        exit(0)\n"
+    c_src = c_src + "    \} else \{\n"
+    c_src = c_src + "        exit(0)\n"
+    c_src = c_src + "    \}\n"
+    c_src = c_src + "\}\n"
+    h_assert_eq(s, "write child.spar", h_write_excl(child_src, c_src), 0)
+
+    out_b = bytes_new(1024)
+    err_b = bytes_new(1024)
+    raw_spar = env_get("SPAR_BIN") or ""
+    spar_bin = "bin/spar"
+    if len(raw_spar) > 0 { spar_bin = sanitize(raw_spar) }
+    brc = h_exec_io(spar_bin, [spar_bin, "build", child_src, "-o", child_bin], [], "", "", out_b, err_b)
+    h_assert_eq(s, "compile static child_bin via proc_exec_io", brc, 0)
+
+    # Mode '1': separate stdout/stderr + exit 42
+    rc1 = h_exec_io(child_bin, [child_bin, "1"], [], "", "", out_b, err_b)
+    h_assert_eq(s, "proc_exec_io exit 42", rc1, 42)
+    h_assert_str_eq(s, "proc_exec_io stdout", h_bytes_copy_str(out_b), "OUT_OK")
+    h_assert_str_eq(s, "proc_exec_io stderr", h_bytes_copy_str(err_b), "ERR_OK")
+
+    # Mode '3': cwd chdir + clean env_kv
+    sub_cwd = root + "/work_cwd"
+    h_assert_eq(s, "fs_mkdir work_cwd", fs_mkdir(sub_cwd), 0)
+    h_assert_eq(s, "write marker.txt in work_cwd", h_write_excl(sub_cwd + "/marker.txt", "CWD_OK"), 0)
+    rc2 = h_exec_io(child_bin, [child_bin, "3"], ["FOO_K=bar_v"], sub_cwd, "", out_b, err_b)
+    h_assert_eq(s, "proc_exec_io env+cwd rc=0", rc2, 0)
+    h_assert_str_eq(s, "proc_exec_io env+cwd out", h_bytes_copy_str(out_b), "bar_v|CWD_OK")
+    h_assert_eq(s, "proc_exec_io stderr empty", len(err_b), 0)
+
+    # Mode '2': > 64 KiB (128 KiB) stdin -> stdout echo (100% deadlock-free!)
+    big_in = bytes_new(131072)
+    for bi in 0..131072 { bytes_push(big_in, 65 + (bi & 15)) }
+    rc3 = proc_exec_io(child_bin, [child_bin, "2"], [], "", big_in, out_b, err_b)
+    h_assert_eq(s, "proc_exec_io 128 KiB echo rc=0", rc3, 0)
+    h_assert_eq(s, "proc_exec_io 128 KiB stdout len", len(out_b), 131072)
+    if len(out_b) == 131072 {
+        h_assert_eq(s, "proc_exec_io 128 KiB byte[0]", bytes_get(out_b, 0), 65)
+        h_assert_eq(s, "proc_exec_io 128 KiB byte[131071]", bytes_get(out_b, 131071), 65 + (131071 & 15))
+    }
+
+    # Mode '4': simultaneous 96 KiB stdout + 96 KiB stderr (deadlock-free ppoll!)
+    rc4 = h_exec_io(child_bin, [child_bin, "4"], [], "", "", out_b, err_b)
+    h_assert_eq(s, "proc_exec_io 96K+96K dual-stream rc=0", rc4, 0)
+    h_assert_eq(s, "proc_exec_io 96K stdout", len(out_b), 98304)
+    h_assert_eq(s, "proc_exec_io 96K stderr", len(err_b), 98304)
+
+    # Mode '0': early-exiting child with 128 KiB stdin (SIGPIPE immunity!)
+    rc5 = proc_exec_io(child_bin, [child_bin, "0"], [], "", big_in, out_b, err_b)
+    h_assert_eq(s, "proc_exec_io SIGPIPE immunity rc=0", rc5, 0)
+
+    # Error paths: bad cwd (126), missing bin (127), invalid env (-22), aliased out==err (-22)
+    rc6 = h_exec_io(child_bin, [child_bin, "0"], [], root + "/no_such_dir", "", out_b, err_b)
+    h_assert_eq(s, "proc_exec_io bad cwd rc=126", rc6, 126)
+    rc7 = h_exec_io("/nonexistent_spar_p0_bin", ["x"], [], "", "", out_b, err_b)
+    h_assert_eq(s, "proc_exec_io missing bin rc=127", rc7, 127)
+    rc8 = proc_exec_io(child_bin, [child_bin, "0"], ["NO_EQUALS"], "", big_in, out_b, err_b)
+    h_assert_eq(s, "proc_exec_io invalid env_kv -> -22", rc8, -22)
+    rc9 = proc_exec_io(child_bin, [child_bin, "0"], [], "", big_in, out_b, out_b)
+    h_assert_eq(s, "proc_exec_io aliased stdout==stderr -> -22", rc9, -22)
+
+    # Red-Team regressions: dir-symlink trailing slash fs_chmod (-ELOOP), stdin==stdout alias (-22), h_rmtree("///") (-22), h_mktemp_dir("")
+    dir_sym = root + "/dir_sym"
+    h_assert_eq(s, "fs_symlink dir_sym -> nonempty", fs_symlink(nonempty, dir_sym), 0)
+    h_assert_eq(s, "fs_chmod reject trailing-slash dir symlink (-ELOOP, H4)", fs_chmod(dir_sym + "/", 384), -40)
+    h_assert_eq(s, "proc_exec_io aliased stdin==stdout -> -22 (M7)", proc_exec_io(child_bin, [child_bin, "0"], [], "", out_b, out_b, err_b), -22)
+    h_assert_eq(s, "proc_exec_io aliased stdin==stderr -> -22 (M7)", proc_exec_io(child_bin, [child_bin, "0"], [], "", err_b, out_b, err_b), -22)
+    h_assert_eq(s, "h_rmtree reject '///' -> -22 (M6)", h_rmtree("///"), -22)
+    h_assert_str_eq(s, "h_mktemp_dir reject empty root (M6)", h_mktemp_dir("", "p"), "")
+
+    # ISSUE-125 regressions: 0 B empty, exact 65536 B, 65537 B (+1 overflow), 300 KB (64K->512K),
+    # >16 MiB cap (deadlock/zombie-free), small arena 4096 promotion, and NO-allow-alloc --sandbox munmap!
+    rc_pe = ints_new(2)
+    pe_empty = sanitize(proc_exec(child_bin, [child_bin, "0"], [0, 15], rc_pe))
+    h_assert_eq(s, "ISSUE-125 proc_exec 0 B rc=0", rc_pe[0], 0)
+    h_assert_eq(s, "ISSUE-125 proc_exec 0 B len", len(pe_empty), 0)
+
+    pe_64k = sanitize(proc_exec_env(child_bin, [child_bin, "6"], ["B=64K"], [0, 15], rc_pe))
+    h_assert_eq(s, "ISSUE-125 proc_exec_env exact 65536 B rc=0", rc_pe[0], 0)
+    h_assert_eq(s, "ISSUE-125 proc_exec_env exact 65536 B len", len(pe_64k), 65536)
+    if len(pe_64k) == 65536 {
+        h_assert_eq(s, "ISSUE-125 exact 65536 B last byte", str_byte(pe_64k, 65535), 90)
+    }
+
+    pe_64k1 = sanitize(proc_exec_env(child_bin, [child_bin, "7"], ["B=64K1"], [0, 15], rc_pe))
+    h_assert_eq(s, "ISSUE-125 proc_exec_env 65537 B rc=0", rc_pe[0], 0)
+    h_assert_eq(s, "ISSUE-125 proc_exec_env 65537 B len", len(pe_64k1), 65537)
+    if len(pe_64k1) == 65537 {
+        h_assert_eq(s, "ISSUE-125 65537 B last byte", str_byte(pe_64k1, 65536), 89)
+    }
+
+    pe_out = sanitize(proc_exec(child_bin, [child_bin, "5"], [0, 15], rc_pe))
+    h_assert_eq(s, "ISSUE-125 proc_exec 300 KB rc=0", rc_pe[0], 0)
+    h_assert_eq(s, "ISSUE-125 proc_exec 300 KB len", len(pe_out), 300000)
+    if len(pe_out) == 300000 {
+        h_assert_eq(s, "ISSUE-125 proc_exec 300 KB first byte", str_byte(pe_out, 0), 83)
+        h_assert_eq(s, "ISSUE-125 proc_exec 300 KB mid byte", str_byte(pe_out, 150000), 88)
+        h_assert_eq(s, "ISSUE-125 proc_exec 300 KB last byte", str_byte(pe_out, 299999), 90)
+    }
+
+    rc_pev = ints_new(2)
+    pev_out = sanitize(proc_exec_env(child_bin, [child_bin, "5"], ["ISSUE=125"], [0, 15], rc_pev))
+    h_assert_eq(s, "ISSUE-125 proc_exec_env 300 KB rc=0", rc_pev[0], 0)
+    h_assert_eq(s, "ISSUE-125 proc_exec_env 300 KB len", len(pev_out), 300000)
+    if len(pev_out) == 300000 {
+        h_assert_eq(s, "ISSUE-125 proc_exec_env 300 KB first byte", str_byte(pev_out, 0), 83)
+        h_assert_eq(s, "ISSUE-125 proc_exec_env 300 KB last byte", str_byte(pev_out, 299999), 90)
+    }
+
+    # Small arena 4096 + string promotion out of arena (both proc_exec and proc_exec_env)
+    ar_rc = -1
+    ar_rc_pe = -1
+    promoted_pev = ""
+    promoted_pe = ""
+    arena 4096 {
+        rc_pa = ints_new(2)
+        promoted_pev = sanitize(proc_exec_env(child_bin, [child_bin, "5"], ["ARENA=1"], [0, 15], rc_pa))
+        ar_rc = rc_pa[0]
+        promoted_pe = sanitize(proc_exec(child_bin, [child_bin, "5"], [0, 15], rc_pa))
+        ar_rc_pe = rc_pa[0]
+    }
+    h_assert_eq(s, "ISSUE-125 proc_exec_env 300 KB in arena 4KB rc=0", ar_rc, 0)
+    h_assert_eq(s, "ISSUE-125 proc_exec_env 300 KB promoted len", len(promoted_pev), 300000)
+    h_assert_eq(s, "ISSUE-125 proc_exec 300 KB in arena 4KB rc=0", ar_rc_pe, 0)
+    h_assert_eq(s, "ISSUE-125 proc_exec 300 KB promoted len", len(promoted_pe), 300000)
+    if len(promoted_pev) == 300000 and len(promoted_pe) == 300000 {
+        h_assert_eq(s, "ISSUE-125 promoted last byte", str_byte(promoted_pev, 299999), 90)
+        h_assert_eq(s, "ISSUE-125 promoted proc_exec first byte", str_byte(promoted_pe, 0), 83)
+    }
+
+    # >16 MiB cap: clean 16,777,216 B cap, NUL-terminated, pipe closed, child reaped without hang
+    pe_17m = sanitize(proc_exec(child_bin, [child_bin, "8"], [0, 15], rc_pe))
+    h_assert_eq(s, "ISSUE-125 >16 MiB capped at exact 16777216 B", len(pe_17m), 16777216)
+    if len(pe_17m) == 16777216 {
+        h_assert_eq(s, "ISSUE-125 16 MiB last byte", str_byte(pe_17m, 16777215), 81)
+    }
+
+    # Seccomp-BPF & Mach-O _munmap without `allow alloc`: compile a helper with ONLY allow proc + stdout under --sandbox
+    noalloc_src = root + "/noalloc_proc.spar"
+    noalloc_bin = root + "/noalloc_proc"
+    na_code = "allow stdout\nallow proc\nrun \{\n" +
+        "    rc = [0]\n" +
+        "    o1 = proc_exec(\"" + child_bin + "\", [\"" + child_bin + "\", \"5\"], [0, 15], rc)\n" +
+        "    if rc[0] != 0 or len(o1) != 300000 \{ exit(11) \}\n" +
+        "    o2 = proc_exec_env(\"" + child_bin + "\", [\"" + child_bin + "\", \"5\"], [\"K=V\"], [0, 15], rc)\n" +
+        "    if rc[0] != 0 or len(o2) != 300000 \{ exit(12) \}\n" +
+        "    print(\"NOALLOC_SANDBOX_OK\")\n" +
+        "\}\n"
+    h_assert_eq(s, "write noalloc_proc.spar", h_write_excl(noalloc_src, na_code), 0)
+    nab_rc = h_exec_io(spar_bin, [spar_bin, "build", noalloc_src, "--sandbox", "-o", noalloc_bin], [], "", "", out_b, err_b)
+    h_assert_eq(s, "ISSUE-125 build allow-proc-only --sandbox (no allow alloc)", nab_rc, 0)
+    if nab_rc == 0 {
+        nar_rc = h_exec_io(noalloc_bin, [noalloc_bin], [], "", "", out_b, err_b)
+        h_assert_eq(s, "ISSUE-125 run allow-proc-only --sandbox 300 KB rc=0", nar_rc, 0)
+        h_assert_contains(s, "ISSUE-125 run allow-proc-only --sandbox output", h_bytes_copy_str(out_b), "NOALLOC_SANDBOX_OK")
+    }
+
+    # ---- 3c. ISSUE-127: Relative-path sandbox_restrict_read (--sandbox + macOS _realpath$DARWIN_EXTSN) ----
+    r127_wsub = root + "/wsub"
+    h_assert_eq(s, "ISSUE-127 mkdir wsub", fs_mkdir(r127_wsub), 0)
+    h_assert_eq(s, "ISSUE-127 write inside file", h_write_excl(r127_wsub + "/ok.txt", "inside_wsub"), 0)
+    h_assert_eq(s, "ISSUE-127 write outside secret", h_write_excl(root + "/secret.txt", "outside_secret"), 0)
+    h_assert_eq(s, "ISSUE-127 symlink escape", fs_symlink("../secret.txt", r127_wsub + "/esc_sym"), 0)
+    r127_src = root + "/r127_helper.spar"
+    r127_bin = root + "/r127_helper"
+    r127_mac = root + "/r127_helper_mac"
+    r127_code = "allow stdout\nallow fs.read(\"/tmp\")\nallow alloc 4MB\nrun \{\n" +
+        "    if not sandbox_restrict_read(\"wsub\") \{ exit(21) \}\n" +
+        "    _ = sandbox_restrict_read(\".\")\n" +
+        "    st1 = fs_lstat(\"wsub/ok.txt\")\n" +
+        "    if st1[0] != 1 \{ exit(23) \}\n" +
+        "    d_ok = fs_read_nofollow(\"wsub/ok.txt\", 4096)\n" +
+        "    if d_ok != \"inside_wsub\" \{ exit(24) \}\n" +
+        "    d_up = fs_read_nofollow(\"wsub/../secret.txt\", 4096)\n" +
+        "    if len(d_up) >= 0 or fs_last_errno() != 13 \{ exit(25) \}\n" +
+        "    d_sym = fs_read(\"wsub/esc_sym\")\n" +
+        "    if len(d_sym) >= 0 \{ exit(26) \}\n" +
+        "    print(\"ISSUE127_REL_SANDBOX_OK\")\n" +
+        "\}\n"
+    h_assert_eq(s, "ISSUE-127 write helper", h_write_excl(r127_src, r127_code), 0)
+    r127_brc = h_exec_io(spar_bin, [spar_bin, "build", r127_src, "--sandbox", "-o", r127_bin], [], "", "", out_b, err_b)
+    h_assert_eq(s, "ISSUE-127 build --sandbox helper", r127_brc, 0)
+    if r127_brc == 0 {
+        r127_rrc = h_exec_io(r127_bin, [r127_bin], [], root, "", out_b, err_b)
+        h_assert_eq(s, "ISSUE-127 live relative sandbox_restrict_read rc=0", r127_rrc, 0)
+        h_assert_contains(s, "ISSUE-127 live relative sandbox_restrict_read output", h_bytes_copy_str(out_b), "ISSUE127_REL_SANDBOX_OK")
+    }
+    r127_mrc = h_exec_io(spar_bin, [spar_bin, "build", "--target=macos-arm64", "--sandbox", r127_src, "-o", r127_mac], [], "", "", out_b, err_b)
+    h_assert_eq(s, "ISSUE-127 build --target=macos-arm64 --sandbox", r127_mrc, 0)
+    if r127_mrc == 0 {
+        mb = fs_read_nofollow(r127_mac, 524288)
+        h_check(s, "ISSUE-127 read Mach-O helper bytes", len(mb) > 0, "empty or unreadable Mach-O")
+        # Verify Mach-O imports _realpath$DARWIN_EXTSN\0 (not legacy _realpath\0)
+        has_extsn = false
+        has_legacy = false
+        pat_ext = "_realpath$DARWIN_EXTSN"
+        pat_leg = "_realpath"
+        mlen = len(mb)
+        for mi in 0..mlen {
+            if str_byte(mb, mi) == 95 and mi + len(pat_leg) < mlen {
+                m_leg = true
+                for k in 0..len(pat_leg) {
+                    if str_byte(mb, mi + k) != str_byte(pat_leg, k) { m_leg = false }
+                }
+                if m_leg {
+                    nb = str_byte(mb, mi + len(pat_leg))
+                    if nb == 0 { has_legacy = true }
+                    if mi + len(pat_ext) < mlen and str_byte(mb, mi + len(pat_ext)) == 0 {
+                        m_ext = true
+                        for k in 0..len(pat_ext) {
+                            if str_byte(mb, mi + k) != str_byte(pat_ext, k) { m_ext = false }
+                        }
+                        if m_ext { has_extsn = true }
+                    }
+                }
+            }
+        }
+        h_check(s, "ISSUE-127 Mach-O imports _realpath$DARWIN_EXTSN", has_extsn, "missing _realpath$DARWIN_EXTSN")
+        h_check(s, "ISSUE-127 Mach-O omits legacy _realpath", len(mb) > 0 and not has_legacy, "found legacy _realpath")
+    }
+
+    # ---- 3d. Darwin/Linux Standalone FD I/O (fd_read/fd_write/fd_set_nonblock/fd_set_cloexec + st[449] gate) ----
+    fdio_src = root + "/fdio_standalone.spar"
+    fdio_bin = root + "/fdio_standalone"
+    fdio_code = "allow stdout\nallow alloc 1MB\nallow unix\nrun \{\n" +
+        "    b = bytes_zeroed(16)\n" +
+        "    bytes_set(b, 0, 70); bytes_set(b, 1, 68); bytes_set(b, 2, 79); bytes_set(b, 3, 75)\n" +
+        "    nw = fd_write(1, b, 4)\n" +
+        "    if nw != 4 \{ exit(31) \}\n" +
+        "    if fd_read(1, b, 4) != -13 \{ exit(32) \}\n" +
+        "    if fd_write(0, b, 4) != -13 \{ exit(33) \}\n" +
+        "    if fd_set_nonblock(99999) != -9 \{ exit(34) \}\n" +
+        "    if fd_set_cloexec(99999, true) != -9 \{ exit(35) \}\n" +
+        "    if fd_set_cloexec(1, false) != 0 \{ exit(36) \}\n" +
+        "\}\n"
+    h_assert_eq(s, "FDIO write standalone helper", h_write_excl(fdio_src, fdio_code), 0)
+    fdio_brc = h_exec_io(spar_bin, [spar_bin, "build", fdio_src, "--sandbox", "-o", fdio_bin], [], "", "", out_b, err_b)
+    h_assert_eq(s, "FDIO build standalone --sandbox helper", fdio_brc, 0)
+    if fdio_brc == 0 {
+        fdio_rrc = h_exec_io(fdio_bin, [fdio_bin], [], "", "", out_b, err_b)
+        h_assert_eq(s, "FDIO standalone live rc=0 (st[449] + _read/_write/_fcntl)", fdio_rrc, 0)
+        h_assert_contains(s, "FDIO standalone fd_write output", h_bytes_copy_str(out_b), "FDOK")
+    }
+
+    # ---- 4. h_rmtree recursive cleanup (symlink-safe!) ----
+    h_assert_eq(s, "h_rmtree root", h_rmtree(root), 0)
+    h_check(s, "root removed", not fs_is_dir(root), "expected removed")
+
+    exit(h_finish(s, "phase0_primitives"))
+}

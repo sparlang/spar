@@ -1,0 +1,904 @@
+# std/codec.spar — Pure Zero-Copy UTF-8, Deterministic CBOR (RFC 8949) & CSV (RFC 4180)
+# Zero C, Zero syscalls, Zero ambient authority — import with: `use std/codec` (ZERO `allow`)
+
+use std/mem
+
+# =============================================================================
+# 1. Internal Pure Helpers
+# =============================================================================
+
+pure fn _cd_clamp_range(bl: int, start: int, end_pos: int) bool {
+    if (start < 0) or (end_pos < start) { return false }
+    return end_pos <= bl
+}
+
+# Bytewise lexicographical compare of two slices in `buf`:
+# returns < 0 if a < b, 0 if a == b, > 0 if a > b (RFC 8949 §4.2.1 map key order).
+pure fn _cd_cmp_slices(buf: bytes, a_off: int, a_len: int, b_off: int, b_len: int) int {
+    n = a_len
+    if b_len < n { n = b_len }
+    for i in 0..n {
+        ca = bytes_get(buf, a_off + i)
+        cb = bytes_get(buf, b_off + i)
+        if ca != cb { return ca - cb }
+    }
+    return a_len - b_len
+}
+
+# =============================================================================
+# 2. SIMD-Accelerated Strict RFC 3629 UTF-8 Validator & Codepoint Codec
+# =============================================================================
+
+# Fast SIMD ASCII check (`true` iff every byte is 0x00..0x7F).
+pure fn utf8_is_ascii(buf: bytes) bool {
+    return bytes_find_non_ascii(buf, 0) < 0
+}
+
+# Validate strict RFC 3629 UTF-8 over `buf[start..end_pos]`.
+# Uses SIMD `bytes_find_non_ascii_range` to skip ASCII runs at 16-32 B/cycle,
+# then rejects overlong encodings, UTF-16 surrogates (U+D800..U+DFFF),
+# values > U+10FFFF, invalid continuation bytes, and truncated sequences.
+pure fn utf8_is_valid_range(buf: bytes, start: int, end_pos: int) bool {
+    if not _cd_clamp_range(len(buf), start, end_pos) { return false }
+    p = start
+    for p < end_pos {
+        na = bytes_find_non_ascii_range(buf, p, end_pos)
+        if na < 0 { return true }
+        p = na
+        b0 = bytes_get(buf, p)
+        if (b0 >= 0xC2) and (b0 <= 0xDF) {
+            if (p + 1) >= end_pos { return false }
+            b1 = bytes_get(buf, p + 1)
+            if (b1 & 0xC0) != 0x80 { return false }
+            p += 2
+        } elif b0 == 0xE0 {
+            if (p + 2) >= end_pos { return false }
+            b1 = bytes_get(buf, p + 1)
+            b2 = bytes_get(buf, p + 2)
+            if ((b1 < 0xA0) or (b1 > 0xBF)) or ((b2 & 0xC0) != 0x80) { return false }
+            p += 3
+        } elif ((b0 >= 0xE1) and (b0 <= 0xEC)) or ((b0 >= 0xEE) and (b0 <= 0xEF)) {
+            if (p + 2) >= end_pos { return false }
+            b1 = bytes_get(buf, p + 1)
+            b2 = bytes_get(buf, p + 2)
+            if ((b1 & 0xC0) != 0x80) or ((b2 & 0xC0) != 0x80) { return false }
+            p += 3
+        } elif b0 == 0xED {
+            if (p + 2) >= end_pos { return false }
+            b1 = bytes_get(buf, p + 1)
+            b2 = bytes_get(buf, p + 2)
+            if ((b1 < 0x80) or (b1 > 0x9F)) or ((b2 & 0xC0) != 0x80) { return false }
+            p += 3
+        } elif b0 == 0xF0 {
+            if (p + 3) >= end_pos { return false }
+            b1 = bytes_get(buf, p + 1)
+            b2 = bytes_get(buf, p + 2)
+            b3 = bytes_get(buf, p + 3)
+            if (((b1 < 0x90) or (b1 > 0xBF)) or ((b2 & 0xC0) != 0x80)) or ((b3 & 0xC0) != 0x80) { return false }
+            p += 4
+        } elif (b0 >= 0xF1) and (b0 <= 0xF3) {
+            if (p + 3) >= end_pos { return false }
+            b1 = bytes_get(buf, p + 1)
+            b2 = bytes_get(buf, p + 2)
+            b3 = bytes_get(buf, p + 3)
+            if (((b1 & 0xC0) != 0x80) or ((b2 & 0xC0) != 0x80)) or ((b3 & 0xC0) != 0x80) { return false }
+            p += 4
+        } elif b0 == 0xF4 {
+            if (p + 3) >= end_pos { return false }
+            b1 = bytes_get(buf, p + 1)
+            b2 = bytes_get(buf, p + 2)
+            b3 = bytes_get(buf, p + 3)
+            if (((b1 < 0x80) or (b1 > 0x8F)) or ((b2 & 0xC0) != 0x80)) or ((b3 & 0xC0) != 0x80) { return false }
+            p += 4
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn utf8_is_valid(buf: bytes) bool {
+    return utf8_is_valid_range(buf, 0, len(buf))
+}
+
+pure fn utf8_is_valid_str(s: str) bool {
+    end_pos = len(s)
+    p = 0
+    for p < end_pos {
+        na = bytes_find_non_ascii_range(s, p, end_pos)
+        if na < 0 { return true }
+        p = na
+        b0 = str_byte(s, p)
+        if (b0 >= 0xC2) and (b0 <= 0xDF) {
+            if (p + 1) >= end_pos { return false }
+            b1 = str_byte(s, p + 1)
+            if (b1 & 0xC0) != 0x80 { return false }
+            p += 2
+        } elif b0 == 0xE0 {
+            if (p + 2) >= end_pos { return false }
+            b1 = str_byte(s, p + 1)
+            b2 = str_byte(s, p + 2)
+            if ((b1 < 0xA0) or (b1 > 0xBF)) or ((b2 & 0xC0) != 0x80) { return false }
+            p += 3
+        } elif ((b0 >= 0xE1) and (b0 <= 0xEC)) or ((b0 >= 0xEE) and (b0 <= 0xEF)) {
+            if (p + 2) >= end_pos { return false }
+            b1 = str_byte(s, p + 1)
+            b2 = str_byte(s, p + 2)
+            if ((b1 & 0xC0) != 0x80) or ((b2 & 0xC0) != 0x80) { return false }
+            p += 3
+        } elif b0 == 0xED {
+            if (p + 2) >= end_pos { return false }
+            b1 = str_byte(s, p + 1)
+            b2 = str_byte(s, p + 2)
+            if ((b1 < 0x80) or (b1 > 0x9F)) or ((b2 & 0xC0) != 0x80) { return false }
+            p += 3
+        } elif b0 == 0xF0 {
+            if (p + 3) >= end_pos { return false }
+            b1 = str_byte(s, p + 1)
+            b2 = str_byte(s, p + 2)
+            b3 = str_byte(s, p + 3)
+            if (((b1 < 0x90) or (b1 > 0xBF)) or ((b2 & 0xC0) != 0x80)) or ((b3 & 0xC0) != 0x80) { return false }
+            p += 4
+        } elif (b0 >= 0xF1) and (b0 <= 0xF3) {
+            if (p + 3) >= end_pos { return false }
+            b1 = str_byte(s, p + 1)
+            b2 = str_byte(s, p + 2)
+            b3 = str_byte(s, p + 3)
+            if (((b1 & 0xC0) != 0x80) or ((b2 & 0xC0) != 0x80)) or ((b3 & 0xC0) != 0x80) { return false }
+            p += 4
+        } elif b0 == 0xF4 {
+            if (p + 3) >= end_pos { return false }
+            b1 = str_byte(s, p + 1)
+            b2 = str_byte(s, p + 2)
+            b3 = str_byte(s, p + 3)
+            if (((b1 < 0x80) or (b1 > 0x8F)) or ((b2 & 0xC0) != 0x80)) or ((b3 & 0xC0) != 0x80) { return false }
+            p += 4
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+# Decode one Unicode scalar value at `buf[pos..end_pos]`.
+# Writes `out_pair[0] = codepoint`, `out_pair[1] = next_pos`. Returns `false` on error.
+pure fn utf8_decode_at(buf: bytes, pos: int, end_pos: int, out_pair: [int]) bool {
+    if ((len(out_pair) < 2) or (not _cd_clamp_range(len(buf), pos, end_pos))) or (pos >= end_pos) {
+        return false
+    }
+    b0 = bytes_get(buf, pos)
+    if b0 < 0x80 {
+        ints_set(out_pair, 0, b0)
+        ints_set(out_pair, 1, pos + 1)
+        return true
+    }
+    if (b0 >= 0xC2) and (b0 <= 0xDF) {
+        if (pos + 1) >= end_pos { return false }
+        b1 = bytes_get(buf, pos + 1)
+        if (b1 & 0xC0) != 0x80 { return false }
+        cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+        ints_set(out_pair, 0, cp)
+        ints_set(out_pair, 1, pos + 2)
+        return true
+    }
+    if (b0 >= 0xE0) and (b0 <= 0xEF) {
+        if (pos + 2) >= end_pos { return false }
+        b1 = bytes_get(buf, pos + 1)
+        b2 = bytes_get(buf, pos + 2)
+        if b0 == 0xE0 {
+            if (b1 < 0xA0) or (b1 > 0xBF) { return false }
+        } elif b0 == 0xED {
+            if (b1 < 0x80) or (b1 > 0x9F) { return false }
+        } else {
+            if (b1 & 0xC0) != 0x80 { return false }
+        }
+        if (b2 & 0xC0) != 0x80 { return false }
+        cp = (((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6)) | (b2 & 0x3F)
+        ints_set(out_pair, 0, cp)
+        ints_set(out_pair, 1, pos + 3)
+        return true
+    }
+    if (b0 >= 0xF0) and (b0 <= 0xF4) {
+        if (pos + 3) >= end_pos { return false }
+        b1 = bytes_get(buf, pos + 1)
+        b2 = bytes_get(buf, pos + 2)
+        b3 = bytes_get(buf, pos + 3)
+        if b0 == 0xF0 {
+            if (b1 < 0x90) or (b1 > 0xBF) { return false }
+        } elif b0 == 0xF4 {
+            if (b1 < 0x80) or (b1 > 0x8F) { return false }
+        } else {
+            if (b1 & 0xC0) != 0x80 { return false }
+        }
+        if ((b2 & 0xC0) != 0x80) or ((b3 & 0xC0) != 0x80) { return false }
+        cp = ((((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12)) | ((b2 & 0x3F) << 6)) | (b3 & 0x3F)
+        ints_set(out_pair, 0, cp)
+        ints_set(out_pair, 1, pos + 4)
+        return true
+    }
+    return false
+}
+
+# Count Unicode scalar values in `buf[start..end_pos]`; returns `-1` if invalid UTF-8.
+pure fn utf8_count_codepoints(buf: bytes, start: int, end_pos: int) int {
+    if not _cd_clamp_range(len(buf), start, end_pos) { return -1 }
+    cnt = 0
+    p = start
+    for p < end_pos {
+        na = bytes_find_non_ascii_range(buf, p, end_pos)
+        if na < 0 {
+            cnt += end_pos - p
+            return cnt
+        }
+        cnt += na - p
+        p = na
+        b0 = bytes_get(buf, p)
+        if (b0 >= 0xC2) and (b0 <= 0xDF) {
+            if (p + 1) >= end_pos { return -1 }
+            if (bytes_get(buf, p + 1) & 0xC0) != 0x80 { return -1 }
+            p += 2
+            cnt += 1
+        } elif (b0 >= 0xE0) and (b0 <= 0xEF) {
+            if (p + 2) >= end_pos { return -1 }
+            b1 = bytes_get(buf, p + 1)
+            b2 = bytes_get(buf, p + 2)
+            if b0 == 0xE0 {
+                if (b1 < 0xA0) or (b1 > 0xBF) { return -1 }
+            } elif b0 == 0xED {
+                if (b1 < 0x80) or (b1 > 0x9F) { return -1 }
+            } else {
+                if (b1 & 0xC0) != 0x80 { return -1 }
+            }
+            if (b2 & 0xC0) != 0x80 { return -1 }
+            p += 3
+            cnt += 1
+        } elif (b0 >= 0xF0) and (b0 <= 0xF4) {
+            if (p + 3) >= end_pos { return -1 }
+            b1 = bytes_get(buf, p + 1)
+            b2 = bytes_get(buf, p + 2)
+            b3 = bytes_get(buf, p + 3)
+            if b0 == 0xF0 {
+                if (b1 < 0x90) or (b1 > 0xBF) { return -1 }
+            } elif b0 == 0xF4 {
+                if (b1 < 0x80) or (b1 > 0x8F) { return -1 }
+            } else {
+                if (b1 & 0xC0) != 0x80 { return -1 }
+            }
+            if ((b2 & 0xC0) != 0x80) or ((b3 & 0xC0) != 0x80) { return -1 }
+            p += 4
+            cnt += 1
+        } else {
+            return -1
+        }
+    }
+    return cnt
+}
+
+# Encode one Unicode scalar value `cp` into caller-provided `out: bytes`.
+# Rejects surrogates (U+D800..U+DFFF) and values outside 0..0x10FFFF.
+pure fn utf8_encode_cp(out: bytes, cp: int) bool {
+    if (cp < 0) or (cp > 0x10FFFF) { return false }
+    if (cp >= 0xD800) and (cp <= 0xDFFF) { return false }
+    if cp < 0x80 {
+        bytes_push(out, cp)
+        return true
+    }
+    if cp < 0x800 {
+        bytes_push(out, 0xC0 | (cp >> 6))
+        bytes_push(out, 0x80 | (cp & 0x3F))
+        return true
+    }
+    if cp < 0x10000 {
+        bytes_push(out, 0xE0 | (cp >> 12))
+        bytes_push(out, 0x80 | ((cp >> 6) & 0x3F))
+        bytes_push(out, 0x80 | (cp & 0x3F))
+        return true
+    }
+    bytes_push(out, 0xF0 | (cp >> 18))
+    bytes_push(out, 0x80 | ((cp >> 12) & 0x3F))
+    bytes_push(out, 0x80 | ((cp >> 6) & 0x3F))
+    bytes_push(out, 0x80 | (cp & 0x3F))
+    return true
+}
+
+# =============================================================================
+# 3. RFC 8949 Deterministic CBOR Encoder & Zero-Alloc Validator / Decoder
+# =============================================================================
+# Major types:
+#   0 = unsigned int, 1 = negative int (-1 - n), 2 = byte string,
+#   3 = UTF-8 text string, 4 = array, 5 = map, 6 = tag, 7 = simple / float.
+# When `canonical == true`, decoders and `cbor_validate` enforce:
+#   - Minimal-length argument encoding for majors 0..6 (RFC 8949 §4.2.1)
+#   - Strict bytewise lexicographically sorted unique map keys (RFC 8949 §4.2.1; rejects duplicates & unsorted keys)
+#   - Valid RFC 3629 UTF-8 in all text strings (major 3)
+#   - Rejection of indefinite-length items (`ai == 31`) and invalid simple values (`0xF8 0x00..0x1F`)
+# Note: `cbor_encode_f64` always emits 64-bit IEEE-754 (`0xFB`); `cbor_decode_f64` accepts f16 (`0xF9`), f32 (`0xFA`), and f64 (`0xFB`).
+
+# Encode minimal RFC 8949 header (major 0..7, non-negative argument `val`).
+# For major 7 (simple values), enforces RFC 8949 §3.3 (`val` in `0..23` or `32..255`).
+pure fn cbor_encode_head(out: bytes, major: int, val: int) bool {
+    if ((major < 0) or (major > 7)) or (val < 0) { return false }
+    if major == 7 {
+        if ((val >= 24) and (val <= 31)) or (val > 255) { return false }
+    }
+    hi = major << 5
+    if val < 24 {
+        bytes_push(out, hi | val)
+        return true
+    }
+    if val <= 0xFF {
+        bytes_push(out, hi | 24)
+        bytes_push(out, val)
+        return true
+    }
+    if val <= 0xFFFF {
+        bytes_push(out, hi | 25)
+        bytes_push(out, (val >> 8) & 0xFF)
+        bytes_push(out, val & 0xFF)
+        return true
+    }
+    if val <= 0xFFFFFFFF {
+        bytes_push(out, hi | 26)
+        bytes_push(out, (val >> 24) & 0xFF)
+        bytes_push(out, (val >> 16) & 0xFF)
+        bytes_push(out, (val >> 8) & 0xFF)
+        bytes_push(out, val & 0xFF)
+        return true
+    }
+    bytes_push(out, hi | 27)
+    bytes_push(out, mem_lsr64(val, 56) & 0xFF)
+    bytes_push(out, mem_lsr64(val, 48) & 0xFF)
+    bytes_push(out, mem_lsr64(val, 40) & 0xFF)
+    bytes_push(out, mem_lsr64(val, 32) & 0xFF)
+    bytes_push(out, (val >> 24) & 0xFF)
+    bytes_push(out, (val >> 16) & 0xFF)
+    bytes_push(out, (val >> 8) & 0xFF)
+    bytes_push(out, val & 0xFF)
+    return true
+}
+
+pure fn cbor_encode_uint(out: bytes, v: int) bool {
+    if v < 0 { return false }
+    return cbor_encode_head(out, 0, v)
+}
+
+# Encode full signed 64-bit integer including INT64_MIN (-9223372036854775808).
+pure fn cbor_encode_int(out: bytes, v: int) bool {
+    if v >= 0 { return cbor_encode_head(out, 0, v) }
+    # Exact bit-safe `-1 - v` without overflow even for INT64_MIN (`~v`)!
+    mag = ~v
+    return cbor_encode_head(out, 1, mag)
+}
+
+pure fn cbor_encode_bytes(out: bytes, data: bytes, start: int, n: int) bool {
+    if ((start < 0) or (n < 0)) or ((start > len(data)) or (n > (len(data) - start))) {
+        return false
+    }
+    if not cbor_encode_head(out, 2, n) { return false }
+    if n > 0 { bytes_copy_slice(out, data, start, start + n) }
+    return true
+}
+
+# Encode UTF-8 text string (major 3), rejecting invalid UTF-8 input.
+pure fn cbor_encode_text(out: bytes, s: str) bool {
+    if not utf8_is_valid_str(s) { return false }
+    if not cbor_encode_head(out, 3, len(s)) { return false }
+    if len(s) > 0 { bytes_push_str(out, s) }
+    return true
+}
+
+pure fn cbor_encode_array_header(out: bytes, n: int) bool {
+    return cbor_encode_head(out, 4, n)
+}
+
+pure fn cbor_encode_map_header(out: bytes, n: int) bool {
+    return cbor_encode_head(out, 5, n)
+}
+
+pure fn cbor_encode_tag(out: bytes, tag: int) bool {
+    return cbor_encode_head(out, 6, tag)
+}
+
+pure fn cbor_encode_bool(out: bytes, v: bool) {
+    if v { bytes_push(out, 0xF5) }
+    else { bytes_push(out, 0xF4) }
+}
+
+pure fn cbor_encode_null(out: bytes) {
+    bytes_push(out, 0xF6)
+}
+
+pure fn cbor_encode_f64(out: bytes, v: float) {
+    bits = mem_f64_to_bits(v)
+    bytes_push(out, 0xFB)
+    bytes_push(out, mem_lsr64(bits, 56) & 0xFF)
+    bytes_push(out, mem_lsr64(bits, 48) & 0xFF)
+    bytes_push(out, mem_lsr64(bits, 40) & 0xFF)
+    bytes_push(out, mem_lsr64(bits, 32) & 0xFF)
+    bytes_push(out, mem_lsr64(bits, 24) & 0xFF)
+    bytes_push(out, mem_lsr64(bits, 16) & 0xFF)
+    bytes_push(out, mem_lsr64(bits, 8) & 0xFF)
+    bytes_push(out, bits & 0xFF)
+}
+
+# Decode a CBOR item header at `buf[pos..end_pos]`.
+# Writes: `out_meta[0] = major`, `out_meta[1] = arg_val`, `out_meta[2] = next_pos`, `out_meta[3] = ai`.
+# Rejects indefinite-length (`ai == 31`), reserved (`ai == 28..30`), invalid simple values (`0xF8 0x00..0x1F`),
+# non-minimal encodings when `canonical == true`, and >63-bit integer arguments (for major 0..6).
+pure fn cbor_decode_head(buf: bytes, pos: int, end_pos: int, canonical: bool, out_meta: [int]) bool {
+    if ((len(out_meta) < 4) or (not _cd_clamp_range(len(buf), pos, end_pos))) or (pos >= end_pos) {
+        return false
+    }
+    rem_b = end_pos - pos
+    ib = bytes_get(buf, pos)
+    major = (ib >> 5) & 7
+    ai = ib & 31
+    if ai >= 28 { return false }
+    if ai < 24 {
+        ints_set(out_meta, 0, major)
+        ints_set(out_meta, 1, ai)
+        ints_set(out_meta, 2, pos + 1)
+        ints_set(out_meta, 3, ai)
+        return true
+    }
+    if ai == 24 {
+        if rem_b < 2 { return false }
+        v = bytes_get(buf, pos + 1)
+        if canonical and (v < 24) { return false }
+        if (major == 7) and (v < 32) { return false }
+        ints_set(out_meta, 0, major)
+        ints_set(out_meta, 1, v)
+        ints_set(out_meta, 2, pos + 2)
+        ints_set(out_meta, 3, ai)
+        return true
+    }
+    if ai == 25 {
+        if rem_b < 3 { return false }
+        v = (bytes_get(buf, pos + 1) << 8) | bytes_get(buf, pos + 2)
+        if (major != 7) and (canonical and (v <= 0xFF)) { return false }
+        ints_set(out_meta, 0, major)
+        ints_set(out_meta, 1, v)
+        ints_set(out_meta, 2, pos + 3)
+        ints_set(out_meta, 3, ai)
+        return true
+    }
+    if ai == 26 {
+        if rem_b < 5 { return false }
+        v = (((bytes_get(buf, pos + 1) << 24) | (bytes_get(buf, pos + 2) << 16)) |
+             (bytes_get(buf, pos + 3) << 8)) | bytes_get(buf, pos + 4)
+        if (major != 7) and (canonical and (v <= 0xFFFF)) { return false }
+        ints_set(out_meta, 0, major)
+        ints_set(out_meta, 1, v)
+        ints_set(out_meta, 2, pos + 5)
+        ints_set(out_meta, 3, ai)
+        return true
+    }
+    # ai == 27 (8-byte big-endian)
+    if rem_b < 9 { return false }
+    b0 = bytes_get(buf, pos + 1)
+    if (major != 7) and ((b0 & 0x80) != 0) {
+        # Argument >= 2^63 does not fit in non-negative signed i64
+        return false
+    }
+    hi32 = (((b0 << 24) | (bytes_get(buf, pos + 2) << 16)) |
+            (bytes_get(buf, pos + 3) << 8)) | bytes_get(buf, pos + 4)
+    lo32 = (((bytes_get(buf, pos + 5) << 24) | (bytes_get(buf, pos + 6) << 16)) |
+            (bytes_get(buf, pos + 7) << 8)) | bytes_get(buf, pos + 8)
+    v = (hi32 << 32) | lo32
+    if (major != 7) and (canonical and (hi32 == 0)) { return false }
+    ints_set(out_meta, 0, major)
+    ints_set(out_meta, 1, v)
+    ints_set(out_meta, 2, pos + 9)
+    ints_set(out_meta, 3, ai)
+    return true
+}
+
+# Decode a signed 64-bit CBOR integer (major 0 or 1, including INT64_MIN).
+# Writes `out_res[0] = value`, `out_res[1] = next_pos`.
+pure fn cbor_decode_int(buf: bytes, pos: int, end_pos: int, canonical: bool, out_res: [int]) bool {
+    if len(out_res) < 2 { return false }
+    meta: [int; 4] = [0; 4]
+    if not cbor_decode_head(buf, pos, end_pos, canonical, meta) { return false }
+    maj = meta[0]
+    arg = meta[1]
+    if maj == 0 {
+        ints_set(out_res, 0, arg)
+        ints_set(out_res, 1, meta[2])
+        return true
+    }
+    if maj == 1 {
+        # Exact `-1 - arg` via bitwise `~arg` handles INT64_MIN when arg == 0x7FFFFFFFFFFFFFFF!
+        ints_set(out_res, 0, ~arg)
+        ints_set(out_res, 1, meta[2])
+        return true
+    }
+    return false
+}
+
+# Zero-copy decode of a CBOR byte string (major 2).
+# Writes `out_span[0] = data_off`, `out_span[1] = data_len`, `out_span[2] = next_pos`.
+pure fn cbor_decode_bytes_span(buf: bytes, pos: int, end_pos: int, canonical: bool, out_span: [int]) bool {
+    if len(out_span) < 3 { return false }
+    meta: [int; 4] = [0; 4]
+    if not cbor_decode_head(buf, pos, end_pos, canonical, meta) { return false }
+    if meta[0] != 2 { return false }
+    dlen = meta[1]
+    off = meta[2]
+    if (dlen < 0) or (dlen > (end_pos - off)) { return false }
+    ints_set(out_span, 0, off)
+    ints_set(out_span, 1, dlen)
+    ints_set(out_span, 2, off + dlen)
+    return true
+}
+
+# Zero-copy decode of a CBOR UTF-8 text string (major 3), enforcing strict RFC 3629 UTF-8.
+# Writes `out_span[0] = data_off`, `out_span[1] = data_len`, `out_span[2] = next_pos`.
+pure fn cbor_decode_text_span(buf: bytes, pos: int, end_pos: int, canonical: bool, out_span: [int]) bool {
+    if len(out_span) < 3 { return false }
+    meta: [int; 4] = [0; 4]
+    if not cbor_decode_head(buf, pos, end_pos, canonical, meta) { return false }
+    if meta[0] != 3 { return false }
+    dlen = meta[1]
+    off = meta[2]
+    if (dlen < 0) or (dlen > (end_pos - off)) { return false }
+    if not utf8_is_valid_range(buf, off, off + dlen) { return false }
+    ints_set(out_span, 0, off)
+    ints_set(out_span, 1, dlen)
+    ints_set(out_span, 2, off + dlen)
+    return true
+}
+
+pure fn cbor_decode_bool(buf: bytes, pos: int, end_pos: int, out_res: [int]) bool {
+    if ((len(out_res) < 2) or (not _cd_clamp_range(len(buf), pos, end_pos))) or (pos >= end_pos) {
+        return false
+    }
+    b = bytes_get(buf, pos)
+    if b == 0xF4 {
+        ints_set(out_res, 0, 0)
+        ints_set(out_res, 1, pos + 1)
+        return true
+    }
+    if b == 0xF5 {
+        ints_set(out_res, 0, 1)
+        ints_set(out_res, 1, pos + 1)
+        return true
+    }
+    return false
+}
+
+pure fn cbor_is_null(buf: bytes, pos: int, end_pos: int) bool {
+    if (not _cd_clamp_range(len(buf), pos, end_pos)) or (pos >= end_pos) { return false }
+    return bytes_get(buf, pos) == 0xF6
+}
+
+# Decode IEEE-754 float (f16 `0xF9`, f32 `0xFA`, or f64 `0xFB`) into `float`.
+# Sets `out_pos[0] = next_pos` on success, or `-1` on error (overflow-safe bounds).
+pure fn cbor_decode_f64(buf: bytes, pos: int, end_pos: int, out_pos: [int]) float {
+    if len(out_pos) < 1 { return 0.0 }
+    ints_set(out_pos, 0, -1)
+    if (not _cd_clamp_range(len(buf), pos, end_pos)) or (pos >= end_pos) { return 0.0 }
+    rem_b = end_pos - pos
+    ib = bytes_get(buf, pos)
+    if ib == 0xF9 {
+        if rem_b < 3 { return 0.0 }
+        b16 = (bytes_get(buf, pos + 1) << 8) | bytes_get(buf, pos + 2)
+        ints_set(out_pos, 0, pos + 3)
+        return mem_bits_to_f16(b16)
+    }
+    if ib == 0xFA {
+        if rem_b < 5 { return 0.0 }
+        b32 = (((bytes_get(buf, pos + 1) << 24) | (bytes_get(buf, pos + 2) << 16)) |
+               (bytes_get(buf, pos + 3) << 8)) | bytes_get(buf, pos + 4)
+        ints_set(out_pos, 0, pos + 5)
+        return mem_bits_to_f32(b32)
+    }
+    if ib == 0xFB {
+        if rem_b < 9 { return 0.0 }
+        hi32 = (((bytes_get(buf, pos + 1) << 24) | (bytes_get(buf, pos + 2) << 16)) |
+                (bytes_get(buf, pos + 3) << 8)) | bytes_get(buf, pos + 4)
+        lo32 = (((bytes_get(buf, pos + 5) << 24) | (bytes_get(buf, pos + 6) << 16)) |
+                (bytes_get(buf, pos + 7) << 8)) | bytes_get(buf, pos + 8)
+        bits = (hi32 << 32) | lo32
+        ints_set(out_pos, 0, pos + 9)
+        return mem_bits_to_f64(bits)
+    }
+    return 0.0
+}
+
+# Iterative, zero-allocation, depth-bounded CBOR validator & skipper.
+# Validates one complete CBOR item starting at `buf[pos..end_pos]` and returns its end offset,
+# or `-1` on malformed CBOR, invalid UTF-8 in text strings, indefinite lengths,
+# duplicate/unsorted map keys (when `canonical == true`), or nesting depth > `max_depth` (capped at 64).
+# Depth semantics: scalar = depth 0; `[1]` or `[]` = depth 1 (permitted iff `max_depth >= 1`).
+pure fn cbor_skip_value(buf: bytes, pos: int, end_pos: int, canonical: bool, max_depth: int) int {
+    if not _cd_clamp_range(len(buf), pos, end_pos) { return -1 }
+    if pos >= end_pos { return -1 }
+    md = max_depth
+    if md < 0 { return -1 }
+    if md > 64 { md = 64 }
+    # Stack slots 0..sp-1 hold active container frames (depths 1..md). Root item sits outside stack (`sp == 0`).
+    rem: [int; 64] = [0; 64]
+    is_map: [int; 64] = [0; 64]
+    pk_off: [int; 64] = [0; 64]
+    pk_len: [int; 64] = [0; 64]
+    ck_off: [int; 64] = [0; 64]
+    in_key: [int; 64] = [0; 64]
+    meta: [int; 4] = [0; 4]
+    sp = 0
+    root_rem = 1
+    p = pos
+    for (root_rem > 0) or (sp > 0) {
+        item_start = p
+        if sp == 0 {
+            root_rem = 0
+        } else {
+            top = rem[sp - 1]
+            if is_map[sp - 1] == 1 {
+                if (top & 1) == 0 {
+                    # Starting a map key at depth `sp - 1`
+                    ints_set(ck_off, sp - 1, item_start)
+                    ints_set(in_key, sp - 1, 1)
+                } else {
+                    ints_set(in_key, sp - 1, 0)
+                }
+            }
+            ints_set(rem, sp - 1, top - 1)
+        }
+        if not cbor_decode_head(buf, p, end_pos, canonical, meta) { return -1 }
+        maj = meta[0]
+        arg = meta[1]
+        p = meta[2]
+        if maj == 2 {
+            if (arg < 0) or (arg > (end_pos - p)) { return -1 }
+            p += arg
+        } elif maj == 3 {
+            if (arg < 0) or (arg > (end_pos - p)) { return -1 }
+            if not utf8_is_valid_range(buf, p, p + arg) { return -1 }
+            p += arg
+        } elif maj == 4 {
+            if sp >= md { return -1 }
+            if arg > (end_pos - p) { return -1 }
+            if arg > 0 {
+                ints_set(rem, sp, arg)
+                ints_set(is_map, sp, 0)
+                ints_set(in_key, sp, 0)
+                sp += 1
+            }
+        } elif maj == 5 {
+            if sp >= md { return -1 }
+            if arg > ((end_pos - p) / 2) { return -1 }
+            if arg > 0 {
+                ints_set(rem, sp, arg * 2)
+                ints_set(is_map, sp, 1)
+                ints_set(pk_len, sp, -1)
+                ints_set(in_key, sp, 0)
+                sp += 1
+            }
+        } elif maj == 6 {
+            if sp >= md { return -1 }
+            ints_set(rem, sp, 1)
+            ints_set(is_map, sp, 0)
+            ints_set(in_key, sp, 0)
+            sp += 1
+        }
+        # Pop completed frames & finalize any completed canonical map key
+        for sp > 0 {
+            if rem[sp - 1] == 0 {
+                sp -= 1
+                continue
+            }
+            if canonical and ((is_map[sp - 1] == 1) and (in_key[sp - 1] == 1)) {
+                # Finished parsing a map key (whether scalar or compound) at `buf[k0..p]`
+                k0 = ck_off[sp - 1]
+                kl = p - k0
+                prev_l = pk_len[sp - 1]
+                if prev_l >= 0 {
+                    cmp_k = _cd_cmp_slices(buf, pk_off[sp - 1], prev_l, k0, kl)
+                    if cmp_k >= 0 { return -1 }
+                }
+                ints_set(pk_off, sp - 1, k0)
+                ints_set(pk_len, sp - 1, kl)
+                ints_set(in_key, sp - 1, 0)
+            }
+            break
+        }
+    }
+    return p
+}
+
+# Validate that `buf` contains exactly one well-formed CBOR item with 0 trailing bytes (max depth 64).
+pure fn cbor_validate(buf: bytes, canonical: bool) bool {
+    n = len(buf)
+    if n == 0 { return false }
+    end_p = cbor_skip_value(buf, 0, n, canonical, 64)
+    return end_p == n
+}
+
+# =============================================================================
+# 4. Zero-Copy RFC 4180 CSV Framing Helpers
+# =============================================================================
+# Flags returned in `out_meta[3]`:
+#   bit 0 (1): field was quoted
+#   bit 1 (2): field ended the current record (CRLF, LF, or EOF)
+#   bit 2 (4): quoted field contains escaped `""` pairs (needs unescape copy)
+#
+# Caller loop contract for a non-empty buffer `len(buf) > 0`:
+#   pos = 0
+#   for pos < end_pos {
+#       if not csv_next_field(buf, pos, end_pos, 44, cm) { ... error ... }
+#       pos = cm[2]
+#       # If `pos == end_pos` and `(cm[3] & 2) == 0`, there is one final trailing empty field
+#       # after a trailing delimiter (e.g. `"a,b,"`); call `csv_next_field` once more at `pos == end_pos`
+#       # to receive `[end_pos, 0, end_pos, 2]`, then stop!
+#   }
+
+# Scan one RFC 4180 field at `buf[pos..end_pos]` using single-byte delimiter `delim` (e.g. 44 = `,`).
+# Writes `out_meta[0] = inner_start`, `out_meta[1] = inner_len`, `out_meta[2] = next_pos`, `out_meta[3] = flags`.
+# Enforces strict RFC 4180: rejects unclosed quotes, trailing chars after closing quote, bare `"` in unquoted fields,
+# and bare `\r` not followed by `\n` (in both quoted and unquoted fields).
+pure fn csv_next_field(buf: bytes, pos: int, end_pos: int, delim: int, out_meta: [int]) bool {
+    if (len(out_meta) < 4) or (not _cd_clamp_range(len(buf), pos, end_pos)) {
+        return false
+    }
+    if ((delim <= 0) or (delim > 127)) or ((delim == 34) or ((delim == 10) or (delim == 13))) {
+        return false
+    }
+    if pos == end_pos {
+        ints_set(out_meta, 0, pos)
+        ints_set(out_meta, 1, 0)
+        ints_set(out_meta, 2, pos)
+        ints_set(out_meta, 3, 2)
+        return true
+    }
+    c0 = bytes_get(buf, pos)
+    if c0 == 34 {
+        # Quoted field: scan until unescaped closing `"`
+        inner_start = pos + 1
+        p = inner_start
+        has_esc = 0
+        for p < end_pos {
+            q = bytes_find_byte_range(buf, 34, p, end_pos)
+            if q < 0 { return false }
+            if ((q + 1) < end_pos) and (bytes_get(buf, q + 1) == 34) {
+                has_esc = 4
+                p = q + 2
+                continue
+            }
+            # Found closing quote at `q`
+            inner_len = q - inner_start
+            after = q + 1
+            if after == end_pos {
+                ints_set(out_meta, 0, inner_start)
+                ints_set(out_meta, 1, inner_len)
+                ints_set(out_meta, 2, after)
+                ints_set(out_meta, 3, 1 | (2 | has_esc))
+                return true
+            }
+            nc = bytes_get(buf, after)
+            if nc == delim {
+                ints_set(out_meta, 0, inner_start)
+                ints_set(out_meta, 1, inner_len)
+                ints_set(out_meta, 2, after + 1)
+                ints_set(out_meta, 3, 1 | has_esc)
+                return true
+            }
+            if nc == 10 {
+                ints_set(out_meta, 0, inner_start)
+                ints_set(out_meta, 1, inner_len)
+                ints_set(out_meta, 2, after + 1)
+                ints_set(out_meta, 3, 1 | (2 | has_esc))
+                return true
+            }
+            if (nc == 13) and (((after + 1) < end_pos) and (bytes_get(buf, after + 1) == 10)) {
+                ints_set(out_meta, 0, inner_start)
+                ints_set(out_meta, 1, inner_len)
+                ints_set(out_meta, 2, after + 2)
+                ints_set(out_meta, 3, 1 | (2 | has_esc))
+                return true
+            }
+            # Trailing garbage or bare `\r` after closing quote -> reject (RFC 4180)
+            return false
+        }
+        return false
+    }
+
+    # Unquoted field: SIMD scan for `delim`, `\n`, or `\r`
+    hit = bytes_find_any3_range(buf, delim, 10, 13, pos, end_pos)
+    if hit < 0 {
+        # Reject bare `"` inside unquoted field per RFC 4180
+        if bytes_find_byte_range(buf, 34, pos, end_pos) >= 0 { return false }
+        ints_set(out_meta, 0, pos)
+        ints_set(out_meta, 1, end_pos - pos)
+        ints_set(out_meta, 2, end_pos)
+        ints_set(out_meta, 3, 2)
+        return true
+    }
+    if bytes_find_byte_range(buf, 34, pos, hit) >= 0 { return false }
+    hc = bytes_get(buf, hit)
+    if hc == delim {
+        ints_set(out_meta, 0, pos)
+        ints_set(out_meta, 1, hit - pos)
+        ints_set(out_meta, 2, hit + 1)
+        ints_set(out_meta, 3, 0)
+        return true
+    }
+    if hc == 10 {
+        ints_set(out_meta, 0, pos)
+        ints_set(out_meta, 1, hit - pos)
+        ints_set(out_meta, 2, hit + 1)
+        ints_set(out_meta, 3, 2)
+        return true
+    }
+    # Strict RFC 4180: `\r` MUST be paired with `\n` (reject bare `\r` symmetrically with quoted fields)
+    if ((hit + 1) >= end_pos) or (bytes_get(buf, hit + 1) != 10) { return false }
+    ints_set(out_meta, 0, pos)
+    ints_set(out_meta, 1, hit - pos)
+    ints_set(out_meta, 2, hit + 2)
+    ints_set(out_meta, 3, 2)
+    return true
+}
+
+# Unescape a field span from `csv_next_field` into `out: bytes` (atomic: `out` is untouched on error).
+pure fn csv_unescape_field(buf: bytes, start: int, flen: int, quoted: bool, out: bytes) bool {
+    if ((start < 0) or (flen < 0)) or ((start > len(buf)) or (flen > (len(buf) - start))) {
+        return false
+    }
+    if flen == 0 { return true }
+    end_p = start + flen
+    if not quoted {
+        bytes_copy_slice(out, buf, start, end_p)
+        return true
+    }
+    # Pre-validate that every `"` in `buf[start..end_p]` is paired (`""`) before mutating `out`
+    vp = start
+    for vp < end_p {
+        vq = bytes_find_byte_range(buf, 34, vp, end_p)
+        if vq < 0 { break }
+        if ((vq + 1) >= end_p) or (bytes_get(buf, vq + 1) != 34) { return false }
+        vp = vq + 2
+    }
+    p = start
+    for p < end_p {
+        q = bytes_find_byte_range(buf, 34, p, end_p)
+        if q < 0 {
+            bytes_copy_slice(out, buf, p, end_p)
+            return true
+        }
+        if q > p { bytes_copy_slice(out, buf, p, q) }
+        bytes_push(out, 34)
+        p = q + 2
+    }
+    return true
+}
+
+# Write one RFC 4180 field into `out: bytes` with minimal quoting.
+pure fn csv_write_field(out: bytes, src: bytes, start: int, flen: int, delim: int) bool {
+    if ((start < 0) or (flen < 0)) or ((start > len(src)) or (flen > (len(src) - start))) {
+        return false
+    }
+    if ((delim <= 0) or (delim > 127)) or ((delim == 34) or ((delim == 10) or (delim == 13))) {
+        return false
+    }
+    if flen == 0 { return true }
+    end_p = start + flen
+    need_q = (bytes_find_any3_range(src, delim, 10, 13, start, end_p) >= 0) or (bytes_find_byte_range(src, 34, start, end_p) >= 0)
+    if not need_q {
+        bytes_copy_slice(out, src, start, end_p)
+        return true
+    }
+    bytes_push(out, 34)
+    p = start
+    for p < end_p {
+        q = bytes_find_byte_range(src, 34, p, end_p)
+        if q < 0 {
+            bytes_copy_slice(out, src, p, end_p)
+            break
+        }
+        if q > p { bytes_copy_slice(out, src, p, q) }
+        bytes_push(out, 34)
+        bytes_push(out, 34)
+        p = q + 1
+    }
+    bytes_push(out, 34)
+    return true
+}

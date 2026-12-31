@@ -1,0 +1,35 @@
+# Worker for test_v092_wave5_security_fs.py. The parent releases all 32
+# processes at once by closing the write end of their shared stdin pipe.
+allow stdout
+allow stdin
+allow fs.write
+allow alloc
+
+run {
+    if arg_count() != 3 { exit(2) }
+    src = sanitize(arg_at(1))
+    dst = sanitize(arg_at(2))
+    if fs_rename_noreplace("", dst) != -22 { exit(10) }
+    if fs_rename_noreplace(src, "") != -22 { exit(11) }
+    bad = bytes_new(4096)
+    bytes_push_str(bad, src)
+    bytes_push(bad, 0)
+    bytes_push_str(bad, "suffix")
+    nul = bytes_take_str(bad)
+    if fs_rename_noreplace(nul, dst) != -22 { exit(12) }
+    if fs_rename_noreplace(src, nul) != -22 { exit(13) }
+    long = bytes_new(4096)
+    for i in 0..4096 { bytes_push(long, 97) }
+    path = bytes_take_str(long)
+    if fs_rename_noreplace(path, dst) != -36 { exit(14) }
+    if fs_rename_noreplace(src, path) != -36 { exit(15) }
+
+    ready = bytes_new(8)
+    bytes_push_str(ready, "ready\n")
+    _ = stdout_write_bytes(ready)
+    if len(stdin_read_max(1)) != 0 { exit(16) }
+    rc = fs_rename_noreplace(src, dst)
+    print(rc)
+    if rc != 0 and rc != -17 { exit(17) }
+    if rc == 0 and fs_rename_noreplace(src, src) != -2 { exit(18) }
+}

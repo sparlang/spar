@@ -1,0 +1,1803 @@
+# stage2_proto/emit_wasm32.spar — Self-Contained WebAssembly 1.0 MVP + WASI Preview 1 Backend
+# 100% PURE (0 allow, 0 heap alloc): imports `stage2_proto/ir` and `stage2_proto/opt`.
+#
+# Lowers the EXACT SAME flat-arena SCIR-SSA IR as `emit_a64.spar` & `emit_x64.spar` into
+# standalone, zero-C, zero-LLVM WebAssembly 1.0 MVP (`.wasm`) modules:
+#   - 0-import, 0-memory pure compute `.wasm` modules when no print/alloc ops survive!
+#   - Tree-shaken WASI Preview 1 (`wasi_snapshot_preview1.fd_write`) when `print` is used.
+#   - Stack-based parallel phi lowering (push all sources, pop all dests -> zero cycle conflicts!).
+#   - Sound `loop` + `br_table` CFG dispatcher for arbitrary multi-block CFGs (0 overhead for 1-block fns).
+#   - Fail-closed `unreachable` traps for OOB, negative/huge alloc, OOM `memory.grow == -1`, div-by-zero.
+
+use stage2_proto/ir
+use stage2_proto/opt
+
+# ---- Pure Wasm Binary Encoding Helpers (0 allow, 0 alloc) ----
+pure fn w_b1(c: bytes, b0: int) { bytes_push(c, b0 & 255) }
+pure fn w_b2(c: bytes, b0: int, b1: int) { bytes_push(c, b0 & 255); bytes_push(c, b1 & 255) }
+pure fn w_b3(c: bytes, b0: int, b1: int, b2: int) {
+    bytes_push(c, b0 & 255); bytes_push(c, b1 & 255); bytes_push(c, b2 & 255)
+}
+
+pure fn w_uleb(c: bytes, val: int) {
+    v = val
+    if v < 0 { v = 0 }
+    for true {
+        b = v & 127
+        v = v >> 7
+        if v != 0 {
+            bytes_push(c, b | 128)
+        } else {
+            bytes_push(c, b)
+            break
+        }
+    }
+}
+
+pure fn w_sleb(c: bytes, val: int) {
+    v = val
+    for true {
+        b = v & 127
+        v = v >> 7
+        if (v == 0 and (b & 64) == 0) or (v == -1 and (b & 64) != 0) {
+            bytes_push(c, b)
+            break
+        }
+        bytes_push(c, b | 128)
+    }
+}
+
+# 5-byte fixed-width ULEB128 placeholder + in-place patcher (valid Wasm 1.0 MVP u32 LEB128, 0 temp buffers!)
+pure fn w_begin_len(c: bytes) int {
+    off = len(c)
+    for k in 0..5 { bytes_push(c, 0) }
+    return off
+}
+
+pure fn w_end_len(c: bytes, off: int) {
+    sz = len(c) - (off + 5)
+    bytes_set(c, off + 0, (sz & 127) | 128)
+    bytes_set(c, off + 1, ((sz >> 7) & 127) | 128)
+    bytes_set(c, off + 2, ((sz >> 14) & 127) | 128)
+    bytes_set(c, off + 3, ((sz >> 21) & 127) | 128)
+    bytes_set(c, off + 4, (sz >> 28) & 15)
+}
+
+pure fn w_begin_sec(c: bytes, sec_id: int) int {
+    w_b1(c, sec_id)
+    return w_begin_len(c)
+}
+
+pure fn w_f64_bits(c: bytes, bits: int) {
+    for i in 0..8 {
+        bytes_push(c, (bits >> (i * 8)) & 255)
+    }
+}
+
+pure fn w_str_lit(c: bytes, s: str) {
+    n = len(s)
+    w_uleb(c, n)
+    for i in 0..n { bytes_push(c, str_byte(s, i)) }
+}
+
+pure fn w_str_slice(c: bytes, src: str, pos: int, slen: int) {
+    w_uleb(c, slen)
+    for i in 0..slen {
+        ch = 95
+        if pos >= 0 and (pos + i) < len(src) { ch = str_byte(src, pos + i) }
+        bytes_push(c, ch)
+    }
+}
+
+pure fn w_local_get(c: bytes, idx: int) { w_b1(c, 0x20); w_uleb(c, idx) }
+pure fn w_local_set(c: bytes, idx: int) { w_b1(c, 0x21); w_uleb(c, idx) }
+pure fn w_local_tee(c: bytes, idx: int) { w_b1(c, 0x22); w_uleb(c, idx) }
+pure fn w_global_get(c: bytes, idx: int) { w_b1(c, 0x23); w_uleb(c, idx) }
+pure fn w_global_set(c: bytes, idx: int) { w_b1(c, 0x24); w_uleb(c, idx) }
+pure fn w_i32_const(c: bytes, v: int) { w_b1(c, 0x41); w_sleb(c, (v << 32) >> 32) }
+pure fn w_i64_const(c: bytes, v: int) { w_b1(c, 0x42); w_sleb(c, v) }
+pure fn w_f64_const(c: bytes, bits: int) { w_b1(c, 0x44); w_f64_bits(c, bits) }
+pure fn w_call(c: bytes, fn_idx: int) { w_b1(c, 0x10); w_uleb(c, fn_idx) }
+pure fn w_br(c: bytes, depth: int) { w_b1(c, 0x0C); w_uleb(c, depth) }
+pure fn w_br_if(c: bytes, depth: int) { w_b1(c, 0x0D); w_uleb(c, depth) }
+
+pure fn w_val_type(ty: int) int {
+    if ty_is_fp(ty) == 1 { return 0x7C }
+    return 0x7E
+}
+
+# ---- Push SSA Value onto Wasm Stack ----
+pure fn w_push_val(ir: SSA, c: bytes, v: int) {
+    if v < 0 { w_i64_const(c, 0); return }
+    loc = ir.work2[v]
+    if loc >= 0 {
+        w_local_get(c, loc)
+        return
+    }
+    if ir.ins_op[v] == OP_CONST_I64() {
+        w_i64_const(c, ir.ins_imm[v])
+        return
+    }
+    if ir.ins_op[v] == OP_CONST_F64() {
+        w_f64_const(c, ir.ins_imm[v])
+        return
+    }
+    if ty_is_fp(ir.ins_ty[v]) == 1 {
+        w_f64_const(c, 0)
+    } else {
+        w_i64_const(c, 0)
+    }
+}
+
+# ---- Parallel Phi Copies via Wasm Operand Stack (Zero Cycles, Zero Temp Locals!) ----
+pure fn w_emit_phi_copies(ir: SSA, c: bytes, from_blk: int, to_blk: int) {
+    np = 0
+    v = ir.blk_head[to_blk]
+    for v >= 0 and ir.ins_op[v] == OP_PHI() {
+        dloc = ir.work2[v]
+        if dloc >= 0 {
+            pbase = ir.ins_a[v]
+            pcnt = ir.ins_b[v]
+            sval = -1
+            for k in 0..pcnt {
+                if ir.arg_pool[pbase + (k * 2)] == from_blk {
+                    sval = ir.arg_pool[pbase + (k * 2) + 1]
+                    break
+                }
+            }
+            if sval >= 0 {
+                sloc = ir.work2[sval]
+                if sloc != dloc and np < MAX_INS() {
+                    w_push_val(ir, c, sval)
+                    ints_set(ir.work3, np, dloc)
+                    np += 1
+                }
+            }
+        }
+        v = ir.ins_next[v]
+    }
+    for i in 0..np {
+        dloc = ir.work3[(np - 1) - i]
+        w_local_set(c, dloc)
+    }
+}
+
+# ---- Tree-Shaken Wasm Runtime Helper Bodies ----
+pure fn w_emit_rt_trap_dbg_body(c: bytes, fd_write_idx: int) {
+    # Wave 26N: `_rt_trap_dbg(code: i64, line: i64) -> ()` formats "trap <code> at line <line>\n" to WASI fd 2 then traps!
+    # Locals: 2=pos(i32), 3=tmp(i64)
+    off = w_begin_len(c)
+    w_b1(c, 0x02)
+    w_b2(c, 0x01, 0x7F)
+    w_b2(c, 0x01, 0x7E)
+    # pos = 63; mem[63] = '\n'
+    w_i32_const(c, 63); w_local_tee(c, 2); w_i32_const(c, 10); w_b3(c, 0x3A, 0x00, 0x00)
+    # format line (local 1)
+    w_local_get(c, 1); w_local_set(c, 3)
+    w_b2(c, 0x03, 0x40)
+    w_local_get(c, 2); w_i32_const(c, 1); w_b1(c, 0x6B); w_local_tee(c, 2)
+    w_i32_const(c, 12); w_b1(c, 0x49)
+    w_b2(c, 0x04, 0x40); w_i32_const(c, 12); w_local_set(c, 2); w_b1(c, 0x0B)
+    w_local_get(c, 2)
+    w_local_get(c, 3); w_i64_const(c, 10); w_b1(c, 0x82); w_i64_const(c, 48); w_b1(c, 0x7C)
+    w_b3(c, 0x3C, 0x00, 0x00)
+    w_local_get(c, 3); w_i64_const(c, 10); w_b1(c, 0x80); w_local_tee(c, 3)
+    w_i64_const(c, 0); w_b1(c, 0x52); w_br_if(c, 0)
+    w_b1(c, 0x0B)
+    # " at line " (9 bytes)
+    w_local_get(c, 2); w_i32_const(c, 9); w_b1(c, 0x6B); w_local_tee(c, 2)
+    w_i32_const(c, 12); w_b1(c, 0x49)
+    w_b2(c, 0x04, 0x40); w_i32_const(c, 12); w_local_set(c, 2); w_b1(c, 0x0B)
+    w_local_get(c, 2); w_i64_const(c, 0x656E696C20746120); w_b3(c, 0x37, 0x00, 0x00)
+    w_local_get(c, 2); w_i32_const(c, 32); w_b3(c, 0x3A, 0x00, 0x08)
+    # format code (local 0)
+    w_local_get(c, 0); w_local_set(c, 3)
+    w_b2(c, 0x03, 0x40)
+    w_local_get(c, 2); w_i32_const(c, 1); w_b1(c, 0x6B); w_local_tee(c, 2)
+    w_i32_const(c, 12); w_b1(c, 0x49)
+    w_b2(c, 0x04, 0x40); w_i32_const(c, 12); w_local_set(c, 2); w_b1(c, 0x0B)
+    w_local_get(c, 2)
+    w_local_get(c, 3); w_i64_const(c, 10); w_b1(c, 0x82); w_i64_const(c, 48); w_b1(c, 0x7C)
+    w_b3(c, 0x3C, 0x00, 0x00)
+    w_local_get(c, 3); w_i64_const(c, 10); w_b1(c, 0x80); w_local_tee(c, 3)
+    w_i64_const(c, 0); w_b1(c, 0x52); w_br_if(c, 0)
+    w_b1(c, 0x0B)
+    # "trap " (5 bytes)
+    w_local_get(c, 2); w_i32_const(c, 5); w_b1(c, 0x6B); w_local_tee(c, 2)
+    w_i32_const(c, 12); w_b1(c, 0x49)
+    w_b2(c, 0x04, 0x40); w_i32_const(c, 12); w_local_set(c, 2); w_b1(c, 0x0B)
+    w_local_get(c, 2); w_i32_const(c, 0x70617274); w_b3(c, 0x36, 0x00, 0x00)
+    w_local_get(c, 2); w_i32_const(c, 32); w_b3(c, 0x3A, 0x00, 0x04)
+    # iovec[0] = {pos, 64 - pos}; fd_write(2, 0, 1, 8)
+    w_i32_const(c, 0); w_local_get(c, 2); w_b3(c, 0x36, 0x02, 0x00)
+    w_i32_const(c, 0); w_i32_const(c, 64); w_local_get(c, 2); w_b1(c, 0x6B); w_b3(c, 0x36, 0x02, 0x04)
+    w_i32_const(c, 2); w_i32_const(c, 0); w_i32_const(c, 1); w_i32_const(c, 8)
+    w_call(c, fd_write_idx)
+    w_b3(c, 0x1A, 0x00, 0x0B)         # drop; unreachable; end
+    w_end_len(c, off)
+}
+
+pure fn w_emit_rt_alloc_body(c: bytes, dbg_fidx: int) {
+    # Params: local 0 = n_elems (i64), local 1 = is_ints (i32)[, local 2 = line (i64) if dbg_fidx >= 0] -> returns i64 ptr
+    # Locals: lo+0=byte_sz(i32), lo+1=base(i32); lo+2=end64(i64), lo+3=cur64(i64)
+    # Red-Team M1 fix: compute end64 and cur64 in u64 (zero i32 wraparound even at 4 GiB / 65536 pages!)
+    lo = 2
+    if dbg_fidx >= 0 { lo = 3 }
+    off = w_begin_len(c)
+    w_b1(c, 0x02)
+    w_b2(c, 0x02, 0x7F)
+    w_b2(c, 0x02, 0x7E)
+    # Fail-closed guard: if i64.ge_u(n_elems, 1 << 28) -> trap 104
+    w_local_get(c, 0)
+    w_i64_const(c, 1 << 28)
+    w_b1(c, 0x5A)                     # i64.ge_u
+    w_b2(c, 0x04, 0x40)
+    if dbg_fidx >= 0 { w_i64_const(c, 104); w_local_get(c, 2); w_call(c, dbg_fidx) }
+    w_b2(c, 0x00, 0x0B)
+    # byte_sz = ((is_ints ? n_elems << 3 : n_elems) + 31) & -16
+    w_local_get(c, 0)
+    w_b1(c, 0xA7)                     # i32.wrap_i64
+    w_local_get(c, 1)
+    w_b2(c, 0x04, 0x7F)               # if (result i32)
+    w_i32_const(c, 3)
+    w_b1(c, 0x05)
+    w_i32_const(c, 0)
+    w_b1(c, 0x0B)
+    w_b1(c, 0x74)                     # i32.shl
+    w_i32_const(c, 31)
+    w_b1(c, 0x6A)                     # i32.add
+    w_i32_const(c, -16)
+    w_b1(c, 0x71)                     # i32.and
+    w_local_set(c, lo)
+    # base = global.get 0; end64 = u64(base) + u64(byte_sz)
+    w_global_get(c, 0)
+    w_local_tee(c, lo + 1)
+    w_b1(c, 0xAD)                     # i64.extend_i32_u
+    w_local_get(c, lo)
+    w_b1(c, 0xAD)
+    w_b1(c, 0x7C)                     # i64.add
+    w_local_tee(c, lo + 2)
+    # Fail-closed guard: end64 >= 2^32 (4 GiB) -> trap 104
+    w_i64_const(c, 1 << 32)
+    w_b1(c, 0x5A)                     # i64.ge_u
+    w_b2(c, 0x04, 0x40)
+    if dbg_fidx >= 0 { w_i64_const(c, 104); w_local_get(c, 2); w_call(c, dbg_fidx) }
+    w_b2(c, 0x00, 0x0B)
+    # cur64 = u64(memory.size 0) << 16
+    w_b2(c, 0x3F, 0x00)
+    w_b1(c, 0xAD)
+    w_i64_const(c, 16)
+    w_b1(c, 0x86)                     # i64.shl
+    w_local_tee(c, lo + 3)
+    # if end64 >u cur64 -> grow memory
+    w_local_get(c, lo + 2)
+    w_b1(c, 0x54)                     # i64.lt_u (cur64 <u end64)
+    w_b2(c, 0x04, 0x40)
+    w_local_get(c, lo + 2)
+    w_local_get(c, lo + 3)
+    w_b1(c, 0x7D)                     # end64 - cur64
+    w_i64_const(c, 65535)
+    w_b1(c, 0x7C)
+    w_i64_const(c, 16)
+    w_b1(c, 0x88)                     # i64.shr_u
+    w_b1(c, 0xA7)                     # i32.wrap_i64 -> pages needed
+    w_b2(c, 0x40, 0x00)               # memory.grow 0
+    w_i32_const(c, -1)
+    w_b1(c, 0x46)                     # == -1 -> OOM trap!
+    w_b2(c, 0x04, 0x40)
+    if dbg_fidx >= 0 { w_i64_const(c, 104); w_local_get(c, 2); w_call(c, dbg_fidx) }
+    w_b2(c, 0x00, 0x0B)
+    w_b1(c, 0x0B)                     # end grow if
+    # Write 16-byte header: [base+0] = base+16, [base+8] = n_elems
+    w_local_get(c, lo + 1)
+    w_local_get(c, lo + 1)
+    w_i32_const(c, 16)
+    w_b2(c, 0x6A, 0xAD)               # i32.add; i64.extend_i32_u
+    w_b3(c, 0x37, 0x03, 0x00)         # i64.store offset=0
+    w_local_get(c, lo + 1)
+    w_local_get(c, 0)
+    w_b3(c, 0x37, 0x03, 0x08)         # i64.store offset=8
+    w_local_get(c, lo + 2)
+    w_b1(c, 0xA7)                     # i32.wrap_i64(end64)
+    w_global_set(c, 0)
+    w_local_get(c, lo + 1)
+    w_b1(c, 0xAD)                     # i64.extend_i32_u
+    w_b1(c, 0x0B)
+    w_end_len(c, off)
+}
+
+# Wave 26K: Wasm32 scoped zero-leak `arena N { ... }` runtime helpers (0 B when unused!)
+pure fn w_emit_rt_arena_enter_body(c: bytes, alloc_fidx: int, dbg_fidx: int) {
+    # Params: local 0 = budget (i64)[, local 1 = line (i64) if dbg_fidx >= 0] -> returns i64 ah; Local: ah_l = ah (i32)
+    ah_l = 1
+    if dbg_fidx >= 0 { ah_l = 2 }
+    off = w_begin_len(c)
+    w_b3(c, 0x01, 0x01, 0x7F)         # 1 local i32
+    # Fail-closed guard: budget <= 0 or budget > 128 MiB (2^27) -> trap 104
+    w_local_get(c, 0)
+    w_i64_const(c, 1)
+    w_b1(c, 0x7D)                     # budget - 1
+    w_i64_const(c, 1 << 27)
+    w_b1(c, 0x5A)                     # i64.ge_u
+    w_b2(c, 0x04, 0x40)
+    if dbg_fidx >= 0 { w_i64_const(c, 104); w_local_get(c, 1); w_call(c, dbg_fidx) }
+    w_b2(c, 0x00, 0x0B)
+    # ah = _rt_alloc(budget + 16, 0[, line]) -> bumps global 0 by ((budget + 47) & -16) zeroed bytes
+    w_local_get(c, 0)
+    w_i64_const(c, 16)
+    w_b1(c, 0x7C)
+    w_i32_const(c, 0)
+    if dbg_fidx >= 0 { w_local_get(c, 1) }
+    w_call(c, alloc_fidx)
+    w_b1(c, 0xA7)
+    w_local_tee(c, ah_l)
+    w_i64_const(c, 32)
+    w_b3(c, 0x37, 0x03, 0x00)         # [ah+0] = 32
+    w_local_get(c, ah_l)
+    w_local_get(c, 0)
+    w_i64_const(c, 32)
+    w_b1(c, 0x7C)
+    w_b3(c, 0x37, 0x03, 0x08)         # [ah+8] = 32 + budget
+    w_local_get(c, ah_l)
+    w_local_get(c, 0)
+    w_i64_const(c, 47)
+    w_b1(c, 0x7C)
+    w_i64_const(c, -16)
+    w_b1(c, 0x83)
+    w_b3(c, 0x37, 0x03, 0x10)         # [ah+16] = total_bump
+    w_local_get(c, ah_l)
+    w_b1(c, 0xAD)
+    w_b1(c, 0x0B)
+    w_end_len(c, off)
+}
+
+pure fn w_emit_rt_arena_alloc_body(c: bytes, dbg_fidx: int) {
+    # Params: 0=ah(i64), 1=n_elems(i64), 2=is_ints(i32)[, 3=line(i64) if dbg_fidx >= 0] -> i64 hdr
+    # Locals: lo+0=ah32(i32), lo+1=hdr32(i32); lo+2=req(i64), lo+3=cur(i64), lo+4=nxt(i64)
+    lo = 3
+    if dbg_fidx >= 0 { lo = 4 }
+    off = w_begin_len(c)
+    w_b1(c, 0x02)
+    w_b2(c, 0x02, 0x7F)
+    w_b2(c, 0x03, 0x7E)
+    w_local_get(c, 1)
+    w_i64_const(c, 1 << 28)
+    w_b1(c, 0x5A)
+    w_b2(c, 0x04, 0x40)
+    if dbg_fidx >= 0 { w_i64_const(c, 104); w_local_get(c, 3); w_call(c, dbg_fidx) }
+    w_b2(c, 0x00, 0x0B)
+    # req = ((n_elems << (is_ints ? 3 : 0)) + 31) & -16
+    w_local_get(c, 1)
+    w_local_get(c, 2)
+    w_b2(c, 0x04, 0x7E); w_i64_const(c, 3); w_b1(c, 0x05); w_i64_const(c, 0); w_b1(c, 0x0B)
+    w_b1(c, 0x86)
+    w_i64_const(c, 31); w_b1(c, 0x7C)
+    w_i64_const(c, -16); w_b1(c, 0x83)
+    w_local_set(c, lo + 2)
+    w_local_get(c, 0); w_b1(c, 0xA7); w_local_tee(c, lo)
+    w_b3(c, 0x29, 0x03, 0x00)         # cur = [ah+0]
+    w_local_tee(c, lo + 3)
+    w_local_get(c, lo + 2); w_b1(c, 0x7C)  # nxt = cur + req
+    w_local_tee(c, lo + 4)
+    w_local_get(c, lo); w_b3(c, 0x29, 0x03, 0x08) # cap = [ah+8]
+    w_b1(c, 0x56)                     # i64.gt_u -> OOM trap!
+    w_b2(c, 0x04, 0x40)
+    if dbg_fidx >= 0 { w_i64_const(c, 104); w_local_get(c, 3); w_call(c, dbg_fidx) }
+    w_b2(c, 0x00, 0x0B)
+    w_local_get(c, lo); w_local_get(c, lo + 4); w_b3(c, 0x37, 0x03, 0x00)
+    w_local_get(c, lo); w_local_get(c, lo + 3); w_b1(c, 0xA7); w_b1(c, 0x6A)
+    w_local_tee(c, lo + 1)
+    w_local_get(c, lo + 1); w_i32_const(c, 16); w_b2(c, 0x6A, 0xAD)
+    w_b3(c, 0x37, 0x03, 0x00)
+    w_local_get(c, lo + 1); w_local_get(c, 1); w_b3(c, 0x37, 0x03, 0x08)
+    w_local_get(c, lo + 1); w_b1(c, 0xAD)
+    w_b1(c, 0x0B)
+    w_end_len(c, off)
+}
+
+pure fn w_emit_rt_arena_exit_body(c: bytes) {
+    # Param: 0=ah(i64) -> (); Locals: 1=ah32(i32), 2=p(i32), 3=end(i32), 4=tot(i32)
+    off = w_begin_len(c)
+    w_b3(c, 0x01, 0x04, 0x7F)
+    w_local_get(c, 0); w_b1(c, 0xA7); w_local_tee(c, 1)
+    w_local_set(c, 2)
+    w_local_get(c, 1); w_b3(c, 0x29, 0x03, 0x00); w_b1(c, 0xA7)
+    w_local_get(c, 1); w_b1(c, 0x6A); w_local_set(c, 3)   # end = ah32 + cur_off
+    w_local_get(c, 1); w_b3(c, 0x29, 0x03, 0x10); w_b1(c, 0xA7); w_local_set(c, 4) # tot
+    # Zero [ah .. ah + cur_off) in 8B steps so reclaimed pages are 100% zeroed on reuse!
+    w_b2(c, 0x03, 0x40)               # loop
+    w_local_get(c, 2); w_local_get(c, 3); w_b1(c, 0x49)   # i32.lt_u
+    w_b2(c, 0x04, 0x40)
+    w_local_get(c, 2); w_i64_const(c, 0); w_b3(c, 0x37, 0x03, 0x00)
+    w_local_get(c, 2); w_i32_const(c, 8); w_b1(c, 0x6A); w_local_set(c, 2)
+    w_b2(c, 0x0C, 0x01)               # br 1 (continue loop)
+    w_b2(c, 0x0B, 0x0B)               # end if; end loop
+    # If global 0 == ah32 + tot (LIFO top), reclaim 100% of arena bytes in O(1)!
+    w_global_get(c, 0)
+    w_local_get(c, 1); w_local_get(c, 4); w_b1(c, 0x6A)
+    w_b1(c, 0x46)                     # i32.eq
+    w_b2(c, 0x04, 0x40)
+    w_local_get(c, 1); w_global_set(c, 0)
+    w_b2(c, 0x0B, 0x0B)
+    w_end_len(c, off)
+}
+
+pure fn w_emit_rt_print_int_body(c: bytes, fd_write_idx: int) {
+    # Param: local 0 = val (i64); Locals: 1=pos(i32), 2=is_neg(i32), 3=uval(i64)
+    off = w_begin_len(c)
+    w_b1(c, 0x02)
+    w_b2(c, 0x02, 0x7F)
+    w_b2(c, 0x01, 0x7E)
+    # pos = 63; mem[63] = '\n' (10)
+    w_i32_const(c, 63)
+    w_local_tee(c, 1)
+    w_i32_const(c, 10)
+    w_b3(c, 0x3A, 0x00, 0x00)         # i32.store8
+    # if val <s 0: is_neg = 1, uval = 0 - val else uval = val
+    w_local_get(c, 0)
+    w_i64_const(c, 0)
+    w_b1(c, 0x53)                     # i64.lt_s
+    w_b2(c, 0x04, 0x40)
+    w_i32_const(c, 1)
+    w_local_set(c, 2)
+    w_i64_const(c, 0)
+    w_local_get(c, 0)
+    w_b1(c, 0x7D)
+    w_local_set(c, 3)
+    w_b1(c, 0x05)
+    w_local_get(c, 0)
+    w_local_set(c, 3)
+    w_b1(c, 0x0B)
+    # digit loop
+    w_b2(c, 0x03, 0x40)
+    w_local_get(c, 1)
+    w_i32_const(c, 1)
+    w_b1(c, 0x6B)
+    w_local_tee(c, 1)
+    w_local_get(c, 3)
+    w_i64_const(c, 10)
+    w_b1(c, 0x82)                     # i64.rem_u
+    w_i64_const(c, 48)
+    w_b1(c, 0x7C)
+    w_b3(c, 0x3C, 0x00, 0x00)         # i64.store8
+    w_local_get(c, 3)
+    w_i64_const(c, 10)
+    w_b1(c, 0x80)                     # i64.div_u
+    w_local_tee(c, 3)
+    w_i64_const(c, 0)
+    w_b1(c, 0x52)                     # i64.ne
+    w_br_if(c, 0)
+    w_b1(c, 0x0B)                     # end loop
+    # if is_neg != 0: prepend '-'
+    w_local_get(c, 2)
+    w_b2(c, 0x04, 0x40)
+    w_local_get(c, 1)
+    w_i32_const(c, 1)
+    w_b1(c, 0x6B)
+    w_local_tee(c, 1)
+    w_i32_const(c, 45)
+    w_b3(c, 0x3A, 0x00, 0x00)
+    w_b1(c, 0x0B)
+    # iovec[0] = {ptr=pos, len=64-pos}; fd_write(1, 0, 1, 8)
+    w_i32_const(c, 0)
+    w_local_get(c, 1)
+    w_b3(c, 0x36, 0x02, 0x00)
+    w_i32_const(c, 0)
+    w_i32_const(c, 64)
+    w_local_get(c, 1)
+    w_b1(c, 0x6B)
+    w_b3(c, 0x36, 0x02, 0x04)
+    w_i32_const(c, 1)
+    w_i32_const(c, 0)
+    w_i32_const(c, 1)
+    w_i32_const(c, 8)
+    w_call(c, fd_write_idx)
+    w_b2(c, 0x1A, 0x0B)
+    w_end_len(c, off)
+}
+
+pure fn w_emit_rt_print_f64_body(c: bytes, fd_write_idx: int) {
+    # Param: local 0 = val (f64); Locals: 1=pos(i32), 2=is_neg(i32), 3=cnt(i32), 4=uval(i64)
+    # Red-Team H1 fix: guard NaN / ±Inf / |x| >= 9e14 BEFORE i64.trunc_f64_s (0xB0) so print(f) NEVER traps!
+    off = w_begin_len(c)
+    w_b1(c, 0x02)
+    w_b2(c, 0x03, 0x7F)
+    w_b2(c, 0x01, 0x7E)
+    # Check if val is finite and in [-9.0e14, 9.0e14] (0x430999999999999A ~= 9e14, 0xC30999999999999A ~= -9e14)
+    # Specifically: (val >= -9e14) && (val <= 9e14) is FALSE for NaN, +Inf, -Inf, and out-of-range!
+    w_local_get(c, 0)
+    w_f64_const(c, 0xC30999999999999A)
+    w_b1(c, 0x66)                      # f64.ge
+    w_local_get(c, 0)
+    w_f64_const(c, 0x430999999999999A)
+    w_b1(c, 0x65)                      # f64.le
+    w_b1(c, 0x71)                      # i32.and
+    w_b2(c, 0x04, 0x7E)                # if (result i64)
+    w_local_get(c, 0)
+    w_f64_const(c, 0x40C3880000000000) # 10000.0
+    w_b2(c, 0xA2, 0xB0)                # f64.mul; i64.trunc_f64_s (guaranteed trap-free!)
+    w_b1(c, 0x05)
+    w_i64_const(c, 0)
+    w_b1(c, 0x0B)
+    w_local_tee(c, 4)
+    w_i64_const(c, 0)
+    w_b1(c, 0x53)
+    w_b2(c, 0x04, 0x40)
+    w_i32_const(c, 1)
+    w_local_set(c, 2)
+    w_i64_const(c, 0)
+    w_local_get(c, 4)
+    w_b1(c, 0x7D)
+    w_local_set(c, 4)
+    w_b1(c, 0x0B)
+    w_i32_const(c, 63)
+    w_local_tee(c, 1)
+    w_i32_const(c, 10)
+    w_b3(c, 0x3A, 0x00, 0x00)
+    w_i32_const(c, 4)
+    w_local_set(c, 3)
+    w_b2(c, 0x03, 0x40)
+    w_local_get(c, 1)
+    w_i32_const(c, 1)
+    w_b1(c, 0x6B)
+    w_local_tee(c, 1)
+    w_local_get(c, 4)
+    w_i64_const(c, 10)
+    w_b1(c, 0x82)
+    w_i64_const(c, 48)
+    w_b1(c, 0x7C)
+    w_b3(c, 0x3C, 0x00, 0x00)
+    w_local_get(c, 4)
+    w_i64_const(c, 10)
+    w_b1(c, 0x80)
+    w_local_set(c, 4)
+    w_local_get(c, 3)
+    w_i32_const(c, 1)
+    w_b1(c, 0x6B)
+    w_local_tee(c, 3)
+    w_br_if(c, 0)
+    w_b1(c, 0x0B)
+    w_local_get(c, 1)
+    w_i32_const(c, 1)
+    w_b1(c, 0x6B)
+    w_local_tee(c, 1)
+    w_i32_const(c, 46)                 # '.'
+    w_b3(c, 0x3A, 0x00, 0x00)
+    w_b2(c, 0x03, 0x40)
+    w_local_get(c, 1)
+    w_i32_const(c, 1)
+    w_b1(c, 0x6B)
+    w_local_tee(c, 1)
+    w_local_get(c, 4)
+    w_i64_const(c, 10)
+    w_b1(c, 0x82)
+    w_i64_const(c, 48)
+    w_b1(c, 0x7C)
+    w_b3(c, 0x3C, 0x00, 0x00)
+    w_local_get(c, 4)
+    w_i64_const(c, 10)
+    w_b1(c, 0x80)
+    w_local_tee(c, 4)
+    w_i64_const(c, 0)
+    w_b1(c, 0x52)
+    w_br_if(c, 0)
+    w_b1(c, 0x0B)
+    w_local_get(c, 2)
+    w_b2(c, 0x04, 0x40)
+    w_local_get(c, 1)
+    w_i32_const(c, 1)
+    w_b1(c, 0x6B)
+    w_local_tee(c, 1)
+    w_i32_const(c, 45)
+    w_b3(c, 0x3A, 0x00, 0x00)
+    w_b1(c, 0x0B)
+    w_i32_const(c, 0)
+    w_local_get(c, 1)
+    w_b3(c, 0x36, 0x02, 0x00)
+    w_i32_const(c, 0)
+    w_i32_const(c, 64)
+    w_local_get(c, 1)
+    w_b1(c, 0x6B)
+    w_b3(c, 0x36, 0x02, 0x04)
+    w_i32_const(c, 1)
+    w_i32_const(c, 0)
+    w_i32_const(c, 1)
+    w_i32_const(c, 8)
+    w_call(c, fd_write_idx)
+    w_b2(c, 0x1A, 0x0B)
+    w_end_len(c, off)
+}
+
+pure fn w_emit_rt_umulh_body(c: bytes) {
+    # Params: 0=a(i64), 1=b(i64) -> high 64 bits of unsigned 128-bit product
+    # Locals: 2=al, 3=ah, 4=bl, 5=bh, 6=t, 7=t2 (all i64)
+    off = w_begin_len(c)
+    w_b3(c, 0x01, 0x06, 0x7E)
+    w_local_get(c, 0); w_i64_const(c, 0xFFFFFFFF); w_b1(c, 0x83); w_local_set(c, 2)
+    w_local_get(c, 0); w_i64_const(c, 32); w_b1(c, 0x88); w_local_set(c, 3)
+    w_local_get(c, 1); w_i64_const(c, 0xFFFFFFFF); w_b1(c, 0x83); w_local_set(c, 4)
+    w_local_get(c, 1); w_i64_const(c, 32); w_b1(c, 0x88); w_local_set(c, 5)
+    # t = ((al * bl) >>u 32) + ah * bl
+    w_local_get(c, 2); w_local_get(c, 4); w_b1(c, 0x7E)
+    w_i64_const(c, 32); w_b1(c, 0x88)
+    w_local_get(c, 3); w_local_get(c, 4); w_b1(c, 0x7E)
+    w_b1(c, 0x7C); w_local_set(c, 6)
+    # t2 = (t & 0xFFFFFFFF) + al * bh
+    w_local_get(c, 6); w_i64_const(c, 0xFFFFFFFF); w_b1(c, 0x83)
+    w_local_get(c, 2); w_local_get(c, 5); w_b1(c, 0x7E)
+    w_b1(c, 0x7C); w_local_set(c, 7)
+    # return ah * bh + (t >>u 32) + (t2 >>u 32)
+    w_local_get(c, 3); w_local_get(c, 5); w_b1(c, 0x7E)
+    w_local_get(c, 6); w_i64_const(c, 32); w_b1(c, 0x88); w_b1(c, 0x7C)
+    w_local_get(c, 7); w_i64_const(c, 32); w_b1(c, 0x88); w_b1(c, 0x7C)
+    w_b1(c, 0x0B)
+    w_end_len(c, off)
+}
+
+# ---- Emit One SSA Instruction ----
+pure fn w_emit_ins(ir: SSA, c: bytes, v: int, w_st: [int], fn_widx: [int], str_woff: [int]) int {
+    op = ir.ins_op[v]
+    if op == OP_PHI() or op == OP_PARAM() or op == OP_NOP() or op == OP_REC_NEW() or op == OP_REC_SET() {
+        return 0
+    }
+    if op == OP_REC_GET() { return 9011 }
+    if ty_is_rec(ir.ins_ty[v]) == 1 { return 9011 }
+    dloc = ir.work2[v]
+
+    if op == OP_CONST_I64() {
+        if dloc >= 0 { w_i64_const(c, ir.ins_imm[v]); w_local_set(c, dloc) }
+    } elif op == OP_CONST_F64() {
+        if dloc >= 0 { w_f64_const(c, ir.ins_imm[v]); w_local_set(c, dloc) }
+    } elif op == OP_COPY() {
+        if dloc >= 0 { w_push_val(ir, c, ir.ins_a[v]); w_local_set(c, dloc) }
+    } elif op == OP_ADD() or op == OP_ADD_W() {
+        w_push_val(ir, c, ir.ins_a[v]); w_push_val(ir, c, ir.ins_b[v]); w_b1(c, 0x7C)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_SUB() or op == OP_SUB_W() {
+        w_push_val(ir, c, ir.ins_a[v]); w_push_val(ir, c, ir.ins_b[v]); w_b1(c, 0x7D)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_MUL() or op == OP_MUL_W() {
+        w_push_val(ir, c, ir.ins_a[v]); w_push_val(ir, c, ir.ins_b[v]); w_b1(c, 0x7E)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_MADD_W() {
+        w_push_val(ir, c, ir.ins_a[v]); w_push_val(ir, c, ir.ins_b[v]); w_b1(c, 0x7E)
+        w_push_val(ir, c, ir.ins_c[v]); w_b1(c, 0x7C)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_UMULH() {
+        w_push_val(ir, c, ir.ins_a[v]); w_push_val(ir, c, ir.ins_b[v])
+        w_call(c, w_st[10])
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_SDIV() {
+        if w_st[19] >= 0 {
+            w_push_val(ir, c, ir.ins_b[v]); w_b1(c, 0x50)
+            w_b2(c, 0x04, 0x40)
+            w_i64_const(c, 102); w_i64_const(c, ir.ins_flags[v] >> 8); w_call(c, w_st[19])
+            w_b2(c, 0x00, 0x0B)
+            w_push_val(ir, c, ir.ins_a[v]); w_i64_const(c, (-9223372036854775807) - 1); w_b1(c, 0x51)
+            w_push_val(ir, c, ir.ins_b[v]); w_i64_const(c, -1); w_b1(c, 0x51); w_b1(c, 0x71)
+            w_b2(c, 0x04, 0x40)
+            w_i64_const(c, 101); w_i64_const(c, ir.ins_flags[v] >> 8); w_call(c, w_st[19])
+            w_b2(c, 0x00, 0x0B)
+        }
+        w_push_val(ir, c, ir.ins_a[v]); w_push_val(ir, c, ir.ins_b[v]); w_b1(c, 0x7F)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_SREM() {
+        if w_st[19] >= 0 {
+            w_push_val(ir, c, ir.ins_b[v]); w_b1(c, 0x50)
+            w_b2(c, 0x04, 0x40)
+            w_i64_const(c, 102); w_i64_const(c, ir.ins_flags[v] >> 8); w_call(c, w_st[19])
+            w_b2(c, 0x00, 0x0B)
+        }
+        w_push_val(ir, c, ir.ins_a[v]); w_push_val(ir, c, ir.ins_b[v]); w_b1(c, 0x81)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_NEG() {
+        w_i64_const(c, 0); w_push_val(ir, c, ir.ins_a[v]); w_b1(c, 0x7D)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_AND() {
+        w_push_val(ir, c, ir.ins_a[v]); w_push_val(ir, c, ir.ins_b[v]); w_b1(c, 0x83)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_OR() {
+        w_push_val(ir, c, ir.ins_a[v]); w_push_val(ir, c, ir.ins_b[v]); w_b1(c, 0x84)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_XOR() {
+        w_push_val(ir, c, ir.ins_a[v]); w_push_val(ir, c, ir.ins_b[v]); w_b1(c, 0x85)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_BITNOT() {
+        w_push_val(ir, c, ir.ins_a[v]); w_i64_const(c, -1); w_b1(c, 0x85)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_NOT() {
+        w_push_val(ir, c, ir.ins_a[v]); w_b2(c, 0x50, 0xAD)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_SHL() {
+        w_push_val(ir, c, ir.ins_a[v]); w_push_val(ir, c, ir.ins_b[v]); w_b1(c, 0x86)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_ASR() {
+        w_push_val(ir, c, ir.ins_a[v]); w_push_val(ir, c, ir.ins_b[v]); w_b1(c, 0x87)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_LSR() {
+        w_push_val(ir, c, ir.ins_a[v]); w_push_val(ir, c, ir.ins_b[v]); w_b1(c, 0x88)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_EOR_LSL() or op == OP_EOR_ASR() {
+        w_push_val(ir, c, ir.ins_a[v])
+        w_push_val(ir, c, ir.ins_b[v])
+        w_i64_const(c, ir.ins_imm[v] & 63)
+        if op == OP_EOR_LSL() { w_b1(c, 0x86) } else { w_b1(c, 0x87) }
+        w_b1(c, 0x85)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_CINC() {
+        w_push_val(ir, c, ir.ins_a[v])
+        w_push_val(ir, c, ir.ins_b[v])
+        w_i64_const(c, 0)
+        w_b3(c, 0x52, 0xAD, 0x7C)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_BITSET128() {
+        t64 = w_st[14]
+        w_push_val(ir, c, ir.ins_a[v])
+        w_local_tee(c, t64)
+        w_i64_const(c, 128)
+        w_b1(c, 0x5A)                 # i64.ge_u
+        w_b2(c, 0x04, 0x7E)
+        w_i64_const(c, 0)
+        w_b1(c, 0x05)
+        w_push_val(ir, c, ir.ins_b[v])
+        w_push_val(ir, c, ir.ins_c[v])
+        w_local_get(c, t64)
+        w_i64_const(c, 64)
+        w_b2(c, 0x54, 0x1B)
+        w_local_get(c, t64)
+        w_b1(c, 0x88)
+        w_i64_const(c, 1)
+        w_b1(c, 0x83)
+        w_b1(c, 0x0B)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_SELECT() {
+        w_push_val(ir, c, ir.ins_b[v])
+        w_push_val(ir, c, ir.ins_c[v])
+        w_push_val(ir, c, ir.ins_a[v])
+        w_i64_const(c, 0)
+        w_b2(c, 0x52, 0x1B)           # i64.ne; select
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_AXPY_I64() or op == OP_AXPY_F64() {
+        # Inline Wasm counted loop using t_cp=w_st[14], t_bp=t_cp+1, t_rem=t_cp+2 (+ tf64 for f64 scale)
+        ab = ir.ins_a[v]
+        t_cp = w_st[14]
+        t_bp = t_cp + 1
+        t_rem = t_cp + 2
+        w_push_val(ir, c, ir.arg_pool[ab + 0])
+        w_push_val(ir, c, ir.arg_pool[ab + 1])
+        w_i64_const(c, 3); w_b1(c, 0x86); w_b1(c, 0x7C)
+        w_local_set(c, t_cp)
+        w_push_val(ir, c, ir.arg_pool[ab + 2])
+        w_push_val(ir, c, ir.arg_pool[ab + 3])
+        w_i64_const(c, 3); w_b1(c, 0x86); w_b1(c, 0x7C)
+        w_local_set(c, t_bp)
+        w_push_val(ir, c, ir.arg_pool[ab + 5])
+        w_local_set(c, t_rem)
+        w_b2(c, 0x02, 0x40)           # block
+        w_b2(c, 0x03, 0x40)           # loop
+        w_local_get(c, t_rem)
+        w_i64_const(c, 0); w_b1(c, 0x57) # i64.le_s
+        w_br_if(c, 1)
+        w_local_get(c, t_cp); w_b1(c, 0xA7)
+        if op == OP_AXPY_I64() {
+            w_local_get(c, t_cp); w_b1(c, 0xA7); w_b3(c, 0x29, 0x03, 0x00)
+            w_local_get(c, t_bp); w_b1(c, 0xA7); w_b3(c, 0x29, 0x03, 0x00)
+            w_push_val(ir, c, ir.arg_pool[ab + 4])
+            w_b2(c, 0x7E, 0x7C)       # i64.mul; i64.add
+            w_b3(c, 0x37, 0x03, 0x00) # i64.store
+        } else {
+            w_local_get(c, t_cp); w_b1(c, 0xA7); w_b3(c, 0x2B, 0x03, 0x00)
+            w_local_get(c, t_bp); w_b1(c, 0xA7); w_b3(c, 0x2B, 0x03, 0x00)
+            w_push_val(ir, c, ir.arg_pool[ab + 4])
+            w_b2(c, 0xA2, 0xA0)       # f64.mul; f64.add
+            w_b3(c, 0x39, 0x03, 0x00) # f64.store
+        }
+        w_local_get(c, t_cp); w_i64_const(c, 8); w_b1(c, 0x7C); w_local_set(c, t_cp)
+        w_local_get(c, t_bp); w_i64_const(c, 8); w_b1(c, 0x7C); w_local_set(c, t_bp)
+        w_local_get(c, t_rem); w_i64_const(c, 1); w_b1(c, 0x7D); w_local_set(c, t_rem)
+        w_br(c, 0)
+        w_b2(c, 0x0B, 0x0B)
+    } elif op == OP_DOT_I64() {
+        ab = ir.ins_a[v]
+        t_ap = w_st[14]
+        t_bp = t_ap + 1
+        t_rem = t_ap + 2
+        w_push_val(ir, c, ir.arg_pool[ab + 0])
+        w_push_val(ir, c, ir.arg_pool[ab + 1])
+        w_i64_const(c, 3); w_b1(c, 0x86); w_b1(c, 0x7C)
+        w_local_set(c, t_ap)
+        w_push_val(ir, c, ir.arg_pool[ab + 2])
+        w_push_val(ir, c, ir.arg_pool[ab + 3])
+        w_i64_const(c, 3); w_b1(c, 0x86); w_b1(c, 0x7C)
+        w_local_set(c, t_bp)
+        w_push_val(ir, c, ir.arg_pool[ab + 4])
+        w_local_set(c, t_rem)
+        if dloc >= 0 { w_i64_const(c, 0); w_local_set(c, dloc) }
+        w_b2(c, 0x02, 0x40)
+        w_b2(c, 0x03, 0x40)
+        w_local_get(c, t_rem); w_i64_const(c, 0); w_b1(c, 0x57); w_br_if(c, 1)
+        if dloc >= 0 {
+            w_local_get(c, dloc)
+            w_local_get(c, t_ap); w_b1(c, 0xA7); w_b3(c, 0x29, 0x03, 0x00)
+            w_local_get(c, t_bp); w_b1(c, 0xA7); w_b3(c, 0x29, 0x03, 0x00)
+            w_b2(c, 0x7E, 0x7C)
+            w_local_set(c, dloc)
+        }
+        w_local_get(c, t_ap); w_i64_const(c, 8); w_b1(c, 0x7C); w_local_set(c, t_ap)
+        w_local_get(c, t_bp); w_i64_const(c, 8); w_b1(c, 0x7C); w_local_set(c, t_bp)
+        w_local_get(c, t_rem); w_i64_const(c, 1); w_b1(c, 0x7D); w_local_set(c, t_rem)
+        w_br(c, 0)
+        w_b2(c, 0x0B, 0x0B)
+    } elif op == OP_COUNT_BITSET128() {
+        ab = ir.ins_a[v]
+        t_c = w_st[14]
+        t_i = t_c + 1
+        t_acc = t_c + 2
+        w_push_val(ir, c, ir.arg_pool[ab + 1])
+        w_local_set(c, t_i)
+        w_i64_const(c, 0)
+        w_local_set(c, t_acc)
+        w_b2(c, 0x02, 0x40)           # block
+        w_b2(c, 0x03, 0x40)           # loop
+        w_local_get(c, t_i)
+        w_push_val(ir, c, ir.arg_pool[ab + 2])
+        w_b1(c, 0x59)                 # i64.ge_s
+        w_b2(c, 0x0D, 1)              # br_if 1 (exit block)
+        # load u8 at (ptr + t_i)
+        w_push_val(ir, c, ir.arg_pool[ab])
+        w_local_get(c, t_i)
+        w_b2(c, 0x7C, 0xA7)           # i64.add; i32.wrap_i64
+        w_b3(c, 0x31, 0x00, 0x00)     # i64.load8_u align=0 offset=0
+        w_local_tee(c, t_c)
+        w_i64_const(c, 128)
+        w_b1(c, 0x54)                 # i64.lt_u
+        w_b2(c, 0x04, 0x40)           # if void
+        w_local_get(c, t_acc)
+        w_push_val(ir, c, ir.arg_pool[ab + 3])
+        w_push_val(ir, c, ir.arg_pool[ab + 4])
+        w_local_get(c, t_c)
+        w_i64_const(c, 64)
+        w_b2(c, 0x54, 0x1B)           # i64.lt_u; select
+        w_local_get(c, t_c)
+        w_b1(c, 0x88)                 # i64.shr_u
+        w_i64_const(c, 1)
+        w_b2(c, 0x83, 0x7C)           # i64.and; i64.add
+        w_local_set(c, t_acc)
+        w_b1(c, 0x0B)                 # end if
+        w_local_get(c, t_i)
+        w_i64_const(c, 1)
+        w_b1(c, 0x7C)                 # i64.add
+        w_local_set(c, t_i)
+        w_b2(c, 0x0C, 0)              # br 0 (continue loop)
+        w_b1(c, 0x0B)                 # end loop
+        w_b1(c, 0x0B)                 # end block
+        if dloc >= 0 {
+            w_local_get(c, t_acc)
+            w_local_set(c, dloc)
+        }
+    } elif op >= OP_EQ() and op <= OP_GE() {
+        w_push_val(ir, c, ir.ins_a[v]); w_push_val(ir, c, ir.ins_b[v])
+        opc = 0x51
+        if op == OP_NE() { opc = 0x52 }
+        elif op == OP_LT() { opc = 0x53 }
+        elif op == OP_LE() { opc = 0x57 }
+        elif op == OP_GT() { opc = 0x55 }
+        elif op == OP_GE() { opc = 0x59 }
+        w_b2(c, opc, 0xAD)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_FADD() or op == OP_FSUB() or op == OP_FMUL() or op == OP_FDIV() {
+        w_push_val(ir, c, ir.ins_a[v]); w_push_val(ir, c, ir.ins_b[v])
+        opc = 0xA0
+        if op == OP_FSUB() { opc = 0xA1 }
+        elif op == OP_FMUL() { opc = 0xA2 }
+        elif op == OP_FDIV() { opc = 0xA3 }
+        w_b1(c, opc)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_FMADD() {
+        w_push_val(ir, c, ir.ins_a[v]); w_push_val(ir, c, ir.ins_b[v]); w_b1(c, 0xA2)
+        w_push_val(ir, c, ir.ins_c[v]); w_b1(c, 0xA0)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_FNEG() {
+        w_push_val(ir, c, ir.ins_a[v]); w_b1(c, 0x9A)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_FSQRT() {
+        w_push_val(ir, c, ir.ins_a[v]); w_b1(c, 0x9F)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_I2F() {
+        w_push_val(ir, c, ir.ins_a[v]); w_b1(c, 0xB9)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_F2I() {
+        # Red-Team H1 fix: trap-free saturating f64->i64 matching AArch64 FCVTZS (NaN->0, >=2^63->MAX, <-2^63->MIN)!
+        tf64 = w_st[15]
+        w_push_val(ir, c, ir.ins_a[v])
+        w_local_tee(c, tf64)
+        w_local_get(c, tf64)
+        w_b1(c, 0x62)                 # f64.ne(x, x) -> NaN
+        w_b2(c, 0x04, 0x7E)
+        w_i64_const(c, 0)
+        w_b1(c, 0x05)
+        w_local_get(c, tf64)
+        w_f64_const(c, 0x43E0000000000000) # +2^63
+        w_b1(c, 0x66)                 # f64.ge
+        w_b2(c, 0x04, 0x7E)
+        w_i64_const(c, 9223372036854775807)
+        w_b1(c, 0x05)
+        w_local_get(c, tf64)
+        w_f64_const(c, 0xC3E0000000000000) # -2^63
+        w_b1(c, 0x65)                 # f64.le
+        w_b2(c, 0x04, 0x7E)
+        w_i64_const(c, (-9223372036854775807) - 1)
+        w_b1(c, 0x05)
+        w_local_get(c, tf64)
+        w_b1(c, 0xB0)                 # i64.trunc_f64_s (strictly in (-2^63, +2^63), guaranteed trap-free!)
+        w_b3(c, 0x0B, 0x0B, 0x0B)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op >= OP_FEQ() and op <= OP_FGE() {
+        w_push_val(ir, c, ir.ins_a[v]); w_push_val(ir, c, ir.ins_b[v])
+        opc = 0x61
+        if op == OP_FNE() { opc = 0x62 }
+        elif op == OP_FLT() { opc = 0x63 }
+        elif op == OP_FGT() { opc = 0x64 }
+        elif op == OP_FLE() { opc = 0x65 }
+        elif op == OP_FGE() { opc = 0x66 }
+        w_b2(c, opc, 0xAD)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_ARENA_ENTER() {
+        w_push_val(ir, c, ir.ins_a[v])
+        if w_st[19] >= 0 { w_i64_const(c, ir.ins_flags[v] >> 8) }
+        w_call(c, w_st[16])
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_ARENA_EXIT() {
+        w_push_val(ir, c, ir.ins_a[v])
+        w_call(c, w_st[18])
+    } elif op == OP_CHK_IDX() {
+        w_push_val(ir, c, ir.ins_a[v])
+        w_push_val(ir, c, ir.ins_b[v])
+        w_b1(c, 0x5A)
+        w_b2(c, 0x04, 0x40)
+        if w_st[19] >= 0 { w_i64_const(c, 102); w_i64_const(c, ir.ins_flags[v] >> 8); w_call(c, w_st[19]) }
+        w_b2(c, 0x00, 0x0B)
+    } elif op == OP_F2BITS() {
+        w_push_val(ir, c, ir.ins_a[v]); w_b1(c, 0xBD)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_BITS2F() {
+        w_push_val(ir, c, ir.ins_a[v]); w_b1(c, 0xBF)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_BYTES_NEW() or op == OP_INTS_NEW() {
+        if ir.ins_b[v] >= 0 {
+            w_push_val(ir, c, ir.ins_b[v])
+            w_push_val(ir, c, ir.ins_a[v])
+            if op == OP_INTS_NEW() { w_i32_const(c, 1) } else { w_i32_const(c, 0) }
+            if w_st[19] >= 0 { w_i64_const(c, ir.ins_flags[v] >> 8) }
+            w_call(c, w_st[17])
+        } else {
+            w_push_val(ir, c, ir.ins_a[v])
+            if op == OP_INTS_NEW() { w_i32_const(c, 1) } else { w_i32_const(c, 0) }
+            if w_st[19] >= 0 { w_i64_const(c, ir.ins_flags[v] >> 8) }
+            w_call(c, w_st[7])
+        }
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_BYTES_LEN() or op == OP_INTS_LEN() {
+        w_push_val(ir, c, ir.ins_a[v])
+        w_b1(c, 0xA7)
+        w_b3(c, 0x29, 0x03, 0x08)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_BYTES_PTR() or op == OP_INTS_PTR() {
+        w_push_val(ir, c, ir.ins_a[v])
+        w_b1(c, 0xA7)
+        w_b3(c, 0x29, 0x03, 0x00)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_LOAD_U8() {
+        w_push_val(ir, c, ir.ins_a[v])
+        w_push_val(ir, c, ir.ins_b[v])
+        w_b2(c, 0x7C, 0xA7)
+        w_b3(c, 0x31, 0x00, 0x00)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_STORE_U8() {
+        w_push_val(ir, c, ir.ins_a[v])
+        w_push_val(ir, c, ir.ins_b[v])
+        w_b2(c, 0x7C, 0xA7)
+        w_push_val(ir, c, ir.ins_c[v])
+        w_b3(c, 0x3C, 0x00, 0x00)
+    } elif op == OP_LOAD_I64() {
+        w_push_val(ir, c, ir.ins_a[v])
+        w_push_val(ir, c, ir.ins_b[v])
+        w_i64_const(c, 3)
+        w_b3(c, 0x86, 0x7C, 0xA7)
+        w_b3(c, 0x29, 0x03, 0x00)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_STORE_I64() {
+        w_push_val(ir, c, ir.ins_a[v])
+        w_push_val(ir, c, ir.ins_b[v])
+        w_i64_const(c, 3)
+        w_b3(c, 0x86, 0x7C, 0xA7)
+        w_push_val(ir, c, ir.ins_c[v])
+        w_b3(c, 0x37, 0x03, 0x00)
+    } elif op == OP_BYTES_GET() or op == OP_INTS_GET() {
+        t32 = w_st[13]
+        t64 = w_st[14]
+        w_push_val(ir, c, ir.ins_a[v])
+        w_b1(c, 0xA7)
+        w_local_tee(c, t32)
+        w_b3(c, 0x29, 0x03, 0x08)
+        w_push_val(ir, c, ir.ins_b[v])
+        w_local_tee(c, t64)
+        w_b1(c, 0x58)                 # i64.le_u (len <=u idx <=> idx >=u len!)
+        w_b2(c, 0x04, 0x40)
+        if w_st[19] >= 0 { w_i64_const(c, 102); w_i64_const(c, ir.ins_flags[v] >> 8); w_call(c, w_st[19]) }
+        w_b2(c, 0x00, 0x0B)
+        w_local_get(c, t32)
+        w_b3(c, 0x29, 0x03, 0x00)
+        w_local_get(c, t64)
+        if op == OP_INTS_GET() { w_i64_const(c, 3); w_b1(c, 0x86) }
+        w_b2(c, 0x7C, 0xA7)
+        if op == OP_BYTES_GET() { w_b3(c, 0x31, 0x00, 0x00) }
+        else { w_b3(c, 0x29, 0x03, 0x00) }
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_BYTES_SET() or op == OP_INTS_SET() {
+        t32 = w_st[13]
+        t64 = w_st[14]
+        w_push_val(ir, c, ir.ins_a[v])
+        w_b1(c, 0xA7)
+        w_local_tee(c, t32)
+        w_b3(c, 0x29, 0x03, 0x08)
+        w_push_val(ir, c, ir.ins_b[v])
+        w_local_tee(c, t64)
+        w_b1(c, 0x58)                 # i64.le_u (len <=u idx <=> idx >=u len!)
+        w_b2(c, 0x04, 0x40)
+        if w_st[19] >= 0 { w_i64_const(c, 102); w_i64_const(c, ir.ins_flags[v] >> 8); w_call(c, w_st[19]) }
+        w_b2(c, 0x00, 0x0B)
+        w_local_get(c, t32)
+        w_b3(c, 0x29, 0x03, 0x00)
+        w_local_get(c, t64)
+        if op == OP_INTS_SET() { w_i64_const(c, 3); w_b1(c, 0x86) }
+        w_b2(c, 0x7C, 0xA7)
+        w_push_val(ir, c, ir.ins_c[v])
+        if op == OP_BYTES_SET() { w_b3(c, 0x3C, 0x00, 0x00) }
+        else { w_b3(c, 0x37, 0x03, 0x00) }
+    } elif op == OP_CONST_STR() {
+        sid_s = ir.ins_imm[v]
+        if sid_s < 0 or sid_s >= ir.meta[6] { return 9015 }
+        s_off_w = str_woff[sid_s]
+        if s_off_w < 72 { return 9015 }
+        w_i64_const(c, s_off_w)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_STR_LEN() {
+        w_push_val(ir, c, ir.ins_a[v])
+        w_b1(c, 0xA7)
+        w_i32_const(c, 8)
+        w_b1(c, 0x6B)
+        w_b3(c, 0x29, 0x03, 0x00)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_CONST_INTS_PTR() {
+        cid_p = ir.ins_imm[v]
+        if cid_p < 0 or cid_p >= ir.meta[20] { return 9015 }
+        c_off_w = str_woff[MAX_STRS() + cid_p]
+        if c_off_w < 64 { return 9015 }
+        w_i64_const(c, c_off_w)
+        if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+    } elif op == OP_PRINT_STR() {
+        t32 = w_st[13]
+        w_push_val(ir, c, ir.ins_a[v])
+        w_b1(c, 0xA7)
+        w_local_set(c, t32)
+        w_i32_const(c, 0)
+        w_local_get(c, t32)
+        w_b3(c, 0x36, 0x02, 0x00)
+        w_i32_const(c, 0)
+        w_local_get(c, t32)
+        w_i32_const(c, 8)
+        w_b1(c, 0x6B)
+        w_b3(c, 0x29, 0x03, 0x00)
+        w_b1(c, 0xA7)
+        w_i32_const(c, 1)
+        w_b1(c, 0x6A)
+        w_b3(c, 0x36, 0x02, 0x04)
+        w_i32_const(c, 1)
+        w_i32_const(c, 0)
+        w_i32_const(c, 1)
+        w_i32_const(c, 8)
+        w_call(c, w_st[6])
+        w_b1(c, 0x1A)
+    } elif op == OP_PRINT_INT() {
+        w_push_val(ir, c, ir.ins_a[v])
+        w_call(c, w_st[8])
+    } elif op == OP_PRINT_F64() {
+        w_push_val(ir, c, ir.ins_a[v])
+        w_call(c, w_st[9])
+    } elif op == OP_CALL() {
+        cfid = ir.ins_imm[v]
+        if cfid < 0 or cfid >= ir.meta[2] or fn_widx[cfid] < 0 { return 9015 }
+        if cfid == ir.meta[8] { return 9015 }
+        abase = ir.ins_a[v]
+        acnt = ir.ins_b[v]
+        if acnt != ir.fn_nparams[cfid] or abase < 0 or (abase + acnt) > MAX_ARGS() { return 9015 }
+        if ir.ins_ty[v] != ir.fn_ret_ty[cfid] { return 9015 }
+        pbase_c = ir.fn_param_base[cfid]
+        for k in 0..acnt {
+            av = ir.arg_pool[abase + k]
+            if av < 0 or av >= ir.meta[0] { return 9015 }
+            if ty_is_rec(ir.ins_ty[av]) == 1 { return 9011 }
+            if w_val_type(ir.ins_ty[av]) != w_val_type(ir.param_ty[pbase_c + k]) { return 9015 }
+            w_push_val(ir, c, av)
+        }
+        w_call(c, fn_widx[cfid])
+        if ir.ins_ty[v] != TY_VOID() {
+            if dloc >= 0 { w_local_set(c, dloc) } else { w_b1(c, 0x1A) }
+        }
+    } else {
+        return 9015
+    }
+    return 0
+}
+
+# ---- Emit One Function Body Directly into `out` (5-byte padded length header) ----
+pure fn w_emit_fn_body(ir: SSA, fid: int, is_main: int, out: bytes, w_st: [int], fn_widx: [int], str_woff: [int]) int {
+    cnt = opt_compute_rpo(ir, fid)
+    if cnt <= 0 { return 9015 }
+
+    np = ir.fn_nparams[fid]
+    for bi in 0..cnt {
+        b = ir.bwork1[bi]
+        v = ir.blk_head[b]
+        for v >= 0 {
+            ints_set(ir.work2, v, -1)
+            v = ir.ins_next[v]
+        }
+    }
+
+    # Validate declared parameter types have no unlowered records
+    pb_fn = ir.fn_param_base[fid]
+    for pi in 0..np {
+        if ty_is_rec(ir.param_ty[pb_fn + pi]) == 1 { return 9011 }
+    }
+    if ty_is_rec(ir.fn_ret_ty[fid]) == 1 { return 9011 }
+
+    entry_b = ir.fn_entry_blk[fid]
+    vp = ir.blk_head[entry_b]
+    for vp >= 0 {
+        if ir.ins_op[vp] == OP_PARAM() {
+            if ty_is_rec(ir.ins_ty[vp]) == 1 { return 9011 }
+            pidx = ir.ins_imm[vp]
+            if pidx < 0 or pidx >= np { return 9015 }
+            ints_set(ir.work2, vp, pidx)
+        }
+        vp = ir.ins_next[vp]
+    }
+
+    next_loc = np
+    ni64 = 0
+    has_cb128 = 0
+    for bi in 0..cnt {
+        b = ir.bwork1[bi]
+        v = ir.blk_head[b]
+        for v >= 0 {
+            op = ir.ins_op[v]
+            ty = ir.ins_ty[v]
+            if op == OP_COUNT_BITSET128() or op == OP_AXPY_I64() or op == OP_AXPY_F64() or op == OP_DOT_I64() { has_cb128 = 1 }
+            if op != OP_PARAM() and op != OP_NOP() and op != OP_REC_NEW() and op != OP_REC_SET() and ty != TY_VOID() and ty_is_rec(ty) == 0 and ty_is_fp(ty) == 0 {
+                ints_set(ir.work2, v, next_loc)
+                next_loc += 1
+                ni64 += 1
+            }
+            v = ir.ins_next[v]
+        }
+    }
+    tmp_i64_loc = next_loc
+    next_loc += 1
+    ni64 += 1
+    if has_cb128 == 1 {
+        next_loc += 2
+        ni64 += 2
+    }
+    ints_set(w_st, 14, tmp_i64_loc)
+
+    nf64 = 0
+    has_f2i = 0
+    for bi in 0..cnt {
+        b = ir.bwork1[bi]
+        v = ir.blk_head[b]
+        for v >= 0 {
+            op = ir.ins_op[v]
+            ty = ir.ins_ty[v]
+            if op == OP_F2I() { has_f2i = 1 }
+            if op != OP_PARAM() and op != OP_NOP() and op != OP_REC_NEW() and op != OP_REC_SET() and ty != TY_VOID() and ty_is_rec(ty) == 0 and ty_is_fp(ty) == 1 {
+                ints_set(ir.work2, v, next_loc)
+                next_loc += 1
+                nf64 += 1
+            }
+            v = ir.ins_next[v]
+        }
+    }
+    if has_f2i == 1 {
+        ints_set(w_st, 15, next_loc)
+        next_loc += 1
+        nf64 += 1
+    } else {
+        ints_set(w_st, 15, -1)
+    }
+
+    # Red-Team H5 fix: gate fast path on straight-line 1-block (TERM_RET / TERM_TRAP), NEVER self-loop!
+    single_straight = 0
+    if cnt == 1 {
+        t0 = ir.blk_term_op[ir.bwork1[0]]
+        if t0 == TERM_RET() or t0 == TERM_TRAP() { single_straight = 1 }
+    }
+
+    ni32 = 1
+    tmp_i32_loc = next_loc
+    next_loc += 1
+    ints_set(w_st, 13, tmp_i32_loc)
+    pc_loc = -1
+    if single_straight == 0 {
+        pc_loc = next_loc
+        next_loc += 1
+        ni32 += 1
+    }
+
+    boff = w_begin_len(out)
+    ngrp = 0
+    if ni64 > 0 { ngrp += 1 }
+    if nf64 > 0 { ngrp += 1 }
+    if ni32 > 0 { ngrp += 1 }
+    w_uleb(out, ngrp)
+    if ni64 > 0 { w_uleb(out, ni64); w_b1(out, 0x7E) }
+    if nf64 > 0 { w_uleb(out, nf64); w_b1(out, 0x7C) }
+    if ni32 > 0 { w_uleb(out, ni32); w_b1(out, 0x7F) }
+
+    # Fast path: single straight-line block (ZERO loop/br_table!)
+    if single_straight == 1 {
+        b = ir.bwork1[0]
+        v = ir.blk_head[b]
+        for v >= 0 {
+            rc = w_emit_ins(ir, out, v, w_st, fn_widx, str_woff)
+            if rc != 0 { return rc }
+            v = ir.ins_next[v]
+        }
+        top = ir.blk_term_op[b]
+        if top == TERM_RET() {
+            rv = ir.blk_term_cond[b]
+            if is_main == 0 and ir.fn_ret_ty[fid] != TY_VOID() {
+                if rv < 0 {
+                    if ty_is_fp(ir.fn_ret_ty[fid]) == 1 { w_f64_const(out, 0) }
+                    else { w_i64_const(out, 0) }
+                } else {
+                    w_push_val(ir, out, rv)
+                }
+            }
+            w_b1(out, 0x0F)
+        } else {
+            if w_st[19] >= 0 {
+                tln = ir.blk_term_f[b]
+                if tln < 0 { tln = 0 }
+                w_i64_const(out, ir.blk_term_cond[b])
+                w_i64_const(out, tln)
+                w_call(out, w_st[19])
+            }
+            w_b1(out, 0x00)
+        }
+        w_b1(out, 0x0B)
+        w_end_len(out, boff)
+        return 0
+    }
+
+    # General path: `loop $disp` + `cnt` nested `block`s + `br_table`
+    w_b2(out, 0x03, 0x40)
+    for k in 0..cnt {
+        w_b2(out, 0x02, 0x40)
+    }
+    w_local_get(out, pc_loc)
+    w_b1(out, 0x0E)
+    w_uleb(out, cnt)
+    for k in 0..cnt { w_uleb(out, k) }
+    w_uleb(out, 0)
+
+    for bi in 0..cnt {
+        w_b1(out, 0x0B)               # end block $b_{bi} -> Block `bi` starts here
+        b = ir.bwork1[bi]
+        v = ir.blk_head[b]
+        for v >= 0 {
+            rc = w_emit_ins(ir, out, v, w_st, fn_widx, str_woff)
+            if rc != 0 { return rc }
+            v = ir.ins_next[v]
+        }
+        disp_depth = (cnt - 1) - bi
+        top = ir.blk_term_op[b]
+        if top == TERM_JMP() {
+            tgt = ir.blk_term_t[b]
+            trpo = ir.blk_rpo[tgt]
+            if trpo < 0 { return 9015 }
+            w_emit_phi_copies(ir, out, b, tgt)
+            w_i32_const(out, trpo)
+            w_local_set(out, pc_loc)
+            w_br(out, disp_depth)
+        } elif top == TERM_BR() {
+            tb = ir.blk_term_t[b]
+            fb = ir.blk_term_f[b]
+            trpo = ir.blk_rpo[tb]
+            frpo = ir.blk_rpo[fb]
+            if trpo < 0 or frpo < 0 { return 9015 }
+            w_push_val(ir, out, ir.blk_term_cond[b])
+            w_i64_const(out, 0)
+            w_b1(out, 0x52)           # i64.ne -> i32 (0/1)
+            w_b2(out, 0x04, 0x40)     # if void
+            w_emit_phi_copies(ir, out, b, tb)
+            w_i32_const(out, trpo)
+            w_local_set(out, pc_loc)
+            w_b1(out, 0x05)           # else
+            w_emit_phi_copies(ir, out, b, fb)
+            w_i32_const(out, frpo)
+            w_local_set(out, pc_loc)
+            w_b1(out, 0x0B)           # end if
+            w_br(out, disp_depth)
+        } elif top == TERM_RET() {
+            rv = ir.blk_term_cond[b]
+            if is_main == 0 and ir.fn_ret_ty[fid] != TY_VOID() {
+                if rv < 0 {
+                    if ty_is_fp(ir.fn_ret_ty[fid]) == 1 { w_f64_const(out, 0) }
+                    else { w_i64_const(out, 0) }
+                } else {
+                    w_push_val(ir, out, rv)
+                }
+            }
+            w_b1(out, 0x0F)
+        } else {
+            if w_st[19] >= 0 {
+                tln = ir.blk_term_f[b]
+                if tln < 0 { tln = 0 }
+                w_i64_const(out, ir.blk_term_cond[b])
+                w_i64_const(out, tln)
+                w_call(out, w_st[19])
+            }
+            w_b1(out, 0x00)
+        }
+    }
+    w_b1(out, 0x0B)                   # end loop $disp
+    w_b1(out, 0x00)                   # unreachable (loop never falls through)
+    w_b1(out, 0x0B)                   # end function
+    w_end_len(out, boff)
+    return 0
+}
+
+pure fn w_slice_eq_lit(src: str, pos: int, slen: int, lit: str) int {
+    if slen != len(lit) { return 0 }
+    for k in 0..slen {
+        if pos < 0 or (pos + k) >= len(src) { return 0 }
+        if str_byte(src, pos + k) != str_byte(lit, k) { return 0 }
+    }
+    return 1
+}
+
+pure fn w_slices_eq(src: str, p1: int, l1: int, p2: int, l2: int) int {
+    if l1 != l2 { return 0 }
+    for k in 0..l1 {
+        if p1 < 0 or p2 < 0 or (p1 + k) >= len(src) or (p2 + k) >= len(src) { return 0 }
+        if str_byte(src, p1 + k) != str_byte(src, p2 + k) { return 0 }
+    }
+    return 1
+}
+
+# ---- Top-Level WebAssembly 1.0 MVP + WASI Preview 1 Emitter (0 allow, 0 alloc!) ----
+# Caller provides `w_st[16]`, `fn_widx[MAX_FNS]`, `str_woff[MAX_STRS]`, `wasm: bytes`.
+pure fn s2_emit_wasm32(ir: SSA, src: str, wasm: bytes, w_st: [int], fn_widx: [int], str_woff: [int]) int {
+    if ir.meta[9] != 0 { return ir.meta[9] }
+    main_fid = ir.meta[8]
+    nfns = ir.meta[2]
+    if main_fid < 0 or main_fid >= nfns or nfns <= 0 { return 404 }
+    # Red-Team H3 fix: WASI `_start` MUST be `() -> ()`!
+    if ir.fn_nparams[main_fid] != 0 or ir.fn_ret_ty[main_fid] != TY_VOID() { return 9015 }
+    if len(w_st) < 20 { return 9015 }
+
+    for k in 0..20 { ints_set(w_st, k, 0) }
+    for fid in 0..nfns { ints_set(fn_widx, fid, -1) }
+
+    # 1. Red-Team C3 + M2 fix: Proper reachability fixed-point over RPO-reachable blocks ONLY!
+    # Roots: `main_fid` + standalone exportable non-record pure functions (not colliding with reserved names).
+    # fn_widx[fid]: -1 = dead, 1 = reachable emitted, 2 = reachable AND exported pure fn
+    ints_set(fn_widx, main_fid, 1)
+    for fid in 0..nfns {
+        if fid == main_fid or ir.fn_is_pure[fid] != 1 { continue }
+        if ty_is_rec(ir.fn_ret_ty[fid]) == 1 { continue }
+        rec_p = 0
+        pb = ir.fn_param_base[fid]
+        np = ir.fn_nparams[fid]
+        for pi in 0..np {
+            pt_w = ir.param_ty[pb + pi]
+            if ty_is_rec(pt_w) == 1 or pt_w == TY_STR() or ty_is_rslice(pt_w) == 1 { rec_p = 1 }
+        }
+        if ir.fn_ret_ty[fid] == TY_STR() or ty_is_rslice(ir.fn_ret_ty[fid]) == 1 { rec_p = 1 }
+        if rec_p == 1 { continue }
+        cnt_r = opt_compute_rpo(ir, fid)
+        if cnt_r <= 0 { continue }
+        for bi in 0..cnt_r {
+            b = ir.bwork1[bi]
+            v = ir.blk_head[b]
+            for v >= 0 {
+                op = ir.ins_op[v]
+                if op == OP_REC_GET() { rec_p = 1; break }
+                if op != OP_REC_NEW() and op != OP_REC_SET() and ty_is_rec(ir.ins_ty[v]) == 1 { rec_p = 1; break }
+                if op == OP_CALL() {
+                    ab = ir.ins_a[v]; ac = ir.ins_b[v]
+                    for ak in 0..ac {
+                        av = ir.arg_pool[ab + ak]
+                        if av >= 0 and ty_is_rec(ir.ins_ty[av]) == 1 { rec_p = 1; break }
+                    }
+                    if rec_p == 1 { break }
+                }
+                v = ir.ins_next[v]
+            }
+            if rec_p == 1 { break }
+        }
+        if rec_p == 0 {
+            # Red-Team C1 fix: skip reserved "_start" (and check "memory" after need_mem is known)
+            if w_slice_eq_lit(src, ir.fn_name_pos[fid], ir.fn_name_len[fid], "_start") == 0 {
+                ints_set(fn_widx, fid, 2)
+            }
+        }
+    }
+
+    # Propagate reachability along OP_CALL edges ONLY in RPO-reachable blocks of already-reachable functions!
+    for round in 0..nfns + 1 {
+        changed = 0
+        for fid in 0..nfns {
+            if fn_widx[fid] < 0 { continue }
+            cnt_r = opt_compute_rpo(ir, fid)
+            for bi in 0..cnt_r {
+                b = ir.bwork1[bi]
+                v = ir.blk_head[b]
+                for v >= 0 {
+                    if ir.ins_op[v] == OP_CALL() {
+                        tfid = ir.ins_imm[v]
+                        if tfid >= 0 and tfid < nfns and fn_widx[tfid] < 0 {
+                            ints_set(fn_widx, tfid, 1)
+                            changed = 1
+                        }
+                    }
+                    v = ir.ins_next[v]
+                }
+            }
+        }
+        if changed == 0 { break }
+    }
+
+    # 2. Scan ONLY RPO-reachable blocks of reachable functions for required imports & runtime helpers!
+    need_wasi = 0
+    need_mem = 0
+    need_alloc = 0
+    need_pint = 0
+    need_pf64 = 0
+    need_umulh = 0
+    need_arena = 0
+    need_dbg_trap = 0
+    for fid in 0..nfns {
+        if fn_widx[fid] < 0 { continue }
+        cnt_r = opt_compute_rpo(ir, fid)
+        for bi in 0..cnt_r {
+            b = ir.bwork1[bi]
+            if ir.meta[25] != 0 and ir.blk_term_op[b] == TERM_TRAP() { need_dbg_trap = 1; need_wasi = 1; need_mem = 1 }
+            v = ir.blk_head[b]
+            for v >= 0 {
+                op = ir.ins_op[v]
+                if op == OP_PRINT_STR() { need_wasi = 1; need_mem = 1 }
+                elif op == OP_PRINT_INT() { need_wasi = 1; need_mem = 1; need_pint = 1 }
+                elif op == OP_PRINT_F64() { need_wasi = 1; need_mem = 1; need_pf64 = 1 }
+                elif op == OP_BYTES_NEW() or op == OP_INTS_NEW() {
+                    need_mem = 1; need_alloc = 1
+                    if ir.meta[25] != 0 { need_dbg_trap = 1; need_wasi = 1 }
+                } elif op == OP_ARENA_ENTER() or op == OP_ARENA_EXIT() {
+                    need_mem = 1; need_alloc = 1; need_arena = 1
+                    if ir.meta[25] != 0 { need_dbg_trap = 1; need_wasi = 1 }
+                } elif op == OP_BYTES_LEN() or op == OP_INTS_LEN() or op == OP_BYTES_PTR() or op == OP_INTS_PTR() or op == OP_CONST_STR() or op == OP_STR_LEN() { need_mem = 1 }
+                elif op == OP_BYTES_GET() or op == OP_BYTES_SET() or op == OP_INTS_GET() or op == OP_INTS_SET() or op == OP_CONST_INTS_PTR() {
+                    need_mem = 1
+                    if ir.meta[25] != 0 and op != OP_CONST_INTS_PTR() { need_dbg_trap = 1; need_wasi = 1 }
+                } elif op == OP_CHK_IDX() or op == OP_SDIV() or op == OP_SREM() {
+                    if ir.meta[25] != 0 { need_dbg_trap = 1; need_wasi = 1; need_mem = 1 }
+                } elif op == OP_LOAD_U8() or op == OP_STORE_U8() or op == OP_LOAD_I64() or op == OP_STORE_I64() or op == OP_COUNT_BITSET128() or op == OP_AXPY_I64() or op == OP_AXPY_F64() or op == OP_DOT_I64() { need_mem = 1 }
+                elif op == OP_UMULH() { need_umulh = 1 }
+                v = ir.ins_next[v]
+            }
+        }
+    }
+
+    # Red-Team C1 fix: prevent duplicate export names ("memory" when need_mem==1, or duplicate user pure fn names!)
+    for fid in 0..nfns {
+        if fn_widx[fid] != 2 { continue }
+        if need_mem == 1 and w_slice_eq_lit(src, ir.fn_name_pos[fid], ir.fn_name_len[fid], "memory") == 1 {
+            ints_set(fn_widx, fid, 1)
+            continue
+        }
+        for f2 in 0..fid {
+            if fn_widx[f2] == 2 and w_slices_eq(src, ir.fn_name_pos[fid], ir.fn_name_len[fid], ir.fn_name_pos[f2], ir.fn_name_len[f2]) == 1 {
+                return 9015
+            }
+        }
+    }
+
+    # Preserve export flags in ir.work4[fid] before overwriting fn_widx[fid] with Wasm function indices!
+    for fid in 0..nfns {
+        if fn_widx[fid] == 2 { ints_set(ir.work4, fid, 1) }
+        else { ints_set(ir.work4, fid, 0) }
+    }
+
+    # 3. Assign Wasm function indices
+    next_fidx = 0
+    ints_set(w_st, 0, need_wasi)
+    ints_set(w_st, 1, need_mem)
+    ints_set(w_st, 2, need_alloc)
+    ints_set(w_st, 3, need_pint)
+    ints_set(w_st, 4, need_pf64)
+    ints_set(w_st, 5, need_umulh)
+    ints_set(w_st, 6, -1)
+    ints_set(w_st, 7, -1)
+    ints_set(w_st, 8, -1)
+    ints_set(w_st, 9, -1)
+    ints_set(w_st, 10, -1)
+    ints_set(w_st, 16, -1)
+    ints_set(w_st, 17, -1)
+    ints_set(w_st, 18, -1)
+    ints_set(w_st, 19, -1)
+    if need_wasi == 1 { ints_set(w_st, 6, next_fidx); next_fidx += 1 }
+    if need_dbg_trap == 1 { ints_set(w_st, 19, next_fidx); next_fidx += 1 }
+    if need_alloc == 1 { ints_set(w_st, 7, next_fidx); next_fidx += 1 }
+    if need_pint == 1 { ints_set(w_st, 8, next_fidx); next_fidx += 1 }
+    if need_pf64 == 1 { ints_set(w_st, 9, next_fidx); next_fidx += 1 }
+    if need_umulh == 1 { ints_set(w_st, 10, next_fidx); next_fidx += 1 }
+    if need_arena == 1 {
+        ints_set(w_st, 16, next_fidx); next_fidx += 1
+        ints_set(w_st, 17, next_fidx); next_fidx += 1
+        ints_set(w_st, 18, next_fidx); next_fidx += 1
+    }
+
+    for fid in 0..nfns {
+        if fn_widx[fid] >= 0 {
+            ints_set(fn_widx, fid, next_fidx)
+            next_fidx += 1
+        }
+    }
+    n_defined_fns = next_fidx - need_wasi
+
+    # Red-Team M1: Tree-shake ONLY live string literals (OP_CONST_STR) & live 8B-aligned const [int] tables!
+    ro_cur = 64
+    nstrs = ir.meta[6]
+    ncints = ir.meta[20]
+    if len(str_woff) < (MAX_STRS() + MAX_CINTS()) { return 9015 }
+    for sid in 0..nstrs { ints_set(str_woff, sid, -1) }
+    for cid in 0..ncints { ints_set(str_woff, MAX_STRS() + cid, -1) }
+    for fid in 0..nfns {
+        if fn_widx[fid] < 0 { continue }
+        cnt_c = opt_compute_rpo(ir, fid)
+        for bi in 0..cnt_c {
+            b = ir.bwork1[bi]
+            vc = ir.blk_head[b]
+            for vc >= 0 {
+                opc = ir.ins_op[vc]
+                if opc == OP_CONST_STR() {
+                    sid_u = ir.ins_imm[vc]
+                    if sid_u >= 0 and sid_u < nstrs { ints_set(str_woff, sid_u, 1) }
+                } elif opc == OP_CONST_INTS_PTR() {
+                    cid_u = ir.ins_imm[vc]
+                    if cid_u >= 0 and cid_u < ncints { ints_set(str_woff, MAX_STRS() + cid_u, 1) }
+                }
+                vc = ir.ins_next[vc]
+            }
+        }
+    }
+    has_live_ro = 0
+    for sid in 0..nstrs {
+        if str_woff[sid] == 1 {
+            ro_cur = ((ro_cur + 7) / 8) * 8
+            ints_set(str_woff, sid, ro_cur + 8)
+            ro_cur += 8 + ir.str_len[sid] + 1
+            has_live_ro = 1
+        }
+    }
+    for cid in 0..ncints {
+        if str_woff[MAX_STRS() + cid] == 1 {
+            ro_cur = ((ro_cur + 7) / 8) * 8
+            ints_set(str_woff, MAX_STRS() + cid, ro_cur)
+            ro_cur += ir.cint_len[cid] * 8
+            has_live_ro = 1
+        }
+    }
+    if ro_cur < 64 or ro_cur > 0x7FFF0000 { return 9015 }
+    heap_init = ((ro_cur + 15) & (~15))
+    init_pages = (heap_init + 65535) >> 16
+    if init_pages < 1 { init_pages = 1 }
+    ints_set(w_st, 11, 64)
+    ints_set(w_st, 12, heap_init)
+
+    # 4. Magic + Version (\0asm 1.0)
+    w_b2(wasm, 0x00, 0x61); w_b2(wasm, 0x73, 0x6D)
+    w_b2(wasm, 0x01, 0x00); w_b2(wasm, 0x00, 0x00)
+
+    # 5. Type Section (id=1): 1 type per Wasm function (simple, 100% collision-free!)
+    t_off = w_begin_sec(wasm, 1)
+    w_uleb(wasm, next_fidx)
+    if need_wasi == 1 {
+        # (i32, i32, i32, i32) -> (i32)
+        w_b3(wasm, 0x60, 0x04, 0x7F); w_b3(wasm, 0x7F, 0x7F, 0x7F); w_b2(wasm, 0x01, 0x7F)
+    }
+    if need_dbg_trap == 1 {
+        # (i64, i64) -> ()
+        w_b3(wasm, 0x60, 0x02, 0x7E); w_b2(wasm, 0x7E, 0x00)
+    }
+    if need_alloc == 1 {
+        if need_dbg_trap == 1 {
+            # (i64, i32, i64) -> (i64)
+            w_b3(wasm, 0x60, 0x03, 0x7E); w_b3(wasm, 0x7F, 0x7E, 0x01); w_b1(wasm, 0x7E)
+        } else {
+            # (i64, i32) -> (i64)
+            w_b3(wasm, 0x60, 0x02, 0x7E); w_b3(wasm, 0x7F, 0x01, 0x7E)
+        }
+    }
+    if need_pint == 1 {
+        # (i64) -> ()
+        w_b3(wasm, 0x60, 0x01, 0x7E); w_b1(wasm, 0x00)
+    }
+    if need_pf64 == 1 {
+        # (f64) -> ()
+        w_b3(wasm, 0x60, 0x01, 0x7C); w_b1(wasm, 0x00)
+    }
+    if need_umulh == 1 {
+        # (i64, i64) -> (i64)
+        w_b3(wasm, 0x60, 0x02, 0x7E); w_b3(wasm, 0x7E, 0x01, 0x7E)
+    }
+    if need_arena == 1 {
+        if need_dbg_trap == 1 {
+            # enter: (i64, i64) -> (i64)
+            w_b3(wasm, 0x60, 0x02, 0x7E); w_b3(wasm, 0x7E, 0x01, 0x7E)
+            # alloc: (i64, i64, i32, i64) -> (i64)
+            w_b3(wasm, 0x60, 0x04, 0x7E); w_b3(wasm, 0x7E, 0x7F, 0x7E); w_b2(wasm, 0x01, 0x7E)
+        } else {
+            # enter: (i64) -> (i64)
+            w_b3(wasm, 0x60, 0x01, 0x7E); w_b2(wasm, 0x01, 0x7E)
+            # alloc: (i64, i64, i32) -> (i64)
+            w_b3(wasm, 0x60, 0x03, 0x7E); w_b3(wasm, 0x7E, 0x7F, 0x01); w_b1(wasm, 0x7E)
+        }
+        # exit: (i64) -> ()
+        w_b3(wasm, 0x60, 0x01, 0x7E); w_b1(wasm, 0x00)
+    }
+    for fid in 0..nfns {
+        if fn_widx[fid] < 0 { continue }
+        w_b1(wasm, 0x60)
+        if fid == main_fid {
+            w_b2(wasm, 0x00, 0x00)
+        } else {
+            np = ir.fn_nparams[fid]
+            pb = ir.fn_param_base[fid]
+            w_uleb(wasm, np)
+            for pi in 0..np {
+                w_b1(wasm, w_val_type(ir.param_ty[pb + pi]))
+            }
+            if ir.fn_ret_ty[fid] == TY_VOID() {
+                w_b1(wasm, 0x00)
+            } else {
+                w_b2(wasm, 0x01, w_val_type(ir.fn_ret_ty[fid]))
+            }
+        }
+    }
+    w_end_len(wasm, t_off)
+
+    # 6. Import Section (id=2): ONLY if need_wasi == 1 (0 imports for pure compute!)
+    if need_wasi == 1 {
+        i_off = w_begin_sec(wasm, 2)
+        w_uleb(wasm, 1)
+        w_str_lit(wasm, "wasi_snapshot_preview1")
+        w_str_lit(wasm, "fd_write")
+        w_b2(wasm, 0x00, 0x00)        # kind=func, type=0
+        w_end_len(wasm, i_off)
+    }
+
+    # 7. Function Section (id=3): maps each defined function to its exact type index
+    f_off = w_begin_sec(wasm, 3)
+    w_uleb(wasm, n_defined_fns)
+    for k in 0..n_defined_fns {
+        w_uleb(wasm, k + need_wasi)
+    }
+    w_end_len(wasm, f_off)
+
+    # 8. Memory Section (id=5): ONLY if need_mem == 1 (dynamic init_pages covers >64 KiB rodata!)
+    if need_mem == 1 {
+        m_off = w_begin_sec(wasm, 5)
+        w_b2(wasm, 0x01, 0x00)        # 1 memory, min=init_pages, no max
+        w_uleb(wasm, init_pages)
+        w_end_len(wasm, m_off)
+    }
+
+    # 9. Global Section (id=6): ONLY if need_alloc == 1 (global 0 = mut i32 heap_ptr = heap_init)
+    if need_alloc == 1 {
+        g_off = w_begin_sec(wasm, 6)
+        w_b3(wasm, 0x01, 0x7F, 0x01)  # 1 global, i32, mut=1
+        w_i32_const(wasm, heap_init)
+        w_b1(wasm, 0x0B)
+        w_end_len(wasm, g_off)
+    }
+
+    # 10. Export Section (id=7): memory (if need_mem), _start (main), and collision-free exported pure fns!
+    n_exp = 1 + need_mem
+    for fid in 0..nfns {
+        if ir.work4[fid] == 1 { n_exp += 1 }
+    }
+    e_off = w_begin_sec(wasm, 7)
+    w_uleb(wasm, n_exp)
+    if need_mem == 1 {
+        w_str_lit(wasm, "memory")
+        w_b2(wasm, 0x02, 0x00)
+    }
+    w_str_lit(wasm, "_start")
+    w_b1(wasm, 0x00)
+    w_uleb(wasm, fn_widx[main_fid])
+    for fid in 0..nfns {
+        if ir.work4[fid] == 1 {
+            w_str_slice(wasm, src, ir.fn_name_pos[fid], ir.fn_name_len[fid])
+            w_b1(wasm, 0x00)
+            w_uleb(wasm, fn_widx[fid])
+        }
+    }
+    w_end_len(wasm, e_off)
+
+    # 11. Code Section (id=10)
+    c_off = w_begin_sec(wasm, 10)
+    w_uleb(wasm, n_defined_fns)
+    if need_dbg_trap == 1 { w_emit_rt_trap_dbg_body(wasm, w_st[6]) }
+    if need_alloc == 1 { w_emit_rt_alloc_body(wasm, w_st[19]) }
+    if need_pint == 1 { w_emit_rt_print_int_body(wasm, w_st[6]) }
+    if need_pf64 == 1 { w_emit_rt_print_f64_body(wasm, w_st[6]) }
+    if need_umulh == 1 { w_emit_rt_umulh_body(wasm) }
+    if need_arena == 1 {
+        w_emit_rt_arena_enter_body(wasm, w_st[7], w_st[19])
+        w_emit_rt_arena_alloc_body(wasm, w_st[19])
+        w_emit_rt_arena_exit_body(wasm)
+    }
+    for fid in 0..nfns {
+        if fn_widx[fid] < 0 { continue }
+        ism = 0
+        if fid == main_fid { ism = 1 }
+        rc = w_emit_fn_body(ir, fid, ism, wasm, w_st, fn_widx, str_woff)
+        if rc != 0 { return rc }
+    }
+    w_end_len(wasm, c_off)
+
+    # 12. Data Section (id=11): ONLY if need_mem == 1 and has_live_ro == 1
+    if need_mem == 1 and has_live_ro == 1 {
+        d_off = w_begin_sec(wasm, 11)
+        w_uleb(wasm, 1)
+        w_b1(wasm, 0x00)              # active segment, memory 0
+        w_i32_const(wasm, 64)
+        w_b1(wasm, 0x0B)
+        w_uleb(wasm, ro_cur - 64)
+        d_written = 64
+        for sid in 0..nstrs {
+            if str_woff[sid] >= 72 {
+                hdr_off = str_woff[sid] - 8
+                for d_written < hdr_off { bytes_push(wasm, 0); d_written += 1 }
+                sl = ir.str_len[sid]
+                for bi in 0..8 { bytes_push(wasm, (sl >> (bi * 8)) & 255) }
+                d_written += 8
+                so = ir.str_off[sid]
+                for j in 0..sl { bytes_push(wasm, bytes_get(ir.str_buf, so + j)) }
+                bytes_push(wasm, 10)
+                d_written += sl + 1
+            }
+        }
+        for cid in 0..ncints {
+            c_wo = str_woff[MAX_STRS() + cid]
+            if c_wo >= 64 {
+                for d_written < c_wo { bytes_push(wasm, 0); d_written += 1 }
+                co = ir.cint_off[cid]
+                cl = ir.cint_len[cid]
+                for j in 0..cl {
+                    cv = ir.cint_buf[co + j]
+                    for bi in 0..8 {
+                        bytes_push(wasm, (cv >> (bi * 8)) & 255)
+                    }
+                    d_written += 8
+                }
+            }
+        }
+        w_end_len(wasm, d_off)
+    }
+
+    return 0
+}

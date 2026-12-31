@@ -1,0 +1,385 @@
+# std/dfa.spar — Pure Zero-Allocation Binary "SDFA" Deterministic Finite Automaton
+# Binary wire format: compact SDFA state-table & bitmask sections.
+# Zero C, Zero heap allocations, Zero ambient authority — import with: `use std/dfa` (ZERO `allow`)
+
+# -----------------------------------------------------------------------------
+# 1. Format Constants & Overflow-Safe Layout Helpers
+# -----------------------------------------------------------------------------
+
+pure fn SDFA_HEADER_LEN() int { return 24 }
+
+pure fn SDFA_VERSION() int { return 1 }
+
+pure fn SDFA_FLAG_HAS_TRANSITIONS() int { return 1 }
+
+pure fn SDFA_DEAD_STATE() int { return 0xFFFF }
+
+pure fn sdfa_words_per_state(vocab_size: int) int {
+    if (vocab_size < 1) or (vocab_size > 1048576) { return -1 }
+    return (vocab_size + 63) / 64
+}
+
+pure fn sdfa_byte_len(num_states: int, vocab_size: int, has_transitions: bool) int {
+    if (num_states < 1) or (num_states > 65535) { return -1 }
+    if (vocab_size < 1) or (vocab_size > 1048576) { return -1 }
+    wps = (vocab_size + 63) / 64
+    max_i64 = 9223372036854775807
+    max_w = (max_i64 - 24) / 8
+    if (num_states > max_w) or (wps > (max_w / num_states)) { return -1 }
+    mask_bytes = (num_states * wps) * 8
+    trans_bytes = 0
+    if has_transitions {
+        rem = (max_i64 - 24) - mask_bytes
+        max_t = rem / 2
+        if (num_states > max_t) or (vocab_size > (max_t / num_states)) { return -1 }
+        trans_bytes = (num_states * vocab_size) * 2
+    }
+    return (24 + mask_bytes) + trans_bytes
+}
+
+# -----------------------------------------------------------------------------
+# 2. Internal Little-Endian & Header Helpers
+# -----------------------------------------------------------------------------
+
+pure fn _sdfa_load_u16(b: bytes, off: int) int {
+    return bytes_get(b, off) | (bytes_get(b, off + 1) << 8)
+}
+
+pure fn _sdfa_load_u32(b: bytes, off: int) int {
+    lo = bytes_get(b, off) | (bytes_get(b, off + 1) << 8)
+    hi = (bytes_get(b, off + 2) << 16) | (bytes_get(b, off + 3) << 24)
+    return lo | hi
+}
+
+pure fn _sdfa_store_u16(b: bytes, off: int, v: int) {
+    bytes_set(b, off, v & 255)
+    bytes_set(b, off + 1, (v >> 8) & 255)
+}
+
+pure fn _sdfa_store_u32(b: bytes, off: int, v: int) {
+    bytes_set(b, off, v & 255)
+    bytes_set(b, off + 1, (v >> 8) & 255)
+    bytes_set(b, off + 2, (v >> 16) & 255)
+    bytes_set(b, off + 3, (v >> 24) & 255)
+}
+
+pure fn _sdfa_popcount8(x: int) int {
+    v = x & 255
+    c = 0
+    for v != 0 {
+        v = v & (v - 1)
+        c += 1
+    }
+    return c
+}
+
+# Validate header at `off` against exact `dlen`; returns total validated length or -1.
+pure fn _sdfa_check_exact(buf: bytes, off: int, dlen: int) bool {
+    if (off < 0) or (dlen < 24) { return false }
+    bl = len(buf)
+    if (off > bl) or (dlen > (bl - off)) { return false }
+    if (bytes_get(buf, off) != 0x53) or (bytes_get(buf, off + 1) != 0x44) { return false }
+    if (bytes_get(buf, off + 2) != 0x46) or (bytes_get(buf, off + 3) != 0x41) { return false }
+    ver = _sdfa_load_u16(buf, off + 4)
+    df = _sdfa_load_u16(buf, off + 6)
+    if ver != 1 { return false }
+    if (df != 0) and (df != 1) { return false }
+    ns = _sdfa_load_u32(buf, off + 8)
+    vs = _sdfa_load_u32(buf, off + 12)
+    wps = _sdfa_load_u32(buf, off + 16)
+    ss = _sdfa_load_u32(buf, off + 20)
+    if (ns < 1) or (ns > 65535) { return false }
+    if (vs < 1) or (vs > 1048576) { return false }
+    if wps != ((vs + 63) / 64) { return false }
+    if (ss < 0) or (ss >= ns) { return false }
+    rem = dlen - 24
+    max_words = rem / 8
+    if (ns > max_words) or (wps > (max_words / ns)) { return false }
+    mask_bytes = (ns * wps) * 8
+    trans_bytes = 0
+    if (df & 1) != 0 {
+        t_rem = rem - mask_bytes
+        max_t = t_rem / 2
+        if (ns > max_t) or (vs > (max_t / ns)) { return false }
+        trans_bytes = (ns * vs) * 2
+    }
+    return (mask_bytes + trans_bytes) == rem
+}
+
+# Validate header embedded in `buf` starting at `off` (no caller-supplied `dlen`).
+pure fn _sdfa_check_embedded(buf: bytes, off: int) bool {
+    if off < 0 { return false }
+    bl = len(buf)
+    if (off > bl) or ((bl - off) < 24) { return false }
+    if (bytes_get(buf, off) != 0x53) or (bytes_get(buf, off + 1) != 0x44) { return false }
+    if (bytes_get(buf, off + 2) != 0x46) or (bytes_get(buf, off + 3) != 0x41) { return false }
+    ver = _sdfa_load_u16(buf, off + 4)
+    df = _sdfa_load_u16(buf, off + 6)
+    if ver != 1 { return false }
+    if (df != 0) and (df != 1) { return false }
+    ns = _sdfa_load_u32(buf, off + 8)
+    vs = _sdfa_load_u32(buf, off + 12)
+    wps = _sdfa_load_u32(buf, off + 16)
+    ss = _sdfa_load_u32(buf, off + 20)
+    if (ns < 1) or (ns > 65535) { return false }
+    if (vs < 1) or (vs > 1048576) { return false }
+    if wps != ((vs + 63) / 64) { return false }
+    if (ss < 0) or (ss >= ns) { return false }
+    need = sdfa_byte_len(ns, vs, (df & 1) != 0)
+    if need < 24 { return false }
+    return need <= (bl - off)
+}
+
+# Pre-validated O(1) single-token step (caller already verified header & bounds).
+pure fn _sdfa_step_unchecked(buf: bytes, off: int, ns: int, vs: int, df: int, state: int, token_id: int) int {
+    if (state < 0) or (state >= ns) { return -1 }
+    if (token_id < 0) or (token_id >= vs) { return -1 }
+    wps = (vs + 63) >> 6
+    word_idx = token_id >> 6
+    bit_idx = token_id & 63
+    byte_off = ((off + 24) + (((state * wps) + word_idx) * 8)) + (bit_idx >> 3)
+    if ((bytes_get(buf, byte_off) >> (bit_idx & 7)) & 1) == 0 {
+        return -1
+    }
+    if (df & 1) == 0 { return state }
+    mask_bytes = (ns * wps) * 8
+    toff = ((off + 24) + mask_bytes) + (((state * vs) + token_id) * 2)
+    nxt = _sdfa_load_u16(buf, toff)
+    if nxt >= ns { return -1 }
+    return nxt
+}
+
+# -----------------------------------------------------------------------------
+# 3. Zero-Allocation In-Place SDFA Builder
+# -----------------------------------------------------------------------------
+
+pure fn sdfa_init_buffer(buf: bytes, off: int, num_states: int, vocab_size: int, start_state: int, has_transitions: bool) bool {
+    if (off < 0) or ((num_states < 1) or (num_states > 65535)) { return false }
+    if (vocab_size < 1) or (vocab_size > 1048576) { return false }
+    if (start_state < 0) or (start_state >= num_states) { return false }
+    total = sdfa_byte_len(num_states, vocab_size, has_transitions)
+    if total < 24 { return false }
+    bl = len(buf)
+    if (off > bl) or (total > (bl - off)) { return false }
+
+    wps = (vocab_size + 63) / 64
+    flags = 0
+    if has_transitions { flags = 1 }
+
+    # 24-byte "SDFA" header
+    bytes_set(buf, off, 0x53)
+    bytes_set(buf, off + 1, 0x44)
+    bytes_set(buf, off + 2, 0x46)
+    bytes_set(buf, off + 3, 0x41)
+    _sdfa_store_u16(buf, off + 4, 1)
+    _sdfa_store_u16(buf, off + 6, flags)
+    _sdfa_store_u32(buf, off + 8, num_states)
+    _sdfa_store_u32(buf, off + 12, vocab_size)
+    _sdfa_store_u32(buf, off + 16, wps)
+    _sdfa_store_u32(buf, off + 20, start_state)
+
+    mask_bytes = (num_states * wps) * 8
+    mask_base = off + 24
+    for i in 0..mask_bytes {
+        bytes_set(buf, mask_base + i, 0)
+    }
+    if has_transitions {
+        trans_base = mask_base + mask_bytes
+        trans_bytes = (num_states * vocab_size) * 2
+        for j in 0..trans_bytes {
+            bytes_set(buf, trans_base + j, 0xFF)
+        }
+    }
+    return true
+}
+
+pure fn sdfa_set_rule(buf: bytes, off: int, state: int, token_id: int, next_state: int) bool {
+    if not _sdfa_check_embedded(buf, off) { return false }
+    df = _sdfa_load_u16(buf, off + 6)
+    ns = _sdfa_load_u32(buf, off + 8)
+    vs = _sdfa_load_u32(buf, off + 12)
+    wps = _sdfa_load_u32(buf, off + 16)
+    if (state < 0) or (state >= ns) { return false }
+    if (token_id < 0) or (token_id >= vs) { return false }
+    if (df & 1) != 0 {
+        if (next_state < 0) or (next_state >= ns) { return false }
+    }
+    word_idx = token_id >> 6
+    bit_idx = token_id & 63
+    byte_off = ((off + 24) + (((state * wps) + word_idx) * 8)) + (bit_idx >> 3)
+    cur = bytes_get(buf, byte_off)
+    bytes_set(buf, byte_off, cur | (1 << (bit_idx & 7)))
+    if (df & 1) != 0 {
+        mask_bytes = (ns * wps) * 8
+        toff = ((off + 24) + mask_bytes) + (((state * vs) + token_id) * 2)
+        _sdfa_store_u16(buf, toff, next_state)
+    }
+    return true
+}
+
+pure fn sdfa_clear_rule(buf: bytes, off: int, state: int, token_id: int) bool {
+    if not _sdfa_check_embedded(buf, off) { return false }
+    df = _sdfa_load_u16(buf, off + 6)
+    ns = _sdfa_load_u32(buf, off + 8)
+    vs = _sdfa_load_u32(buf, off + 12)
+    wps = _sdfa_load_u32(buf, off + 16)
+    if (state < 0) or (state >= ns) { return false }
+    if (token_id < 0) or (token_id >= vs) { return false }
+    word_idx = token_id >> 6
+    bit_idx = token_id & 63
+    byte_off = ((off + 24) + (((state * wps) + word_idx) * 8)) + (bit_idx >> 3)
+    cur = bytes_get(buf, byte_off)
+    bytes_set(buf, byte_off, cur & (~(1 << (bit_idx & 7))))
+    if (df & 1) != 0 {
+        mask_bytes = (ns * wps) * 8
+        toff = ((off + 24) + mask_bytes) + (((state * vs) + token_id) * 2)
+        _sdfa_store_u16(buf, toff, 0xFFFF)
+    }
+    return true
+}
+
+pure fn sdfa_set_range(buf: bytes, off: int, state: int, lo_tok: int, hi_tok: int, next_state: int) bool {
+    if not _sdfa_check_embedded(buf, off) { return false }
+    df = _sdfa_load_u16(buf, off + 6)
+    ns = _sdfa_load_u32(buf, off + 8)
+    vs = _sdfa_load_u32(buf, off + 12)
+    wps = _sdfa_load_u32(buf, off + 16)
+    if (state < 0) or (state >= ns) { return false }
+    if (lo_tok < 0) or ((hi_tok < lo_tok) or (hi_tok >= vs)) { return false }
+    has_tr = (df & 1) != 0
+    if has_tr {
+        if (next_state < 0) or (next_state >= ns) { return false }
+    }
+    state_mask_base = (off + 24) + ((state * wps) * 8)
+    trans_state_base = ((off + 24) + ((ns * wps) * 8)) + ((state * vs) * 2)
+    for tok in lo_tok..(hi_tok + 1) {
+        word_idx = tok >> 6
+        bit_idx = tok & 63
+        byte_off = (state_mask_base + (word_idx * 8)) + (bit_idx >> 3)
+        bytes_set(buf, byte_off, bytes_get(buf, byte_off) | (1 << (bit_idx & 7)))
+        if has_tr {
+            _sdfa_store_u16(buf, trans_state_base + (tok * 2), next_state)
+        }
+    }
+    return true
+}
+
+# -----------------------------------------------------------------------------
+# 4. Fail-Closed Validator & O(1) Evaluator
+# -----------------------------------------------------------------------------
+
+pure fn sdfa_validate(buf: bytes, off: int, dlen: int) bool {
+    return _sdfa_check_exact(buf, off, dlen)
+}
+
+# Writes [num_states, vocab_size, words_per_state, start_state, dfa_flags, dfa_version] into `out6`.
+pure fn sdfa_header_info(buf: bytes, off: int, dlen: int, out6: [int]) bool {
+    if len(out6) < 6 { return false }
+    if not _sdfa_check_exact(buf, off, dlen) { return false }
+    ints_set(out6, 0, _sdfa_load_u32(buf, off + 8))
+    ints_set(out6, 1, _sdfa_load_u32(buf, off + 12))
+    ints_set(out6, 2, _sdfa_load_u32(buf, off + 16))
+    ints_set(out6, 3, _sdfa_load_u32(buf, off + 20))
+    ints_set(out6, 4, _sdfa_load_u16(buf, off + 6))
+    ints_set(out6, 5, _sdfa_load_u16(buf, off + 4))
+    return true
+}
+
+pure fn sdfa_allows(buf: bytes, off: int, dlen: int, state: int, token_id: int) bool {
+    if not _sdfa_check_exact(buf, off, dlen) { return false }
+    ns = _sdfa_load_u32(buf, off + 8)
+    vs = _sdfa_load_u32(buf, off + 12)
+    wps = _sdfa_load_u32(buf, off + 16)
+    if (state < 0) or (state >= ns) { return false }
+    if (token_id < 0) or (token_id >= vs) { return false }
+    word_idx = token_id >> 6
+    bit_idx = token_id & 63
+    byte_off = ((off + 24) + (((state * wps) + word_idx) * 8)) + (bit_idx >> 3)
+    return ((bytes_get(buf, byte_off) >> (bit_idx & 7)) & 1) != 0
+}
+
+pure fn sdfa_step(buf: bytes, off: int, dlen: int, state: int, token_id: int) int {
+    if not _sdfa_check_exact(buf, off, dlen) { return -1 }
+    df = _sdfa_load_u16(buf, off + 6)
+    ns = _sdfa_load_u32(buf, off + 8)
+    vs = _sdfa_load_u32(buf, off + 12)
+    return _sdfa_step_unchecked(buf, off, ns, vs, df, state, token_id)
+}
+
+pure fn sdfa_count_allowed(buf: bytes, off: int, dlen: int, state: int) int {
+    if not _sdfa_check_exact(buf, off, dlen) { return -1 }
+    ns = _sdfa_load_u32(buf, off + 8)
+    vs = _sdfa_load_u32(buf, off + 12)
+    wps = _sdfa_load_u32(buf, off + 16)
+    if (state < 0) or (state >= ns) { return -1 }
+    base = (off + 24) + ((state * wps) * 8)
+    full_bytes = vs >> 3
+    rem_bits = vs & 7
+    total = 0
+    for i in 0..full_bytes {
+        total += _sdfa_popcount8(bytes_get(buf, base + i))
+    }
+    if rem_bits > 0 {
+        tail_mask = (1 << rem_bits) - 1
+        total += _sdfa_popcount8(bytes_get(buf, base + full_bytes) & tail_mask)
+    }
+    return total
+}
+
+pure fn sdfa_run_tokens(buf: bytes, off: int, dlen: int, tokens: [int], tok_len: int) int {
+    if not _sdfa_check_exact(buf, off, dlen) { return -1 }
+    if (tok_len < 0) or (tok_len > len(tokens)) { return -1 }
+    df = _sdfa_load_u16(buf, off + 6)
+    ns = _sdfa_load_u32(buf, off + 8)
+    vs = _sdfa_load_u32(buf, off + 12)
+    cur = _sdfa_load_u32(buf, off + 20)
+    for i in 0..tok_len {
+        cur = _sdfa_step_unchecked(buf, off, ns, vs, df, cur, tokens[i])
+        if cur < 0 { return -1 }
+    }
+    return cur
+}
+
+# -----------------------------------------------------------------------------
+# 5. Byte/String DFA Helpers (vocab_size == 256 Byte-Level DFAs)
+# -----------------------------------------------------------------------------
+
+pure fn sdfa_step_str(buf: bytes, off: int, dlen: int, state: int, s: str, start_pos: int, end_pos: int) int {
+    if not _sdfa_check_exact(buf, off, dlen) { return -1 }
+    slen = len(s)
+    if (start_pos < 0) or ((end_pos < start_pos) or (end_pos > slen)) { return -1 }
+    df = _sdfa_load_u16(buf, off + 6)
+    ns = _sdfa_load_u32(buf, off + 8)
+    vs = _sdfa_load_u32(buf, off + 12)
+    if (state < 0) or (state >= ns) { return -1 }
+    cur = state
+    for p in start_pos..end_pos {
+        cur = _sdfa_step_unchecked(buf, off, ns, vs, df, cur, str_byte(s, p))
+        if cur < 0 { return -1 }
+    }
+    return cur
+}
+
+pure fn sdfa_match_str(buf: bytes, off: int, dlen: int, s: str, accept_state: int) bool {
+    if not _sdfa_check_exact(buf, off, dlen) { return false }
+    ns = _sdfa_load_u32(buf, off + 8)
+    if (accept_state < 0) or (accept_state >= ns) { return false }
+    ss = _sdfa_load_u32(buf, off + 20)
+    fin = sdfa_step_str(buf, off, dlen, ss, s, 0, len(s))
+    return fin == accept_state
+}
+
+pure fn sdfa_match_bytes(buf: bytes, off: int, dlen: int, input: bytes, accept_state: int) bool {
+    if not _sdfa_check_exact(buf, off, dlen) { return false }
+    df = _sdfa_load_u16(buf, off + 6)
+    ns = _sdfa_load_u32(buf, off + 8)
+    vs = _sdfa_load_u32(buf, off + 12)
+    if (accept_state < 0) or (accept_state >= ns) { return false }
+    cur = _sdfa_load_u32(buf, off + 20)
+    ilen = len(input)
+    for i in 0..ilen {
+        cur = _sdfa_step_unchecked(buf, off, ns, vs, df, cur, bytes_get(input, i))
+        if cur < 0 { return false }
+    }
+    return cur == accept_state
+}

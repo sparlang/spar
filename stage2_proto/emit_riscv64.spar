@@ -1,0 +1,1913 @@
+# stage2_proto/emit_riscv64.spar — Self-Contained RISC-V 64 (RV64IMAFD / RV64G) Backend & Strict-W^X ELF64 Emitter
+# 100% PURE (0 allow): imports `stage2_proto/ir`, `stage2_proto/opt`, `stage2_proto/regalloc`, `stage2_proto/emit_a64`.
+#
+# Lowers the EXACT SAME flat-arena SCIR-SSA IR as `emit_a64.spar`, `emit_x64.spar`,
+# `emit_wasm32.spar`, and `emit_spirv.spar` to standalone, zero-C, zero-LLVM,
+# strict-W^X Linux RISC-V 64 ELF64 executables (`EM_RISCV = 243`, ~160 B minimal hello,
+# 0 dynamic libraries, 0 RWE segments, compatible with Proof-Carrying Executables!).
+#
+# Register conventions (RISC-V LP64D ABI, arch=2 in regalloc.spar):
+#   Allocatable GPRs (23): caller-saved t3..t6 (x28..x31), a7..a0 (x17..x10);
+#                          callee-saved s1 (x9), s2..s11 (x18..x27)
+#   Reserved GPRs: zero(0), ra(1), sp(2), gp(3), tp(4), t0..t2(5..7 scratches), s0/fp(8)
+#   Allocatable FPRs (29): caller-saved ft0..ft7 (f0..f7), ft8 (f28), fa7..fa0 (f17..f10);
+#                          callee-saved fs0..fs1 (f8..f9), fs2..fs11 (f18..f27)
+#   Reserved FPRs (3): ft9 (f29), ft10 (f30), ft11 (f31) scratches
+
+use stage2_proto/ir
+use stage2_proto/regalloc
+use stage2_proto/emit_a64
+
+# ---- Low-Level RV64IMAFD 32-Bit Instruction Encoders ----
+pure fn rv_r(f7: int, rs2: int, rs1: int, f3: int, rd: int, opc: int) int {
+    return (((((f7 & 0x7F) << 25) | ((rs2 & 31) << 20)) | ((rs1 & 31) << 15)) | (((f3 & 7) << 12) | ((rd & 31) << 7))) | (opc & 0x7F)
+}
+
+pure fn rv_i(imm: int, rs1: int, f3: int, rd: int, opc: int) int {
+    return ((((imm & 0xFFF) << 20) | ((rs1 & 31) << 15)) | (((f3 & 7) << 12) | ((rd & 31) << 7))) | (opc & 0x7F)
+}
+
+pure fn rv_s(imm: int, rs2: int, rs1: int, f3: int, opc: int) int {
+    return ((((((imm >> 5) & 0x7F) << 25) | ((rs2 & 31) << 20)) | ((rs1 & 31) << 15)) | (((f3 & 7) << 12) | ((imm & 31) << 7))) | (opc & 0x7F)
+}
+
+pure fn rv_u(imm20_hi: int, rd: int, opc: int) int {
+    return ((imm20_hi & 0xFFFFF000) | ((rd & 31) << 7)) | (opc & 0x7F)
+}
+
+pure fn rv_b(off: int, rs2: int, rs1: int, f3: int) int {
+    b12 = (off >> 12) & 1
+    b11 = (off >> 11) & 1
+    b10_5 = (off >> 5) & 0x3F
+    b4_1 = (off >> 1) & 0xF
+    return (((((b12 << 31) | (b10_5 << 25)) | ((rs2 & 31) << 20)) | ((rs1 & 31) << 15)) | (((f3 & 7) << 12) | ((b4_1 << 8) | (b11 << 7)))) | 0x63
+}
+
+pure fn rv_j(rd: int, off: int) int {
+    j20 = (off >> 20) & 1
+    j10_1 = (off >> 1) & 0x3FF
+    j11 = (off >> 11) & 1
+    j19_12 = (off >> 12) & 0xFF
+    return ((((j20 << 31) | (j10_1 << 21)) | ((j11 << 20) | (j19_12 << 12))) | ((rd & 31) << 7)) | 0x6F
+}
+
+# Base RV64I / RV64M ALU & Memory
+pure fn rv_add(rd: int, rs1: int, rs2: int) int { return rv_r(0x00, rs2, rs1, 0, rd, 0x33) }
+pure fn rv_sub(rd: int, rs1: int, rs2: int) int { return rv_r(0x20, rs2, rs1, 0, rd, 0x33) }
+pure fn rv_sll(rd: int, rs1: int, rs2: int) int { return rv_r(0x00, rs2, rs1, 1, rd, 0x33) }
+pure fn rv_slt(rd: int, rs1: int, rs2: int) int { return rv_r(0x00, rs2, rs1, 2, rd, 0x33) }
+pure fn rv_sltu(rd: int, rs1: int, rs2: int) int { return rv_r(0x00, rs2, rs1, 3, rd, 0x33) }
+pure fn rv_xor(rd: int, rs1: int, rs2: int) int { return rv_r(0x00, rs2, rs1, 4, rd, 0x33) }
+pure fn rv_srl(rd: int, rs1: int, rs2: int) int { return rv_r(0x00, rs2, rs1, 5, rd, 0x33) }
+pure fn rv_sra(rd: int, rs1: int, rs2: int) int { return rv_r(0x20, rs2, rs1, 5, rd, 0x33) }
+pure fn rv_or(rd: int, rs1: int, rs2: int) int { return rv_r(0x00, rs2, rs1, 6, rd, 0x33) }
+pure fn rv_and(rd: int, rs1: int, rs2: int) int { return rv_r(0x00, rs2, rs1, 7, rd, 0x33) }
+
+pure fn rv_mul(rd: int, rs1: int, rs2: int) int { return rv_r(0x01, rs2, rs1, 0, rd, 0x33) }
+pure fn rv_mulhu(rd: int, rs1: int, rs2: int) int { return rv_r(0x01, rs2, rs1, 3, rd, 0x33) }
+pure fn rv_div(rd: int, rs1: int, rs2: int) int { return rv_r(0x01, rs2, rs1, 4, rd, 0x33) }
+pure fn rv_rem(rd: int, rs1: int, rs2: int) int { return rv_r(0x01, rs2, rs1, 6, rd, 0x33) }
+pure fn rv_divu(rd: int, rs1: int, rs2: int) int { return rv_r(0x01, rs2, rs1, 5, rd, 0x33) }
+pure fn rv_remu(rd: int, rs1: int, rs2: int) int { return rv_r(0x01, rs2, rs1, 7, rd, 0x33) }
+
+pure fn rv_addi(rd: int, rs1: int, imm: int) int { return rv_i(imm, rs1, 0, rd, 0x13) }
+pure fn rv_sltiu(rd: int, rs1: int, imm: int) int { return rv_i(imm, rs1, 3, rd, 0x13) }
+pure fn rv_xori(rd: int, rs1: int, imm: int) int { return rv_i(imm, rs1, 4, rd, 0x13) }
+pure fn rv_ori(rd: int, rs1: int, imm: int) int { return rv_i(imm, rs1, 6, rd, 0x13) }
+pure fn rv_andi(rd: int, rs1: int, imm: int) int { return rv_i(imm, rs1, 7, rd, 0x13) }
+pure fn rv_slli(rd: int, rs1: int, sh: int) int { return rv_i(sh & 63, rs1, 1, rd, 0x13) }
+pure fn rv_srli(rd: int, rs1: int, sh: int) int { return rv_i(sh & 63, rs1, 5, rd, 0x13) }
+pure fn rv_srai(rd: int, rs1: int, sh: int) int { return rv_i(0x400 | (sh & 63), rs1, 5, rd, 0x13) }
+
+pure fn rv_lbu(rd: int, rs1: int, off: int) int { return rv_i(off, rs1, 4, rd, 0x03) }
+pure fn rv_ld(rd: int, rs1: int, off: int) int { return rv_i(off, rs1, 3, rd, 0x03) }
+pure fn rv_sb(rs2: int, rs1: int, off: int) int { return rv_s(off, rs2, rs1, 0, 0x23) }
+pure fn rv_sd(rs2: int, rs1: int, off: int) int { return rv_s(off, rs2, rs1, 3, 0x23) }
+pure fn rv_lui(rd: int, imm20_hi: int) int { return rv_u(imm20_hi, rd, 0x37) }
+pure fn rv_auipc(rd: int, imm20_hi: int) int { return rv_u(imm20_hi, rd, 0x17) }
+pure fn rv_jalr(rd: int, rs1: int, off: int) int { return rv_i(off, rs1, 0, rd, 0x67) }
+pure fn rv_ret() int { return 0x00008067 }
+pure fn rv_ecall() int { return 0x00000073 }
+pure fn rv_mv(rd: int, rs: int) int { return rv_addi(rd, rs, 0) }
+
+# Branches (f3: 0=BEQ, 1=BNE, 4=BLT, 5=BGE, 6=BLTU, 7=BGEU)
+pure fn rv_beq(rs1: int, rs2: int, off: int) int { return rv_b(off, rs2, rs1, 0) }
+pure fn rv_bne(rs1: int, rs2: int, off: int) int { return rv_b(off, rs2, rs1, 1) }
+pure fn rv_blt(rs1: int, rs2: int, off: int) int { return rv_b(off, rs2, rs1, 4) }
+pure fn rv_bge(rs1: int, rs2: int, off: int) int { return rv_b(off, rs2, rs1, 5) }
+pure fn rv_bltu(rs1: int, rs2: int, off: int) int { return rv_b(off, rs2, rs1, 6) }
+pure fn rv_bgeu(rs1: int, rs2: int, off: int) int { return rv_b(off, rs2, rs1, 7) }
+
+# RV64D Double-Precision Floating Point
+pure fn rv_fld(fd: int, rs1: int, off: int) int { return rv_i(off, rs1, 3, fd, 0x07) }
+pure fn rv_fsd(fs: int, rs1: int, off: int) int { return rv_s(off, fs, rs1, 3, 0x27) }
+pure fn rv_fadd_d(fd: int, fs1: int, fs2: int) int { return rv_r(0x01, fs2, fs1, 0, fd, 0x53) }
+pure fn rv_fsub_d(fd: int, fs1: int, fs2: int) int { return rv_r(0x05, fs2, fs1, 0, fd, 0x53) }
+pure fn rv_fmul_d(fd: int, fs1: int, fs2: int) int { return rv_r(0x09, fs2, fs1, 0, fd, 0x53) }
+pure fn rv_fdiv_d(fd: int, fs1: int, fs2: int) int { return rv_r(0x0D, fs2, fs1, 0, fd, 0x53) }
+pure fn rv_fsqrt_d(fd: int, fs1: int) int { return rv_r(0x2D, 0, fs1, 0, fd, 0x53) }
+pure fn rv_fmv_d(fd: int, fs: int) int { return rv_r(0x11, fs, fs, 0, fd, 0x53) }
+pure fn rv_fneg_d(fd: int, fs: int) int { return rv_r(0x11, fs, fs, 1, fd, 0x53) }
+pure fn rv_feq_d(rd: int, fs1: int, fs2: int) int { return rv_r(0x51, fs2, fs1, 2, rd, 0x53) }
+pure fn rv_flt_d(rd: int, fs1: int, fs2: int) int { return rv_r(0x51, fs2, fs1, 1, rd, 0x53) }
+pure fn rv_fle_d(rd: int, fs1: int, fs2: int) int { return rv_r(0x51, fs2, fs1, 0, rd, 0x53) }
+pure fn rv_fcvt_d_l(fd: int, rs1: int) int { return rv_r(0x69, 2, rs1, 0, fd, 0x53) }
+pure fn rv_fcvt_l_d_rtz(rd: int, fs1: int) int { return rv_r(0x61, 2, fs1, 1, rd, 0x53) }
+pure fn rv_fmv_d_x(fd: int, rs1: int) int { return rv_r(0x79, 0, rs1, 0, fd, 0x53) }
+pure fn rv_fmv_x_d(rd: int, fs1: int) int { return rv_r(0x71, 0, fs1, 0, rd, 0x53) }
+pure fn rv_fmadd_d(fd: int, fs1: int, fs2: int, fs3: int) int {
+    return ((((((fs3 & 31) << 27) | 0x02000000) | ((fs2 & 31) << 20)) | ((fs1 & 31) << 15)) | ((fd & 31) << 7)) | 0x43
+}
+
+# ---- Overflow-Free Exact 64-Bit Constant Materializer (All 2^64 Signed Int64 Values!) ----
+pure fn rv_mov_imm64(code: bytes, rd: int, val: int) {
+    if val >= -2048 and val <= 2047 {
+        e_u32(code, rv_addi(rd, 0, val))
+        return
+    }
+    if val >= -2147483648 and val <= 2147481599 {
+        lo = ((val + 2048) & 4095) - 2048
+        hi = val - lo
+        e_u32(code, rv_lui(rd, hi))
+        if lo != 0 {
+            e_u32(code, rv_addi(rd, rd, lo))
+        }
+        return
+    }
+    # Pure unsigned 11-bit low chunk + arithmetic right shift 11: zero overflow even at INT64_MIN / INT64_MAX!
+    lo11 = val & 2047
+    hi = val >> 11
+    rv_mov_imm64(code, rd, hi)
+    e_u32(code, rv_slli(rd, rd, 11))
+    if lo11 != 0 {
+        e_u32(code, rv_ori(rd, rd, lo11))
+    }
+}
+
+# ---- Stack Frame Slot Helpers (sp-relative, supports arbitrary offsets) ----
+pure fn rv_sp_ld_gpr(code: bytes, rd: int, off: int, tmp: int) {
+    if off >= -2048 and off <= 2047 {
+        e_u32(code, rv_ld(rd, 2, off))
+    } else {
+        rv_mov_imm64(code, tmp, off)
+        e_u32(code, rv_add(tmp, 2, tmp))
+        e_u32(code, rv_ld(rd, tmp, 0))
+    }
+}
+
+pure fn rv_sp_sd_gpr(code: bytes, rs: int, off: int, tmp: int) {
+    if off >= -2048 and off <= 2047 {
+        e_u32(code, rv_sd(rs, 2, off))
+    } else {
+        rv_mov_imm64(code, tmp, off)
+        e_u32(code, rv_add(tmp, 2, tmp))
+        e_u32(code, rv_sd(rs, tmp, 0))
+    }
+}
+
+pure fn rv_sp_fld(code: bytes, fd: int, off: int, tmp: int) {
+    if off >= -2048 and off <= 2047 {
+        e_u32(code, rv_fld(fd, 2, off))
+    } else {
+        rv_mov_imm64(code, tmp, off)
+        e_u32(code, rv_add(tmp, 2, tmp))
+        e_u32(code, rv_fld(fd, tmp, 0))
+    }
+}
+
+pure fn rv_sp_fsd(code: bytes, fs: int, off: int, tmp: int) {
+    if off >= -2048 and off <= 2047 {
+        e_u32(code, rv_fsd(fs, 2, off))
+    } else {
+        rv_mov_imm64(code, tmp, off)
+        e_u32(code, rv_add(tmp, 2, tmp))
+        e_u32(code, rv_fsd(fs, tmp, 0))
+    }
+}
+
+pure fn rv_add_sp(code: bytes, delta: int) {
+    if delta == 0 { return }
+    if delta >= -2048 and delta <= 2047 {
+        e_u32(code, rv_addi(2, 2, delta))
+    } else {
+        rv_mov_imm64(code, 5, delta)
+        e_u32(code, rv_add(2, 2, 5))
+    }
+}
+
+# ---- Value Materialization & Commit (scratches: GPR t0=5, t1=6, t2=7; FPR ft9=29, ft10=30, ft11=31) ----
+pure fn rv_get_gpr(ir: SSA, code: bytes, v: int, scratch: int) int {
+    r = ir.val_reg[v]
+    if r >= 0 { return r }
+    sp_slot = ir.val_spill[v]
+    if sp_slot >= 0 {
+        rv_sp_ld_gpr(code, scratch, sp_slot * 8, scratch)
+        return scratch
+    }
+    if ir.ins_op[v] == OP_CONST_I64() {
+        rv_mov_imm64(code, scratch, ir.ins_imm[v])
+        return scratch
+    }
+    return scratch
+}
+
+pure fn rv_dst_gpr(ir: SSA, v: int) int {
+    r = ir.val_reg[v]
+    if r >= 0 { return r }
+    return 5
+}
+
+pure fn rv_commit_gpr(ir: SSA, code: bytes, v: int, r: int) {
+    if ir.val_reg[v] >= 0 {
+        if r != ir.val_reg[v] { e_u32(code, rv_mv(ir.val_reg[v], r)) }
+        return
+    }
+    sp_slot = ir.val_spill[v]
+    if sp_slot >= 0 {
+        tmp = 6
+        if r == 6 { tmp = 7 }
+        rv_sp_sd_gpr(code, r, sp_slot * 8, tmp)
+    }
+}
+
+pure fn rv_get_fpr(ir: SSA, code: bytes, v: int, scratch: int) int {
+    r = ir.val_reg[v]
+    if r >= 0 { return r }
+    sp_slot = ir.val_spill[v]
+    if sp_slot >= 0 {
+        rv_sp_fld(code, scratch, sp_slot * 8, 5)
+    }
+    return scratch
+}
+
+pure fn rv_dst_fpr(ir: SSA, v: int) int {
+    r = ir.val_reg[v]
+    if r >= 0 { return r }
+    return 29
+}
+
+pure fn rv_commit_fpr(ir: SSA, code: bytes, v: int, r: int) {
+    if ir.val_reg[v] >= 0 {
+        if r != ir.val_reg[v] { e_u32(code, rv_fmv_d(ir.val_reg[v], r)) }
+        return
+    }
+    sp_slot = ir.val_spill[v]
+    if sp_slot >= 0 {
+        rv_sp_fsd(code, r, sp_slot * 8, 5)
+    }
+}
+
+# ---- Parallel Copy Emitter (Cycle-Breaking, Registers + Spill Slots) ----
+# loc < 1000 => physical reg; loc >= 1000 => spill slot (loc - 1000)
+pure fn rv_copy_loc(code: bytes, is_fp: int, dloc: int, sloc: int) {
+    if dloc == sloc { return }
+    if is_fp == 0 {
+        if dloc < 1000 and sloc < 1000 {
+            e_u32(code, rv_mv(dloc, sloc))
+        } elif dloc < 1000 {
+            rv_sp_ld_gpr(code, dloc, (sloc - 1000) * 8, dloc)
+        } elif sloc < 1000 {
+            rv_sp_sd_gpr(code, sloc, (dloc - 1000) * 8, 7)
+        } else {
+            rv_sp_ld_gpr(code, 6, (sloc - 1000) * 8, 6)
+            rv_sp_sd_gpr(code, 6, (dloc - 1000) * 8, 7)
+        }
+    } else {
+        if dloc < 1000 and sloc < 1000 {
+            e_u32(code, rv_fmv_d(dloc, sloc))
+        } elif dloc < 1000 {
+            rv_sp_fld(code, dloc, (sloc - 1000) * 8, 5)
+        } elif sloc < 1000 {
+            rv_sp_fsd(code, sloc, (dloc - 1000) * 8, 5)
+        } else {
+            rv_sp_fld(code, 30, (sloc - 1000) * 8, 5)
+            rv_sp_fsd(code, 30, (dloc - 1000) * 8, 5)
+        }
+    }
+}
+
+pure fn rv_emit_parallel_copies(ec: EmitCtx, code: bytes, is_fp: int, n: int) {
+    if n <= 0 { return }
+    # Remove self-copies
+    rem = 0
+    for i in 0..n {
+        d = ec.pcopy_buf[i * 2]
+        s = ec.pcopy_buf[(i * 2) + 1]
+        if d != s {
+            ints_set(ec.pcopy_buf, rem * 2, d)
+            ints_set(ec.pcopy_buf, (rem * 2) + 1, s)
+            rem += 1
+        }
+    }
+    scratch = 5
+    if is_fp == 1 { scratch = 31 }
+    for rem > 0 {
+        # Find a copy whose destination is not read as any remaining source
+        ready = -1
+        for i in 0..rem {
+            d = ec.pcopy_buf[i * 2]
+            used = 0
+            for j in 0..rem {
+                if ec.pcopy_buf[(j * 2) + 1] == d {
+                    used = 1
+                    break
+                }
+            }
+            if used == 0 {
+                ready = i
+                break
+            }
+        }
+        if ready >= 0 {
+            rv_copy_loc(code, is_fp, ec.pcopy_buf[ready * 2], ec.pcopy_buf[(ready * 2) + 1])
+            last = rem - 1
+            if ready != last {
+                ints_set(ec.pcopy_buf, ready * 2, ec.pcopy_buf[last * 2])
+                ints_set(ec.pcopy_buf, (ready * 2) + 1, ec.pcopy_buf[(last * 2) + 1])
+            }
+            rem = last
+        } else {
+            # Break cycle by saving src[0] into scratch
+            s0 = ec.pcopy_buf[1]
+            rv_copy_loc(code, is_fp, scratch, s0)
+            for j in 0..rem {
+                if ec.pcopy_buf[(j * 2) + 1] == s0 {
+                    ints_set(ec.pcopy_buf, (j * 2) + 1, scratch)
+                }
+            }
+        }
+    }
+}
+
+pure fn rv_emit_phi_copies_for_edge(ir: SSA, ec: EmitCtx, code: bytes, pred_b: int, succ_b: int) {
+    for pass_fp in 0..2 {
+        nc = 0
+        # Phase 1: reg/spill -> reg/spill copies
+        v = ir.blk_head[succ_b]
+        for v >= 0 and ir.ins_op[v] == OP_PHI() {
+            if ty_is_fp(ir.ins_ty[v]) == pass_fp {
+                dloc = -1
+                if ir.val_reg[v] >= 0 { dloc = ir.val_reg[v] }
+                elif ir.val_spill[v] >= 0 { dloc = 1000 + ir.val_spill[v] }
+                if dloc >= 0 {
+                    pbase = ir.ins_a[v]
+                    pcnt = ir.ins_b[v]
+                    for k in 0..pcnt {
+                        if ir.arg_pool[pbase + (k * 2)] == pred_b {
+                            sv = ir.arg_pool[pbase + (k * 2) + 1]
+                            sloc = -1
+                            if ir.val_reg[sv] >= 0 { sloc = ir.val_reg[sv] }
+                            elif ir.val_spill[sv] >= 0 { sloc = 1000 + ir.val_spill[sv] }
+                            if sloc >= 0 and sloc != dloc {
+                                if nc >= MAX_VARS() { ints_set(ir.meta, 9, 9016); return }
+                                ints_set(ec.pcopy_buf, nc * 2, dloc)
+                                ints_set(ec.pcopy_buf, (nc * 2) + 1, sloc)
+                                nc += 1
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            v = ir.ins_next[v]
+        }
+        rv_emit_parallel_copies(ec, code, pass_fp, nc)
+        # Phase 2: constant incoming phi values (never clobbered by Phase 1)
+        v = ir.blk_head[succ_b]
+        for v >= 0 and ir.ins_op[v] == OP_PHI() {
+            if ty_is_fp(ir.ins_ty[v]) == pass_fp {
+                pbase = ir.ins_a[v]
+                pcnt = ir.ins_b[v]
+                for k in 0..pcnt {
+                    if ir.arg_pool[pbase + (k * 2)] == pred_b {
+                        sv = ir.arg_pool[pbase + (k * 2) + 1]
+                        if ir.val_reg[sv] < 0 and ir.val_spill[sv] < 0 {
+                            if pass_fp == 0 and ir.ins_op[sv] == OP_CONST_I64() {
+                                rd = rv_dst_gpr(ir, v)
+                                rv_mov_imm64(code, rd, ir.ins_imm[sv])
+                                rv_commit_gpr(ir, code, v, rd)
+                            } elif pass_fp == 1 and ir.ins_op[sv] == OP_CONST_F64() {
+                                fd = rv_dst_fpr(ir, v)
+                                rv_mov_imm64(code, 5, ir.ins_imm[sv])
+                                e_u32(code, rv_fmv_d_x(fd, 5))
+                                rv_commit_fpr(ir, code, v, fd)
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+            v = ir.ins_next[v]
+        }
+    }
+}
+
+# ---- Tree-Shake Scanner (0 B unused runtime on minimal hello!) ----
+pure fn rv_scan_needs(ir: SSA) {
+    ints_set(ir.meta, 12, 0)
+    ints_set(ir.meta, 13, 0)
+    ints_set(ir.meta, 14, 0)
+    ints_set(ir.meta, 15, 0)
+    ints_set(ir.meta, 17, 0)
+    ints_set(ir.meta, 23, 0)
+    ints_set(ir.meta, 24, 0)
+    nblks = ir.meta[1]
+    for b in 0..nblks {
+        bf = ir.blk_fn[b]
+        if bf < 0 or ir.fn_code_off[bf] != -2 { continue }
+        if ir.blk_term_op[b] == TERM_TRAP() { ints_set(ir.meta, 14, 1) }
+        v = ir.blk_head[b]
+        for v >= 0 {
+            op = ir.ins_op[v]
+            if op == OP_BYTES_NEW() or op == OP_INTS_NEW() {
+                ints_set(ir.meta, 12, 1)
+                ints_set(ir.meta, 14, 1)
+            } elif op == OP_ARENA_ENTER() or op == OP_ARENA_EXIT() {
+                ints_set(ir.meta, 12, 1)
+                ints_set(ir.meta, 14, 1)
+                ints_set(ir.meta, 23, 1)
+            } elif op == OP_PRINT_INT() {
+                ints_set(ir.meta, 13, 1)
+            } elif op == OP_PRINT_F64() {
+                ints_set(ir.meta, 15, 1)
+            } elif op == OP_COUNT_BITSET128() {
+                ints_set(ir.meta, 17, 1)
+            } elif op == OP_AXPY_I64() {
+                ints_set(ir.meta, 24, ir.meta[24] | 1)
+            } elif op == OP_AXPY_F64() {
+                ints_set(ir.meta, 24, ir.meta[24] | 2)
+            } elif op == OP_DOT_I64() {
+                ints_set(ir.meta, 24, ir.meta[24] | 4)
+            } elif op == OP_BYTES_GET() or op == OP_BYTES_SET() or op == OP_INTS_GET() or op == OP_INTS_SET() or op == OP_STR_GET() or op == OP_CHK_IDX() or op == OP_SDIV() or op == OP_SREM() {
+                ints_set(ir.meta, 14, 1)
+            }
+            v = ir.ins_next[v]
+        }
+    }
+}
+
+# ---- Checked Direct JAL Helper (Fail-Closed 9018 on +/- 1 MiB Overflow) ----
+pure fn rv_emit_jal_checked(ir: SSA, code: bytes, rd: int, target_off: int) {
+    delta = target_off - len(code)
+    if delta < -1048576 or delta > 1048574 {
+        ints_set(ir.meta, 9, 9018)
+        e_u32(code, rv_addi(0, 0, 0))
+        return
+    }
+    e_u32(code, rv_j(rd, delta))
+}
+
+# ---- Tree-Shaken RISC-V 64 Runtime Helpers (0 B on minimal hello!) ----
+# ec.ec_st[3] = _rt_rv_print_int, [4] = _rt_rv_print_f64, [5] = _rt_rv_alloc_buf,
+# [6] = _rt_rv_trap, [7] = _rt_rv_count_bitset128
+pure fn rv_emit_rt_helpers(ir: SSA, ec: EmitCtx, code: bytes) {
+    dbg_traps = ir.meta[25]
+    # 1. _rt_rv_trap(a0 = exit_code[, a1 = line]) -> [stderr "trap <code> at line <line>\n" if --debug-traps] + SYS_exit_group (94)
+    if ir.meta[14] == 1 {
+        ints_set(ec.ec_st, 6, len(code))
+        if dbg_traps != 0 {
+            e_u32(code, rv_addi(2, 2, -80))
+            e_u32(code, rv_mv(9, 10))               # s1 = code
+            e_u32(code, rv_mv(18, 11))              # s2 = line
+            e_u32(code, rv_addi(5, 2, 79))          # t0 = sp + 79
+            e_u32(code, rv_addi(6, 0, 10))          # '\n'
+            e_u32(code, rv_sb(6, 5, 0))
+            e_u32(code, rv_addi(7, 0, 10))          # t2 = 10
+            e_u32(code, rv_mv(10, 18))              # format line
+            l_rvln = len(code)
+            e_u32(code, rv_remu(12, 10, 7))
+            e_u32(code, rv_divu(10, 10, 7))
+            e_u32(code, rv_addi(12, 12, 48))
+            e_u32(code, rv_addi(5, 5, -1))
+            e_u32(code, rv_sb(12, 5, 0))
+            e_u32(code, rv_bne(10, 0, l_rvln - len(code)))
+            # " at line " (9 bytes, 100% aligned byte stores!)
+            e_u32(code, rv_addi(5, 5, -9))
+            e_u32(code, rv_addi(6, 0, 32));  e_u32(code, rv_sb(6, 5, 0))
+            e_u32(code, rv_addi(6, 0, 97));  e_u32(code, rv_sb(6, 5, 1))
+            e_u32(code, rv_addi(6, 0, 116)); e_u32(code, rv_sb(6, 5, 2))
+            e_u32(code, rv_addi(6, 0, 32));  e_u32(code, rv_sb(6, 5, 3))
+            e_u32(code, rv_addi(6, 0, 108)); e_u32(code, rv_sb(6, 5, 4))
+            e_u32(code, rv_addi(6, 0, 105)); e_u32(code, rv_sb(6, 5, 5))
+            e_u32(code, rv_addi(6, 0, 110)); e_u32(code, rv_sb(6, 5, 6))
+            e_u32(code, rv_addi(6, 0, 101)); e_u32(code, rv_sb(6, 5, 7))
+            e_u32(code, rv_addi(6, 0, 32));  e_u32(code, rv_sb(6, 5, 8))
+            e_u32(code, rv_mv(10, 9))               # format code
+            l_rvcd = len(code)
+            e_u32(code, rv_remu(12, 10, 7))
+            e_u32(code, rv_divu(10, 10, 7))
+            e_u32(code, rv_addi(12, 12, 48))
+            e_u32(code, rv_addi(5, 5, -1))
+            e_u32(code, rv_sb(12, 5, 0))
+            e_u32(code, rv_bne(10, 0, l_rvcd - len(code)))
+            # "trap " (5 bytes)
+            e_u32(code, rv_addi(5, 5, -5))
+            e_u32(code, rv_addi(6, 0, 116)); e_u32(code, rv_sb(6, 5, 0))
+            e_u32(code, rv_addi(6, 0, 114)); e_u32(code, rv_sb(6, 5, 1))
+            e_u32(code, rv_addi(6, 0, 97));  e_u32(code, rv_sb(6, 5, 2))
+            e_u32(code, rv_addi(6, 0, 112)); e_u32(code, rv_sb(6, 5, 3))
+            e_u32(code, rv_addi(6, 0, 32));  e_u32(code, rv_sb(6, 5, 4))
+            # SYS_write(2, t0, (sp+80)-t0)
+            e_u32(code, rv_addi(10, 0, 2))
+            e_u32(code, rv_mv(11, 5))
+            e_u32(code, rv_addi(12, 2, 80))
+            e_u32(code, rv_sub(12, 12, 5))
+            e_u32(code, rv_addi(17, 0, 64))
+            e_u32(code, rv_ecall())
+            e_u32(code, rv_mv(10, 9))
+        }
+        e_u32(code, rv_addi(17, 0, 94))
+        e_u32(code, rv_ecall())
+    }
+
+    # 2. _rt_rv_alloc_buf(a0 = n_elems, a1 = elem_sz) -> a0 = hdr* ({ptr, len}) via Linux SYS_mmap (222)
+    if ir.meta[12] == 1 {
+        ints_set(ec.ec_st, 5, len(code))
+        # Red-Team C1: reject negative OR >= 2^50 n_elems (blocks n_elems * 8 + 16 + 4095 wrap -> trap 104!)
+        e_u32(code, rv_srli(5, 10, 50))
+        b_neg = len(code)
+        e_u32(code, 0)
+        # Preserve s1(9), s2(18), ra(1) on 32B frame
+        e_u32(code, rv_addi(2, 2, -32))
+        e_u32(code, rv_sd(1, 2, 0))
+        e_u32(code, rv_sd(9, 2, 8))
+        e_u32(code, rv_sd(18, 2, 16))
+        if dbg_traps != 0 { e_u32(code, rv_sd(13, 2, 24)) }
+        e_u32(code, rv_mv(9, 10))               # s1 = n_elems
+        e_u32(code, rv_mul(18, 10, 11))         # s2 = byte_len = n * elem_sz
+        # total = 16 + byte_len (aligned up to 4096)
+        e_u32(code, rv_addi(11, 18, 16))
+        rv_mov_imm64(code, 5, 4095)
+        e_u32(code, rv_add(11, 11, 5))
+        e_u32(code, rv_xori(5, 5, -1))
+        e_u32(code, rv_and(11, 11, 5))          # a1 = len
+        e_u32(code, rv_addi(10, 0, 0))          # a0 = addr = NULL
+        e_u32(code, rv_addi(12, 0, 3))          # a2 = PROT_READ | PROT_WRITE
+        e_u32(code, rv_addi(13, 0, 0x22))       # a3 = MAP_PRIVATE | MAP_ANONYMOUS
+        e_u32(code, rv_addi(14, 0, -1))         # a4 = fd = -1
+        e_u32(code, rv_addi(15, 0, 0))          # a5 = offset = 0
+        e_u32(code, rv_addi(17, 0, 222))        # a7 = SYS_mmap
+        e_u32(code, rv_ecall())
+        # Red-Team M4: exact Linux syscall ABI error check: (uint64)a0 >= (uint64)-4095 -> trap 104
+        rv_mov_imm64(code, 5, -4095)
+        b_ok = len(code)
+        e_u32(code, 0)
+        if dbg_traps != 0 { e_u32(code, rv_ld(11, 2, 24)) }
+        e_u32(code, rv_addi(10, 0, 104))
+        rv_emit_jal_checked(ir, code, 0, ec.ec_st[6])
+        p_u32(code, b_ok, rv_bltu(10, 5, len(code) - b_ok))
+        # hdr[0] = hdr + 16 (data ptr), hdr[8] = n_elems
+        e_u32(code, rv_addi(5, 10, 16))
+        e_u32(code, rv_sd(5, 10, 0))
+        e_u32(code, rv_sd(9, 10, 8))
+        e_u32(code, rv_ld(1, 2, 0))
+        e_u32(code, rv_ld(9, 2, 8))
+        e_u32(code, rv_ld(18, 2, 16))
+        e_u32(code, rv_addi(2, 2, 32))
+        e_u32(code, rv_ret())
+        l_neg = len(code)
+        p_u32(code, b_neg, rv_bne(5, 0, l_neg - b_neg))
+        if dbg_traps != 0 { e_u32(code, rv_mv(11, 13)) }
+        e_u32(code, rv_addi(10, 0, 104))
+        rv_emit_jal_checked(ir, code, 0, ec.ec_st[6])
+    }
+
+    # 2b. Wave 26K: Scoped zero-leak `arena N { ... }` helpers (0 B when unused!)
+    if ir.meta[23] == 1 {
+        # _rt_rv_arena_enter(a0 = budget) -> a0 = ah
+        ints_set(ec.ec_st, 16, len(code))
+        e_u32(code, rv_addi(5, 10, -1))
+        e_u32(code, rv_srli(5, 5, 27))
+        b_aeb = len(code)
+        e_u32(code, 0)
+        e_u32(code, rv_addi(2, 2, -16))
+        e_u32(code, rv_sd(1, 2, 0))
+        e_u32(code, rv_sd(9, 2, 8))
+        e_u32(code, rv_mv(9, 10))
+        e_u32(code, rv_addi(10, 9, 16))
+        e_u32(code, rv_addi(11, 0, 1))
+        rv_emit_jal_checked(ir, code, 1, ec.ec_st[5])
+        e_u32(code, rv_addi(5, 0, 32))
+        e_u32(code, rv_sd(5, 10, 0))
+        e_u32(code, rv_addi(6, 9, 32))
+        e_u32(code, rv_sd(6, 10, 8))
+        rv_mov_imm64(code, 7, 4095)
+        e_u32(code, rv_add(6, 6, 7))
+        e_u32(code, rv_xori(7, 7, -1))
+        e_u32(code, rv_and(6, 6, 7))
+        e_u32(code, rv_sd(6, 10, 16))
+        e_u32(code, rv_ld(1, 2, 0))
+        e_u32(code, rv_ld(9, 2, 8))
+        e_u32(code, rv_addi(2, 2, 16))
+        e_u32(code, rv_ret())
+        p_u32(code, b_aeb, rv_bne(5, 0, len(code) - b_aeb))
+        if dbg_traps != 0 { e_u32(code, rv_mv(11, 13)) }
+        e_u32(code, rv_addi(10, 0, 104))
+        rv_emit_jal_checked(ir, code, 0, ec.ec_st[6])
+
+        # _rt_rv_arena_alloc(a0 = ah, a1 = byte_size, a2 = elem_count) -> a0 = hdr
+        ints_set(ec.ec_st, 17, len(code))
+        e_u32(code, rv_srli(5, 12, 30))
+        b_aab = len(code)
+        e_u32(code, 0)
+        e_u32(code, rv_addi(5, 11, 31))
+        e_u32(code, rv_srli(5, 5, 4))
+        e_u32(code, rv_slli(5, 5, 4))
+        e_u32(code, rv_ld(6, 10, 0))
+        e_u32(code, rv_ld(7, 10, 8))
+        e_u32(code, rv_add(28, 6, 5))
+        b_aao = len(code)
+        e_u32(code, 0)
+        e_u32(code, rv_sd(28, 10, 0))
+        e_u32(code, rv_add(10, 10, 6))
+        e_u32(code, rv_addi(29, 10, 16))
+        e_u32(code, rv_sd(29, 10, 0))
+        e_u32(code, rv_sd(12, 10, 8))
+        e_u32(code, rv_ret())
+        l_rv_atrp = len(code)
+        p_u32(code, b_aab, rv_bne(5, 0, l_rv_atrp - b_aab))
+        p_u32(code, b_aao, rv_bltu(7, 28, l_rv_atrp - b_aao))
+        if dbg_traps != 0 { e_u32(code, rv_mv(11, 13)) }
+        e_u32(code, rv_addi(10, 0, 104))
+        rv_emit_jal_checked(ir, code, 0, ec.ec_st[6])
+
+        # _rt_rv_arena_exit(a0 = ah) -> SYS_munmap(215)
+        ints_set(ec.ec_st, 18, len(code))
+        e_u32(code, rv_ld(11, 10, 16))
+        e_u32(code, rv_addi(17, 0, 215))
+        e_u32(code, rv_ecall())
+        e_u32(code, rv_ret())
+    }
+
+    # 2c. Wave 26M: Tree-shaken counted-loop vector/unrolled kernels (`0 B` when unused!)
+    if (ir.meta[24] & 1) != 0 {
+        ints_set(ec.ec_st, 19, len(code))
+        b_rad = len(code); e_u32(code, 0)
+        e_u32(code, rv_slli(5, 11, 3)); e_u32(code, rv_add(10, 10, 5))
+        e_u32(code, rv_slli(5, 13, 3)); e_u32(code, rv_add(12, 12, 5))
+        l_ral = len(code)
+        e_u32(code, rv_ld(5, 10, 0))
+        e_u32(code, rv_ld(6, 12, 0))
+        e_u32(code, rv_mul(6, 6, 14))
+        e_u32(code, rv_add(5, 5, 6))
+        e_u32(code, rv_sd(5, 10, 0))
+        e_u32(code, rv_addi(10, 10, 8))
+        e_u32(code, rv_addi(12, 12, 8))
+        e_u32(code, rv_addi(15, 15, -1))
+        e_u32(code, rv_bne(15, 0, l_ral - len(code)))
+        p_u32(code, b_rad, rv_bge(0, 15, len(code) - b_rad))
+        e_u32(code, rv_ret())
+    }
+    if (ir.meta[24] & 2) != 0 {
+        ints_set(ec.ec_st, 20, len(code))
+        b_rfd = len(code); e_u32(code, 0)
+        e_u32(code, rv_slli(5, 11, 3)); e_u32(code, rv_add(10, 10, 5))
+        e_u32(code, rv_slli(5, 13, 3)); e_u32(code, rv_add(12, 12, 5))
+        l_rfl = len(code)
+        e_u32(code, rv_fld(11, 10, 0))
+        e_u32(code, rv_fld(12, 12, 0))
+        e_u32(code, rv_fmadd_d(11, 12, 10, 11))
+        e_u32(code, rv_fsd(11, 10, 0))
+        e_u32(code, rv_addi(10, 10, 8))
+        e_u32(code, rv_addi(12, 12, 8))
+        e_u32(code, rv_addi(14, 14, -1))
+        e_u32(code, rv_bne(14, 0, l_rfl - len(code)))
+        p_u32(code, b_rfd, rv_bge(0, 14, len(code) - b_rfd))
+        e_u32(code, rv_ret())
+    }
+    if (ir.meta[24] & 4) != 0 {
+        ints_set(ec.ec_st, 21, len(code))
+        e_u32(code, rv_addi(7, 0, 0))
+        b_rdd = len(code); e_u32(code, 0)
+        e_u32(code, rv_slli(5, 11, 3)); e_u32(code, rv_add(10, 10, 5))
+        e_u32(code, rv_slli(5, 13, 3)); e_u32(code, rv_add(12, 12, 5))
+        l_rdl = len(code)
+        e_u32(code, rv_ld(5, 10, 0))
+        e_u32(code, rv_ld(6, 12, 0))
+        e_u32(code, rv_mul(5, 5, 6))
+        e_u32(code, rv_add(7, 7, 5))
+        e_u32(code, rv_addi(10, 10, 8))
+        e_u32(code, rv_addi(12, 12, 8))
+        e_u32(code, rv_addi(14, 14, -1))
+        e_u32(code, rv_bne(14, 0, l_rdl - len(code)))
+        p_u32(code, b_rdd, rv_bge(0, 14, len(code) - b_rdd))
+        e_u32(code, rv_mv(10, 7))
+        e_u32(code, rv_ret())
+    }
+
+    # 3. _rt_rv_print_int(a0 = signed int64) -> prints decimal + '\n' to fd 1 via SYS_write (64)
+    if ir.meta[13] == 1 {
+        ints_set(ec.ec_st, 3, len(code))
+        e_u32(code, rv_addi(2, 2, -48))
+        # t0(5) = write ptr = sp + 47, t1(6) = is_neg (0/1), t2(7) = 10
+        e_u32(code, rv_addi(5, 2, 47))
+        e_u32(code, rv_addi(11, 0, 10))
+        e_u32(code, rv_sb(11, 5, 0))            # trailing '\n'
+        e_u32(code, rv_addi(6, 0, 0))
+        e_u32(code, rv_addi(7, 0, 10))
+        b_pos = len(code)
+        e_u32(code, 0)
+        e_u32(code, rv_addi(6, 0, 1))
+        e_u32(code, rv_sub(10, 0, 10))          # unsigned magnitude even for INT64_MIN!
+        p_u32(code, b_pos, rv_bge(10, 0, len(code) - b_pos))
+        l_dig = len(code)
+        e_u32(code, rv_remu(12, 10, 7))
+        e_u32(code, rv_divu(10, 10, 7))
+        e_u32(code, rv_addi(12, 12, 48))
+        e_u32(code, rv_addi(5, 5, -1))
+        e_u32(code, rv_sb(12, 5, 0))
+        e_u32(code, rv_bne(10, 0, l_dig - len(code)))
+        b_nsgn = len(code)
+        e_u32(code, 0)
+        e_u32(code, rv_addi(12, 0, 45))         # '-'
+        e_u32(code, rv_addi(5, 5, -1))
+        e_u32(code, rv_sb(12, 5, 0))
+        p_u32(code, b_nsgn, rv_beq(6, 0, len(code) - b_nsgn))
+        # SYS_write(1, t0, (sp + 48) - t0)
+        e_u32(code, rv_addi(10, 0, 1))
+        e_u32(code, rv_mv(11, 5))
+        e_u32(code, rv_addi(12, 2, 48))
+        e_u32(code, rv_sub(12, 12, 5))
+        e_u32(code, rv_addi(17, 0, 64))
+        e_u32(code, rv_ecall())
+        e_u32(code, rv_addi(2, 2, 48))
+        e_u32(code, rv_ret())
+    }
+
+    # 4. _rt_rv_print_f64(fa0 = double) -> prints nan/inf/-inf or %.6f + '\n' to fd 1
+    if ir.meta[15] == 1 {
+        ints_set(ec.ec_st, 4, len(code))
+        e_u32(code, rv_addi(2, 2, -64))
+        e_u32(code, rv_addi(5, 2, 63))
+        e_u32(code, rv_addi(11, 0, 10))
+        e_u32(code, rv_sb(11, 5, 0))            # '\n'
+        # Sign & IEEE-754 special-value (NaN / +/-Inf) check via fmv.x.d
+        e_u32(code, rv_fmv_x_d(13, 10))
+        e_u32(code, rv_srli(14, 13, 52))
+        e_u32(code, rv_andi(14, 14, 0x7FF))
+        e_u32(code, rv_addi(15, 0, 0x7FF))
+        b_fspec = len(code)
+        e_u32(code, 0)
+        e_u32(code, rv_addi(6, 0, 0))
+        b_fp = len(code)
+        e_u32(code, 0)
+        e_u32(code, rv_addi(6, 0, 1))
+        e_u32(code, rv_fneg_d(10, 10))
+        p_u32(code, b_fp, rv_bge(13, 0, len(code) - b_fp))
+        # scaled = int(fa0 * 1000000.0 + 0.5)
+        rv_mov_imm64(code, 14, 1000000)
+        e_u32(code, rv_fcvt_d_l(29, 14))
+        e_u32(code, rv_fmul_d(10, 10, 29))
+        rv_mov_imm64(code, 14, 0x3FE0000000000000)
+        e_u32(code, rv_fmv_d_x(30, 14))
+        e_u32(code, rv_fadd_d(10, 10, 30))
+        e_u32(code, rv_fcvt_l_d_rtz(10, 10))
+        e_u32(code, rv_addi(7, 0, 10))
+        e_u32(code, rv_addi(14, 0, 6))          # 6 fractional digits
+        l_frac = len(code)
+        e_u32(code, rv_remu(12, 10, 7))
+        e_u32(code, rv_divu(10, 10, 7))
+        e_u32(code, rv_addi(12, 12, 48))
+        e_u32(code, rv_addi(5, 5, -1))
+        e_u32(code, rv_sb(12, 5, 0))
+        e_u32(code, rv_addi(14, 14, -1))
+        e_u32(code, rv_bne(14, 0, l_frac - len(code)))
+        e_u32(code, rv_addi(12, 0, 46))         # '.'
+        e_u32(code, rv_addi(5, 5, -1))
+        e_u32(code, rv_sb(12, 5, 0))
+        l_fint = len(code)
+        e_u32(code, rv_remu(12, 10, 7))
+        e_u32(code, rv_divu(10, 10, 7))
+        e_u32(code, rv_addi(12, 12, 48))
+        e_u32(code, rv_addi(5, 5, -1))
+        e_u32(code, rv_sb(12, 5, 0))
+        e_u32(code, rv_bne(10, 0, l_fint - len(code)))
+        b_fns = len(code)
+        e_u32(code, 0)
+        e_u32(code, rv_addi(12, 0, 45))
+        e_u32(code, rv_addi(5, 5, -1))
+        e_u32(code, rv_sb(12, 5, 0))
+        l_fwrite = len(code)
+        p_u32(code, b_fns, rv_beq(6, 0, l_fwrite - b_fns))
+        e_u32(code, rv_addi(10, 0, 1))
+        e_u32(code, rv_mv(11, 5))
+        e_u32(code, rv_addi(12, 2, 64))
+        e_u32(code, rv_sub(12, 12, 5))
+        e_u32(code, rv_addi(17, 0, 64))
+        e_u32(code, rv_ecall())
+        e_u32(code, rv_addi(2, 2, 64))
+        e_u32(code, rv_ret())
+        # Red-Team M6: NaN / +Inf / -Inf formatting
+        l_fspec = len(code)
+        p_u32(code, b_fspec, rv_beq(14, 15, l_fspec - b_fspec))
+        e_u32(code, rv_slli(14, 13, 12))        # non-zero mantissa => NaN
+        b_finf = len(code)
+        e_u32(code, 0)
+        e_u32(code, rv_addi(12, 0, 110))        # 'n'
+        e_u32(code, rv_sb(12, 5, -1))
+        e_u32(code, rv_addi(12, 0, 97))         # 'a'
+        e_u32(code, rv_sb(12, 5, -2))
+        e_u32(code, rv_addi(12, 0, 110))        # 'n'
+        e_u32(code, rv_sb(12, 5, -3))
+        e_u32(code, rv_addi(5, 5, -3))
+        e_u32(code, rv_j(0, l_fwrite - len(code)))
+        l_finf = len(code)
+        p_u32(code, b_finf, rv_beq(14, 0, l_finf - b_finf))
+        e_u32(code, rv_addi(12, 0, 102))        # 'f'
+        e_u32(code, rv_sb(12, 5, -1))
+        e_u32(code, rv_addi(12, 0, 110))        # 'n'
+        e_u32(code, rv_sb(12, 5, -2))
+        e_u32(code, rv_addi(12, 0, 105))        # 'i'
+        e_u32(code, rv_sb(12, 5, -3))
+        e_u32(code, rv_addi(5, 5, -3))
+        e_u32(code, rv_bge(13, 0, l_fwrite - len(code)))
+        e_u32(code, rv_addi(12, 0, 45))         # '-'
+        e_u32(code, rv_addi(5, 5, -1))
+        e_u32(code, rv_sb(12, 5, 0))
+        e_u32(code, rv_j(0, l_fwrite - len(code)))
+    }
+
+    # 5. _rt_rv_count_bitset128(a0=ptr, a1=start, a2=end, a3=lo_mask, a4=hi_mask) -> a0=count
+    if ir.meta[17] == 1 {
+        ints_set(ec.ec_st, 7, len(code))
+        e_u32(code, rv_addi(15, 0, 0))          # a5 = acc = 0
+        # Red-Team H2: signed start >= end guard BEFORE pointer addition (blocks negative end wrap OOB!)
+        b_cb_empty = len(code)
+        e_u32(code, 0)
+        e_u32(code, rv_add(5, 10, 11))          # t0 = ptr + start
+        e_u32(code, rv_add(6, 10, 12))          # t1 = ptr + end
+        l_cb_lp = len(code)
+        e_u32(code, rv_lbu(7, 5, 0))            # t2 = byte (0..255)
+        e_u32(code, rv_sltiu(16, 7, 128))       # a6 = (byte < 128)
+        e_u32(code, rv_srli(17, 7, 6))          # a7 = bit 6 (0 or 1 for <128)
+        e_u32(code, rv_andi(17, 17, 1))
+        e_u32(code, rv_sub(17, 0, 17))          # a7 = 0 or -1
+        e_u32(code, rv_xor(10, 14, 13))         # a0 = hi ^ lo
+        e_u32(code, rv_and(10, 10, 17))
+        e_u32(code, rv_xor(10, 10, 13))         # a0 = (bit6 ? hi : lo)
+        e_u32(code, rv_srl(10, 10, 7))          # RV64 srl masks shift amt by & 63!
+        e_u32(code, rv_and(10, 10, 16))         # bit0 & (byte < 128)
+        e_u32(code, rv_add(15, 15, 10))
+        e_u32(code, rv_addi(5, 5, 1))
+        e_u32(code, rv_bltu(5, 6, l_cb_lp - len(code)))
+        p_u32(code, b_cb_empty, rv_bge(11, 12, len(code) - b_cb_empty))
+        e_u32(code, rv_mv(10, 15))
+        e_u32(code, rv_ret())
+    }
+}
+
+# ---- Emit Short Branch Over JAL x0 (Full +/- 1 MiB Inter-Block Range!) ----
+# f3: 0=BEQ, 1=BNE, 4=BLT, 5=BGE; inverts cond (f3 ^ 1) to skip the 4-byte JAL!
+pure fn rv_emit_cond_jmp(ir: SSA, ec: EmitCtx, code: bytes, f3: int, ra: int, rb: int, tgt_blk: int) {
+    e_u32(code, rv_b(8, rb, ra, f3 ^ 1))
+    add_br_patch(ir, ec, len(code), tgt_blk, 0, 0)
+    e_u32(code, 0)
+}
+
+# ---- Emit One Function on RISC-V 64 ----
+pure fn rv_emit_fn(ir: SSA, ec: EmitCtx, code: bytes, fid: int) {
+    s2_regalloc_fn_arch(ir, fid, 2)
+    if ir.meta[9] != 0 { return }
+    cs_gpr = ir.bwork2[0]
+    cs_fpr = ir.bwork2[1]
+    spill_cnt = ir.bwork2[2]
+    has_calls = ir.bwork2[3]
+    cnt = ir.bwork2[4]
+    if cnt <= 0 { return }
+
+    # Exact per-value use count in ir.work4[v] across all blocks of fid
+    for bi in 0..cnt {
+        b = ir.bwork1[bi]
+        v = ir.blk_head[b]
+        for v >= 0 {
+            ints_set(ir.work4, v, 0)
+            v = ir.ins_next[v]
+        }
+    }
+    for bi in 0..cnt {
+        b = ir.bwork1[bi]
+        v = ir.blk_head[b]
+        for v >= 0 {
+            op = ir.ins_op[v]
+            if op == OP_PHI() {
+                pb = ir.ins_a[v]; pc = ir.ins_b[v]
+                for k in 0..pc {
+                    u = ir.arg_pool[pb + (k * 2) + 1]
+                    if u >= 0 { ints_set(ir.work4, u, ir.work4[u] + 1) }
+                }
+            } elif op_uses_arg_pool(op) == 1 {
+                ab = ir.ins_a[v]; ac = ir.ins_b[v]
+                for k in 0..ac {
+                    u = ir.arg_pool[ab + k]
+                    if u >= 0 { ints_set(ir.work4, u, ir.work4[u] + 1) }
+                }
+            } else {
+                a = ir.ins_a[v]; bb = ir.ins_b[v]; c = ir.ins_c[v]
+                if a >= 0 { ints_set(ir.work4, a, ir.work4[a] + 1) }
+                if bb >= 0 { ints_set(ir.work4, bb, ir.work4[bb] + 1) }
+                if c >= 0 { ints_set(ir.work4, c, ir.work4[c] + 1) }
+            }
+            v = ir.ins_next[v]
+        }
+        top = ir.blk_term_op[b]
+        if (top == TERM_BR() or top == TERM_RET()) and ir.blk_term_cond[b] >= 0 {
+            u = ir.blk_term_cond[b]
+            ints_set(ir.work4, u, ir.work4[u] + 1)
+        }
+    }
+
+    is_main = 0
+    if fid == ir.meta[8] { is_main = 1 }
+
+    nc_gpr = 0
+    nc_fpr = 0
+    if is_main == 0 {
+        for r in 0..32 {
+            if (cs_gpr & (1 << r)) != 0 { nc_gpr += 1 }
+            if (cs_fpr & (1 << r)) != 0 { nc_fpr += 1 }
+        }
+    }
+    need_frame = 0
+    save_ra = 0
+    if is_main == 0 and has_calls == 1 { save_ra = 1 }
+    if spill_cnt > 0 or nc_gpr > 0 or nc_fpr > 0 or save_ra == 1 { need_frame = 1 }
+    frame_sz = 0
+    if need_frame == 1 {
+        total_slots = spill_cnt + save_ra + nc_gpr + nc_fpr
+        frame_sz = ((total_slots * 8) + 15) & (~15)
+    }
+
+    ints_set(ir.fn_code_off, fid, len(code))
+
+    # ---- Prologue (16-byte aligned sp; 0 instructions for leaf functions!) ----
+    if need_frame == 1 {
+        rv_add_sp(code, 0 - frame_sz)
+        slot_off = spill_cnt * 8
+        if save_ra == 1 {
+            rv_sp_sd_gpr(code, 1, slot_off, 5)
+            slot_off += 8
+        }
+        if is_main == 0 {
+            for r in 0..32 {
+                if (cs_gpr & (1 << r)) != 0 {
+                    rv_sp_sd_gpr(code, r, slot_off, 5)
+                    slot_off += 8
+                }
+            }
+            for r in 0..32 {
+                if (cs_fpr & (1 << r)) != 0 {
+                    rv_sp_fsd(code, r, slot_off, 5)
+                    slot_off += 8
+                }
+            }
+        }
+    }
+
+    # Move incoming LP64D ABI args (a0..a7 = 10..17, fa0..fa7 = 10..17) + stack args (>8 GPR/FP) via parallel copy
+    entry_b = ir.fn_entry_blk[fid]
+    frame_words = frame_sz / 8
+    n_stk_in = 0
+    gc_p = 0
+    fc_p = 0
+    vc = ir.blk_head[entry_b]
+    for vc >= 0 {
+        if ir.ins_op[vc] == OP_PARAM() {
+            if ty_is_rec(ir.ins_ty[vc]) == 1 { ints_set(ir.meta, 9, 9011); return }
+            if ty_is_fp(ir.ins_ty[vc]) == 0 {
+                if gc_p >= 8 { n_stk_in += 1 }
+                gc_p += 1
+            } else {
+                if fc_p >= 8 { n_stk_in += 1 }
+                fc_p += 1
+            }
+        }
+        vc = ir.ins_next[vc]
+    }
+    if n_stk_in > 32 { ints_set(ir.meta, 9, 9010); return }
+    for pass_fp in 0..2 {
+        nc_p = 0
+        gpr_i = 0
+        fp_i = 0
+        stk_i = 0
+        vp = ir.blk_head[entry_b]
+        for vp >= 0 {
+            if ir.ins_op[vp] == OP_PARAM() {
+                p_fp = ty_is_fp(ir.ins_ty[vp])
+                sloc = -1
+                if p_fp == 0 {
+                    if gpr_i < 8 { sloc = 10 + gpr_i }
+                    else { sloc = 1000 + frame_words + stk_i; stk_i += 1 }
+                    gpr_i += 1
+                } else {
+                    if fp_i < 8 { sloc = 10 + fp_i }
+                    else { sloc = 1000 + frame_words + stk_i; stk_i += 1 }
+                    fp_i += 1
+                }
+                if p_fp == pass_fp {
+                    dloc = -1
+                    if ir.val_reg[vp] >= 0 { dloc = ir.val_reg[vp] }
+                    elif ir.val_spill[vp] >= 0 { dloc = 1000 + ir.val_spill[vp] }
+                    if ir.work4[vp] > 0 and dloc >= 0 and dloc != sloc {
+                        if nc_p >= MAX_VARS() { ints_set(ir.meta, 9, 9016); return }
+                        ints_set(ec.pcopy_buf, nc_p * 2, dloc)
+                        ints_set(ec.pcopy_buf, (nc_p * 2) + 1, sloc)
+                        nc_p += 1
+                    }
+                }
+            }
+            vp = ir.ins_next[vp]
+        }
+        rv_emit_parallel_copies(ec, code, pass_fp, nc_p)
+    }
+
+    # ---- Emit Blocks in RPO Order ----
+    for bi in 0..cnt {
+        b = ir.bwork1[bi]
+        ints_set(ec.blk_off, b, len(code))
+
+        # Check fused integer CMP + TERM_BR when cmp has exact use_cnt == 1 and is last ins in block
+        fused_cmp = -1
+        if ir.blk_term_op[b] == TERM_BR() {
+            cv = ir.blk_term_cond[b]
+            if cv >= 0 and ir.ins_blk[cv] == b and ir.work4[cv] == 1 and ir.ins_next[cv] < 0 {
+                cop = ir.ins_op[cv]
+                if cop >= OP_EQ() and cop <= OP_GE() {
+                    fused_cmp = cv
+                }
+            }
+        }
+
+        v = ir.blk_head[b]
+        for v >= 0 {
+            op = ir.ins_op[v]
+            if op == OP_REC_GET() {
+                ints_set(ir.meta, 9, 9011)
+                return
+            }
+            if op == OP_PHI() or op == OP_PARAM() or op == OP_NOP() or op == OP_REC_NEW() or op == OP_REC_SET() or v == fused_cmp {
+                v = ir.ins_next[v]
+                continue
+            }
+
+            if op == OP_CONST_I64() {
+                rd = rv_dst_gpr(ir, v)
+                rv_mov_imm64(code, rd, ir.ins_imm[v])
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_CONST_F64() {
+                fd = rv_dst_fpr(ir, v)
+                rv_mov_imm64(code, 5, ir.ins_imm[v])
+                e_u32(code, rv_fmv_d_x(fd, 5))
+                rv_commit_fpr(ir, code, v, fd)
+            } elif op == OP_COPY() {
+                if ty_is_fp(ir.ins_ty[v]) == 0 {
+                    ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                    rd = rv_dst_gpr(ir, v)
+                    if rd != ra { e_u32(code, rv_mv(rd, ra)) }
+                    rv_commit_gpr(ir, code, v, rd)
+                } else {
+                    fa = rv_get_fpr(ir, code, ir.ins_a[v], 29)
+                    fd = rv_dst_fpr(ir, v)
+                    if fd != fa { e_u32(code, rv_fmv_d(fd, fa)) }
+                    rv_commit_fpr(ir, code, v, fd)
+                }
+            } elif op == OP_ADD() or op == OP_ADD_W() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                bv = ir.ins_b[v]
+                rd = rv_dst_gpr(ir, v)
+                if ir.ins_op[bv] == OP_CONST_I64() and ir.ins_imm[bv] >= -2048 and ir.ins_imm[bv] <= 2047 {
+                    e_u32(code, rv_addi(rd, ra, ir.ins_imm[bv]))
+                } else {
+                    rb = rv_get_gpr(ir, code, bv, 6)
+                    e_u32(code, rv_add(rd, ra, rb))
+                }
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_SUB() or op == OP_SUB_W() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                rb = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                rd = rv_dst_gpr(ir, v)
+                e_u32(code, rv_sub(rd, ra, rb))
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_MUL() or op == OP_MUL_W() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                rb = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                rd = rv_dst_gpr(ir, v)
+                e_u32(code, rv_mul(rd, ra, rb))
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_UMULH() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                rb = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                rd = rv_dst_gpr(ir, v)
+                e_u32(code, rv_mulhu(rd, ra, rb))
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_MADD_W() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                rb = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                rc = rv_get_gpr(ir, code, ir.ins_c[v], 7)
+                rd = rv_dst_gpr(ir, v)
+                e_u32(code, rv_mul(5, ra, rb))
+                e_u32(code, rv_add(rd, 5, rc))
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_EOR_LSL() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                rb = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                rd = rv_dst_gpr(ir, v)
+                e_u32(code, rv_slli(7, rb, ir.ins_imm[v]))
+                e_u32(code, rv_xor(rd, ra, 7))
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_EOR_ASR() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                rb = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                rd = rv_dst_gpr(ir, v)
+                e_u32(code, rv_srai(7, rb, ir.ins_imm[v]))
+                e_u32(code, rv_xor(rd, ra, 7))
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_SDIV() or op == OP_SREM() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                rb = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                b_rvdz = len(code); e_u32(code, 0)
+                if ir.meta[25] != 0 { rv_mov_imm64(code, 11, ir.ins_flags[v] >> 8) }
+                e_u32(code, rv_addi(10, 0, 102))
+                rv_emit_jal_checked(ir, code, 0, ec.ec_st[6])
+                p_u32(code, b_rvdz, rv_bne(rb, 0, len(code) - b_rvdz))
+                rd = rv_dst_gpr(ir, v)
+                if op == OP_SDIV() { e_u32(code, rv_div(rd, ra, rb)) }
+                else { e_u32(code, rv_rem(rd, ra, rb)) }
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_NEG() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                rd = rv_dst_gpr(ir, v)
+                e_u32(code, rv_sub(rd, 0, ra))
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_AND() or op == OP_OR() or op == OP_XOR() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                rb = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                rd = rv_dst_gpr(ir, v)
+                if op == OP_AND() { e_u32(code, rv_and(rd, ra, rb)) }
+                elif op == OP_OR() { e_u32(code, rv_or(rd, ra, rb)) }
+                else { e_u32(code, rv_xor(rd, ra, rb)) }
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_SHL() or op == OP_ASR() or op == OP_LSR() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                bv = ir.ins_b[v]
+                rd = rv_dst_gpr(ir, v)
+                if ir.ins_op[bv] == OP_CONST_I64() {
+                    sh = ir.ins_imm[bv] & 63
+                    if op == OP_SHL() { e_u32(code, rv_slli(rd, ra, sh)) }
+                    elif op == OP_ASR() { e_u32(code, rv_srai(rd, ra, sh)) }
+                    else { e_u32(code, rv_srli(rd, ra, sh)) }
+                } else {
+                    rb = rv_get_gpr(ir, code, bv, 6)
+                    if op == OP_SHL() { e_u32(code, rv_sll(rd, ra, rb)) }
+                    elif op == OP_ASR() { e_u32(code, rv_sra(rd, ra, rb)) }
+                    else { e_u32(code, rv_srl(rd, ra, rb)) }
+                }
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_BITNOT() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                rd = rv_dst_gpr(ir, v)
+                e_u32(code, rv_xori(rd, ra, -1))
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_NOT() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                rd = rv_dst_gpr(ir, v)
+                e_u32(code, rv_sltiu(rd, ra, 1))
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_CINC() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                rb = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                rd = rv_dst_gpr(ir, v)
+                e_u32(code, rv_sltu(7, 0, rb))
+                e_u32(code, rv_add(rd, ra, 7))
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_SELECT() {
+                # Branchless constant-time select: rd = (cond != 0) ? t : f
+                rcond = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                rt = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                rf = rv_get_gpr(ir, code, ir.ins_c[v], 7)
+                e_u32(code, rv_sltu(5, 0, rcond))
+                e_u32(code, rv_sub(5, 0, 5))            # t0 = -1 if cond != 0 else 0
+                e_u32(code, rv_xor(6, rt, rf))          # t1 = rt ^ rf (safe even if rt==6)
+                e_u32(code, rv_and(6, 6, 5))
+                rd = rv_dst_gpr(ir, v)
+                e_u32(code, rv_xor(rd, rf, 6))
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_BITSET128() {
+                # 8-insn 100% branchless 0..127 membership in (lo_mask, hi_mask), 0 scratch collisions:
+                #   t1 = lo >> (rx & 63); t2 = hi >> (rx & 63); t0 = rx >>u 6;
+                #   sel = t1 ^ ((t2 ^ t1) & t0); in_rng = (t0 <u 2); rd = sel & in_rng
+                rx = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                rlo = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                rhi = rv_get_gpr(ir, code, ir.ins_c[v], 7)
+                e_u32(code, rv_srl(6, rlo, rx))
+                e_u32(code, rv_srl(7, rhi, rx))
+                e_u32(code, rv_srli(5, rx, 6))
+                e_u32(code, rv_xor(7, 7, 6))
+                e_u32(code, rv_and(7, 7, 5))
+                e_u32(code, rv_xor(6, 6, 7))
+                e_u32(code, rv_sltiu(5, 5, 2))
+                rd = rv_dst_gpr(ir, v)
+                e_u32(code, rv_and(rd, 6, 5))
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op >= OP_EQ() and op <= OP_GE() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                rb = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                rd = rv_dst_gpr(ir, v)
+                if op == OP_EQ() {
+                    e_u32(code, rv_sub(7, ra, rb))
+                    e_u32(code, rv_sltiu(rd, 7, 1))
+                } elif op == OP_NE() {
+                    e_u32(code, rv_sub(7, ra, rb))
+                    e_u32(code, rv_sltu(rd, 0, 7))
+                } elif op == OP_LT() {
+                    e_u32(code, rv_slt(rd, ra, rb))
+                } elif op == OP_GT() {
+                    e_u32(code, rv_slt(rd, rb, ra))
+                } elif op == OP_LE() {
+                    e_u32(code, rv_slt(7, rb, ra))
+                    e_u32(code, rv_xori(rd, 7, 1))
+                } else {
+                    e_u32(code, rv_slt(7, ra, rb))
+                    e_u32(code, rv_xori(rd, 7, 1))
+                }
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_FADD() or op == OP_FSUB() or op == OP_FMUL() or op == OP_FDIV() {
+                fa = rv_get_fpr(ir, code, ir.ins_a[v], 29)
+                fb = rv_get_fpr(ir, code, ir.ins_b[v], 30)
+                fd = rv_dst_fpr(ir, v)
+                if op == OP_FADD() { e_u32(code, rv_fadd_d(fd, fa, fb)) }
+                elif op == OP_FSUB() { e_u32(code, rv_fsub_d(fd, fa, fb)) }
+                elif op == OP_FMUL() { e_u32(code, rv_fmul_d(fd, fa, fb)) }
+                else { e_u32(code, rv_fdiv_d(fd, fa, fb)) }
+                rv_commit_fpr(ir, code, v, fd)
+            } elif op == OP_FMADD() {
+                fa = rv_get_fpr(ir, code, ir.ins_a[v], 29)
+                fb = rv_get_fpr(ir, code, ir.ins_b[v], 30)
+                fc = rv_get_fpr(ir, code, ir.ins_c[v], 31)
+                fd = rv_dst_fpr(ir, v)
+                e_u32(code, rv_fmadd_d(fd, fa, fb, fc))
+                rv_commit_fpr(ir, code, v, fd)
+            } elif op == OP_FNEG() {
+                fa = rv_get_fpr(ir, code, ir.ins_a[v], 29)
+                fd = rv_dst_fpr(ir, v)
+                e_u32(code, rv_fneg_d(fd, fa))
+                rv_commit_fpr(ir, code, v, fd)
+            } elif op == OP_FSQRT() {
+                fa = rv_get_fpr(ir, code, ir.ins_a[v], 29)
+                fd = rv_dst_fpr(ir, v)
+                e_u32(code, rv_fsqrt_d(fd, fa))
+                rv_commit_fpr(ir, code, v, fd)
+            } elif op == OP_I2F() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                fd = rv_dst_fpr(ir, v)
+                e_u32(code, rv_fcvt_d_l(fd, ra))
+                rv_commit_fpr(ir, code, v, fd)
+            } elif op == OP_F2I() {
+                fa = rv_get_fpr(ir, code, ir.ins_a[v], 29)
+                rd = rv_dst_gpr(ir, v)
+                e_u32(code, rv_fcvt_l_d_rtz(rd, fa))
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_F2BITS() {
+                fa = rv_get_fpr(ir, code, ir.ins_a[v], 29)
+                rd = rv_dst_gpr(ir, v)
+                e_u32(code, rv_fmv_x_d(rd, fa))
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_BITS2F() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                fd = rv_dst_fpr(ir, v)
+                e_u32(code, rv_fmv_d_x(fd, ra))
+                rv_commit_fpr(ir, code, v, fd)
+            } elif op == OP_CHK_IDX() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                rb = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                b_rvci = len(code); e_u32(code, 0)
+                if ir.meta[25] != 0 { rv_mov_imm64(code, 11, ir.ins_flags[v] >> 8) }
+                e_u32(code, rv_addi(10, 0, 102))
+                rv_emit_jal_checked(ir, code, 0, ec.ec_st[6])
+                p_u32(code, b_rvci, rv_bltu(ra, rb, len(code) - b_rvci))
+            } elif op >= OP_FEQ() and op <= OP_FGE() {
+                fa = rv_get_fpr(ir, code, ir.ins_a[v], 29)
+                fb = rv_get_fpr(ir, code, ir.ins_b[v], 30)
+                rd = rv_dst_gpr(ir, v)
+                if op == OP_FEQ() { e_u32(code, rv_feq_d(rd, fa, fb)) }
+                elif op == OP_FNE() {
+                    e_u32(code, rv_feq_d(7, fa, fb))
+                    e_u32(code, rv_xori(rd, 7, 1))
+                } elif op == OP_FLT() { e_u32(code, rv_flt_d(rd, fa, fb)) }
+                elif op == OP_FLE() { e_u32(code, rv_fle_d(rd, fa, fb)) }
+                elif op == OP_FGT() { e_u32(code, rv_flt_d(rd, fb, fa)) }
+                else { e_u32(code, rv_fle_d(rd, fb, fa)) }
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_ARENA_ENTER() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 10)
+                if ra != 10 { e_u32(code, rv_mv(10, ra)) }
+                if ir.meta[25] != 0 { rv_mov_imm64(code, 13, ir.ins_flags[v] >> 8) }
+                rv_emit_jal_checked(ir, code, 1, ec.ec_st[16])
+                rv_commit_gpr(ir, code, v, 10)
+            } elif op == OP_ARENA_EXIT() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 10)
+                if ra != 10 { e_u32(code, rv_mv(10, ra)) }
+                rv_emit_jal_checked(ir, code, 1, ec.ec_st[18])
+            } elif op == OP_BYTES_NEW() or op == OP_INTS_NEW() {
+                if ir.ins_b[v] >= 0 {
+                    ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                    if ra != 5 { e_u32(code, rv_mv(5, ra)) }
+                    rah = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                    if rah != 10 { e_u32(code, rv_mv(10, rah)) }
+                    e_u32(code, rv_mv(12, 5))
+                    if op == OP_INTS_NEW() { e_u32(code, rv_slli(11, 5, 3)) }
+                    else { e_u32(code, rv_mv(11, 5)) }
+                    if ir.meta[25] != 0 { rv_mov_imm64(code, 13, ir.ins_flags[v] >> 8) }
+                    rv_emit_jal_checked(ir, code, 1, ec.ec_st[17])
+                } else {
+                    ra = rv_get_gpr(ir, code, ir.ins_a[v], 10)
+                    if ra != 10 { e_u32(code, rv_mv(10, ra)) }
+                    if op == OP_BYTES_NEW() { e_u32(code, rv_addi(11, 0, 1)) }
+                    else { e_u32(code, rv_addi(11, 0, 8)) }
+                    if ir.meta[25] != 0 { rv_mov_imm64(code, 13, ir.ins_flags[v] >> 8) }
+                    rv_emit_jal_checked(ir, code, 1, ec.ec_st[5])
+                }
+                rv_commit_gpr(ir, code, v, 10)
+            } elif op == OP_BYTES_LEN() or op == OP_INTS_LEN() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                rd = rv_dst_gpr(ir, v)
+                e_u32(code, rv_ld(rd, ra, 8))
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_BYTES_PTR() or op == OP_INTS_PTR() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                rd = rv_dst_gpr(ir, v)
+                e_u32(code, rv_ld(rd, ra, 0))
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_LOAD_U8() {
+                rp = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                ri = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                rd = rv_dst_gpr(ir, v)
+                e_u32(code, rv_add(7, rp, ri))
+                e_u32(code, rv_lbu(rd, 7, 0))
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_STORE_U8() {
+                rp = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                ri = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                e_u32(code, rv_add(7, rp, ri))
+                rv = rv_get_gpr(ir, code, ir.ins_c[v], 5)
+                e_u32(code, rv_sb(rv, 7, 0))
+            } elif op == OP_LOAD_I64() {
+                rp = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                ri = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                rd = rv_dst_gpr(ir, v)
+                e_u32(code, rv_slli(7, ri, 3))
+                e_u32(code, rv_add(7, rp, 7))
+                e_u32(code, rv_ld(rd, 7, 0))
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_STORE_I64() {
+                rp = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                ri = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                e_u32(code, rv_slli(7, ri, 3))
+                e_u32(code, rv_add(7, rp, 7))
+                rv = rv_get_gpr(ir, code, ir.ins_c[v], 5)
+                e_u32(code, rv_sd(rv, 7, 0))
+            } elif op == OP_BYTES_GET() or op == OP_INTS_GET() {
+                rb = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                ri = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                e_u32(code, rv_ld(7, rb, 8))
+                b_rvbg = len(code); e_u32(code, 0)
+                if ir.meta[25] != 0 { rv_mov_imm64(code, 11, ir.ins_flags[v] >> 8) }
+                e_u32(code, rv_addi(10, 0, 102))
+                rv_emit_jal_checked(ir, code, 0, ec.ec_st[6])
+                p_u32(code, b_rvbg, rv_bltu(ri, 7, len(code) - b_rvbg))
+                e_u32(code, rv_ld(7, rb, 0))
+                rd = rv_dst_gpr(ir, v)
+                if op == OP_BYTES_GET() {
+                    e_u32(code, rv_add(7, 7, ri))
+                    e_u32(code, rv_lbu(rd, 7, 0))
+                } else {
+                    e_u32(code, rv_slli(5, ri, 3))
+                    e_u32(code, rv_add(7, 7, 5))
+                    e_u32(code, rv_ld(rd, 7, 0))
+                }
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_BYTES_SET() or op == OP_INTS_SET() {
+                rb = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                ri = rv_get_gpr(ir, code, ir.ins_b[v], 6)
+                e_u32(code, rv_ld(7, rb, 8))
+                b_rvbs = len(code); e_u32(code, 0)
+                if ir.meta[25] != 0 { rv_mov_imm64(code, 11, ir.ins_flags[v] >> 8) }
+                e_u32(code, rv_addi(10, 0, 102))
+                rv_emit_jal_checked(ir, code, 0, ec.ec_st[6])
+                p_u32(code, b_rvbs, rv_bltu(ri, 7, len(code) - b_rvbs))
+                e_u32(code, rv_ld(7, rb, 0))
+                if op == OP_BYTES_SET() {
+                    e_u32(code, rv_add(7, 7, ri))
+                    rv = rv_get_gpr(ir, code, ir.ins_c[v], 5)
+                    e_u32(code, rv_sb(rv, 7, 0))
+                } else {
+                    e_u32(code, rv_slli(5, ri, 3))
+                    e_u32(code, rv_add(7, 7, 5))
+                    rv = rv_get_gpr(ir, code, ir.ins_c[v], 5)
+                    e_u32(code, rv_sd(rv, 7, 0))
+                }
+            } elif op == OP_CONST_STR() {
+                sid_s = ir.ins_imm[v]
+                if sid_s < 0 or sid_s >= ir.meta[6] { ints_set(ir.meta, 9, 9015); return }
+                rd = rv_dst_gpr(ir, v)
+                add_str_patch(ir, ec, len(code), sid_s, rd)
+                e_u32(code, 0x00000013)
+                e_u32(code, 0x00000013)
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_STR_LEN() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 5)
+                rd = rv_dst_gpr(ir, v)
+                e_u32(code, rv_ld(rd, ra, -8))
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_CONST_INTS_PTR() {
+                cid_p = ir.ins_imm[v]
+                if cid_p < 0 or cid_p >= ir.meta[20] { ints_set(ir.meta, 9, 9015); return }
+                rd = rv_dst_gpr(ir, v)
+                add_str_patch(ir, ec, len(code), MAX_STRS() + cid_p, rd)
+                e_u32(code, 0x00000013)
+                e_u32(code, 0x00000013)
+                rv_commit_gpr(ir, code, v, rd)
+            } elif op == OP_COUNT_BITSET128() {
+                abase = ir.ins_a[v]
+                nc_c = 0
+                for k in 0..5 {
+                    av = ir.arg_pool[abase + k]
+                    dreg = 10 + k
+                    sloc = -1
+                    if ir.val_reg[av] >= 0 { sloc = ir.val_reg[av] }
+                    elif ir.val_spill[av] >= 0 { sloc = 1000 + ir.val_spill[av] }
+                    if sloc >= 0 and sloc != dreg {
+                        ints_set(ec.pcopy_buf, nc_c * 2, dreg)
+                        ints_set(ec.pcopy_buf, (nc_c * 2) + 1, sloc)
+                        nc_c += 1
+                    }
+                }
+                rv_emit_parallel_copies(ec, code, 0, nc_c)
+                for k in 0..5 {
+                    av = ir.arg_pool[abase + k]
+                    if ir.val_reg[av] < 0 and ir.val_spill[av] < 0 and ir.ins_op[av] == OP_CONST_I64() {
+                        rv_mov_imm64(code, 10 + k, ir.ins_imm[av])
+                    }
+                }
+                rv_emit_jal_checked(ir, code, 1, ec.ec_st[7])
+                rv_commit_gpr(ir, code, v, 10)
+            } elif op == OP_AXPY_I64() or op == OP_DOT_I64() {
+                abase = ir.ins_a[v]
+                acnt = ir.ins_b[v]
+                nc_v = 0
+                for k in 0..acnt {
+                    av = ir.arg_pool[abase + k]
+                    dreg = 10 + k
+                    sloc = -1
+                    if ir.val_reg[av] >= 0 { sloc = ir.val_reg[av] }
+                    elif ir.val_spill[av] >= 0 { sloc = 1000 + ir.val_spill[av] }
+                    if sloc >= 0 and sloc != dreg {
+                        ints_set(ec.pcopy_buf, nc_v * 2, dreg)
+                        ints_set(ec.pcopy_buf, (nc_v * 2) + 1, sloc)
+                        nc_v += 1
+                    }
+                }
+                rv_emit_parallel_copies(ec, code, 0, nc_v)
+                for k in 0..acnt {
+                    av = ir.arg_pool[abase + k]
+                    if ir.val_reg[av] < 0 and ir.val_spill[av] < 0 and ir.ins_op[av] == OP_CONST_I64() {
+                        rv_mov_imm64(code, 10 + k, ir.ins_imm[av])
+                    }
+                }
+                if op == OP_AXPY_I64() {
+                    rv_emit_jal_checked(ir, code, 1, ec.ec_st[19])
+                } else {
+                    rv_emit_jal_checked(ir, code, 1, ec.ec_st[21])
+                    rv_commit_gpr(ir, code, v, 10)
+                }
+            } elif op == OP_AXPY_F64() {
+                abase = ir.ins_a[v]
+                nc_vg = 0
+                for k in 0..5 {
+                    ai = k
+                    if k == 4 { ai = 5 }
+                    av = ir.arg_pool[abase + ai]
+                    dreg = 10 + k
+                    sloc = -1
+                    if ir.val_reg[av] >= 0 { sloc = ir.val_reg[av] }
+                    elif ir.val_spill[av] >= 0 { sloc = 1000 + ir.val_spill[av] }
+                    if sloc >= 0 and sloc != dreg {
+                        ints_set(ec.pcopy_buf, nc_vg * 2, dreg)
+                        ints_set(ec.pcopy_buf, (nc_vg * 2) + 1, sloc)
+                        nc_vg += 1
+                    }
+                }
+                rv_emit_parallel_copies(ec, code, 0, nc_vg)
+                for k in 0..5 {
+                    ai = k
+                    if k == 4 { ai = 5 }
+                    av = ir.arg_pool[abase + ai]
+                    if ir.val_reg[av] < 0 and ir.val_spill[av] < 0 and ir.ins_op[av] == OP_CONST_I64() {
+                        rv_mov_imm64(code, 10 + k, ir.ins_imm[av])
+                    }
+                }
+                fs = rv_get_fpr(ir, code, ir.arg_pool[abase + 4], 10)
+                if fs != 10 { e_u32(code, rv_fmv_d(10, fs)) }
+                rv_emit_jal_checked(ir, code, 1, ec.ec_st[20])
+            } elif op == OP_PRINT_STR() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 11)
+                if ra != 11 { e_u32(code, rv_mv(11, ra)) }
+                e_u32(code, rv_ld(12, 11, -8))
+                e_u32(code, rv_addi(12, 12, 1))
+                e_u32(code, rv_addi(10, 0, 1))
+                e_u32(code, rv_addi(17, 0, 64))
+                e_u32(code, rv_ecall())
+            } elif op == OP_PRINT_INT() {
+                ra = rv_get_gpr(ir, code, ir.ins_a[v], 10)
+                if ra != 10 { e_u32(code, rv_mv(10, ra)) }
+                rv_emit_jal_checked(ir, code, 1, ec.ec_st[3])
+            } elif op == OP_PRINT_F64() {
+                fa = rv_get_fpr(ir, code, ir.ins_a[v], 10)
+                if fa != 10 { e_u32(code, rv_fmv_d(10, fa)) }
+                rv_emit_jal_checked(ir, code, 1, ec.ec_st[4])
+            } elif op == OP_CALL() {
+                if ty_is_rec(ir.ins_ty[v]) == 1 {
+                    ints_set(ir.meta, 9, 9011)
+                    return
+                }
+                abase = ir.ins_a[v]
+                acnt = ir.ins_b[v]
+                cfid = ir.ins_imm[v]
+                n_stk_out = 0
+                gc_o = 0
+                fc_o = 0
+                for k in 0..acnt {
+                    av = ir.arg_pool[abase + k]
+                    if ty_is_rec(ir.ins_ty[av]) == 1 { ints_set(ir.meta, 9, 9011); return }
+                    if ty_is_fp(ir.ins_ty[av]) == 0 {
+                        if gc_o >= 8 { n_stk_out += 1 }
+                        gc_o += 1
+                    } else {
+                        if fc_o >= 8 { n_stk_out += 1 }
+                        fc_o += 1
+                    }
+                }
+                if n_stk_out > 32 { ints_set(ir.meta, 9, 9010); return }
+                out_sz = ((n_stk_out * 8) + 15) & (~15)
+                out_words = out_sz / 8
+                if out_sz > 0 {
+                    rv_add_sp(code, 0 - out_sz)
+                    gc_s = 0
+                    fc_s = 0
+                    stk_s = 0
+                    for k in 0..acnt {
+                        av = ir.arg_pool[abase + k]
+                        if ty_is_fp(ir.ins_ty[av]) == 0 {
+                            if gc_s >= 8 {
+                                sr = ir.val_reg[av]
+                                if sr < 0 {
+                                    sr = 5
+                                    if ir.val_spill[av] >= 0 {
+                                        rv_sp_ld_gpr(code, 5, (ir.val_spill[av] + out_words) * 8, 6)
+                                    } elif ir.ins_op[av] == OP_CONST_I64() {
+                                        rv_mov_imm64(code, 5, ir.ins_imm[av])
+                                    } else {
+                                        ints_set(ir.meta, 9, 9015)
+                                        return
+                                    }
+                                }
+                                rv_sp_sd_gpr(code, sr, stk_s * 8, 6)
+                                stk_s += 1
+                            }
+                            gc_s += 1
+                        } else {
+                            if fc_s >= 8 {
+                                fr = ir.val_reg[av]
+                                if fr < 0 {
+                                    # Critical #1 fix: f28 is allocatable in regalloc.spar; use reserved FP scratch f29 (ft9)!
+                                    fr = 29
+                                    if ir.val_spill[av] >= 0 {
+                                        rv_sp_fld(code, 29, (ir.val_spill[av] + out_words) * 8, 6)
+                                    } elif ir.ins_op[av] == OP_CONST_F64() {
+                                        rv_mov_imm64(code, 5, ir.ins_imm[av])
+                                        e_u32(code, rv_fmv_d_x(29, 5))
+                                    } else {
+                                        ints_set(ir.meta, 9, 9015)
+                                        return
+                                    }
+                                }
+                                rv_sp_fsd(code, fr, stk_s * 8, 6)
+                                stk_s += 1
+                            }
+                            fc_s += 1
+                        }
+                    }
+                }
+                for pass_fp in 0..2 {
+                    ai = 0
+                    nc_a = 0
+                    for k in 0..acnt {
+                        av = ir.arg_pool[abase + k]
+                        if ty_is_fp(ir.ins_ty[av]) == pass_fp {
+                            if ai < 8 {
+                                dreg = 10 + ai
+                                sloc = -1
+                                if ir.val_reg[av] >= 0 { sloc = ir.val_reg[av] }
+                                elif ir.val_spill[av] >= 0 { sloc = 1000 + ir.val_spill[av] + out_words }
+                                if sloc >= 0 and sloc != dreg {
+                                    if nc_a >= MAX_VARS() { ints_set(ir.meta, 9, 9016); return }
+                                    ints_set(ec.pcopy_buf, nc_a * 2, dreg)
+                                    ints_set(ec.pcopy_buf, (nc_a * 2) + 1, sloc)
+                                    nc_a += 1
+                                }
+                            }
+                            ai += 1
+                        }
+                    }
+                    rv_emit_parallel_copies(ec, code, pass_fp, nc_a)
+                    # Materialize constant args after parallel copy
+                    ai = 0
+                    for k in 0..acnt {
+                        av = ir.arg_pool[abase + k]
+                        if ty_is_fp(ir.ins_ty[av]) == pass_fp {
+                            if ai < 8 and ir.val_reg[av] < 0 and ir.val_spill[av] < 0 {
+                                if pass_fp == 0 and ir.ins_op[av] == OP_CONST_I64() {
+                                    rv_mov_imm64(code, 10 + ai, ir.ins_imm[av])
+                                } elif pass_fp == 1 and ir.ins_op[av] == OP_CONST_F64() {
+                                    rv_mov_imm64(code, 5, ir.ins_imm[av])
+                                    e_u32(code, rv_fmv_d_x(10 + ai, 5))
+                                }
+                            }
+                            ai += 1
+                        }
+                    }
+                }
+                add_call_patch(ir, ec, len(code), cfid)
+                e_u32(code, 0)
+                if out_sz > 0 {
+                    rv_add_sp(code, out_sz)
+                }
+                if ir.ins_ty[v] != TY_VOID() {
+                    if ty_is_fp(ir.ins_ty[v]) == 0 {
+                        rv_commit_gpr(ir, code, v, 10)
+                    } else {
+                        rv_commit_fpr(ir, code, v, 10)
+                    }
+                }
+            } else {
+                ints_set(ir.meta, 9, 9015)
+                return
+            }
+            v = ir.ins_next[v]
+        }
+
+        # ---- Terminator ----
+        top = ir.blk_term_op[b]
+        next_blk = -1
+        if (bi + 1) < cnt { next_blk = ir.bwork1[bi + 1] }
+
+        if top == TERM_JMP() {
+            tgt = ir.blk_term_t[b]
+            rv_emit_phi_copies_for_edge(ir, ec, code, b, tgt)
+            if ir.meta[9] != 0 { return }
+            if tgt != next_blk {
+                add_br_patch(ir, ec, len(code), tgt, 0, 0)
+                e_u32(code, 0)
+            }
+        } elif top == TERM_BR() {
+            tb = ir.blk_term_t[b]
+            fb = ir.blk_term_f[b]
+            if fused_cmp >= 0 {
+                cop = ir.ins_op[fused_cmp]
+                ra = rv_get_gpr(ir, code, ir.ins_a[fused_cmp], 5)
+                rb = rv_get_gpr(ir, code, ir.ins_b[fused_cmp], 6)
+                # Normalize GT -> LT(rb, ra) and LE -> GE(rb, ra)
+                f3 = 0
+                lhs = ra
+                rhs = rb
+                if cop == OP_EQ() { f3 = 0 }
+                elif cop == OP_NE() { f3 = 1 }
+                elif cop == OP_LT() { f3 = 4 }
+                elif cop == OP_GE() { f3 = 5 }
+                elif cop == OP_GT() { f3 = 4; lhs = rb; rhs = ra }
+                else { f3 = 5; lhs = rb; rhs = ra }
+                if tb == next_blk {
+                    rv_emit_cond_jmp(ir, ec, code, f3 ^ 1, lhs, rhs, fb)
+                } elif fb == next_blk {
+                    rv_emit_cond_jmp(ir, ec, code, f3, lhs, rhs, tb)
+                } else {
+                    rv_emit_cond_jmp(ir, ec, code, f3, lhs, rhs, tb)
+                    add_br_patch(ir, ec, len(code), fb, 0, 0)
+                    e_u32(code, 0)
+                }
+            } else {
+                rc = rv_get_gpr(ir, code, ir.blk_term_cond[b], 5)
+                if tb == next_blk {
+                    rv_emit_cond_jmp(ir, ec, code, 0, rc, 0, fb)
+                } elif fb == next_blk {
+                    rv_emit_cond_jmp(ir, ec, code, 1, rc, 0, tb)
+                } else {
+                    rv_emit_cond_jmp(ir, ec, code, 1, rc, 0, tb)
+                    add_br_patch(ir, ec, len(code), fb, 0, 0)
+                    e_u32(code, 0)
+                }
+            }
+        } elif top == TERM_RET() {
+            rv = ir.blk_term_cond[b]
+            if is_main == 1 {
+                if rv >= 0 and ir.ins_ty[rv] != TY_VOID() {
+                    rr = rv_get_gpr(ir, code, rv, 10)
+                    if rr != 10 { e_u32(code, rv_mv(10, rr)) }
+                } else {
+                    e_u32(code, rv_addi(10, 0, 0))
+                }
+                e_u32(code, rv_addi(17, 0, 94))
+                e_u32(code, rv_ecall())
+            } else {
+                if rv >= 0 and ir.ins_ty[rv] != TY_VOID() {
+                    if ty_is_fp(ir.ins_ty[rv]) == 0 {
+                        rr = rv_get_gpr(ir, code, rv, 10)
+                        if rr != 10 { e_u32(code, rv_mv(10, rr)) }
+                    } else {
+                        fr = rv_get_fpr(ir, code, rv, 10)
+                        if fr != 10 { e_u32(code, rv_fmv_d(10, fr)) }
+                    }
+                }
+                if need_frame == 1 {
+                    slot_off = spill_cnt * 8
+                    if save_ra == 1 {
+                        rv_sp_ld_gpr(code, 1, slot_off, 5)
+                        slot_off += 8
+                    }
+                    for r in 0..32 {
+                        if (cs_gpr & (1 << r)) != 0 {
+                            rv_sp_ld_gpr(code, r, slot_off, 5)
+                            slot_off += 8
+                        }
+                    }
+                    for r in 0..32 {
+                        if (cs_fpr & (1 << r)) != 0 {
+                            rv_sp_fld(code, r, slot_off, 5)
+                            slot_off += 8
+                        }
+                    }
+                    rv_add_sp(code, frame_sz)
+                }
+                e_u32(code, rv_ret())
+            }
+        } elif top == TERM_TRAP() {
+            if ir.meta[25] != 0 {
+                tln = ir.blk_term_f[b]
+                if tln < 0 { tln = 0 }
+                rv_mov_imm64(code, 11, tln)
+            }
+            rv_mov_imm64(code, 10, ir.blk_term_cond[b])
+            rv_emit_jal_checked(ir, code, 0, ec.ec_st[6])
+        }
+    }
+}
+
+# ---- Build Strict W^X Static Linux RISC-V 64 ELF64 Executable (EM_RISCV = 243) ----
+pure fn s2_emit_elf64_rv64(ir: SSA, ec: EmitCtx, code: bytes, elf: bytes) int {
+    if ir.meta[9] != 0 { return ir.meta[9] }
+    main_fid = ir.meta[8]
+    nfns = ir.meta[2]
+    if main_fid < 0 or main_fid >= nfns { return 404 }
+    # Exact transitive reachability from `main_fid` (Wave 26I: matches emit_a64/emit_x64 & prunes dead helpers!)
+    for fid in 0..nfns { ints_set(ir.fn_code_off, fid, -1) }
+    ints_set(ir.fn_code_off, main_fid, -2)
+    nblks = ir.meta[1]
+    rchg = 1
+    for rchg == 1 {
+        rchg = 0
+        for b in 0..nblks {
+            bf = ir.blk_fn[b]
+            if bf < 0 or ir.fn_code_off[bf] != -2 { continue }
+            v = ir.blk_head[b]
+            for v >= 0 {
+                if ir.ins_op[v] == OP_CALL() {
+                    cf = ir.ins_imm[v]
+                    if cf >= 0 and cf < nfns and ir.fn_code_off[cf] == -1 {
+                        ints_set(ir.fn_code_off, cf, -2)
+                        rchg = 1
+                    }
+                }
+                v = ir.ins_next[v]
+            }
+        }
+    }
+    rv_scan_needs(ir)
+    rv_emit_rt_helpers(ir, ec, code)
+
+    for fid in 0..nfns {
+        if ir.fn_code_off[fid] == -2 {
+            rv_emit_fn(ir, ec, code, fid)
+            if ir.meta[9] != 0 { return ir.meta[9] }
+        }
+    }
+    if ir.fn_code_off[main_fid] < 0 { return 9502 }
+
+    # Patch intra-function JAL x0 branches (+/- 1 MiB range)
+    nbr = ec.ec_st[0]
+    for i in 0..nbr {
+        b = i * 4
+        poff = ec.br_patch[b]
+        tblk = ec.br_patch[b + 1]
+        delta = ec.blk_off[tblk] - poff
+        if delta < -1048576 or delta > 1048574 { return 9018 }
+        p_u32(code, poff, rv_j(0, delta))
+    }
+
+    # Patch inter-function JAL ra calls (+/- 1 MiB range)
+    ncall = ec.ec_st[1]
+    for i in 0..ncall {
+        poff = ec.call_patch[i * 2]
+        tfid = ec.call_patch[(i * 2) + 1]
+        if tfid < 0 or tfid >= nfns or ir.fn_code_off[tfid] < 0 { return 9502 }
+        delta = ir.fn_code_off[tfid] - poff
+        if delta < -1048576 or delta > 1048574 { return 9018 }
+        p_u32(code, poff, rv_j(1, delta))
+    }
+    if ir.meta[9] != 0 { return ir.meta[9] }
+
+    # Red-Team M1: Tree-shake ONLY live string literals & live 8B-aligned const [int] tables; patch AUIPC + ADDI pairs
+    nstrs = ir.meta[6]
+    ncints = ir.meta[20]
+    for sid in 0..nstrs { ints_set(ir.work1, sid, -1) }
+    for cid in 0..ncints { ints_set(ir.work1, MAX_STRS() + cid, -1) }
+    nstrp = ec.ec_st[2]
+    for i in 0..nstrp {
+        sid_u = ec.str_patch[(i * 3) + 1]
+        if (sid_u >= 0 and sid_u < nstrs) or (sid_u >= MAX_STRS() and sid_u < (MAX_STRS() + ncints)) {
+            ints_set(ir.work1, sid_u, 1)
+        }
+    }
+    for sid in 0..nstrs {
+        if ir.work1[sid] == 1 {
+            for (len(code) & 7) != 0 { bytes_push(code, 0) }
+            sl = ir.str_len[sid]
+            e_u64(code, sl)
+            ints_set(ir.work1, sid, len(code))
+            so = ir.str_off[sid]
+            for j in 0..sl {
+                bytes_push(code, bytes_get(ir.str_buf, so + j))
+            }
+            bytes_push(code, 10)
+        }
+    }
+    for cid in 0..ncints {
+        if ir.work1[MAX_STRS() + cid] == 1 {
+            for (len(code) & 7) != 0 { bytes_push(code, 0) }
+            ints_set(ir.work1, MAX_STRS() + cid, len(code))
+            co = ir.cint_off[cid]
+            cl = ir.cint_len[cid]
+            for j in 0..cl {
+                e_u64(code, ir.cint_buf[co + j])
+            }
+        }
+    }
+    for i in 0..nstrp {
+        b = i * 3
+        poff = ec.str_patch[b]
+        sid = ec.str_patch[b + 1]
+        reg = ec.str_patch[b + 2]
+        delta = ir.work1[sid] - poff
+        if delta < -2147483648 or delta > 2147481599 { return 9018 }
+        lo = ((delta + 2048) & 4095) - 2048
+        hi = delta - lo
+        p_u32(code, poff, rv_auipc(reg, hi))
+        p_u32(code, poff + 4, rv_addi(reg, reg, lo))
+    }
+
+    # Minimal strict W^X ELF64 (EM_RISCV = 243, 1 PT_LOAD R-X, 0 dynamic libs, 0 RWE, PCE-compatible!)
+    base_vaddr = 0x400000
+    text_off = 128
+    entry_vaddr = base_vaddr + text_off + ir.fn_code_off[main_fid]
+    total_sz = text_off + len(code)
+
+    bytes_push(elf, 127); bytes_push(elf, 69); bytes_push(elf, 76); bytes_push(elf, 70)
+    bytes_push(elf, 2); bytes_push(elf, 1); bytes_push(elf, 1)
+    for z in 0..9 { bytes_push(elf, 0) }
+    e_u16(elf, 2)               # ET_EXEC
+    e_u16(elf, 243)             # EM_RISCV (243)
+    e_u32(elf, 1)               # EV_CURRENT
+    e_u64(elf, entry_vaddr)     # e_entry
+    e_u64(elf, 64)              # e_phoff
+    e_u64(elf, 0)               # e_shoff
+    e_u32(elf, 0)               # e_flags (0 -> PCE-compatible!)
+    e_u16(elf, 64)              # e_ehsize
+    e_u16(elf, 56)              # e_phentsize
+    e_u16(elf, 1)               # e_phnum = 1 (strict W^X R-X only!)
+    e_u16(elf, 0); e_u16(elf, 0); e_u16(elf, 0)
+
+    # PT_LOAD #0: PF_R | PF_X = 5 (strict W^X, 0 RWE!)
+    e_u32(elf, 1)               # PT_LOAD
+    e_u32(elf, 5)               # PF_R | PF_X
+    e_u64(elf, 0)               # p_offset
+    e_u64(elf, base_vaddr)      # p_vaddr
+    e_u64(elf, base_vaddr)      # p_paddr
+    e_u64(elf, total_sz)        # p_filesz
+    e_u64(elf, total_sz)        # p_memsz
+    e_u64(elf, 0x1000)          # p_align
+
+    for len(elf) < text_off { bytes_push(elf, 0) }
+    clen = len(code)
+    for i in 0..clen {
+        bytes_push(elf, bytes_get(code, i))
+    }
+    return 0
+}

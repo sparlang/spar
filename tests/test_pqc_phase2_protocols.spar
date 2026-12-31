@@ -1,0 +1,1253 @@
+# tests/test_pqc_phase2_protocols.spar — Phase PQC-2 CNSA 2.0 Protocol & Envelope Suite
+# End-to-end verification across Phase PQC-2 CNSA 2.0 protocol deliverables:
+#   1. std/quic:       CNSA 2.0 (SecP384r1MLKEM1024 + ML-KEM-1024 + AES-256-GCM + SHA-384 + ML-DSA-87)
+#   2. std/tls:        CNSA 2.0 (TLS_AES_256_GCM_SHA384 0x1302 + 0x11ED + 0x0202 + HKDF-SHA384 + downgrade rejection)
+#   3. std/mesh:       ML-DSA-87 CNSA 2.0 mutually authenticated PQC tunnel + RPC
+#   4. std/trace:      ML-DSA-87 AuthorityKey + VerifiedState + .spartrace chain verification
+#   5. std/x509:       ML-DSA-87 / SLH-DSA-SHA2-256f / ML-DSA-65 cert verification + USG-EO14412 / CNSA-2.0 policy gate
+
+allow stdout
+allow alloc
+allow clock
+allow net.listen
+allow net.connect
+allow fs.read
+allow fs.write
+
+use std/net_wire
+use std/crypto allow alloc
+use std/quic allow alloc
+use std/tls allow net.connect, alloc
+use std/mesh allow net.listen, net.connect, alloc, clock
+use std/trace allow clock, alloc, fs.read, fs.write
+use std/x509 allow alloc
+
+fn _assert(cond: bool, msg: str) {
+    if not cond {
+        print("FAIL: {msg}")
+        exit(1)
+    }
+}
+
+fn _seq_bytes(start: int, count: int) bytes {
+    out = bytes_new(count + 16)
+    for i in 0..count { bytes_push(out, (start + i) & 255) }
+    return out
+}
+
+fn _clone_flip(src: bytes, idx: int, mask: int) bytes {
+    n = len(src)
+    out = bytes_new(n + 16)
+    if n > 0 { bytes_copy_slice(out, src, 0, n) }
+    bytes_set(out, idx, bytes_get(out, idx) ^ mask)
+    return out
+}
+
+fn _push_be16(b: bytes, v: int) {
+    bytes_push(b, (v >> 8) & 255)
+    bytes_push(b, v & 255)
+}
+
+fn _push_be24(b: bytes, v: int) {
+    bytes_push(b, (v >> 16) & 255)
+    bytes_push(b, (v >> 8) & 255)
+    bytes_push(b, v & 255)
+}
+
+fn _der_wrap(tag: int, body: bytes) bytes {
+    blen = len(body)
+    out = bytes_new(blen + 12)
+    bytes_push(out, tag & 255)
+    if blen < 128 {
+        bytes_push(out, blen & 255)
+    } elif blen < 256 {
+        bytes_push(out, 0x81)
+        bytes_push(out, blen & 255)
+    } elif blen < 65536 {
+        bytes_push(out, 0x82)
+        bytes_push(out, (blen >> 8) & 255)
+        bytes_push(out, blen & 255)
+    } else {
+        bytes_push(out, 0x83)
+        bytes_push(out, (blen >> 16) & 255)
+        bytes_push(out, (blen >> 8) & 255)
+        bytes_push(out, blen & 255)
+    }
+    if blen > 0 { bytes_copy_slice(out, body, 0, blen) }
+    return out
+}
+
+fn _der_oid(oid_hex: str) bytes {
+    return _der_wrap(0x06, hex_to_bytes(oid_hex))
+}
+
+fn _der_alg_no_param(oid_hex: str) bytes {
+    return _der_wrap(0x30, _der_oid(oid_hex))
+}
+
+fn _der_alg_null_param(oid_hex: str) bytes {
+    body = bytes_concat(_der_oid(oid_hex), hex_to_bytes("0500"))
+    return _der_wrap(0x30, body)
+}
+
+fn _der_bitstring(raw: bytes) bytes {
+    body = bytes_new(len(raw) + 4)
+    bytes_push(body, 0)
+    if len(raw) > 0 { bytes_copy_slice(body, raw, 0, len(raw)) }
+    return _der_wrap(0x03, body)
+}
+
+fn _der_cn_name(cn: str) bytes {
+    oid_cn = _der_oid("550403")
+    val = _der_wrap(0x0C, str_to_bytes(cn))
+    atv = _der_wrap(0x30, bytes_concat(oid_cn, val))
+    rdn = _der_wrap(0x31, atv)
+    return _der_wrap(0x30, rdn)
+}
+
+fn _der_validity() bytes {
+    nb = _der_wrap(0x17, str_to_bytes("260101000000Z"))
+    na = _der_wrap(0x17, str_to_bytes("360101000000Z"))
+    return _der_wrap(0x30, bytes_concat(nb, na))
+}
+
+fn _push_be32(b: bytes, v: int) {
+    bytes_push(b, (v >> 24) & 255)
+    bytes_push(b, (v >> 16) & 255)
+    bytes_push(b, (v >> 8) & 255)
+    bytes_push(b, v & 255)
+}
+
+fn _u16_at(b: bytes, off: int) int {
+    return (bytes_get(b, off) << 8) | bytes_get(b, off + 1)
+}
+
+fn _b64_char(v: int) int {
+    if v < 26 { return 65 + v }
+    if v < 52 { return 97 + (v - 26) }
+    if v < 62 { return 48 + (v - 52) }
+    if v == 62 { return 43 }
+    return 47
+}
+
+fn _der_to_pem(der: bytes) str {
+    n = len(der)
+    out = bytes_new(((n * 4) / 3) + 128)
+    bytes_push_str(out, "-----BEGIN CERTIFICATE-----\n")
+    i = 0
+    col = 0
+    for i < n {
+        b0 = bytes_get(der, i)
+        has1 = (i + 1) < n
+        has2 = (i + 2) < n
+        b1 = 0
+        b2 = 0
+        if has1 { b1 = bytes_get(der, i + 1) }
+        if has2 { b2 = bytes_get(der, i + 2) }
+        c0 = (b0 >> 2) & 63
+        c1 = ((b0 & 3) << 4) | ((b1 >> 4) & 15)
+        c2 = ((b1 & 15) << 2) | ((b2 >> 6) & 3)
+        c3 = b2 & 63
+        bytes_push(out, _b64_char(c0))
+        bytes_push(out, _b64_char(c1))
+        if has1 { bytes_push(out, _b64_char(c2)) } else { bytes_push(out, 61) }
+        if has2 { bytes_push(out, _b64_char(c3)) } else { bytes_push(out, 61) }
+        col += 4
+        if col >= 64 {
+            bytes_push(out, 10)
+            col = 0
+        }
+        i += 3
+    }
+    if col > 0 { bytes_push(out, 10) }
+    bytes_push_str(out, "-----END CERTIFICATE-----\n")
+    return bytes_take_str(out)
+}
+
+fn _der_build_tbs_ext(sig_alg_der: bytes, spki_der: bytes, issuer_cn: str, subject_cn: str, is_ca: bool, dns_san: str) bytes {
+    ver = _der_wrap(0xA0, hex_to_bytes("020102"))
+    ser = hex_to_bytes("020102")
+    iss = _der_cn_name(issuer_cn)
+    subj = _der_cn_name(subject_cn)
+    val = _der_validity()
+    exts_body = bytes_new(128)
+    if is_ca {
+        # BasicConstraints (2.5.29.19 = 55 1d 13), critical=TRUE, cA=TRUE
+        bc_val = _der_wrap(0x04, hex_to_bytes("30030101ff"))
+        bc_ext = _der_wrap(0x30, bytes_concat(bytes_concat(_der_oid("551d13"), hex_to_bytes("0101ff")), bc_val))
+        bytes_copy_slice(exts_body, bc_ext, 0, len(bc_ext))
+    }
+    if len(dns_san) > 0 {
+        # SubjectAltName (2.5.29.17 = 55 1d 11), dNSName [2] IMPLICIT
+        gn = _der_wrap(0x82, str_to_bytes(dns_san))
+        san_val = _der_wrap(0x04, _der_wrap(0x30, gn))
+        san_ext = _der_wrap(0x30, bytes_concat(_der_oid("551d11"), san_val))
+        bytes_copy_slice(exts_body, san_ext, 0, len(san_ext))
+    }
+    body = bytes_new(((len(sig_alg_der) + len(spki_der)) + len(exts_body)) + 160)
+    bytes_copy_slice(body, ver, 0, len(ver))
+    bytes_copy_slice(body, ser, 0, len(ser))
+    bytes_copy_slice(body, sig_alg_der, 0, len(sig_alg_der))
+    bytes_copy_slice(body, iss, 0, len(iss))
+    bytes_copy_slice(body, val, 0, len(val))
+    bytes_copy_slice(body, subj, 0, len(subj))
+    bytes_copy_slice(body, spki_der, 0, len(spki_der))
+    if len(exts_body) > 0 {
+        exts_field = _der_wrap(0xA3, _der_wrap(0x30, exts_body))
+        bytes_copy_slice(body, exts_field, 0, len(exts_field))
+    }
+    return _der_wrap(0x30, body)
+}
+
+fn _der_build_tbs(sig_alg_der: bytes, spki_der: bytes, cn: str) bytes {
+    ver = _der_wrap(0xA0, hex_to_bytes("020102"))
+    ser = hex_to_bytes("020101")
+    name = _der_cn_name(cn)
+    val = _der_validity()
+    body = bytes_new((len(sig_alg_der) + len(spki_der)) + 128)
+    bytes_copy_slice(body, ver, 0, len(ver))
+    bytes_copy_slice(body, ser, 0, len(ser))
+    bytes_copy_slice(body, sig_alg_der, 0, len(sig_alg_der))
+    bytes_copy_slice(body, name, 0, len(name))
+    bytes_copy_slice(body, val, 0, len(val))
+    bytes_copy_slice(body, name, 0, len(name))
+    bytes_copy_slice(body, spki_der, 0, len(spki_der))
+    return _der_wrap(0x30, body)
+}
+
+fn _der_build_cert(tbs_der: bytes, sig_alg_der: bytes, sig_raw: bytes) bytes {
+    sig_bs = _der_bitstring(sig_raw)
+    body = bytes_new((len(tbs_der) + len(sig_alg_der)) + len(sig_bs) + 16)
+    bytes_copy_slice(body, tbs_der, 0, len(tbs_der))
+    bytes_copy_slice(body, sig_alg_der, 0, len(sig_alg_der))
+    bytes_copy_slice(body, sig_bs, 0, len(sig_bs))
+    return _der_wrap(0x30, body)
+}
+
+fn _der_build_rsa_spki(mod_bytes: int) bytes {
+    # Builds a valid minimal DER RSAPublicKey SPKI with exact `mod_bytes * 8` bits (odd modulus, e=65537)
+    mod_int_body = bytes_new(mod_bytes + 4)
+    bytes_push(mod_int_body, 0x00)
+    bytes_push(mod_int_body, 0xC1)
+    for i in 1..(mod_bytes - 1) { bytes_push(mod_int_body, (i & 255)) }
+    bytes_push(mod_int_body, 0x01)
+    mod_der = _der_wrap(0x02, mod_int_body)
+    exp_der = hex_to_bytes("0203010001")
+    rsa_pub = _der_wrap(0x30, bytes_concat(mod_der, exp_der))
+    alg = _der_alg_null_param("2a864886f70d010101")
+    return _der_wrap(0x30, bytes_concat(alg, _der_bitstring(rsa_pub)))
+}
+
+# =============================================================================
+# 1. std/quic CNSA 2.0 Level 5 Tests
+# =============================================================================
+
+fn test_quic_cnsa20(pk87: bytes, sk87: bytes, pk65: bytes, sk65: bytes) {
+    dcid = hex_to_bytes("0102030405060708")
+    scid = hex_to_bytes("1112131415161718")
+    sscid = hex_to_bytes("2122232425262728")
+
+    # 1a. Full CNSA 2.0 handshake: SecP384r1MLKEM1024 (0x11ED) + AES-256-GCM + SHA-384 + ML-DSA-87 auth
+    cli = quic_client_new(dcid, scid, 65536, 16384) catch _e { exit(10) }
+    srv = quic_server_new(sscid, 65536, 16384) catch _e { exit(11) }
+    _ = quic_set_cnsa20_profile(cli) catch _e { exit(12) }
+    _ = quic_set_cnsa20_profile(srv) catch _e { exit(13) }
+    _ = quic_server_set_auth_mldsa87(srv, sk87) catch _e { exit(14) }
+    _ = quic_client_pin_server_mldsa87(cli, pk87) catch _e { exit(15) }
+
+    _assert(quic_is_cnsa20(cli) and quic_is_cnsa20(srv), "quic cnsa20 active")
+    _assert(quic_kem_profile(cli) == QUIC_KEM_P384_MLKEM1024, "quic kem 0x11ED")
+    _assert(quic_aead_alg(cli) == QUIC_AEAD_AES256_GCM, "quic aead aes256gcm")
+    _assert(quic_auth_alg(cli) == QUIC_AUTH_ML_DSA_87, "quic auth mldsa87")
+
+    # Fail-closed: legacy Ed25519 & ML-DSA-65 MUST be rejected under CNSA 2.0 strict mode
+    ed_seed = _seq_bytes(0x31, 32)
+    ed_pk = ed25519_public_key(ed_seed)
+    ed_srv_rej = false
+    _ = quic_server_set_auth_seed(srv, ed_seed) catch _e {
+        ed_srv_rej = true
+        0
+    }
+    _assert(ed_srv_rej, "quic cnsa20 rejects server Ed25519")
+    ed_cli_rej = false
+    _ = quic_client_pin_server_pk(cli, ed_pk) catch _e {
+        ed_cli_rej = true
+        0
+    }
+    _assert(ed_cli_rej, "quic cnsa20 rejects client Ed25519 pin")
+    d65_rej = false
+    _ = quic_server_set_auth_mldsa65(srv, sk65) catch _e {
+        d65_rej = true
+        0
+    }
+    _assert(d65_rej, "quic cnsa20 rejects ML-DSA-65")
+
+    f1 = quic_client_start_handshake(cli) catch _e { exit(16) }
+    f2 = quic_process_packet(srv, f1) catch _e { exit(17) }
+    f3 = quic_process_packet(cli, f2) catch _e { exit(18) }
+    _ = quic_process_packet(srv, f3) catch _e { exit(19) }
+    _assert(quic_state(cli) == QUIC_STATE_ESTABLISHED, "quic cnsa20 cli established")
+    _assert(quic_state(srv) == QUIC_STATE_ESTABLISHED, "quic cnsa20 srv established")
+
+    # Stream data + AES-256-GCM 1-byte tamper fail-closed + Key Update + Exporter channel binding
+    sid = quic_open_stream(cli) catch _e { exit(20) }
+    msg = str_to_bytes("CNSA-2.0-LEVEL5-QUIC-AES256GCM")
+    p_data = quic_send_stream(cli, sid, msg, false) catch _e { exit(21) }
+    bad_data = _clone_flip(p_data, len(p_data) - 1, 1)
+    tamper_rej = false
+    _ = quic_process_packet(srv, bad_data) catch _e {
+        tamper_rej = true
+        bytes_new(0)
+    }
+    _assert(tamper_rej, "quic aes256gcm 1-bit tamper rejected")
+    _ = quic_process_packet(srv, p_data) catch _e { exit(22) }
+    got = quic_recv_stream(srv, sid)
+    _assert(ct_eq_bytes(got, msg), "quic cnsa20 stream payload exact")
+
+    kp = quic_initiate_key_update(cli) catch _e { exit(23) }
+    _assert(kp == 1, "quic cnsa20 key update phase 1")
+    msg2 = str_to_bytes("POST-KEY-UPDATE-AES256GCM")
+    p_ku = quic_send_stream(cli, sid, msg2, true) catch _e { exit(24) }
+    _ = quic_process_packet(srv, p_ku) catch _e { exit(25) }
+    _assert(quic_key_phase(srv) == 1, "quic cnsa20 server rotated key phase")
+    _assert(ct_eq_bytes(quic_recv_stream(srv, sid), msg2), "quic cnsa20 post-KU payload exact")
+
+    ekm_c = quic_export_keying_material(cli, "EXPORTER-cnsa20-test", str_to_bytes("ctx"), 32) catch _e { exit(26) }
+    ekm_s = quic_export_keying_material(srv, "EXPORTER-cnsa20-test", str_to_bytes("ctx"), 32) catch _e { exit(27) }
+    _assert(ct_eq_bytes(ekm_c, ekm_s), "quic cnsa20 SHA-384 exporter match")
+    quic_close(cli)
+    quic_close(srv)
+
+    # 1b. Pure ML-KEM-1024 (QUIC_KEM_MLKEM1024) + AES-256-GCM + ML-DSA-87
+    cli2 = quic_client_new(dcid, scid, 65536, 16384) catch _e { exit(28) }
+    srv2 = quic_server_new(sscid, 65536, 16384) catch _e { exit(29) }
+    _ = quic_set_cnsa20_profile(cli2) catch _e { exit(30) }
+    _ = quic_set_cnsa20_profile(srv2) catch _e { exit(31) }
+    _ = quic_set_kem_profile(cli2, QUIC_KEM_MLKEM1024) catch _e { exit(32) }
+    _ = quic_server_set_auth_mldsa87(srv2, sk87) catch _e { exit(33) }
+    _ = quic_client_pin_server_mldsa87(cli2, pk87) catch _e { exit(34) }
+    f1b = quic_client_start_handshake(cli2) catch _e { exit(35) }
+    f2b = quic_process_packet(srv2, f1b) catch _e { exit(36) }
+    f3b = quic_process_packet(cli2, f2b) catch _e { exit(37) }
+    _ = quic_process_packet(srv2, f3b) catch _e { exit(38) }
+    _assert((quic_state(cli2) == QUIC_STATE_ESTABLISHED) and (quic_kem_profile(srv2) == QUIC_KEM_MLKEM1024), "quic pure ML-KEM-1024 established")
+    quic_close(cli2)
+    quic_close(srv2)
+
+    # 1c. Wrong pinned ML-DSA-87 key rejected fail-closed & legacy v1 client rejected by CNSA 2.0 server
+    wrong_pk87 = _clone_flip(pk87, 64, 1)
+    cli3 = quic_client_new(dcid, scid, 65536, 16384) catch _e { exit(39) }
+    srv3 = quic_server_new(sscid, 65536, 16384) catch _e { exit(40) }
+    _ = quic_set_cnsa20_profile(cli3) catch _e { exit(41) }
+    _ = quic_set_cnsa20_profile(srv3) catch _e { exit(42) }
+    _ = quic_server_set_auth_mldsa87(srv3, sk87) catch _e { exit(43) }
+    _ = quic_client_pin_server_mldsa87(cli3, wrong_pk87) catch _e { exit(44) }
+    f1c = quic_client_start_handshake(cli3) catch _e { exit(45) }
+    f2c = quic_process_packet(srv3, f1c) catch _e { exit(46) }
+    bad_pin_rej = false
+    _ = quic_process_packet(cli3, f2c) catch _e {
+        bad_pin_rej = true
+        bytes_new(0)
+    }
+    _assert(bad_pin_rej and (quic_state(cli3) != QUIC_STATE_ESTABLISHED), "quic wrong ML-DSA-87 pin rejected")
+    quic_close(cli3)
+    quic_close(srv3)
+
+    # Reject legacy v1 client connecting to CNSA 2.0 server & reject setting CNSA 2.0 after Ed25519
+    cli_leg = quic_client_new(dcid, scid, 65536, 16384) catch _e { exit(55) }
+    srv_cnsa = quic_server_new(sscid, 65536, 16384) catch _e { exit(56) }
+    _ = quic_allow_external_auth_insecure(cli_leg) catch _e { exit(55) }
+    _ = quic_set_cnsa20_profile(srv_cnsa) catch _e { exit(57) }
+    _ = quic_server_set_auth_mldsa87(srv_cnsa, sk87) catch _e { exit(57) }
+    f_leg = quic_client_start_handshake(cli_leg) catch _e { exit(58) }
+    leg_rej = false
+    _ = quic_process_packet(srv_cnsa, f_leg) catch _e {
+        leg_rej = true
+        bytes_new(0)
+    }
+    _assert(leg_rej, "quic cnsa20 server rejects legacy v1 ClientHello")
+    kem_dn_rej = false
+    _ = quic_set_kem_profile(srv_cnsa, QUIC_KEM_X25519_MLKEM768) catch _e {
+        kem_dn_rej = true
+        0
+    }
+    _assert(kem_dn_rej, "quic cnsa20 rejects downgrade to X25519+ML-KEM-768")
+    aead_dn_rej = false
+    _ = quic_set_aead(srv_cnsa, QUIC_AEAD_CHACHA20_POLY1305) catch _e {
+        aead_dn_rej = true
+        0
+    }
+    _assert(aead_dn_rej, "quic cnsa20 rejects downgrade to ChaCha20-Poly1305")
+    quic_close(cli_leg)
+    quic_close(srv_cnsa)
+
+    srv_ed_first = quic_server_new(sscid, 65536, 16384) catch _e { exit(59) }
+    _ = quic_server_set_auth_seed(srv_ed_first, ed_seed) catch _e { exit(59) }
+    ed_then_cnsa_rej = false
+    _ = quic_set_cnsa20_profile(srv_ed_first) catch _e {
+        ed_then_cnsa_rej = true
+        0
+    }
+    _assert(ed_then_cnsa_rej, "quic rejects enabling CNSA 2.0 when Ed25519 already configured")
+    quic_close(srv_ed_first)
+
+    # 1d. ML-DSA-65 non-CNSA crypto-agile QUIC auth
+    cli4 = quic_client_new(dcid, scid, 65536, 16384) catch _e { exit(47) }
+    srv4 = quic_server_new(sscid, 65536, 16384) catch _e { exit(48) }
+    _ = quic_server_set_auth_mldsa65(srv4, sk65) catch _e { exit(49) }
+    _ = quic_client_pin_server_mldsa65(cli4, pk65) catch _e { exit(50) }
+    f1d = quic_client_start_handshake(cli4) catch _e { exit(51) }
+    f2d = quic_process_packet(srv4, f1d) catch _e { exit(52) }
+    f3d = quic_process_packet(cli4, f2d) catch _e { exit(53) }
+    _ = quic_process_packet(srv4, f3d) catch _e { exit(54) }
+    _assert(quic_state(cli4) == QUIC_STATE_ESTABLISHED, "quic ML-DSA-65 agile auth established")
+    quic_close(cli4)
+    quic_close(srv4)
+
+    # 1e. [MEDIUM-2] Malformed ClientHello MUST NOT mutate server kem_profile,
+    # and explicitly pinned CNSA 2.0 server KEM MUST reject peer offering the other KEM
+    srv_mut = quic_server_new(sscid, 65536, 16384) catch _e { exit(55) }
+    _ = quic_set_cnsa20_profile(srv_mut) catch _e { exit(55) }
+    _ = quic_server_set_auth_mldsa87(srv_mut, sk87) catch _e { exit(55) }
+    _assert(quic_kem_profile(srv_mut) == QUIC_KEM_P384_MLKEM1024, "quic srv default CNSA20 kem 0x11ED")
+    # Craft valid AES-256-GCM Initial packet carrying malformed v2 ClientHello (kem=MLKEM1024, invalid share_len=16)
+    bad_ch = bytes_new(96)
+    bytes_push(bad_ch, 0x01)
+    _push_be16(bad_ch, 2)
+    bytes_push(bad_ch, QUIC_KEM_MLKEM1024)
+    bytes_push(bad_ch, QUIC_AEAD_AES256_GCM)
+    bad_rand = _seq_bytes(0x55, 32)
+    bytes_copy_slice(bad_ch, bad_rand, 0, 32)
+    _push_be16(bad_ch, 16)
+    bad_share = _seq_bytes(0xAA, 16)
+    bytes_copy_slice(bad_ch, bad_share, 0, 16)
+    _push_be16(bad_ch, 0)
+    bad_frames = bytes_new(len(bad_ch) + 16)
+    quic_encode_crypto_frame(bad_frames, 0, bad_ch)
+    q_salt = hex_to_bytes("38762cf7f55934b34d179ae6a4c80cadccbb7f0a")
+    init_sec = tls_hkdf_sha384_extract(q_salt, dcid)
+    empty_q = bytes_new(0)
+    c_in_sec = tls_hkdf_sha384_expand_label(init_sec, "client in", empty_q, 48)
+    init_k = tls_hkdf_sha384_expand_label(c_in_sec, "quic key", empty_q, 32)
+    init_iv = tls_hkdf_sha384_expand_label(c_in_sec, "quic iv", empty_q, 12)
+    init_hp = tls_hkdf_sha384_expand_label(c_in_sec, "quic hp", empty_q, 32)
+    bad_hdr = bytes_new(64)
+    bytes_push(bad_hdr, 0xC3)
+    _push_be32(bad_hdr, 1)
+    bytes_push(bad_hdr, len(dcid))
+    bytes_copy_slice(bad_hdr, dcid, 0, len(dcid))
+    bytes_push(bad_hdr, len(scid))
+    bytes_copy_slice(bad_hdr, scid, 0, len(scid))
+    quic_varint_encode(bad_hdr, 0)
+    quic_varint_encode(bad_hdr, (4 + len(bad_frames)) + 16)
+    bad_pn_off = len(bad_hdr)
+    _push_be32(bad_hdr, 0)
+    bad_ct = aes256_gcm_encrypt(init_k, init_iv, bad_hdr, bad_frames) catch _e { exit(55) }
+    bad_pkt = bytes_concat(bad_hdr, bad_ct)
+    bad_mask = aes256_encrypt_block(init_hp, bytes_slice(bad_pkt, bad_pn_off + 4, bad_pn_off + 20))
+    bytes_set(bad_pkt, 0, bytes_get(bad_pkt, 0) ^ (bytes_get(bad_mask, 0) & 0x0F))
+    for mi in 0..4 {
+        bytes_set(bad_pkt, bad_pn_off + mi, bytes_get(bad_pkt, bad_pn_off + mi) ^ bytes_get(bad_mask, 1 + mi))
+    }
+    bad_ch_rej = false
+    _ = quic_process_packet(srv_mut, bad_pkt) catch _e {
+        bad_ch_rej = true
+        bytes_new(0)
+    }
+    _assert(bad_ch_rej, "quic malformed v2 ClientHello rejected")
+    _assert((quic_kem_profile(srv_mut) == QUIC_KEM_P384_MLKEM1024) and (quic_state(srv_mut) == QUIC_STATE_INIT), "quic malformed ClientHello did NOT mutate server kem_profile or state")
+    quic_close(srv_mut)
+
+    # Explicitly pinned QUIC_KEM_P384_MLKEM1024 server MUST reject peer offering QUIC_KEM_MLKEM1024
+    cli_p1 = quic_client_new(dcid, scid, 65536, 16384) catch _e { exit(56) }
+    srv_p1 = quic_server_new(sscid, 65536, 16384) catch _e { exit(56) }
+    _ = quic_set_cnsa20_profile(cli_p1) catch _e { exit(56) }
+    _ = quic_client_pin_server_mldsa87(cli_p1, pk87) catch _e { exit(56) }
+    _ = quic_set_kem_profile(cli_p1, QUIC_KEM_MLKEM1024) catch _e { exit(56) }
+    _ = quic_set_cnsa20_profile(srv_p1) catch _e { exit(56) }
+    _ = quic_server_set_auth_mldsa87(srv_p1, sk87) catch _e { exit(56) }
+    _ = quic_set_kem_profile(srv_p1, QUIC_KEM_P384_MLKEM1024) catch _e { exit(56) }
+    pkt_ml = quic_client_start_handshake(cli_p1) catch _e { exit(56) }
+    pin1_rej = false
+    _ = quic_process_packet(srv_p1, pkt_ml) catch _e {
+        pin1_rej = true
+        bytes_new(0)
+    }
+    _assert(pin1_rej and (quic_kem_profile(srv_p1) == QUIC_KEM_P384_MLKEM1024), "quic pinned 0x11ED server rejects ML-KEM-1024 peer")
+    quic_close(cli_p1)
+    quic_close(srv_p1)
+
+    # Vice versa: explicitly pinned QUIC_KEM_MLKEM1024 server MUST reject peer offering QUIC_KEM_P384_MLKEM1024
+    cli_p2 = quic_client_new(dcid, scid, 65536, 16384) catch _e { exit(57) }
+    srv_p2 = quic_server_new(sscid, 65536, 16384) catch _e { exit(57) }
+    _ = quic_set_cnsa20_profile(cli_p2) catch _e { exit(57) }
+    _ = quic_client_pin_server_mldsa87(cli_p2, pk87) catch _e { exit(57) }
+    _ = quic_set_cnsa20_profile(srv_p2) catch _e { exit(57) }
+    _ = quic_server_set_auth_mldsa87(srv_p2, sk87) catch _e { exit(57) }
+    _ = quic_set_kem_profile(srv_p2, QUIC_KEM_MLKEM1024) catch _e { exit(57) }
+    pkt_hyb = quic_client_start_handshake(cli_p2) catch _e { exit(57) }
+    pin2_rej = false
+    _ = quic_process_packet(srv_p2, pkt_hyb) catch _e {
+        pin2_rej = true
+        bytes_new(0)
+    }
+    _assert(pin2_rej and (quic_kem_profile(srv_p2) == QUIC_KEM_MLKEM1024), "quic pinned ML-KEM-1024 server rejects 0x11ED peer")
+    quic_close(cli_p2)
+    quic_close(srv_p2)
+
+    # Explicitly pinning X25519+ML-KEM-768 then calling quic_set_cnsa20_profile MUST fail closed
+    srv_p3 = quic_server_new(sscid, 65536, 16384) catch _e { exit(58) }
+    _ = quic_set_kem_profile(srv_p3, QUIC_KEM_X25519_MLKEM768) catch _e { exit(58) }
+    pin3_rej = false
+    _ = quic_set_cnsa20_profile(srv_p3) catch _e {
+        pin3_rej = true
+        0
+    }
+    _assert(pin3_rej, "quic rejects enabling CNSA 2.0 after explicit X25519+ML-KEM-768 pin")
+    quic_close(srv_p3)
+
+    print("PASS: 01_quic_cnsa20")
+}
+
+# =============================================================================
+# 2. std/tls CNSA 2.0 (0x1302 + 0x11ED + 0x0202 + HKDF-SHA384 + Downgrade Reject)
+# =============================================================================
+
+fn _build_mock_hrr(sid: bytes, cipher: int, grp: int) bytes {
+    hrr_magic = hex_to_bytes("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+    exts = bytes_new(32)
+    _push_be16(exts, 0x002B)
+    _push_be16(exts, 2)
+    _push_be16(exts, 0x0304)
+    _push_be16(exts, 0x0033)
+    _push_be16(exts, 2)
+    _push_be16(exts, grp)
+
+    body = bytes_new(len(exts) + 80)
+    _push_be16(body, 0x0303)
+    bytes_copy_slice(body, hrr_magic, 0, 32)
+    bytes_push(body, 32)
+    bytes_copy_slice(body, sid, 0, 32)
+    _push_be16(body, cipher)
+    bytes_push(body, 0)
+    _push_be16(body, len(exts))
+    bytes_copy_slice(body, exts, 0, len(exts))
+
+    hs = bytes_new(len(body) + 8)
+    bytes_push(hs, 2)
+    _push_be24(hs, len(body))
+    bytes_copy_slice(hs, body, 0, len(body))
+    return hs
+}
+
+fn _verify_cnsa20_ch_sig_algs_strict(ch: bytes) bool {
+    # Parses extensions of CNSA 2.0 ClientHello and verifies 0x000D & 0x0032 advertise ONLY [0x0906, 0x0916]
+    # Header: 4 (hs) + 2 (ver) + 32 (rand) + 1 (sid_len=32) + 32 (sid) + 2 (cs_len=2) + 2 (cs) + 2 (comp) = 77
+    ext_total = _u16_at(ch, 77)
+    pos = 79
+    ext_end = pos + ext_total
+    seen_0d = false
+    seen_32 = false
+    for (pos + 4) <= ext_end {
+        et = _u16_at(ch, pos)
+        el = _u16_at(ch, pos + 2)
+        pos += 4
+        if (et == 0x000D) or (et == 0x0032) {
+            if el != 6 { return false }
+            if _u16_at(ch, pos) != 4 { return false }
+            if (_u16_at(ch, pos + 2) != 0x0906) or (_u16_at(ch, pos + 4) != 0x0916) { return false }
+            if et == 0x000D { seen_0d = true } else { seen_32 = true }
+        }
+        pos += el
+    }
+    return seen_0d and seen_32
+}
+
+fn _build_mock_server_hello(srv_rand: bytes, sid: bytes, cipher: int, grp: int, key_share: bytes) bytes {
+    exts = bytes_new(len(key_share) + 32)
+    # supported_versions (0x002B): TLS 1.3 (0x0304)
+    _push_be16(exts, 0x002B)
+    _push_be16(exts, 2)
+    _push_be16(exts, 0x0304)
+    # key_share (0x0033)
+    _push_be16(exts, 0x0033)
+    _push_be16(exts, 4 + len(key_share))
+    _push_be16(exts, grp)
+    _push_be16(exts, len(key_share))
+    bytes_copy_slice(exts, key_share, 0, len(key_share))
+
+    body = bytes_new(len(exts) + 80)
+    _push_be16(body, 0x0303)
+    bytes_copy_slice(body, srv_rand, 0, 32)
+    bytes_push(body, 32)
+    bytes_copy_slice(body, sid, 0, 32)
+    _push_be16(body, cipher)
+    bytes_push(body, 0)
+    _push_be16(body, len(exts))
+    bytes_copy_slice(body, exts, 0, len(exts))
+
+    hs = bytes_new(len(body) + 8)
+    bytes_push(hs, 2)
+    _push_be24(hs, len(body))
+    bytes_copy_slice(hs, body, 0, len(body))
+    return hs
+}
+
+fn test_tls_cnsa20() {
+    cli_rand = _seq_bytes(0x10, 32)
+    cli_sid = _seq_bytes(0x40, 32)
+    srv_rand = _seq_bytes(0x70, 32)
+
+    # Generate SecP384r1MLKEM1024 (0x11ED) and MLKEM1024 (0x0202) client shares
+    d1 = _seq_bytes(0x11, 32)
+    z1 = _seq_bytes(0x22, 32)
+    p384_c = _seq_bytes(0x33, 48)
+    bytes_set(p384_c, 0, 0x25)
+    hyb_pk = bytes_new(1680)
+    hyb_sk = bytes_new(3232)
+    _assert(hybrid_kem_p384_1024_keygen(d1, z1, p384_c, hyb_pk, hyb_sk) == 0, "tls 0x11ED keygen")
+    _assert(len(hyb_pk) == 1665, "tls 0x11ED pk 1665B")
+
+    d2 = _seq_bytes(0x44, 32)
+    z2 = _seq_bytes(0x55, 32)
+    ml_ek = bytes_new(1584)
+    ml_dk = bytes_new(3184)
+    _assert(ml_kem_1024_keygen(d2, z2, ml_ek, ml_dk) == 0, "tls 0x0202 keygen")
+    _assert(len(ml_ek) == 1568, "tls 0x0202 ek 1568B")
+
+    # Build strict CNSA 2.0 ClientHello
+    ch = tls_build_cnsa20_client_hello("cnsa20.spar.local", cli_rand, cli_sid, hyb_pk, ml_ek)
+    _assert((len(ch) > 3300) and (bytes_get(ch, 0) == 1), "tls cnsa20 ClientHello built")
+    # Verify cipher_suites bytes at offset 4+2+32+1+32 = 71: [0x00, 0x02, 0x13, 0x02]
+    _assert(((bytes_get(ch, 71) == 0) and (bytes_get(ch, 72) == 2)) and ((bytes_get(ch, 73) == 0x13) and (bytes_get(ch, 74) == 0x02)), "tls cnsa20 CH advertises ONLY 0x1302")
+
+    # 2a. Full SecP384r1MLKEM1024 (0x11ED) + TLS_AES_256_GCM_SHA384 (0x1302) exchange + HKDF-SHA384 + AES-256-GCM records
+    m_s = _seq_bytes(0x66, 32)
+    p384_s = _seq_bytes(0x77, 48)
+    bytes_set(p384_s, 0, 0x35)
+    srv_ct = bytes_new(1680)
+    ss_srv = hybrid_kem_p384_1024_encaps_raw(hyb_pk, m_s, p384_s, srv_ct) catch _e { exit(60) }
+    _assert((len(srv_ct) == 1665) and (len(ss_srv) == 80), "tls 0x11ED encaps 1665B ct / 80B ss")
+
+    sh_11ed = _build_mock_server_hello(srv_rand, cli_sid, TLS_CIPHER_AES_256_GCM_SHA384, TLS_GROUP_SECP384R1_MLKEM1024, srv_ct)
+    meta = ints_new(4)
+    parsed_share = tls_parse_server_hello_policy(sh_11ed, cli_sid, TLS_POLICY_CNSA20, meta) catch _e { exit(61) }
+    _assert((meta[0] == TLS_GROUP_SECP384R1_MLKEM1024) and ((meta[1] == 0) and (meta[2] == TLS_CIPHER_AES_256_GCM_SHA384)), "tls cnsa20 SH parsed 0x11ED + 0x1302")
+    ss_cli = hybrid_kem_p384_1024_decaps_raw(hyb_sk, parsed_share) catch _e { exit(62) }
+    _assert(ct_eq_bytes(ss_cli, ss_srv), "tls 0x11ED shared secret bit-exact")
+
+    # RFC 8446 HKDF-SHA384 key schedule KAT & TLS_AES_256_GCM_SHA384 record layer
+    transcript = bytes_concat(ch, sh_11ed)
+    z48 = bytes_zeroed(48)
+    empty_b = bytes_new(0)
+    early_sec = tls_hkdf_sha384_extract(z48, z48)
+    _assert(bytes_to_hex(early_sec) == "7ee8206f5570023e6dc7519eb1073bc4e791ad37b5c382aa10ba18e2357e716971f9362f2c2fe2a76bfd78dfec4ea9b5", "tls RFC 8446 HKDF-SHA384 early_secret KAT")
+    d1_sec = tls_derive_secret_sha384(early_sec, "derived", empty_b)
+    _assert(bytes_to_hex(d1_sec) == "1591dac5cbbf0330a4a84de9c753330e92d01f0a88214b4464972fd668049e93e52f2b16fad922fdc0584478428f282b", "tls RFC 8446 HKDF-SHA384 derived1 KAT")
+    hs_sec = tls_hkdf_sha384_extract(d1_sec, ss_cli)
+    s_hs_tr = tls_derive_secret_sha384(hs_sec, "s hs traffic", transcript)
+    _assert(len(s_hs_tr) == 48, "tls HKDF-SHA384 traffic secret 48B")
+    k32 = tls_hkdf_sha384_expand_label(s_hs_tr, "key", empty_b, 32)
+    iv12 = tls_hkdf_sha384_expand_label(s_hs_tr, "iv", empty_b, 12)
+    _assert((len(k32) == 32) and (len(iv12) == 12), "tls AES-256-GCM key/iv lengths")
+
+    pt_app = str_to_bytes("TLS13-CNSA20-AES256-GCM-SHA384-PAYLOAD")
+    enc_rec = tls_encrypt_record_bytes(TLS_CIPHER_AES_256_GCM_SHA384, 23, pt_app, k32, iv12, 0) catch _e { exit(63) }
+    dec_rec = tls_decrypt_record_bytes(TLS_CIPHER_AES_256_GCM_SHA384, enc_rec, k32, iv12, 0) catch _e { exit(64) }
+    _assert((bytes_get(dec_rec, 0) == 23) and ct_eq_bytes(bytes_slice(dec_rec, 1, len(dec_rec)), pt_app), "tls 0x1302 record roundtrip")
+
+    # 1-bit tamper rejection on AES-256-GCM TLS record
+    tampered_rec = _clone_flip(enc_rec, len(enc_rec) - 2, 1)
+    rec_rej = false
+    _ = tls_decrypt_record_bytes(TLS_CIPHER_AES_256_GCM_SHA384, tampered_rec, k32, iv12, 0) catch _e {
+        rec_rej = true
+        bytes_new(0)
+    }
+    _assert(rec_rej, "tls 0x1302 tampered record rejected")
+
+    # 2b. Pure MLKEM1024 (0x0202) + TLS_AES_256_GCM_SHA384 (0x1302)
+    ml_ct = bytes_new(1584)
+    ss_ml_srv = ml_kem_1024_encaps(ml_ek, _seq_bytes(0x88, 32), ml_ct) catch _e { exit(65) }
+    sh_0202 = _build_mock_server_hello(srv_rand, cli_sid, TLS_CIPHER_AES_256_GCM_SHA384, TLS_GROUP_MLKEM1024, ml_ct)
+    share_ml = tls_parse_server_hello_policy(sh_0202, cli_sid, TLS_POLICY_CNSA20, meta) catch _e { exit(66) }
+    _assert((meta[0] == TLS_GROUP_MLKEM1024) and (meta[2] == TLS_CIPHER_AES_256_GCM_SHA384), "tls cnsa20 SH parsed 0x0202")
+    ss_ml_cli = ml_kem_1024_decaps(ml_dk, share_ml) catch _e { exit(67) }
+    _assert(ct_eq_bytes(ss_ml_cli, ss_ml_srv), "tls 0x0202 shared secret bit-exact")
+
+    # 2c. Fail-closed downgrade rejection under TLS_POLICY_CNSA20
+    # Reject 0x001D X25519
+    sh_x25519 = _build_mock_server_hello(srv_rand, cli_sid, TLS_CIPHER_AES_256_GCM_SHA384, TLS_GROUP_X25519, _seq_bytes(1, 32))
+    rej_x = false
+    _ = tls_parse_server_hello_policy(sh_x25519, cli_sid, TLS_POLICY_CNSA20, meta) catch _e {
+        rej_x = true
+        bytes_new(0)
+    }
+    _assert(rej_x, "tls cnsa20 rejects 0x001D downgrade")
+
+    # Reject 0x11EC X25519MLKEM768
+    sh_11ec = _build_mock_server_hello(srv_rand, cli_sid, TLS_CIPHER_AES_256_GCM_SHA384, TLS_GROUP_X25519_MLKEM768, _seq_bytes(2, 1120))
+    rej_11ec = false
+    _ = tls_parse_server_hello_policy(sh_11ec, cli_sid, TLS_POLICY_CNSA20, meta) catch _e {
+        rej_11ec = true
+        bytes_new(0)
+    }
+    _assert(rej_11ec, "tls cnsa20 rejects 0x11EC downgrade")
+
+    # Reject 0x1303 ChaCha20-Poly1305
+    sh_1303 = _build_mock_server_hello(srv_rand, cli_sid, TLS_CIPHER_CHACHA20_POLY1305_SHA256, TLS_GROUP_SECP384R1_MLKEM1024, srv_ct)
+    rej_1303 = false
+    _ = tls_parse_server_hello_policy(sh_1303, cli_sid, TLS_POLICY_CNSA20, meta) catch _e {
+        rej_1303 = true
+        bytes_new(0)
+    }
+    _assert(rej_1303, "tls cnsa20 rejects 0x1303 cipher downgrade")
+
+    # 2d. [CRITICAL-1 / HIGH-1 / MEDIUM-1 / MEDIUM-3] Strict wire & policy checks
+    # (a) ClientHello advertises ONLY [0x0906, 0x0916] in 0x000D & 0x0032 (ZERO classical schemes)
+    _assert(_verify_cnsa20_ch_sig_algs_strict(ch), "tls cnsa20 CH advertises ONLY [0x0906, 0x0916] in 0x000D & 0x0032")
+
+    # (b) CertificateVerify scheme policy enforcement (strict 1-to-1 with offered sets)
+    _assert(tls_cert_verify_scheme_allowed(TLS_POLICY_CNSA20, 0x0906) and tls_cert_verify_scheme_allowed(TLS_POLICY_CNSA20, 0x0916), "tls cnsa20 allows 0x0906 & 0x0916")
+    _assert((not tls_cert_verify_scheme_allowed(TLS_POLICY_CNSA20, 0x0905)) and (not tls_cert_verify_scheme_allowed(TLS_POLICY_CNSA20, 0x0503)), "tls cnsa20 rejects ML-DSA-65 & ECDSA-P384 CV")
+    _assert((not tls_cert_verify_scheme_allowed(TLS_POLICY_CNSA20, 0x0805)) and (not tls_cert_verify_scheme_allowed(TLS_POLICY_CNSA20, 0x0806)), "tls cnsa20 rejects RSA-PSS-384/512 CV")
+    _assert((not tls_cert_verify_scheme_allowed(TLS_POLICY_CNSA20, 0x0807)) and (not tls_cert_verify_scheme_allowed(TLS_POLICY_CNSA20, 0x0403)), "tls cnsa20 rejects Ed25519 & ECDSA-P256 CV")
+    _assert((not tls_cert_verify_scheme_allowed(TLS_POLICY_DEFAULT, 0x0905)) and ((not tls_cert_verify_scheme_allowed(TLS_POLICY_DEFAULT, 0x0906)) and (not tls_cert_verify_scheme_allowed(TLS_POLICY_DEFAULT, 0x0916))), "tls non-CNSA rejects unoffered PQC CV schemes")
+    _assert((not tls_cert_verify_scheme_allowed(TLS_POLICY_HYBRID_PQC, 0x0906)) and (not tls_cert_verify_scheme_allowed(TLS_POLICY_CLASSICAL, 0x0916)), "tls classical/hybrid reject unoffered PQC CV schemes")
+    _assert((not tls_cert_verify_scheme_allowed(-1, 0x0906)) and (not tls_cert_verify_scheme_allowed(4, 0x0807)), "tls unknown policy rejects all CV schemes")
+
+    # (c) HRR group downgrade rejection under TLS_POLICY_CNSA20 (and valid CNSA 2.0 HRR acceptance)
+    hrr_001d = _build_mock_hrr(cli_sid, TLS_CIPHER_AES_256_GCM_SHA384, TLS_GROUP_X25519)
+    rej_hrr_x = false
+    _ = tls_parse_server_hello_policy(hrr_001d, cli_sid, TLS_POLICY_CNSA20, meta) catch _e {
+        rej_hrr_x = true
+        bytes_new(0)
+    }
+    _assert(rej_hrr_x, "tls cnsa20 HRR rejects 0x001D downgrade")
+
+    hrr_11ec = _build_mock_hrr(cli_sid, TLS_CIPHER_AES_256_GCM_SHA384, TLS_GROUP_X25519_MLKEM768)
+    rej_hrr_11ec = false
+    _ = tls_parse_server_hello_policy(hrr_11ec, cli_sid, TLS_POLICY_CNSA20, meta) catch _e {
+        rej_hrr_11ec = true
+        bytes_new(0)
+    }
+    _assert(rej_hrr_11ec, "tls cnsa20 HRR rejects 0x11EC downgrade")
+
+    hrr_0202 = _build_mock_hrr(cli_sid, TLS_CIPHER_AES_256_GCM_SHA384, TLS_GROUP_MLKEM1024)
+    _ = tls_parse_server_hello_policy(hrr_0202, cli_sid, TLS_POLICY_CNSA20, meta) catch _e { exit(68) }
+    _assert((meta[0] == TLS_GROUP_MLKEM1024) and (meta[1] == 1), "tls cnsa20 HRR accepts 0x0202")
+
+    # (d) Unknown policy IDs (-1, 4) fail-closed in parser & tls_exchange_config
+    rej_pol_neg = false
+    _ = tls_parse_server_hello_policy(sh_11ed, cli_sid, -1, meta) catch _e {
+        rej_pol_neg = true
+        bytes_new(0)
+    }
+    _assert(rej_pol_neg, "tls parser rejects unknown policy -1")
+
+    rej_pol_hi = false
+    _ = tls_parse_server_hello_policy(sh_11ed, cli_sid, 4, meta) catch _e {
+        rej_pol_hi = true
+        bytes_new(0)
+    }
+    _assert(rej_pol_hi, "tls parser rejects unknown policy 4")
+
+    rej_ex_pol = false
+    bad_cfg = TlsConfig(port: 443, sni: "cnsa20.local", ca_pem: "", cert_pin_sha256: "", insecure_skip_verify: true, timeout_ms: 1000, now_unix_s: 0, hybrid_pqc: false, require_pqc: false, policy: 4)
+    _ = tls_exchange_config("127.0.0.1", bad_cfg, empty_b) catch _e {
+        rej_ex_pol = true
+        TlsResult(data: empty_b, negotiated_group: 0, cert_sha256: "", chain_depth: 0, got_close_notify: false, negotiated_cipher: 0)
+    }
+    _assert(rej_ex_pol, "tls_exchange_config rejects unknown policy 4 fail-closed")
+
+    # (e) TLS_POLICY_CLASSICAL (1) rejects unoffered 0x11EC (both SH and HRR)
+    sh_11ec_1303 = _build_mock_server_hello(srv_rand, cli_sid, TLS_CIPHER_CHACHA20_POLY1305_SHA256, TLS_GROUP_X25519_MLKEM768, _seq_bytes(3, 1120))
+    rej_cls_11ec = false
+    _ = tls_parse_server_hello_policy(sh_11ec_1303, cli_sid, TLS_POLICY_CLASSICAL, meta) catch _e {
+        rej_cls_11ec = true
+        bytes_new(0)
+    }
+    _assert(rej_cls_11ec, "tls TLS_POLICY_CLASSICAL rejects unoffered 0x11EC ServerHello")
+    hrr_11ec_1303 = _build_mock_hrr(cli_sid, TLS_CIPHER_CHACHA20_POLY1305_SHA256, TLS_GROUP_X25519_MLKEM768)
+    rej_cls_hrr = false
+    _ = tls_parse_server_hello_policy(hrr_11ec_1303, cli_sid, TLS_POLICY_CLASSICAL, meta) catch _e {
+        rej_cls_hrr = true
+        bytes_new(0)
+    }
+    _assert(rej_cls_hrr, "tls TLS_POLICY_CLASSICAL rejects unoffered 0x11EC HRR")
+    sh_x_1303 = _build_mock_server_hello(srv_rand, cli_sid, TLS_CIPHER_CHACHA20_POLY1305_SHA256, TLS_GROUP_X25519, _seq_bytes(4, 32))
+    _ = tls_parse_server_hello_policy(sh_x_1303, cli_sid, TLS_POLICY_CLASSICAL, meta) catch _e { exit(69) }
+    _assert((meta[0] == TLS_GROUP_X25519) and (meta[2] == TLS_CIPHER_CHACHA20_POLY1305_SHA256), "tls TLS_POLICY_CLASSICAL accepts 0x001D + 0x1303")
+
+    # (f) TLS_POLICY_HYBRID_PQC (2) rejects unoffered 0x1302, accepts 0x11EC + 0x1303
+    rej_hyb_1302 = false
+    _ = tls_parse_server_hello_policy(sh_11ec, cli_sid, TLS_POLICY_HYBRID_PQC, meta) catch _e {
+        rej_hyb_1302 = true
+        bytes_new(0)
+    }
+    _assert(rej_hyb_1302, "tls TLS_POLICY_HYBRID_PQC rejects unoffered 0x1302")
+    _ = tls_parse_server_hello_policy(sh_11ec_1303, cli_sid, TLS_POLICY_HYBRID_PQC, meta) catch _e { exit(69) }
+    _assert((meta[0] == TLS_GROUP_X25519_MLKEM768) and (meta[2] == TLS_CIPHER_CHACHA20_POLY1305_SHA256), "tls TLS_POLICY_HYBRID_PQC accepts 0x11EC + 0x1303")
+
+    print("PASS: 02_tls_cnsa20")
+}
+
+# =============================================================================
+# 4. std/mesh ML-DSA-87 CNSA 2.0 Tunnel + std/trace ML-DSA-87 Verified Chain
+# =============================================================================
+
+fn test_mesh_and_trace_mldsa87(cli_pk87: bytes, cli_sk87: bytes, srv_pk87: bytes, srv_sk87: bytes, pk65: bytes) {
+    # 4a. std/mesh CNSA 2.0 ML-DSA-87 mutually authenticated PQC tunnel
+    dcid = hex_to_bytes("a1a2a3a4a5a6a7a8")
+    scid = hex_to_bytes("b1b2b3b4b5b6b7b8")
+    sscid = hex_to_bytes("c1c2c3c4c5c6c7c8")
+    cli = mesh_pqc_client_new_cnsa20("node-cli-l5", cli_pk87, cli_sk87, srv_pk87, dcid, scid) catch _e { exit(80) }
+    srv = mesh_pqc_server_new_cnsa20("node-srv-l5", srv_pk87, srv_sk87, cli_pk87, sscid) catch _e { exit(81) }
+    _assert((mesh_pqc_auth_alg(cli) == MESH_AUTH_ML_DSA_87) and (mesh_pqc_auth_alg(srv) == MESH_AUTH_ML_DSA_87), "mesh auth_alg ML-DSA-87")
+
+    h1 = mesh_pqc_start_handshake(cli) catch _e { exit(82) }
+    h2 = mesh_pqc_process_packet(srv, h1) catch _e { exit(83) }
+    h3 = mesh_pqc_process_packet(cli, h2) catch _e { exit(84) }
+    _ = mesh_pqc_process_packet(srv, h3) catch _e { exit(85) }
+
+    rnd_c = _seq_bytes(0x51, 32)
+    rnd_s = _seq_bytes(0x61, 32)
+    ac = mesh_pqc_send_auth(cli, rnd_c) catch _e { exit(86) }
+    _ = mesh_pqc_process_packet(srv, ac) catch _e { exit(87) }
+    _assert(mesh_pqc_poll_auth(srv) catch _e { false }, "mesh srv verified client ML-DSA-87")
+    as_pkt = mesh_pqc_send_auth(srv, rnd_s) catch _e { exit(88) }
+    _ = mesh_pqc_process_packet(cli, as_pkt) catch _e { exit(89) }
+    _assert(mesh_pqc_poll_auth(cli) catch _e { false }, "mesh cli verified server ML-DSA-87")
+    _assert(mesh_pqc_is_authenticated(cli) and mesh_pqc_is_authenticated(srv), "mesh CNSA 2.0 mutual auth OK")
+    _assert((mesh_pqc_remote_id(cli) == "node-srv-l5") and (mesh_pqc_remote_id(srv) == "node-cli-l5"), "mesh remote IDs exact")
+
+    cb_c = mesh_pqc_channel_binding(cli) catch _e { exit(90) }
+    cb_s = mesh_pqc_channel_binding(srv) catch _e { exit(91) }
+    _assert(ct_eq_bytes(cb_c, cb_s), "mesh CNSA 2.0 channel binding exact")
+
+    req_pkt = mesh_pqc_rpc_call(cli, "infer.step", str_to_bytes("cnsa20-rpc-req")) catch _e { exit(92) }
+    _ = mesh_pqc_process_packet(srv, req_pkt) catch _e { exit(93) }
+    rf = mesh_pqc_rpc_recv(srv) catch _e { exit(94) }
+    _assert((rf.method == "infer.step") and ct_eq_bytes(rf.payload, str_to_bytes("cnsa20-rpc-req")), "mesh ML-DSA-87 RPC recv")
+    rep_pkt = mesh_pqc_rpc_reply(srv, rf.req_id, str_to_bytes("cnsa20-rpc-ok")) catch _e { exit(95) }
+    _ = mesh_pqc_process_packet(cli, rep_pkt) catch _e { exit(96) }
+    rpf = mesh_pqc_rpc_recv(cli) catch _e { exit(97) }
+    _assert((rpf.kind == MESH_RPC_RESP) and ct_eq_bytes(rpf.payload, str_to_bytes("cnsa20-rpc-ok")), "mesh ML-DSA-87 RPC reply")
+    mesh_pqc_close(cli)
+    mesh_pqc_close(srv)
+
+    # Reject mixed ML-DSA-87 / ML-DSA-65 keys in mesh_pqc_client_new
+    mix_rej = false
+    _m_bad = mesh_pqc_client_new("bad-mix", cli_pk87, cli_sk87, pk65, dcid, scid) catch _e {
+        mix_rej = true
+        mesh_pqc_client_new("ok", cli_pk87, cli_sk87, srv_pk87, dcid, scid) catch _e2 { exit(97) }
+    }
+    _assert(mix_rej, "mesh rejects mixed ML-DSA-87/ML-DSA-65 keys")
+    mesh_pqc_close(_m_bad)
+
+    # 4a-adv. [MEDIUM-3] Mesh ML-DSA-87 wrong-key rejection, tampered SPMA v2 signature, and SPMA v1-vs-v2 downgrade
+    # (1) Wrong pinned ML-DSA-87 peer key rejected fail-closed
+    cli_wk = mesh_pqc_client_new_cnsa20("node-cli-wk", cli_pk87, cli_sk87, srv_pk87, dcid, scid) catch _e { exit(80) }
+    srv_wk = mesh_pqc_server_new_cnsa20("node-srv-wk", srv_pk87, srv_sk87, _clone_flip(cli_pk87, 32, 1), sscid) catch _e { exit(81) }
+    w1 = mesh_pqc_start_handshake(cli_wk) catch _e { exit(82) }
+    w2 = mesh_pqc_process_packet(srv_wk, w1) catch _e { exit(83) }
+    w3 = mesh_pqc_process_packet(cli_wk, w2) catch _e { exit(84) }
+    _ = mesh_pqc_process_packet(srv_wk, w3) catch _e { exit(85) }
+    wa = mesh_pqc_send_auth(cli_wk, rnd_c) catch _e { exit(86) }
+    _ = mesh_pqc_process_packet(srv_wk, wa) catch _e { exit(87) }
+    wk_rej = false
+    _ = mesh_pqc_poll_auth(srv_wk) catch _e {
+        wk_rej = true
+        false
+    }
+    _assert(wk_rej and (not mesh_pqc_is_authenticated(srv_wk)), "mesh ML-DSA-87 rejects wrong pinned peer key")
+    mesh_pqc_close(cli_wk)
+    mesh_pqc_close(srv_wk)
+
+    # (2) Tampered SPMA v2 signature over live CNSA 2.0 QUIC stream 0 rejected fail-closed
+    q_rogue = quic_client_new(dcid, scid, 65536, 16384) catch _e { exit(80) }
+    _ = quic_set_cnsa20_profile(q_rogue) catch _e { exit(80) }
+    _ = quic_allow_external_auth_insecure(q_rogue) catch _e { exit(80) }
+    srv_ts = mesh_pqc_server_new_cnsa20("node-srv-ts", srv_pk87, srv_sk87, cli_pk87, sscid) catch _e { exit(81) }
+    t1 = quic_client_start_handshake(q_rogue) catch _e { exit(82) }
+    t2 = mesh_pqc_process_packet(srv_ts, t1) catch _e { exit(83) }
+    t3 = quic_process_packet(q_rogue, t2) catch _e { exit(84) }
+    _ = mesh_pqc_process_packet(srv_ts, t3) catch _e { exit(85) }
+    spma_bad_sig = bytes_new(7300)
+    bytes_push_str(spma_bad_sig, "SPMA")
+    bytes_push(spma_bad_sig, 2)
+    bytes_push(spma_bad_sig, 0)
+    bytes_push(spma_bad_sig, 0)
+    bytes_push(spma_bad_sig, 0)
+    bytes_push(spma_bad_sig, 0)
+    bytes_push(spma_bad_sig, 0)
+    bytes_push(spma_bad_sig, 0)
+    bytes_push(spma_bad_sig, 5)
+    bytes_push_str(spma_bad_sig, "rogue")
+    _push_be32(spma_bad_sig, 2592)
+    bytes_copy_slice(spma_bad_sig, cli_pk87, 0, 2592)
+    _push_be32(spma_bad_sig, 4627)
+    fake_sig87 = _seq_bytes(0xEE, 4627)
+    bytes_copy_slice(spma_bad_sig, fake_sig87, 0, 4627)
+    rsid = quic_open_stream(q_rogue) catch _e { exit(86) }
+    rpkt = quic_send_stream(q_rogue, rsid, spma_bad_sig, true) catch _e { exit(86) }
+    _ = mesh_pqc_process_packet(srv_ts, rpkt) catch _e { exit(87) }
+    ts_rej = false
+    _ = mesh_pqc_poll_auth(srv_ts) catch _e {
+        ts_rej = true
+        false
+    }
+    _assert(ts_rej and (not mesh_pqc_is_authenticated(srv_ts)), "mesh ML-DSA-87 rejects tampered SPMA v2 signature")
+    quic_close(q_rogue)
+    mesh_pqc_close(srv_ts)
+
+    # (3) SPMA v1 downgrade frame injected into CNSA 2.0 ML-DSA-87 server rejected fail-closed
+    q_dn = quic_client_new(dcid, scid, 65536, 16384) catch _e { exit(80) }
+    _ = quic_set_cnsa20_profile(q_dn) catch _e { exit(80) }
+    _ = quic_allow_external_auth_insecure(q_dn) catch _e { exit(80) }
+    srv_dn = mesh_pqc_server_new_cnsa20("node-srv-dn", srv_pk87, srv_sk87, cli_pk87, sscid) catch _e { exit(81) }
+    d1p = quic_client_start_handshake(q_dn) catch _e { exit(82) }
+    d2p = mesh_pqc_process_packet(srv_dn, d1p) catch _e { exit(83) }
+    d3p = quic_process_packet(q_dn, d2p) catch _e { exit(84) }
+    _ = mesh_pqc_process_packet(srv_dn, d3p) catch _e { exit(85) }
+    spma_v1 = bytes_new(5400)
+    bytes_push_str(spma_v1, "SPMA")
+    bytes_push(spma_v1, 1)
+    bytes_push(spma_v1, 0)
+    bytes_push(spma_v1, 0)
+    bytes_push(spma_v1, 0)
+    _push_be32(spma_v1, 5)
+    bytes_push_str(spma_v1, "dngrd")
+    _push_be32(spma_v1, 1952)
+    bytes_copy_slice(spma_v1, pk65, 0, 1952)
+    _push_be32(spma_v1, 3309)
+    fake_sig65 = _seq_bytes(0xDD, 3309)
+    bytes_copy_slice(spma_v1, fake_sig65, 0, 3309)
+    dsid = quic_open_stream(q_dn) catch _e { exit(86) }
+    dpkt = quic_send_stream(q_dn, dsid, spma_v1, true) catch _e { exit(86) }
+    _ = mesh_pqc_process_packet(srv_dn, dpkt) catch _e { exit(87) }
+    spma_dn_rej = false
+    _ = mesh_pqc_poll_auth(srv_dn) catch _e {
+        spma_dn_rej = true
+        false
+    }
+    _assert(spma_dn_rej and (not mesh_pqc_is_authenticated(srv_dn)), "mesh CNSA 2.0 server rejects SPMA v1 downgrade")
+    quic_close(q_dn)
+    mesh_pqc_close(srv_dn)
+
+    # 4b. std/trace ML-DSA-87 AuthorityKey + VerifiedState + .spartrace chain
+    auth87 = trace_auth_mldsa87_new("cnsa20-auditor", _seq_bytes(0x73, 32)) catch _e { exit(98) }
+    _assert(authority_sig_alg(auth87) == TRACE_SIG_ML_DSA_87, "trace auth sig_alg ML-DSA-87")
+    apk87 = authority_public_key(auth87)
+    _assert(len(apk87) == 2592, "trace auth pk 2592B")
+
+    # Verify trace_auth_mldsa87_from_secret PCT catches corrupt sk
+    pct_rej = false
+    _ = trace_auth_mldsa87_from_secret("pct-bad", cli_pk87, _clone_flip(cli_sk87, 200, 1)) catch _e {
+        pct_rej = true
+        auth87
+    }
+    _assert(pct_rej, "trace_auth_mldsa87_from_secret PCT rejects corrupt sk")
+
+    s0 = verified_genesis_signed_str(auth87, "flight.cnsa20", "boot-ok", _seq_bytes(1, 32)) catch _e { exit(99) }
+    # Reject downgrading ML-DSA-87 signed state to unsigned
+    dn_rej = false
+    _ = verified_advance_str(s0, "unsigned-downgrade") catch _e {
+        dn_rej = true
+        s0
+    }
+    _assert(dn_rej, "trace verified_advance rejects downgrade from ML-DSA-87")
+    s1 = verified_advance_signed_str(s0, auth87, "check-ok", _seq_bytes(2, 32)) catch _e { exit(100) }
+    s2 = verified_advance_signed_str(s1, auth87, "land-ok", _seq_bytes(3, 32)) catch _e { exit(101) }
+    _assert(verified_sig_alg(s0) == TRACE_SIG_ML_DSA_87, "trace vs sig_alg ML-DSA-87")
+    _assert(verified_verify_mldsa87(s0, apk87) and verified_verify_link_signed(s0, s1, apk87), "trace mldsa87 verify & link")
+
+    rec = TraceRecorder(buf: bytes_new(1), meta: ints_new(1), idx_ts: ints_new(1), idx_off: ints_new(1))
+    rec.init(65536)
+    _assert(rec.emit_verified(s0) and (rec.emit_verified(s1) and rec.emit_verified(s2)), "trace emit 3 mldsa87 frames")
+    raw_tr = rec.finalize()
+    cnt = trace_verify_mldsa87(raw_tr, apk87) catch _e { -1 }
+    _assert(cnt == 3, "trace_verify_mldsa87 verified 3 frames")
+
+    # Tamper & wrong-key / downgrade fail-closed checks
+    bad_tr = _clone_flip(raw_tr, 160, 1)
+    tr_tamper_rej = false
+    _ = trace_verify_mldsa87(bad_tr, apk87) catch _e {
+        tr_tamper_rej = true
+        0
+    }
+    _assert(tr_tamper_rej, "trace_verify_mldsa87 rejects 1-byte tamper")
+
+    tr_key65_rej = false
+    _ = trace_verify_mldsa87(raw_tr, pk65) catch _e {
+        tr_key65_rej = true
+        0
+    }
+    _assert(tr_key65_rej, "trace_verify_mldsa87 rejects ML-DSA-65 key")
+
+    tr_wrong87_rej = false
+    _ = trace_verify_mldsa87(raw_tr, _clone_flip(apk87, 50, 1)) catch _e {
+        tr_wrong87_rej = true
+        0
+    }
+    _assert(tr_wrong87_rej, "trace_verify_mldsa87 rejects wrong ML-DSA-87 key")
+    authority_destroy(auth87)
+    print("PASS: 04_mesh_and_trace_mldsa87")
+}
+
+# =============================================================================
+# 5. std/x509 PQC Cert Verification & USG-EO14412 / CNSA-2.0 Policy Gate
+# =============================================================================
+
+fn _policy_accepts(cert: X509Cert, policy_id: int) bool {
+    ok = x509_check_pqc_policy(cert, policy_id) catch _e { false }
+    return ok
+}
+
+fn test_x509_pqc_and_policy(pk87: bytes, sk87: bytes, pk65: bytes, sk65: bytes, slh_pk: bytes, slh_sk: bytes) {
+    empty_ctx = bytes_new(0)
+    rnd = _seq_bytes(0xA5, 32)
+
+    # 5a. Real self-signed ML-DSA-87 X.509 v3 DER cert (OID 2.16.840.1.101.3.4.3.19)
+    alg_87 = _der_alg_no_param("608648016503040313")
+    spki_87 = _der_wrap(0x30, bytes_concat(alg_87, _der_bitstring(pk87)))
+    tbs_87 = _der_build_tbs(alg_87, spki_87, "mldsa87.cnsa20.local")
+    sig_87 = ml_dsa_87_sign(sk87, tbs_87, empty_ctx, rnd) catch _e { exit(110) }
+    der_87 = _der_build_cert(tbs_87, alg_87, sig_87)
+    cert_87 = x509_parse_cert(der_87) catch _e { exit(111) }
+    _assert(x509_verify_cert_sig(der_87, der_87) catch _e { false }, "x509 ML-DSA-87 TBS verify pass")
+    _assert(not (x509_verify_cert_sig(_clone_flip(der_87, len(der_87) - 5, 1), der_87) catch _e { true }), "x509 ML-DSA-87 tamper rejected")
+    _assert(_policy_accepts(cert_87, POLICY_NIST), "x509 ML-DSA-87 passes NIST")
+    _assert(_policy_accepts(cert_87, POLICY_USG_EO14412), "x509 ML-DSA-87 passes USG-EO14412")
+    _assert(_policy_accepts(cert_87, POLICY_CNSA20), "x509 ML-DSA-87 passes CNSA-2.0")
+
+    # 5b. Real self-signed SLH-DSA-SHA2-256f X.509 v3 DER cert (OID 2.16.840.1.101.3.4.3.25)
+    alg_slh = _der_alg_no_param("608648016503040319")
+    spki_slh = _der_wrap(0x30, bytes_concat(alg_slh, _der_bitstring(slh_pk)))
+    tbs_slh = _der_build_tbs(alg_slh, spki_slh, "slhdsa256f.cnsa20.local")
+    sig_slh = slh_dsa_sha2_256f_sign(slh_sk, tbs_slh, empty_ctx, rnd) catch _e { exit(112) }
+    der_slh = _der_build_cert(tbs_slh, alg_slh, sig_slh)
+    cert_slh = x509_parse_cert(der_slh) catch _e { exit(113) }
+    _assert(x509_verify_cert_sig(der_slh, der_slh) catch _e { false }, "x509 SLH-DSA-256f TBS verify pass")
+    _assert(not (x509_verify_cert_sig(_clone_flip(der_slh, len(der_slh) - 20, 1), der_slh) catch _e { true }), "x509 SLH-DSA-256f tamper rejected")
+    _assert(_policy_accepts(cert_slh, POLICY_CNSA20), "x509 SLH-DSA-256f passes CNSA-2.0")
+
+    # 5c. Real self-signed ML-DSA-65 cert (OID 2.16.840.1.101.3.4.3.18): passes USG-EO14412, REJECTED under CNSA-2.0
+    alg_65 = _der_alg_no_param("608648016503040312")
+    spki_65 = _der_wrap(0x30, bytes_concat(alg_65, _der_bitstring(pk65)))
+    tbs_65 = _der_build_tbs(alg_65, spki_65, "mldsa65.spar.local")
+    sig_65 = ml_dsa_65_sign(sk65, tbs_65, empty_ctx, rnd) catch _e { exit(114) }
+    der_65 = _der_build_cert(tbs_65, alg_65, sig_65)
+    cert_65 = x509_parse_cert(der_65) catch _e { exit(115) }
+    _assert(x509_verify_cert_sig(der_65, der_65) catch _e { false }, "x509 ML-DSA-65 TBS verify pass")
+    _assert(_policy_accepts(cert_65, POLICY_USG_EO14412), "x509 ML-DSA-65 passes USG-EO14412")
+    _assert(not _policy_accepts(cert_65, POLICY_CNSA20), "x509 ML-DSA-65 rejected under CNSA-2.0")
+
+    # 5d. Deprecated DSA cert (1.2.840.10040.4.3 & 2.16.840.1.101.3.4.3.2): REJECTED under ALL policies
+    alg_dsa1 = _der_alg_no_param("2a8648ce380403")
+    alg_dsa256 = _der_alg_no_param("608648016503040302")
+    spki_dsa = _der_wrap(0x30, bytes_concat(_der_alg_no_param("2a8648ce380401"), _der_bitstring(_seq_bytes(1, 128))))
+    cert_dsa1 = x509_parse_cert(_der_build_cert(_der_build_tbs(alg_dsa1, spki_dsa, "dsa.legacy"), alg_dsa1, _seq_bytes(1, 48))) catch _e { exit(116) }
+    cert_dsa2 = x509_parse_cert(_der_build_cert(_der_build_tbs(alg_dsa256, spki_dsa, "dsa256.legacy"), alg_dsa256, _seq_bytes(1, 64))) catch _e { exit(117) }
+    _assert((not _policy_accepts(cert_dsa1, POLICY_NIST)) and ((not _policy_accepts(cert_dsa1, POLICY_USG_EO14412)) and (not _policy_accepts(cert_dsa1, POLICY_CNSA20))), "x509 DSA-SHA1 rejected everywhere")
+    _assert((not _policy_accepts(cert_dsa2, POLICY_NIST)) and (not _policy_accepts(cert_dsa2, POLICY_USG_EO14412)), "x509 DSA-SHA256 rejected everywhere")
+
+    # 5e. Ed25519 cert: passes NIST, REJECTED under USG-EO14412 & CNSA-2.0
+    ed_pk = ed25519_public_key(_seq_bytes(0x21, 32))
+    alg_ed = _der_alg_no_param("2b6570")
+    spki_ed = _der_wrap(0x30, bytes_concat(alg_ed, _der_bitstring(ed_pk)))
+    cert_ed = x509_parse_cert(_der_build_cert(_der_build_tbs(alg_ed, spki_ed, "ed.legacy"), alg_ed, _seq_bytes(1, 64))) catch _e { exit(118) }
+    _assert(_policy_accepts(cert_ed, POLICY_NIST), "x509 Ed25519 passes NIST")
+    _assert((not _policy_accepts(cert_ed, POLICY_USG_EO14412)) and (not _policy_accepts(cert_ed, POLICY_CNSA20)), "x509 Ed25519 rejected under USG-EO14412 & CNSA-2.0")
+
+    # 5f. ECDSA-P256 cert: passes NIST, REJECTED under USG-EO14412 & CNSA-2.0
+    alg_p256_spki = _der_wrap(0x30, bytes_concat(_der_oid("2a8648ce3d0201"), _der_oid("2a8648ce3d030107")))
+    p256_pub = bytes_new(68)
+    bytes_push(p256_pub, 0x04)
+    for i in 0..64 { bytes_push(p256_pub, (i + 1) & 255) }
+    spki_p256 = _der_wrap(0x30, bytes_concat(alg_p256_spki, _der_bitstring(p256_pub)))
+    alg_ec256 = _der_alg_no_param("2a8648ce3d040302")
+    cert_p256 = x509_parse_cert(_der_build_cert(_der_build_tbs(alg_ec256, spki_p256, "p256.legacy"), alg_ec256, _seq_bytes(1, 64))) catch _e { exit(119) }
+    _assert(_policy_accepts(cert_p256, POLICY_NIST), "x509 ECDSA-P256 passes NIST")
+    _assert((not _policy_accepts(cert_p256, POLICY_USG_EO14412)) and (not _policy_accepts(cert_p256, POLICY_CNSA20)), "x509 ECDSA-P256 rejected under USG-EO14412 & CNSA-2.0")
+
+    # 5g. RSA-2048 cert: passes NIST, REJECTED under USG-EO14412 & CNSA-2.0; RSA-3072 SHA-384 passes USG-EO14412, REJECTED under CNSA-2.0
+    spki_rsa2048 = _der_build_rsa_spki(256)
+    spki_rsa3072 = _der_build_rsa_spki(384)
+    alg_rsa384 = _der_alg_null_param("2a864886f70d01010c")
+    cert_rsa2048 = x509_parse_cert(_der_build_cert(_der_build_tbs(alg_rsa384, spki_rsa2048, "rsa2048.legacy"), alg_rsa384, _seq_bytes(1, 256))) catch _e { exit(120) }
+    cert_rsa3072 = x509_parse_cert(_der_build_cert(_der_build_tbs(alg_rsa384, spki_rsa3072, "rsa3072.usg"), alg_rsa384, _seq_bytes(1, 384))) catch _e { exit(121) }
+    _assert(_policy_accepts(cert_rsa2048, POLICY_NIST), "x509 RSA-2048 passes NIST")
+    _assert((not _policy_accepts(cert_rsa2048, POLICY_USG_EO14412)) and (not _policy_accepts(cert_rsa2048, POLICY_CNSA20)), "x509 RSA-2048 rejected under USG-EO14412 & CNSA-2.0")
+    _assert(_policy_accepts(cert_rsa3072, POLICY_USG_EO14412), "x509 RSA-3072 SHA-384 passes USG-EO14412")
+    _assert(not _policy_accepts(cert_rsa3072, POLICY_CNSA20), "x509 RSA-3072 rejected under CNSA-2.0")
+
+    # 5h. ECDSA-P384 SHA-384 passes USG-EO14412, REJECTED under CNSA-2.0; unknown policy_id fails closed; DSA sig verify fails closed
+    alg_p384_spki = _der_wrap(0x30, bytes_concat(_der_oid("2a8648ce3d0201"), _der_oid("2b81040022")))
+    p384_pub = bytes_new(100)
+    bytes_push(p384_pub, 0x04)
+    for i in 0..96 { bytes_push(p384_pub, (i + 1) & 255) }
+    spki_p384 = _der_wrap(0x30, bytes_concat(alg_p384_spki, _der_bitstring(p384_pub)))
+    alg_ec384 = _der_alg_no_param("2a8648ce3d040303")
+    cert_p384 = x509_parse_cert(_der_build_cert(_der_build_tbs(alg_ec384, spki_p384, "p384.usg"), alg_ec384, _seq_bytes(1, 96))) catch _e { exit(122) }
+    _assert(_policy_accepts(cert_p384, POLICY_USG_EO14412), "x509 ECDSA-P384 SHA-384 passes USG-EO14412")
+    _assert(not _policy_accepts(cert_p384, POLICY_CNSA20), "x509 ECDSA-P384 rejected under CNSA-2.0")
+    _assert((not _policy_accepts(cert_87, 0)) and (not _policy_accepts(cert_87, 99)), "x509 unknown policy_id rejected fail-closed")
+    dsa_ver_rej = false
+    _ = x509_verify_cert_sig(_der_build_cert(_der_build_tbs(alg_dsa1, spki_dsa, "dsa.legacy"), alg_dsa1, _seq_bytes(1, 48)), der_87) catch _e {
+        dsa_ver_rej = true
+        false
+    }
+    _assert(dsa_ver_rej, "x509_verify_cert_sig rejects DSA fail-closed")
+
+    # 5i. [MEDIUM-3] x509_verify_chain_pqc: 2-cert CNSA 2.0 chain PASS & mixed-chain REJECT
+    # Generate separate ML-DSA-87 Root CA keypair
+    ca87_pk = bytes_new(2608)
+    ca87_sk = bytes_new(4912)
+    _assert(ml_dsa_87_keygen(_seq_bytes(0x77, 32), ca87_pk, ca87_sk) == 0, "x509 chain ca87 keygen")
+    spki_ca87 = _der_wrap(0x30, bytes_concat(alg_87, _der_bitstring(ca87_pk)))
+    tbs_ca87 = _der_build_tbs_ext(alg_87, spki_ca87, "cnsa20-root-ca", "cnsa20-root-ca", true, "")
+    sig_ca87 = ml_dsa_87_sign(ca87_sk, tbs_ca87, empty_ctx, rnd) catch _e { exit(123) }
+    der_ca87 = _der_build_cert(tbs_ca87, alg_87, sig_ca87)
+    pem_ca87 = _der_to_pem(der_ca87)
+
+    # Leaf ML-DSA-87 signed by ML-DSA-87 Root CA
+    tbs_leaf87 = _der_build_tbs_ext(alg_87, spki_87, "cnsa20-root-ca", "leaf.cnsa20.local", false, "leaf.cnsa20.local")
+    sig_leaf87 = ml_dsa_87_sign(ca87_sk, tbs_leaf87, empty_ctx, rnd) catch _e { exit(124) }
+    der_leaf87 = _der_build_cert(tbs_leaf87, alg_87, sig_leaf87)
+    chain_ok = x509_pack_append_der(bytes_new(0), der_leaf87)
+    depth_ok = x509_verify_chain_pqc(chain_ok, pem_ca87, "leaf.cnsa20.local", 1800000000, POLICY_CNSA20) catch _e { -1 }
+    _assert(depth_ok == 1, "x509_verify_chain_pqc 2-cert ML-DSA-87 chain PASS")
+
+    # Mixed-chain REJECT #1: ML-DSA-87 leaf signed by ML-DSA-65 Root CA
+    tbs_ca65 = _der_build_tbs_ext(alg_65, spki_65, "mldsa65-root-ca", "mldsa65-root-ca", true, "")
+    sig_ca65 = ml_dsa_65_sign(sk65, tbs_ca65, empty_ctx, rnd) catch _e { exit(125) }
+    pem_ca65 = _der_to_pem(_der_build_cert(tbs_ca65, alg_65, sig_ca65))
+    tbs_leaf87_by_65 = _der_build_tbs_ext(alg_65, spki_87, "mldsa65-root-ca", "leaf.cnsa20.local", false, "leaf.cnsa20.local")
+    sig_leaf87_by_65 = ml_dsa_65_sign(sk65, tbs_leaf87_by_65, empty_ctx, rnd) catch _e { exit(126) }
+    chain_mix1 = x509_pack_append_der(bytes_new(0), _der_build_cert(tbs_leaf87_by_65, alg_65, sig_leaf87_by_65))
+    mix1_rej = false
+    _ = x509_verify_chain_pqc(chain_mix1, pem_ca65, "leaf.cnsa20.local", 1800000000, POLICY_CNSA20) catch _e {
+        mix1_rej = true
+        0
+    }
+    _assert(mix1_rej, "x509_verify_chain_pqc rejects ML-DSA-87 leaf signed by ML-DSA-65 CA under CNSA 2.0")
+
+    # Mixed-chain REJECT #2: ML-DSA-65 leaf signed by ML-DSA-87 Root CA
+    tbs_leaf65_by_87 = _der_build_tbs_ext(alg_87, spki_65, "cnsa20-root-ca", "leaf.cnsa20.local", false, "leaf.cnsa20.local")
+    sig_leaf65_by_87 = ml_dsa_87_sign(ca87_sk, tbs_leaf65_by_87, empty_ctx, rnd) catch _e { exit(127) }
+    chain_mix2 = x509_pack_append_der(bytes_new(0), _der_build_cert(tbs_leaf65_by_87, alg_87, sig_leaf65_by_87))
+    mix2_rej = false
+    _ = x509_verify_chain_pqc(chain_mix2, pem_ca87, "leaf.cnsa20.local", 1800000000, POLICY_CNSA20) catch _e {
+        mix2_rej = true
+        0
+    }
+    _assert(mix2_rej, "x509_verify_chain_pqc rejects ML-DSA-65 leaf signed by ML-DSA-87 CA under CNSA 2.0")
+
+    # Mixed-chain REJECT #3: ML-DSA-87 leaf signed by classical Ed25519 Root CA
+    ed_ca_seed = _seq_bytes(0x89, 32)
+    ed_ca_pk = ed25519_public_key(ed_ca_seed)
+    spki_ca_ed = _der_wrap(0x30, bytes_concat(alg_ed, _der_bitstring(ed_ca_pk)))
+    tbs_ca_ed = _der_build_tbs_ext(alg_ed, spki_ca_ed, "ed25519-root-ca", "ed25519-root-ca", true, "")
+    sig_ca_ed = ed25519_sign(ed_ca_seed, tbs_ca_ed)
+    pem_ca_ed = _der_to_pem(_der_build_cert(tbs_ca_ed, alg_ed, sig_ca_ed))
+    tbs_leaf87_by_ed = _der_build_tbs_ext(alg_ed, spki_87, "ed25519-root-ca", "leaf.cnsa20.local", false, "leaf.cnsa20.local")
+    sig_leaf87_by_ed = ed25519_sign(ed_ca_seed, tbs_leaf87_by_ed)
+    chain_mix3 = x509_pack_append_der(bytes_new(0), _der_build_cert(tbs_leaf87_by_ed, alg_ed, sig_leaf87_by_ed))
+    mix3_rej = false
+    _ = x509_verify_chain_pqc(chain_mix3, pem_ca_ed, "leaf.cnsa20.local", 1800000000, POLICY_CNSA20) catch _e {
+        mix3_rej = true
+        0
+    }
+    _assert(mix3_rej, "x509_verify_chain_pqc rejects ML-DSA-87 leaf signed by classical Ed25519 CA under CNSA 2.0")
+
+    # Verify unconditional TLS CNSA 2.0 cert-chain policy helper accepts CNSA 2.0 chain and rejects classical/mixed chains
+    _assert((_tls_verify_chain_cnsa20_policy(chain_ok) catch _e { 0 }) == 1, "tls CNSA 2.0 unconditional chain policy accepts ML-DSA-87 chain")
+    _assert((_tls_verify_chain_cnsa20_policy(chain_mix1) catch _e { -1 }) < 0, "tls CNSA 2.0 unconditional chain policy rejects ML-DSA-65-signed leaf")
+    _assert((_tls_verify_chain_cnsa20_policy(chain_mix3) catch _e { -1 }) < 0, "tls CNSA 2.0 unconditional chain policy rejects Ed25519-signed leaf")
+    chain_cls = x509_pack_append_der(bytes_new(0), _der_build_cert(_der_build_tbs(alg_rsa384, spki_rsa2048, "rsa2048.legacy"), alg_rsa384, _seq_bytes(1, 256)))
+    _assert((_tls_verify_chain_cnsa20_policy(chain_cls) catch _e { -1 }) < 0, "tls CNSA 2.0 unconditional chain policy rejects RSA-2048 cert")
+
+    # 5j. [MEDIUM-3] RFC 9881/9882 absent-parameter enforcement: trailing 05 00 NULL parameter MUST be REJECTED
+    # in BOTH SPKI and signatureAlgorithm for ML-DSA-87 and SLH-DSA-SHA2-256f!
+    alg_87_null = _der_alg_null_param("608648016503040313")
+    alg_slh_null = _der_alg_null_param("608648016503040319")
+    kk_box = ints_new(2)
+    exp_box = bytes_new(8)
+
+    # ML-DSA-87 SPKI with trailing NULL param
+    spki_87_null = _der_wrap(0x30, bytes_concat(alg_87_null, _der_bitstring(pk87)))
+    tbs_87_spki_null = _der_build_tbs(alg_87, spki_87_null, "mldsa87-null-spki.local")
+    sig_87_sn = ml_dsa_87_sign(sk87, tbs_87_spki_null, empty_ctx, rnd) catch _e { exit(128) }
+    der_87_spki_null = _der_build_cert(tbs_87_spki_null, alg_87, sig_87_sn)
+    cert_87_spki_null = x509_parse_cert(der_87_spki_null) catch _e { exit(128) }
+    null_spki87_rej = false
+    _ = x509_extract_spki(der_87_spki_null, kk_box, exp_box) catch _e {
+        null_spki87_rej = true
+        bytes_new(0)
+    }
+    _assert(null_spki87_rej and (not _policy_accepts(cert_87_spki_null, POLICY_CNSA20)), "x509 rejects ML-DSA-87 SPKI with trailing NULL param")
+
+    # ML-DSA-87 signatureAlgorithm with trailing NULL param
+    tbs_87_sa_null = _der_build_tbs(alg_87_null, spki_87, "mldsa87-null-sa.local")
+    sig_87_sa = ml_dsa_87_sign(sk87, tbs_87_sa_null, empty_ctx, rnd) catch _e { exit(129) }
+    der_87_sa_null = _der_build_cert(tbs_87_sa_null, alg_87_null, sig_87_sa)
+    cert_87_sa_null = x509_parse_cert(der_87_sa_null) catch _e { exit(129) }
+    null_sa87_rej = false
+    _ = x509_verify_cert_sig(der_87_sa_null, der_87) catch _e {
+        null_sa87_rej = true
+        false
+    }
+    _assert(null_sa87_rej and (not _policy_accepts(cert_87_sa_null, POLICY_CNSA20)), "x509 rejects ML-DSA-87 sigAlg with trailing NULL param")
+
+    # SLH-DSA-SHA2-256f SPKI with trailing NULL param
+    spki_slh_null = _der_wrap(0x30, bytes_concat(alg_slh_null, _der_bitstring(slh_pk)))
+    tbs_slh_spki_null = _der_build_tbs(alg_slh, spki_slh_null, "slh-null-spki.local")
+    sig_slh_sn = slh_dsa_sha2_256f_sign(slh_sk, tbs_slh_spki_null, empty_ctx, rnd) catch _e { exit(130) }
+    der_slh_spki_null = _der_build_cert(tbs_slh_spki_null, alg_slh, sig_slh_sn)
+    cert_slh_spki_null = x509_parse_cert(der_slh_spki_null) catch _e { exit(130) }
+    null_spki_slh_rej = false
+    _ = x509_extract_spki(der_slh_spki_null, kk_box, exp_box) catch _e {
+        null_spki_slh_rej = true
+        bytes_new(0)
+    }
+    _assert(null_spki_slh_rej and (not _policy_accepts(cert_slh_spki_null, POLICY_CNSA20)), "x509 rejects SLH-DSA-256f SPKI with trailing NULL param")
+
+    # SLH-DSA-SHA2-256f signatureAlgorithm with trailing NULL param
+    tbs_slh_sa_null = _der_build_tbs(alg_slh_null, spki_slh, "slh-null-sa.local")
+    sig_slh_sa = slh_dsa_sha2_256f_sign(slh_sk, tbs_slh_sa_null, empty_ctx, rnd) catch _e { exit(131) }
+    der_slh_sa_null = _der_build_cert(tbs_slh_sa_null, alg_slh_null, sig_slh_sa)
+    cert_slh_sa_null = x509_parse_cert(der_slh_sa_null) catch _e { exit(131) }
+    null_sa_slh_rej = false
+    _ = x509_verify_cert_sig(der_slh_sa_null, der_slh) catch _e {
+        null_sa_slh_rej = true
+        false
+    }
+    _assert(null_sa_slh_rej and (not _policy_accepts(cert_slh_sa_null, POLICY_CNSA20)), "x509 rejects SLH-DSA-256f sigAlg with trailing NULL param")
+
+    print("PASS: 05_x509_pqc_policy")
+}
+
+run {
+    # Shared deterministic keypairs (generated once for fast, reproducible execution)
+    pk87_a = bytes_new(2608)
+    sk87_a = bytes_new(4912)
+    _assert(ml_dsa_87_keygen(_seq_bytes(0x11, 32), pk87_a, sk87_a) == 0, "keygen ML-DSA-87 A")
+
+    pk87_b = bytes_new(2608)
+    sk87_b = bytes_new(4912)
+    _assert(ml_dsa_87_keygen(_seq_bytes(0x22, 32), pk87_b, sk87_b) == 0, "keygen ML-DSA-87 B")
+
+    pk65 = bytes_new(1968)
+    sk65 = bytes_new(4048)
+    _assert(ml_dsa_65_keygen(_seq_bytes(0x33, 32), pk65, sk65) == 0, "keygen ML-DSA-65")
+
+    slh_pk = bytes_new(80)
+    slh_sk = bytes_new(144)
+    _ = slh_dsa_sha2_256f_keygen(_seq_bytes(0x41, 32), _seq_bytes(0x51, 32), _seq_bytes(0x61, 32), slh_pk, slh_sk) catch _e { exit(9) }
+
+    test_quic_cnsa20(pk87_a, sk87_a, pk65, sk65)
+    test_tls_cnsa20()
+    test_mesh_and_trace_mldsa87(pk87_a, sk87_a, pk87_b, sk87_b, pk65)
+    test_x509_pqc_and_policy(pk87_a, sk87_a, pk65, sk65, slh_pk, slh_sk)
+    print("ALL PHASE PQC-2 PROTOCOL TESTS PASSED")
+}

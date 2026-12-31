@@ -1,0 +1,2776 @@
+# std/quic.spar — Pure-SparLang Post-Quantum QUIC v0.1 Transport Core (RFC 9000 / RFC 9001 / RFC 10024)
+# Zero-C, Zero-OpenSSL, Crypto-Agile Hybrid/Pure PQC:
+#   - Legacy compat: X25519 + ML-KEM-768 + ChaCha20-Poly1305 + SHA-256
+#   - CNSA 2.0 Level 5: SecP384r1MLKEM1024 (0x11ED) / ML-KEM-1024 + AES-256-GCM + SHA-384 + ML-DSA-87 auth
+# Formally modeled by docs/formal/quic_transport_state.tla (TLC-verified):
+#   - Connection states: INIT -> INITIAL_SENT -> HANDSHAKE -> ESTABLISHED -> DRAINING -> CLOSED
+#   - Key epochs (strictly monotonic): INITIAL -> HANDSHAKE -> APP_1RTT -> KEY_UPDATE
+#   - Bidi streams (RFC 9000 §3): IDLE -> OPEN -> HALF_CLOSED_{LOCAL,REMOTE} -> CLOSED
+#   - Flow-control conservation: conn_sent + conn_credit == conn_max_data, stream_sent + stream_credit == stream_max_data
+#   - Packet accounting conservation: acked_pkts + lost_pkts + unacked_pkts == next_pn, unacked_pkts <= cwnd_pkts
+# Import with: `use std/quic allow alloc` (100% pure-memory sans-I/O protocol + PQC engine;
+# pair with `udp_bind_ipv4` / `udp_send_to` / `udp_recv_from` for live UDP transport)
+
+allow alloc
+
+use std/net_wire
+use std/crypto allow alloc
+
+# -----------------------------------------------------------------------------
+# 1. Protocol Constants & Public Handle Record (L1 `priv` Encapsulation)
+# -----------------------------------------------------------------------------
+
+# Connection states (matching docs/formal/quic_transport_state.tla)
+const QUIC_STATE_INIT: int = 0
+const QUIC_STATE_INITIAL_SENT: int = 1
+const QUIC_STATE_HANDSHAKE: int = 2
+const QUIC_STATE_ESTABLISHED: int = 3
+const QUIC_STATE_DRAINING: int = 4
+const QUIC_STATE_CLOSED: int = 5
+
+# Strictly monotonic hybrid PQC key epochs
+const QUIC_EPOCH_INITIAL: int = 0
+const QUIC_EPOCH_HANDSHAKE: int = 1
+const QUIC_EPOCH_APP_1RTT: int = 2
+const QUIC_EPOCH_KEY_UPDATE: int = 3
+
+# Bidirectional stream states (RFC 9000 §3)
+const QUIC_STREAM_IDLE: int = 0
+const QUIC_STREAM_OPEN: int = 1
+const QUIC_STREAM_HALF_CLOSED_LOCAL: int = 2
+const QUIC_STREAM_HALF_CLOSED_REMOTE: int = 3
+const QUIC_STREAM_CLOSED: int = 4
+
+# QUIC v1 wire & bounded-table constants
+const QUIC_VERSION_1: int = 1
+const QUIC_MAX_STREAMS: int = 16
+const QUIC_MAX_LOCAL_STREAMS: int = 8
+const QUIC_MAX_REMOTE_STREAMS: int = 8
+const QUIC_MAX_UNACKED_Q: int = 64
+const QUIC_DEFAULT_CWND: int = 10
+const QUIC_MIN_CWND: int = 2
+const QUIC_MAX_CWND: int = 64
+const QUIC_MAX_KEY_UPDATES: int = 1024
+const QUIC_MAX_PN: int = 4294967295
+const QUIC_MAX_VARINT: int = 4611686018427387903
+
+# RFC 9000 §18 Transport Parameter IDs
+const QUIC_TP_INIT_MAX_DATA: int = 0x04
+const QUIC_TP_INIT_MAX_STREAM_BIDI_LOCAL: int = 0x05
+const QUIC_TP_INIT_MAX_STREAM_BIDI_REMOTE: int = 0x06
+
+# Crypto-Agile Auth, KEM & AEAD Profiles (Phase PQC-2 / NSA CNSA 2.0)
+const QUIC_AUTH_NONE: int = 0
+const QUIC_AUTH_ED25519: int = 1 # Deprecated per NSA Article 4687735; rejected under CNSA 2.0
+const QUIC_AUTH_ML_DSA_65: int = 2 # FIPS 204 Level 3 (pk=1952, sk=4032, sig=3309)
+const QUIC_AUTH_ML_DSA_87: int = 3 # FIPS 204 Level 5 CNSA 2.0 (pk=2592, sk=4896, sig=4627)
+
+const QUIC_KEM_X25519_MLKEM768: int = 1
+const QUIC_KEM_P384_MLKEM1024: int = 2 # RFC 10024 0x11ED (pk/ct=1665, ss=80)
+const QUIC_KEM_MLKEM1024: int = 3 # Pure FIPS 203 Level 5 (ek/ct=1568, ss=32)
+
+const QUIC_AEAD_CHACHA20_POLY1305: int = 1
+const QUIC_AEAD_AES256_GCM: int = 2
+
+# Internal state slots (`st: [int]`, 49 slots):
+#   0=role(0 cli,1 srv)   1=conn_state          2=key_epoch           3=tx_key_phase
+#   4=rx_key_phase        5=key_updates         6=next_pn             7=unacked_pkts
+#   8=acked_pkts          9=lost_pkts          10=cwnd_pkts          11=conn_max_data
+#  12=conn_sent          13=conn_credit        14=local_conn_max     15=local_conn_recv
+#  16=local_stream_max   17=peer_s_bidi_rem    18=largest_rx_1rtt    19=rx_1rtt_mask
+#  20=largest_acked_pn   21=next_local_sidx    22=ever_draining      23=ever_closed
+#  24=app_data_sent      25=last_close_err     26=remote_stream_cnt  27=max_key_updates
+#  28=rx_initial_seen    29=rx_init_pn         30=rx_init_mask       31=has_auth_pk
+#  32=ku_has_prev_rx     33=ku_ack_gate_pn     34=ku_first_rx_pn     35=cli_hs_key_live
+#  36=rx_hs_pn           37=rx_hs_mask         38=peer_s_bidi_loc    39=auth_alg
+#  40=kem_profile        41=aead_alg           42=cnsa20_strict      43=use_sha384
+#  44=kem_pinned         45=allow_ext_auth     46=srv_addr_validated 47=srv_rx_unval
+#  48=srv_tx_unval
+
+record QuicConn {
+    priv st: [int]
+    priv streams: [int]
+    priv stream_rx: [bytes]
+    priv unacked_pns: [int]
+    priv unacked_frames: [bytes]
+    priv unacked_epoch: [int]
+    priv dcid: bytes
+    priv scid: bytes
+    priv orig_dcid: bytes
+    priv x_priv: bytes
+    priv mlkem_dk: bytes
+    priv hs_transcript: bytes
+    priv hs_secret: bytes
+    priv c_hs_key: bytes
+    priv c_hs_iv: bytes
+    priv c_hs_hp: bytes
+    priv s_hs_key: bytes
+    priv s_hs_iv: bytes
+    priv s_hs_hp: bytes
+    priv c_fin_key: bytes
+    priv s_fin_key: bytes
+    priv c_app_secret: bytes
+    priv s_app_secret: bytes
+    priv c_app_key: bytes
+    priv c_app_iv: bytes
+    priv c_app_hp: bytes
+    priv s_app_key: bytes
+    priv s_app_iv: bytes
+    priv s_app_hp: bytes
+    priv prev_rx_key: bytes
+    priv prev_rx_iv: bytes
+    priv auth_sk: bytes
+    priv auth_pk: bytes
+    priv exporter_secret: bytes
+}
+
+# -----------------------------------------------------------------------------
+# 2. Internal Byte, Zeroize & HKDF-Expand-Label (RFC 9001 §5.1 / RFC 8446 §7.1)
+# -----------------------------------------------------------------------------
+
+priv pure fn _q_zeroize(b: bytes) {
+    n = len(b)
+    for i in 0..n { bytes_set(b, i, 0) }
+}
+
+priv fn _q_clone(src: bytes) bytes {
+    n = len(src)
+    out = bytes_new(n + 8)
+    if n > 0 { bytes_copy_slice(out, src, 0, n) }
+    return out
+}
+
+priv fn _q_slice(src: bytes, off: int, n: int) bytes {
+    out = bytes_new(n + 8)
+    if n > 0 { bytes_copy_slice(out, src, off, off + n) }
+    return out
+}
+
+priv fn _q_replace(dst: bytes, src: bytes) {
+    _q_zeroize(dst)
+    bytes_clear(dst)
+    n = len(src)
+    if n > 0 { bytes_copy_slice(dst, src, 0, n) }
+}
+
+priv fn _q_concat2(a: bytes, b: bytes) bytes {
+    out = bytes_new(len(a) + len(b) + 8)
+    if len(a) > 0 { bytes_copy_slice(out, a, 0, len(a)) }
+    if len(b) > 0 { bytes_copy_slice(out, b, 0, len(b)) }
+    return out
+}
+
+priv fn _q_hmac_sha384(key: bytes, msg: bytes) bytes {
+    k0 = key
+    k0_hashed = false
+    if len(k0) > 128 {
+        k0 = sha384_bytes(k0)
+        k0_hashed = true
+    }
+    kpad = bytes_new(144)
+    klen = len(k0)
+    for i in 0..klen { bytes_push(kpad, bytes_get(k0, i)) }
+    if k0_hashed { _q_zeroize(k0) }
+    for len(kpad) < 128 { bytes_push(kpad, 0) }
+    mlen = len(msg)
+    inner = bytes_new((128 + mlen) + 16)
+    for i in 0..128 { bytes_push(inner, bytes_get(kpad, i) ^ 0x36) }
+    if mlen > 0 { bytes_copy_slice(inner, msg, 0, mlen) }
+    ihash = sha384_bytes(inner)
+    _q_zeroize(inner)
+    outer = bytes_new(192)
+    for i in 0..128 { bytes_push(outer, bytes_get(kpad, i) ^ 0x5c) }
+    bytes_copy_slice(outer, ihash, 0, 48)
+    res = sha384_bytes(outer)
+    _q_zeroize(kpad); _q_zeroize(ihash); _q_zeroize(outer)
+    return res
+}
+
+priv fn _q_hkdf_extract_384(salt: bytes, ikm: bytes) bytes {
+    s = salt
+    if len(s) == 0 {
+        s = bytes_new(48)
+        for _ in 0..48 { bytes_push(s, 0) }
+    }
+    return _q_hmac_sha384(s, ikm)
+}
+
+priv fn _q_hkdf_expand_384(prk: bytes, info: bytes, out_len: int) bytes {
+    if (out_len <= 0) or (out_len > 12240) { return bytes_new(1) }
+    out = bytes_new(out_len + 64)
+    prev = bytes_new(64)
+    ilen = len(info)
+    inp = bytes_new((48 + ilen) + 16)
+    ctr = 1
+    for len(out) < out_len {
+        bytes_clear(inp)
+        plen = len(prev)
+        if plen > 0 { bytes_copy_slice(inp, prev, 0, plen) }
+        if ilen > 0 { bytes_copy_slice(inp, info, 0, ilen) }
+        bytes_push(inp, ctr & 255)
+        nxt = _q_hmac_sha384(prk, inp)
+        _q_zeroize(inp)
+        _q_replace(prev, nxt)
+        _q_zeroize(nxt)
+        for i in 0..48 {
+            if len(out) < out_len { bytes_push(out, bytes_get(prev, i)) }
+        }
+        ctr += 1
+    }
+    _q_zeroize(inp)
+    _q_zeroize(prev)
+    return out
+}
+
+priv fn _q_hash_mode(use384: int, data: bytes) bytes {
+    if use384 == 1 { return sha384_bytes(data) }
+    return sha256_bytes(data)
+}
+
+priv fn _q_hmac_mode(use384: int, key: bytes, msg: bytes) bytes {
+    if use384 == 1 { return _q_hmac_sha384(key, msg) }
+    return hmac_sha256(key, msg)
+}
+
+priv fn _q_hkdf_extract_mode(use384: int, salt: bytes, ikm: bytes) bytes {
+    if use384 == 1 { return _q_hkdf_extract_384(salt, ikm) }
+    return hkdf_extract(salt, ikm)
+}
+
+priv fn _q_hkdf_expand_label_mode(use384: int, secret: bytes, label: str, context: bytes, out_len: int) bytes {
+    full_lbl = "tls13 " + label
+    llen = len(full_lbl)
+    clen = len(context)
+    info = bytes_new(4 + llen + clen + 4)
+    put_be_u16(info, out_len)
+    bytes_push(info, llen & 255)
+    bytes_push_str(info, full_lbl)
+    bytes_push(info, clen & 255)
+    if clen > 0 { bytes_copy_slice(info, context, 0, clen) }
+    if use384 == 1 { return _q_hkdf_expand_384(secret, info, out_len) }
+    return hkdf_expand(secret, info, out_len)
+}
+
+priv fn _q_aead_seal(aead_alg: int, key: bytes, nonce: bytes, aad: bytes, pt: bytes) bytes ! str {
+    if aead_alg == QUIC_AEAD_AES256_GCM {
+        return try aes256_gcm_encrypt(key, nonce, aad, pt)
+    }
+    return aead_chacha20_poly1305_seal(key, nonce, aad, pt)
+}
+
+priv fn _q_aead_open(aead_alg: int, key: bytes, nonce: bytes, aad: bytes, ct_tag: bytes) bytes ! str {
+    if aead_alg == QUIC_AEAD_AES256_GCM {
+        return try aes256_gcm_decrypt(key, nonce, aad, ct_tag)
+    }
+    return try aead_chacha20_poly1305_open(key, nonce, aad, ct_tag)
+}
+
+# RFC 9001 §5.2 QUIC v1 initial salt: 0x38762cf7f55934b34d179ae6a4c80cadccbb7f0a
+priv fn _q_initial_salt() bytes {
+    s = bytes_new(24)
+    bytes_push(s, 0x38); bytes_push(s, 0x76); bytes_push(s, 0x2c); bytes_push(s, 0xf7)
+    bytes_push(s, 0xf5); bytes_push(s, 0x59); bytes_push(s, 0x34); bytes_push(s, 0xb3)
+    bytes_push(s, 0x4d); bytes_push(s, 0x17); bytes_push(s, 0x9a); bytes_push(s, 0xe6)
+    bytes_push(s, 0xa4); bytes_push(s, 0xc8); bytes_push(s, 0x0c); bytes_push(s, 0xad)
+    bytes_push(s, 0xcc); bytes_push(s, 0xbb); bytes_push(s, 0x7f); bytes_push(s, 0x0a)
+    return s
+}
+
+priv fn _q_derive_initial_keys_mode(use384: int, dcid: bytes, for_client: bool, out_key: bytes, out_iv: bytes, out_hp: bytes) {
+    salt = _q_initial_salt()
+    hlen = 32
+    if use384 == 1 { hlen = 48 }
+    init_sec = _q_hkdf_extract_mode(use384, salt, dcid)
+    empty = bytes_new(1)
+    lbl = "server in"
+    if for_client { lbl = "client in" }
+    dir_sec = _q_hkdf_expand_label_mode(use384, init_sec, lbl, empty, hlen)
+    k = _q_hkdf_expand_label_mode(use384, dir_sec, "quic key", empty, 32)
+    iv = _q_hkdf_expand_label_mode(use384, dir_sec, "quic iv", empty, 12)
+    hp = _q_hkdf_expand_label_mode(use384, dir_sec, "quic hp", empty, 32)
+    _q_replace(out_key, k)
+    _q_replace(out_iv, iv)
+    _q_replace(out_hp, hp)
+    _q_zeroize(init_sec); _q_zeroize(dir_sec); _q_zeroize(k); _q_zeroize(iv); _q_zeroize(hp)
+}
+
+# RFC 9001 §5.4.3 / §5.4.4 Header Protection 5-byte mask from 16-byte ciphertext sample
+priv fn _q_hp_mask(aead_alg: int, hp_key: bytes, sample16: bytes) bytes ! str {
+    if (len(hp_key) != 32) or (len(sample16) != 16) {
+        fail "quic: invalid header protection key or sample length"
+    }
+    if aead_alg == QUIC_AEAD_AES256_GCM {
+        blk = aes256_encrypt_block(hp_key, sample16)
+        if len(blk) != 16 { fail "quic: AES-256 header protection failed" }
+        mask = _q_slice(blk, 0, 5)
+        _q_zeroize(blk)
+        return mask
+    }
+    ctr = ((bytes_get(sample16, 0) | (bytes_get(sample16, 1) << 8)) | (bytes_get(sample16, 2) << 16)) | (bytes_get(sample16, 3) << 24)
+    nonce12 = _q_slice(sample16, 4, 12)
+    blk = chacha20_block(hp_key, ctr, nonce12)
+    if len(blk) != 64 { fail "quic: ChaCha20 header protection failed" }
+    mask = _q_slice(blk, 0, 5)
+    _q_zeroize(blk)
+    return mask
+}
+
+# RFC 9001 §5.3 AEAD nonce = 12-byte IV XOR left-padded 64-bit packet number
+priv fn _q_make_nonce(iv: bytes, pn: int) bytes {
+    out = _q_clone(iv)
+    p = pn
+    for k in 0..8 {
+        idx = 11 - k
+        b = bytes_get(out, idx) ^ (p & 255)
+        bytes_set(out, idx, b)
+        p = p >> 8
+    }
+    return out
+}
+
+priv fn _q_derive_hs_keys(c: QuicConn, ikm_hybrid: bytes, h1: bytes) {
+    use384 = c.st[43]
+    hlen = 32
+    if use384 == 1 { hlen = 48 }
+    salt0 = bytes_new(hlen + 8)
+    for _ in 0..hlen { bytes_push(salt0, 0) }
+    hs_sec = _q_hkdf_extract_mode(use384, salt0, ikm_hybrid)
+    _q_replace(c.hs_secret, hs_sec)
+    empty = bytes_new(1)
+    c_hs_ts = _q_hkdf_expand_label_mode(use384, hs_sec, "c hs traffic", h1, hlen)
+    s_hs_ts = _q_hkdf_expand_label_mode(use384, hs_sec, "s hs traffic", h1, hlen)
+    ck = _q_hkdf_expand_label_mode(use384, c_hs_ts, "quic key", empty, 32)
+    ci = _q_hkdf_expand_label_mode(use384, c_hs_ts, "quic iv", empty, 12)
+    chp = _q_hkdf_expand_label_mode(use384, c_hs_ts, "quic hp", empty, 32)
+    sk = _q_hkdf_expand_label_mode(use384, s_hs_ts, "quic key", empty, 32)
+    si = _q_hkdf_expand_label_mode(use384, s_hs_ts, "quic iv", empty, 12)
+    shp = _q_hkdf_expand_label_mode(use384, s_hs_ts, "quic hp", empty, 32)
+    cf = _q_hkdf_expand_label_mode(use384, c_hs_ts, "finished", empty, hlen)
+    sf = _q_hkdf_expand_label_mode(use384, s_hs_ts, "finished", empty, hlen)
+    _q_replace(c.c_hs_key, ck); _q_replace(c.c_hs_iv, ci); _q_replace(c.c_hs_hp, chp)
+    _q_replace(c.s_hs_key, sk); _q_replace(c.s_hs_iv, si); _q_replace(c.s_hs_hp, shp)
+    _q_replace(c.c_fin_key, cf); _q_replace(c.s_fin_key, sf)
+    _q_zeroize(hs_sec); _q_zeroize(c_hs_ts); _q_zeroize(s_hs_ts)
+    _q_zeroize(ck); _q_zeroize(ci); _q_zeroize(chp); _q_zeroize(sk); _q_zeroize(si); _q_zeroize(shp)
+    _q_zeroize(cf); _q_zeroize(sf)
+}
+
+# RFC 8446 §7.1 exact Master Secret schedule + forward-secrecy zeroization of hs_secret
+priv fn _q_derive_app_keys(c: QuicConn, h2: bytes) {
+    use384 = c.st[43]
+    hlen = 32
+    if use384 == 1 { hlen = 48 }
+    empty = bytes_new(1)
+    empty_hash = _q_hash_mode(use384, empty)
+    zeros_h = bytes_new(hlen + 8)
+    for _ in 0..hlen { bytes_push(zeros_h, 0) }
+    derived = _q_hkdf_expand_label_mode(use384, c.hs_secret, "derived", empty_hash, hlen)
+    master = _q_hkdf_extract_mode(use384, derived, zeros_h)
+    c_ap = _q_hkdf_expand_label_mode(use384, master, "c ap traffic", h2, hlen)
+    s_ap = _q_hkdf_expand_label_mode(use384, master, "s ap traffic", h2, hlen)
+    exp_m = _q_hkdf_expand_label_mode(use384, master, "exp master", h2, hlen)
+    ck = _q_hkdf_expand_label_mode(use384, c_ap, "quic key", empty, 32)
+    ci = _q_hkdf_expand_label_mode(use384, c_ap, "quic iv", empty, 12)
+    chp = _q_hkdf_expand_label_mode(use384, c_ap, "quic hp", empty, 32)
+    sk = _q_hkdf_expand_label_mode(use384, s_ap, "quic key", empty, 32)
+    si = _q_hkdf_expand_label_mode(use384, s_ap, "quic iv", empty, 12)
+    shp = _q_hkdf_expand_label_mode(use384, s_ap, "quic hp", empty, 32)
+    _q_replace(c.c_app_secret, c_ap); _q_replace(c.s_app_secret, s_ap)
+    _q_replace(c.c_app_key, ck); _q_replace(c.c_app_iv, ci); _q_replace(c.c_app_hp, chp)
+    _q_replace(c.s_app_key, sk); _q_replace(c.s_app_iv, si); _q_replace(c.s_app_hp, shp)
+    _q_replace(c.exporter_secret, exp_m)
+    # Forward secrecy (H5): zeroize hs_secret and all intermediates immediately!
+    _q_zeroize(c.hs_secret); bytes_clear(c.hs_secret)
+    _q_zeroize(derived); _q_zeroize(master); _q_zeroize(c_ap); _q_zeroize(s_ap); _q_zeroize(exp_m)
+    _q_zeroize(ck); _q_zeroize(ci); _q_zeroize(chp); _q_zeroize(sk); _q_zeroize(si); _q_zeroize(shp)
+}
+
+priv fn _q_next_app_key_mode(use384: int, secret: bytes, out_next_sec: bytes, out_key: bytes, out_iv: bytes) {
+    hlen = 32
+    if use384 == 1 { hlen = 48 }
+    empty = bytes_new(1)
+    ns = _q_hkdf_expand_label_mode(use384, secret, "quic ku", empty, hlen)
+    nk = _q_hkdf_expand_label_mode(use384, ns, "quic key", empty, 32)
+    ni = _q_hkdf_expand_label_mode(use384, ns, "quic iv", empty, 12)
+    _q_replace(out_next_sec, ns)
+    _q_replace(out_key, nk)
+    _q_replace(out_iv, ni)
+    _q_zeroize(ns); _q_zeroize(nk); _q_zeroize(ni)
+}
+
+# -----------------------------------------------------------------------------
+# 3. Anti-Replay PN Windows, Stream Table & Exact ACK-Range Unacked Accounting
+# -----------------------------------------------------------------------------
+
+priv pure fn _q_pn_is_replay(largest: int, mask: int, pn: int) bool {
+    if pn < 0 { return true }
+    if largest < 0 { return false }
+    if pn > largest { return false }
+    diff = largest - pn
+    if diff >= 64 { return true }
+    return ((mask >> diff) & 1) != 0
+}
+
+priv fn _q_pn_record(c: QuicConn, slot_largest: int, slot_mask: int, pn: int) {
+    largest = c.st[slot_largest]
+    mask = c.st[slot_mask]
+    if largest < 0 {
+        c.st[slot_largest] = pn
+        c.st[slot_mask] = 1
+        return
+    }
+    if pn > largest {
+        shift = pn - largest
+        if shift >= 64 {
+            c.st[slot_mask] = 1
+        } else {
+            c.st[slot_mask] = (mask << shift) | 1
+        }
+        c.st[slot_largest] = pn
+    } else {
+        diff = largest - pn
+        if diff < 64 {
+            c.st[slot_mask] = mask | (1 << diff)
+        }
+    }
+}
+
+priv pure fn _q_find_stream(c: QuicConn, sid: int) int {
+    for i in 0..QUIC_MAX_STREAMS {
+        if c.streams[i * 8] == sid { return i }
+    }
+    return -1
+}
+
+priv fn _q_alloc_stream_slot(c: QuicConn, sid: int, is_remote: int) int ! str {
+    existing = _q_find_stream(c, sid)
+    if existing >= 0 { return existing }
+    for i in 0..QUIC_MAX_STREAMS {
+        b = i * 8
+        if c.streams[b] < 0 {
+            c.streams[b] = sid
+            c.streams[b + 1] = QUIC_STREAM_IDLE
+            # RFC 9000 §18.2: peer's bidi_remote (0x06) bounds streams WE open; bidi_local (0x05) bounds peer-opened streams
+            peer_smax = c.st[17]
+            if is_remote == 1 { peer_smax = c.st[38] }
+            c.streams[b + 2] = peer_smax
+            c.streams[b + 3] = 0
+            c.streams[b + 4] = peer_smax
+            c.streams[b + 5] = 0
+            c.streams[b + 6] = c.st[16]
+            c.streams[b + 7] = 0
+            bytes_clear(c.stream_rx[i])
+            if is_remote == 1 { c.st[26] = c.st[26] + 1 }
+            return i
+        }
+    }
+    fail "quic: max concurrent streams exceeded"
+}
+
+priv fn _q_close_all_streams(c: QuicConn) {
+    for i in 0..QUIC_MAX_STREAMS {
+        b = i * 8
+        if c.streams[b] >= 0 {
+            c.streams[b + 1] = QUIC_STREAM_CLOSED
+        }
+    }
+}
+
+# Bounded unacked slot table (QUIC_MAX_CWND == QUIC_MAX_UNACKED_Q == 64 -> guaranteed free slot whenever unacked < cwnd!)
+priv fn _q_track_unacked(c: QuicConn, pn: int, epoch: int, frame_plain: bytes) int ! str {
+    for i in 0..QUIC_MAX_UNACKED_Q {
+        if c.unacked_pns[i] < 0 {
+            c.unacked_pns[i] = pn
+            c.unacked_epoch[i] = epoch
+            _q_replace(c.unacked_frames[i], frame_plain)
+            return 0
+        }
+    }
+    fail "quic: unacked packet window saturated"
+}
+
+priv pure fn _q_epoch_matches_ack(unacked_ep: int, ack_ep: int) bool {
+    # RFC 9000 §12.3 / F3-17: Initial (0), Handshake (1), and Application 1-RTT (>=2)
+    # are distinct packet number spaces; an ACK in one epoch MUST NEVER retire another.
+    if ack_ep >= QUIC_EPOCH_APP_1RTT {
+        return unacked_ep >= QUIC_EPOCH_APP_1RTT
+    }
+    return unacked_ep == ack_ep
+}
+
+priv fn _q_retire_ack_range(c: QuicConn, lo_pn: int, hi_pn: int, ack_epoch: int) {
+    newly_acked = 0
+    for i in 0..QUIC_MAX_UNACKED_Q {
+        pn = c.unacked_pns[i]
+        ep = c.unacked_epoch[i]
+        if ((pn >= 0 and pn >= lo_pn) and pn <= hi_pn) and _q_epoch_matches_ack(ep, ack_epoch) {
+            c.unacked_pns[i] = -1
+            _q_zeroize(c.unacked_frames[i])
+            bytes_clear(c.unacked_frames[i])
+            newly_acked += 1
+            if (ack_epoch >= QUIC_EPOCH_APP_1RTT) and (pn > c.st[20]) {
+                c.st[20] = pn
+            }
+            # If ClientFinished (HANDSHAKE) is ACKed while ESTABLISHED, zeroize retained c_hs_key/iv/hp!
+            if (c.st[0] == 0 and c.st[1] == QUIC_STATE_ESTABLISHED) and (ep == QUIC_EPOCH_HANDSHAKE and c.st[35] == 1) {
+                _q_zeroize(c.c_hs_key); bytes_clear(c.c_hs_key)
+                _q_zeroize(c.c_hs_iv); bytes_clear(c.c_hs_iv)
+                _q_zeroize(c.c_hs_hp); bytes_clear(c.c_hs_hp)
+                c.st[35] = 0
+            }
+        }
+    }
+    if newly_acked > c.st[7] { newly_acked = c.st[7] }
+    if newly_acked > 0 {
+        c.st[7] = c.st[7] - newly_acked
+        c.st[8] = c.st[8] + newly_acked
+        if c.st[10] < QUIC_MAX_CWND {
+            c.st[10] = c.st[10] + 1
+        }
+        # Clear RFC 9001 §6.2 key-update ACK gate ONLY on 1-RTT ACK >= ku_ack_gate_pn
+        if (ack_epoch >= QUIC_EPOCH_APP_1RTT) and (c.st[33] >= 0 and c.st[20] >= c.st[33]) {
+            c.st[33] = -1
+        }
+    }
+}
+
+# Exact RFC 9000 §19.3 ACK-range processor (respects gap ranges and epoch separation!)
+priv fn _q_process_ack_frame(c: QuicConn, buf: bytes, body_off: int, body_len: int, ack_epoch: int) {
+    p = body_off
+    end_p = body_off + body_len
+    vl = [0, 0]
+    n1 = quic_varint_decode(buf, p, vl)
+    if n1 < 0 { return }
+    largest_ack = vl[0]; p = p + n1
+    if largest_ack < 0 or largest_ack >= c.st[6] { return }
+    n2 = quic_varint_decode(buf, p, vl)
+    if n2 < 0 { return }
+    p = p + n2 # ack_delay
+    n3 = quic_varint_decode(buf, p, vl)
+    if n3 < 0 { return }
+    range_cnt = vl[0]; p = p + n3
+    n4 = quic_varint_decode(buf, p, vl)
+    if n4 < 0 { return }
+    first_range = vl[0]; p = p + n4
+    if first_range > largest_ack { return }
+
+    smallest = largest_ack - first_range
+    _q_retire_ack_range(c, smallest, largest_ack, ack_epoch)
+    for _ in 0..range_cnt {
+        if p >= end_p { break }
+        ng = quic_varint_decode(buf, p, vl)
+        if ng < 0 { break }
+        gap = vl[0]; p = p + ng
+        nr = quic_varint_decode(buf, p, vl)
+        if nr < 0 { break }
+        rng = vl[0]; p = p + nr
+        if gap > (smallest - 2) { break }
+        next_largest = (smallest - gap) - 2
+        if rng > next_largest { break }
+        smallest = next_largest - rng
+        _q_retire_ack_range(c, smallest, next_largest, ack_epoch)
+    }
+}
+
+# -----------------------------------------------------------------------------
+# 4. Frame Encoders (ACK, MAX_DATA, MAX_STREAM_DATA, CONNECTION_CLOSE)
+# -----------------------------------------------------------------------------
+
+priv fn _q_encode_ack_frame(out: bytes, largest_ack: int) {
+    bytes_push(out, 0x02)
+    quic_varint_encode(out, largest_ack)
+    quic_varint_encode(out, 0)
+    quic_varint_encode(out, 0)
+    quic_varint_encode(out, 0)
+}
+
+priv fn _q_encode_max_data(out: bytes, max_data: int) {
+    bytes_push(out, 0x10)
+    quic_varint_encode(out, max_data)
+}
+
+priv fn _q_encode_max_stream_data(out: bytes, sid: int, max_stream_data: int) {
+    bytes_push(out, 0x11)
+    quic_varint_encode(out, sid)
+    quic_varint_encode(out, max_stream_data)
+}
+
+priv fn _q_encode_conn_close(out: bytes, err_code: int, reason: str) {
+    bytes_push(out, 0x1C)
+    quic_varint_encode(out, err_code)
+    quic_varint_encode(out, 0)
+    rlen = len(reason)
+    quic_varint_encode(out, rlen)
+    if rlen > 0 { bytes_push_str(out, reason) }
+}
+
+# -----------------------------------------------------------------------------
+# 5. Packet Sealing (Long Header Initial/Handshake + Short Header 1-RTT)
+# -----------------------------------------------------------------------------
+
+priv fn _q_seal_long_packet(c: QuicConn, pkt_type: int, key: bytes, iv: bytes, hp_key: bytes, pn: int, frames: bytes) bytes ! str {
+    if pn < 0 or pn > QUIC_MAX_PN { fail "quic: packet number space exhausted" }
+    hdr = bytes_new(64)
+    # Long Header: fixed=1, type=pkt_type, reserved=00, pn_len=4 (0x03)
+    b0 = (0xC0 | ((pkt_type & 3) << 4)) | 3
+    bytes_push(hdr, b0)
+    put_be_u32(hdr, QUIC_VERSION_1)
+    bytes_push(hdr, len(c.dcid))
+    if len(c.dcid) > 0 { bytes_copy_slice(hdr, c.dcid, 0, len(c.dcid)) }
+    bytes_push(hdr, len(c.scid))
+    if len(c.scid) > 0 { bytes_copy_slice(hdr, c.scid, 0, len(c.scid)) }
+    if pkt_type == 0 {
+        quic_varint_encode(hdr, 0)
+    }
+    quic_varint_encode(hdr, 4 + len(frames) + 16)
+    pn_off = len(hdr)
+    put_be_u32(hdr, pn)
+    nonce = _q_make_nonce(iv, pn)
+    ct_tag = _q_aead_seal(c.st[41], key, nonce, hdr, frames) catch e {
+        _q_zeroize(nonce)
+        fail e
+    }
+    _q_zeroize(nonce)
+    pkt = _q_concat2(hdr, ct_tag)
+    # RFC 9001 §5.4 Header Protection: sample 16B at pn_off + 4, mask b0 low 4 bits & 4B PN
+    sample16 = _q_slice(pkt, pn_off + 4, 16)
+    mask = try _q_hp_mask(c.st[41], hp_key, sample16)
+    bytes_set(pkt, 0, bytes_get(pkt, 0) ^ (bytes_get(mask, 0) & 0x0F))
+    for i in 0..4 {
+        bytes_set(pkt, pn_off + i, bytes_get(pkt, pn_off + i) ^ bytes_get(mask, 1 + i))
+    }
+    _q_zeroize(mask)
+    return pkt
+}
+
+priv fn _q_seal_short_packet(c: QuicConn, key: bytes, iv: bytes, hp_key: bytes, pn: int, frames: bytes) bytes ! str {
+    if pn < 0 or pn > QUIC_MAX_PN { fail "quic: packet number space exhausted" }
+    hdr = bytes_new(32)
+    quic_encode_short_header(hdr, 0, c.st[3] & 1, 4, c.dcid)
+    pn_off = len(hdr)
+    put_be_u32(hdr, pn)
+    nonce = _q_make_nonce(iv, pn)
+    ct_tag = _q_aead_seal(c.st[41], key, nonce, hdr, frames) catch e {
+        _q_zeroize(nonce)
+        fail e
+    }
+    _q_zeroize(nonce)
+    pkt = _q_concat2(hdr, ct_tag)
+    # RFC 9001 §5.4 Header Protection: sample 16B at pn_off + 4, mask b0 low 5 bits (incl. key_phase!) & 4B PN
+    sample16 = _q_slice(pkt, pn_off + 4, 16)
+    mask = try _q_hp_mask(c.st[41], hp_key, sample16)
+    bytes_set(pkt, 0, bytes_get(pkt, 0) ^ (bytes_get(mask, 0) & 0x1F))
+    for i in 0..4 {
+        bytes_set(pkt, pn_off + i, bytes_get(pkt, pn_off + i) ^ bytes_get(mask, 1 + i))
+    }
+    _q_zeroize(mask)
+    return pkt
+}
+
+# -----------------------------------------------------------------------------
+# 6. Handshake CRYPTO Payloads (ClientHello / ServerHello / Finished)
+# -----------------------------------------------------------------------------
+
+priv fn _q_encode_tps(init_conn_max: int, init_stream_max: int) bytes {
+    tp = bytes_new(48)
+    quic_encode_tp_int(tp, QUIC_TP_INIT_MAX_DATA, init_conn_max)
+    quic_encode_tp_int(tp, QUIC_TP_INIT_MAX_STREAM_BIDI_LOCAL, init_stream_max)
+    quic_encode_tp_int(tp, QUIC_TP_INIT_MAX_STREAM_BIDI_REMOTE, init_stream_max)
+    return tp
+}
+
+# Atomic RFC 9000 §7.4 Transport Parameter parser (rejects duplicates & missing required TPs!)
+priv fn _q_parse_tps(c: QuicConn, buf: bytes, off: int, n: int) int {
+    if n <= 0 { return -1 }
+    p = off
+    end_p = off + n
+    tp = [0, 0, 0, 0, 0]
+    vl = [0, 0]
+    seen_mask = 0
+    v_conn = -1
+    v_sloc = -1
+    v_srem = -1
+    for p < end_p {
+        consumed = quic_parse_tp_entry(buf, p, tp)
+        if consumed < 0 or tp[4] > end_p { return -1 }
+        pid = tp[0]
+        voff = tp[2]
+        vlen = tp[3]
+        if pid == QUIC_TP_INIT_MAX_DATA {
+            if (seen_mask & 1) != 0 { return -1 }
+            seen_mask = seen_mask | 1
+            if quic_varint_decode(buf, voff, vl) != vlen { return -1 }
+            if vl[0] <= 0 or vl[0] > QUIC_MAX_VARINT { return -1 }
+            v_conn = vl[0]
+        } elif pid == QUIC_TP_INIT_MAX_STREAM_BIDI_LOCAL {
+            if (seen_mask & 2) != 0 { return -1 }
+            seen_mask = seen_mask | 2
+            if quic_varint_decode(buf, voff, vl) != vlen { return -1 }
+            if vl[0] <= 0 or vl[0] > QUIC_MAX_VARINT { return -1 }
+            v_sloc = vl[0]
+        } elif pid == QUIC_TP_INIT_MAX_STREAM_BIDI_REMOTE {
+            if (seen_mask & 4) != 0 { return -1 }
+            seen_mask = seen_mask | 4
+            if quic_varint_decode(buf, voff, vl) != vlen { return -1 }
+            if vl[0] <= 0 or vl[0] > QUIC_MAX_VARINT { return -1 }
+            v_srem = vl[0]
+        }
+        p = tp[4]
+    }
+    if (v_conn <= 0 or v_sloc <= 0) or v_srem <= 0 { return -1 }
+    # Commit atomically only after full TP block validates cleanly
+    c.st[11] = v_conn
+    c.st[13] = v_conn - c.st[12]
+    c.st[38] = v_sloc
+    c.st[17] = v_srem
+    return 0
+}
+
+priv fn _q_build_client_hello(cli_rand: bytes, x_pk: bytes, ek: bytes, tp: bytes) bytes {
+    ch = bytes_new(1320)
+    bytes_push(ch, 0x01)
+    put_be_u16(ch, 1)
+    bytes_copy_slice(ch, cli_rand, 0, 32)
+    bytes_copy_slice(ch, x_pk, 0, 32)
+    bytes_copy_slice(ch, ek, 0, 1184)
+    put_be_u16(ch, len(tp))
+    if len(tp) > 0 { bytes_copy_slice(ch, tp, 0, len(tp)) }
+    return ch
+}
+
+priv fn _q_build_server_hello(srv_rand: bytes, x_pk: bytes, ct: bytes, tp: bytes) bytes {
+    sh = bytes_new(1220)
+    bytes_push(sh, 0x02)
+    put_be_u16(sh, 1)
+    bytes_copy_slice(sh, srv_rand, 0, 32)
+    bytes_copy_slice(sh, x_pk, 0, 32)
+    bytes_copy_slice(sh, ct, 0, 1088)
+    put_be_u16(sh, len(tp))
+    if len(tp) > 0 { bytes_copy_slice(sh, tp, 0, len(tp)) }
+    return sh
+}
+
+priv fn _q_build_client_hello_v2(kem_prof: int, aead_alg: int, cli_rand: bytes, share: bytes, tp: bytes) bytes {
+    ch = bytes_new((48 + len(share)) + len(tp))
+    bytes_push(ch, 0x01)
+    put_be_u16(ch, 2)
+    bytes_push(ch, kem_prof & 255)
+    bytes_push(ch, aead_alg & 255)
+    bytes_copy_slice(ch, cli_rand, 0, 32)
+    put_be_u16(ch, len(share))
+    if len(share) > 0 { bytes_copy_slice(ch, share, 0, len(share)) }
+    put_be_u16(ch, len(tp))
+    if len(tp) > 0 { bytes_copy_slice(ch, tp, 0, len(tp)) }
+    return ch
+}
+
+priv fn _q_build_server_hello_v2(kem_prof: int, aead_alg: int, srv_rand: bytes, ct: bytes, tp: bytes) bytes {
+    sh = bytes_new((48 + len(ct)) + len(tp))
+    bytes_push(sh, 0x02)
+    put_be_u16(sh, 2)
+    bytes_push(sh, kem_prof & 255)
+    bytes_push(sh, aead_alg & 255)
+    bytes_copy_slice(sh, srv_rand, 0, 32)
+    put_be_u16(sh, len(ct))
+    if len(ct) > 0 { bytes_copy_slice(sh, ct, 0, len(ct)) }
+    put_be_u16(sh, len(tp))
+    if len(tp) > 0 { bytes_copy_slice(sh, tp, 0, len(tp)) }
+    return sh
+}
+
+priv fn _q_build_finished(use384: int, fin_key: bytes, h_hash: bytes, auth_alg: int, auth_sk: bytes) bytes ! str {
+    mac = _q_hmac_mode(use384, fin_key, h_hash)
+    mac_len = len(mac)
+    fin = bytes_new((mac_len + 8) + 4640)
+    bytes_push(fin, 0x14)
+    bytes_copy_slice(fin, mac, 0, mac_len)
+    if (auth_alg == QUIC_AUTH_ED25519) and (len(auth_sk) == 32) {
+        ctx = bytes_new(16 + len(h_hash))
+        bytes_push_str(ctx, "spar-quic-v1-srv")
+        bytes_copy_slice(ctx, h_hash, 0, len(h_hash))
+        sig = ed25519_sign(auth_sk, ctx)
+        put_be_u16(fin, 64)
+        bytes_copy_slice(fin, sig, 0, 64)
+    } elif (auth_alg == QUIC_AUTH_ML_DSA_65) and (len(auth_sk) == 4032) {
+        rnd32 = bytes_new(32)
+        _ = rand_bytes(rnd32, 32)
+        if len(rnd32) != 32 {
+            _q_zeroize(mac); _q_zeroize(rnd32)
+            fail "quic: kernel CSPRNG failure"
+        }
+        ctx = bytes_new(24)
+        bytes_push_str(ctx, "spar-quic-v1-srv")
+        sig = ml_dsa_65_sign(auth_sk, h_hash, ctx, rnd32) catch e {
+            _q_zeroize(mac); _q_zeroize(rnd32)
+            fail e
+        }
+        _q_zeroize(rnd32)
+        if len(sig) != 3309 {
+            _q_zeroize(mac)
+            fail "quic: ML-DSA-65 signing failed"
+        }
+        put_be_u16(fin, 3309)
+        bytes_copy_slice(fin, sig, 0, 3309)
+    } elif (auth_alg == QUIC_AUTH_ML_DSA_87) and (len(auth_sk) == 4896) {
+        rnd32 = bytes_new(32)
+        _ = rand_bytes(rnd32, 32)
+        if len(rnd32) != 32 {
+            _q_zeroize(mac); _q_zeroize(rnd32)
+            fail "quic: kernel CSPRNG failure"
+        }
+        ctx = bytes_new(24)
+        bytes_push_str(ctx, "spar-quic-v1-srv")
+        sig = ml_dsa_87_sign(auth_sk, h_hash, ctx, rnd32) catch e {
+            _q_zeroize(mac); _q_zeroize(rnd32)
+            fail e
+        }
+        _q_zeroize(rnd32)
+        if len(sig) != 4627 {
+            _q_zeroize(mac)
+            fail "quic: ML-DSA-87 signing failed"
+        }
+        put_be_u16(fin, 4627)
+        bytes_copy_slice(fin, sig, 0, 4627)
+    } else {
+        put_be_u16(fin, 0)
+    }
+    _q_zeroize(mac)
+    return fin
+}
+
+priv fn _q_verify_finished(use384: int, cnsa20: int, fin_key: bytes, h_hash: bytes, buf: bytes, off: int, n: int, require_auth: int, allow_opt_sig: int, auth_alg: int, auth_pk: bytes) bool {
+    mac_len = 32
+    if use384 == 1 { mac_len = 48 }
+    hdr_sz = 3 + mac_len
+    if n < hdr_sz { return false }
+    if bytes_get(buf, off) != 0x14 { return false }
+    got_mac = _q_slice(buf, off + 1, mac_len)
+    exp_mac = _q_hmac_mode(use384, fin_key, h_hash)
+    mac_ok = ct_eq_bytes(got_mac, exp_mac)
+    _q_zeroize(exp_mac)
+    if not mac_ok { return false }
+    sig_len = be_u16(buf, (off + 1) + mac_len)
+    if sig_len < 0 or (hdr_sz + sig_len) != n { return false }
+    if require_auth == 1 {
+        if auth_alg == QUIC_AUTH_ED25519 {
+            if (cnsa20 == 1) or ((sig_len != 64) or (len(auth_pk) != 32)) { return false }
+            sig = _q_slice(buf, off + hdr_sz, 64)
+            ctx = bytes_new(16 + len(h_hash))
+            bytes_push_str(ctx, "spar-quic-v1-srv")
+            bytes_copy_slice(ctx, h_hash, 0, len(h_hash))
+            return ed25519_verify(auth_pk, ctx, sig)
+        }
+        if auth_alg == QUIC_AUTH_ML_DSA_65 {
+            if (cnsa20 == 1) or ((sig_len != 3309) or (len(auth_pk) != 1952)) { return false }
+            sig = _q_slice(buf, off + hdr_sz, 3309)
+            ctx = bytes_new(24)
+            bytes_push_str(ctx, "spar-quic-v1-srv")
+            return ml_dsa_65_verify(auth_pk, h_hash, ctx, sig)
+        }
+        if auth_alg == QUIC_AUTH_ML_DSA_87 {
+            if (sig_len != 4627) or (len(auth_pk) != 2592) { return false }
+            sig = _q_slice(buf, off + hdr_sz, 4627)
+            ctx = bytes_new(24)
+            bytes_push_str(ctx, "spar-quic-v1-srv")
+            return ml_dsa_87_verify(auth_pk, h_hash, ctx, sig)
+        }
+        return false
+    }
+    # F3-09: NEVER accept an unpinned signature on length alone!
+    # Unpinned mode is only reachable when explicit external-auth opt-in is enabled (or ClientFinished),
+    # and MUST have sig_len == 0 (no unverified signature bytes ever accepted!).
+    _ = allow_opt_sig
+    return sig_len == 0
+}
+
+# -----------------------------------------------------------------------------
+# 7. Public Constructors, Auth Config & Inspection Getters
+# -----------------------------------------------------------------------------
+
+priv fn _q_alloc_buf16() bytes {
+    return bytes_new(16)
+}
+
+priv fn _q_new_common(role: int, dcid: bytes, scid: bytes, init_conn_max: int, init_stream_max: int) QuicConn ! str {
+    if len(dcid) > 20 or len(scid) > 20 {
+        fail "quic: connection ID exceeds 20 bytes"
+    }
+    if (init_conn_max <= 0 or init_conn_max > QUIC_MAX_VARINT) or (init_stream_max <= 0 or init_stream_max > QUIC_MAX_VARINT) {
+        fail "quic: initial flow-control limits out of QUIC varint range"
+    }
+    st = ints_new(49)
+    st[0] = role
+    st[1] = QUIC_STATE_INIT
+    st[2] = QUIC_EPOCH_INITIAL
+    st[3] = 0
+    st[4] = 0
+    st[5] = 0
+    st[6] = 0
+    st[7] = 0
+    st[8] = 0
+    st[9] = 0
+    st[10] = QUIC_DEFAULT_CWND
+    st[11] = init_conn_max
+    st[12] = 0
+    st[13] = init_conn_max
+    st[14] = init_conn_max
+    st[15] = 0
+    st[16] = init_stream_max
+    st[17] = init_stream_max
+    st[18] = -1
+    st[19] = 0
+    st[20] = -1
+    st[21] = 0
+    st[22] = 0
+    st[23] = 0
+    st[24] = 0
+    st[25] = 0
+    st[26] = 0
+    st[27] = QUIC_MAX_KEY_UPDATES
+    st[28] = 0
+    st[29] = -1
+    st[30] = 0
+    st[31] = 0
+    st[32] = 0
+    st[33] = -1
+    st[34] = -1
+    st[35] = 0
+    st[36] = -1
+    st[37] = 0
+    st[38] = init_stream_max
+    st[39] = QUIC_AUTH_NONE
+    st[40] = QUIC_KEM_X25519_MLKEM768
+    st[41] = QUIC_AEAD_CHACHA20_POLY1305
+    st[42] = 0
+    st[43] = 0
+    st[44] = 0
+    st[45] = 0
+    st[46] = 0
+    st[47] = 0
+    st[48] = 0
+
+    streams = ints_new(QUIC_MAX_STREAMS * 8)
+    srx: [bytes] = []
+    for i in 0..QUIC_MAX_STREAMS {
+        streams[i * 8] = -1
+        push(srx, _q_alloc_buf16())
+    }
+    upns = ints_new(QUIC_MAX_UNACKED_Q)
+    uep = ints_new(QUIC_MAX_UNACKED_Q)
+    ufrms: [bytes] = []
+    for i in 0..QUIC_MAX_UNACKED_Q {
+        upns[i] = -1
+        uep[i] = 0
+        push(ufrms, _q_alloc_buf16())
+    }
+
+    return QuicConn(
+        st: st,
+        streams: streams,
+        stream_rx: srx,
+        unacked_pns: upns,
+        unacked_frames: ufrms,
+        unacked_epoch: uep,
+        dcid: _q_clone(dcid),
+        scid: _q_clone(scid),
+        orig_dcid: _q_clone(dcid),
+        x_priv: bytes_new(48),
+        mlkem_dk: bytes_new(3232),
+        hs_transcript: bytes_new(3600),
+        hs_secret: bytes_new(48),
+        c_hs_key: bytes_new(32),
+        c_hs_iv: bytes_new(12),
+        c_hs_hp: bytes_new(32),
+        s_hs_key: bytes_new(32),
+        s_hs_iv: bytes_new(12),
+        s_hs_hp: bytes_new(32),
+        c_fin_key: bytes_new(48),
+        s_fin_key: bytes_new(48),
+        c_app_secret: bytes_new(48),
+        s_app_secret: bytes_new(48),
+        c_app_key: bytes_new(32),
+        c_app_iv: bytes_new(12),
+        c_app_hp: bytes_new(32),
+        s_app_key: bytes_new(32),
+        s_app_iv: bytes_new(12),
+        s_app_hp: bytes_new(32),
+        prev_rx_key: bytes_new(32),
+        prev_rx_iv: bytes_new(12),
+        auth_sk: bytes_new(1),
+        auth_pk: bytes_new(1),
+        exporter_secret: bytes_new(48)
+    )
+}
+
+fn quic_client_new(dcid: bytes, scid: bytes, init_conn_max: int, init_stream_max: int) QuicConn ! str {
+    if len(dcid) < 8 { fail "quic: client initial DCID must be >= 8 bytes (RFC 9000 §7.2)" }
+    return try _q_new_common(0, dcid, scid, init_conn_max, init_stream_max)
+}
+
+fn quic_server_new(scid: bytes, init_conn_max: int, init_stream_max: int) QuicConn ! str {
+    empty = bytes_new(1)
+    return try _q_new_common(1, empty, scid, init_conn_max, init_stream_max)
+}
+
+# DEPRECATED (NSA Article 4687735): Legacy Ed25519 server auth.
+# Rejected fail-closed when CNSA 2.0 strict mode is enabled (`quic_set_cnsa20_profile`).
+fn quic_server_set_auth_seed(c: QuicConn, ed25519_seed32: bytes) int ! str {
+    if c.st[0] != 1 or c.st[1] != QUIC_STATE_INIT { fail "quic: auth seed only valid on INIT server" }
+    if c.st[42] == 1 { fail "quic: legacy Ed25519 auth rejected under CNSA 2.0 strict mode" }
+    if len(ed25519_seed32) != 32 { fail "quic: ed25519 seed must be 32 bytes" }
+    _q_replace(c.auth_sk, ed25519_seed32)
+    c.st[39] = QUIC_AUTH_ED25519
+    return 0
+}
+
+# DEPRECATED (NSA Article 4687735): Legacy Ed25519 client server-key pin.
+# Rejected fail-closed when CNSA 2.0 strict mode is enabled (`quic_set_cnsa20_profile`).
+fn quic_client_pin_server_pk(c: QuicConn, ed25519_pk32: bytes) int ! str {
+    if c.st[0] != 0 or c.st[1] != QUIC_STATE_INIT { fail "quic: server pk pin only valid on INIT client" }
+    if c.st[42] == 1 { fail "quic: legacy Ed25519 server pin rejected under CNSA 2.0 strict mode" }
+    if len(ed25519_pk32) != 32 { fail "quic: ed25519 pubkey must be 32 bytes" }
+    _q_replace(c.auth_pk, ed25519_pk32)
+    c.st[31] = 1
+    c.st[39] = QUIC_AUTH_ED25519
+    return 0
+}
+
+fn quic_server_set_auth_mldsa65(c: QuicConn, mldsa65_sk4032: bytes) int ! str {
+    if c.st[0] != 1 or c.st[1] != QUIC_STATE_INIT { fail "quic: ML-DSA-65 auth only valid on INIT server" }
+    if c.st[42] == 1 { fail "quic: ML-DSA-65 rejected under CNSA 2.0 strict mode (use ML-DSA-87)" }
+    if (len(mldsa65_sk4032) != 4032) or bytes_is_all_zero(mldsa65_sk4032) {
+        fail "quic: ML-DSA-65 secret key must be non-zero 4032 bytes"
+    }
+    _q_replace(c.auth_sk, mldsa65_sk4032)
+    c.st[39] = QUIC_AUTH_ML_DSA_65
+    return 0
+}
+
+fn quic_server_set_auth_mldsa87(c: QuicConn, mldsa87_sk4896: bytes) int ! str {
+    if c.st[0] != 1 or c.st[1] != QUIC_STATE_INIT { fail "quic: ML-DSA-87 auth only valid on INIT server" }
+    if (len(mldsa87_sk4896) != 4896) or bytes_is_all_zero(mldsa87_sk4896) {
+        fail "quic: ML-DSA-87 secret key must be non-zero 4896 bytes"
+    }
+    _q_replace(c.auth_sk, mldsa87_sk4896)
+    c.st[39] = QUIC_AUTH_ML_DSA_87
+    return 0
+}
+
+fn quic_client_pin_server_mldsa65(c: QuicConn, mldsa65_pk1952: bytes) int ! str {
+    if c.st[0] != 0 or c.st[1] != QUIC_STATE_INIT { fail "quic: ML-DSA-65 pin only valid on INIT client" }
+    if c.st[42] == 1 { fail "quic: ML-DSA-65 pin rejected under CNSA 2.0 strict mode (use ML-DSA-87)" }
+    if len(mldsa65_pk1952) != 1952 { fail "quic: ML-DSA-65 pubkey must be 1952 bytes" }
+    t1_or = 0
+    for i in 32..1952 { t1_or = t1_or | bytes_get(mldsa65_pk1952, i) }
+    if t1_or == 0 { fail "quic: degenerate ML-DSA-65 pubkey" }
+    _q_replace(c.auth_pk, mldsa65_pk1952)
+    c.st[31] = 1
+    c.st[39] = QUIC_AUTH_ML_DSA_65
+    return 0
+}
+
+fn quic_client_pin_server_mldsa87(c: QuicConn, mldsa87_pk2592: bytes) int ! str {
+    if c.st[0] != 0 or c.st[1] != QUIC_STATE_INIT { fail "quic: ML-DSA-87 pin only valid on INIT client" }
+    if len(mldsa87_pk2592) != 2592 { fail "quic: ML-DSA-87 pubkey must be 2592 bytes" }
+    t1_or = 0
+    for i in 32..2592 { t1_or = t1_or | bytes_get(mldsa87_pk2592, i) }
+    if t1_or == 0 { fail "quic: degenerate ML-DSA-87 pubkey" }
+    _q_replace(c.auth_pk, mldsa87_pk2592)
+    c.st[31] = 1
+    c.st[39] = QUIC_AUTH_ML_DSA_87
+    return 0
+}
+
+fn quic_set_kem_profile(c: QuicConn, kem_profile: int) int ! str {
+    if c.st[1] != QUIC_STATE_INIT { fail "quic: KEM profile only configurable in INIT state" }
+    if (kem_profile < QUIC_KEM_X25519_MLKEM768) or (kem_profile > QUIC_KEM_MLKEM1024) {
+        fail "quic: unsupported KEM profile"
+    }
+    if (c.st[42] == 1) and (kem_profile == QUIC_KEM_X25519_MLKEM768) {
+        fail "quic: X25519+ML-KEM-768 rejected under CNSA 2.0 strict mode"
+    }
+    c.st[40] = kem_profile
+    c.st[44] = 1
+    if (c.st[40] >= QUIC_KEM_P384_MLKEM1024) or (c.st[41] == QUIC_AEAD_AES256_GCM) {
+        c.st[43] = 1
+    } else {
+        c.st[43] = 0
+    }
+    return 0
+}
+
+fn quic_set_aead(c: QuicConn, aead_alg: int) int ! str {
+    if c.st[1] != QUIC_STATE_INIT { fail "quic: AEAD only configurable in INIT state" }
+    if (aead_alg != QUIC_AEAD_CHACHA20_POLY1305) and (aead_alg != QUIC_AEAD_AES256_GCM) {
+        fail "quic: unsupported AEAD algorithm"
+    }
+    if (c.st[42] == 1) and (aead_alg != QUIC_AEAD_AES256_GCM) {
+        fail "quic: ChaCha20-Poly1305 rejected under CNSA 2.0 strict mode"
+    }
+    c.st[41] = aead_alg
+    if (c.st[40] >= QUIC_KEM_P384_MLKEM1024) or (c.st[41] == QUIC_AEAD_AES256_GCM) {
+        c.st[43] = 1
+    } else {
+        c.st[43] = 0
+    }
+    return 0
+}
+
+# Explicit opt-in for external/application-layer authentication (e.g., `std/mesh` SPMA mutual
+# ML-DSA-65/87 auth on stream 0 bound to the RFC 8446 §7.5 exporter secret) or local testing
+# without transport-layer server signatures. Default is FAIL-CLOSED (F3-09).
+fn quic_allow_external_auth_insecure(c: QuicConn) int ! str {
+    if c.st[1] != QUIC_STATE_INIT { fail "quic: auth mode only configurable in INIT state" }
+    c.st[45] = 1
+    return 0
+}
+
+# Enables strict NSA CNSA 2.0 Level 5 profile:
+#   - KEM: SecP384r1MLKEM1024 (0x11ED) by default (or pure ML-KEM-1024 via quic_set_kem_profile)
+#   - AEAD: AES-256-GCM + HKDF-SHA384 (zero ChaCha20 / zero SHA-256)
+#   - Auth: ML-DSA-87 only (rejects Ed25519, ML-DSA-65, and anonymous QUIC_AUTH_NONE fail-closed)
+fn quic_set_cnsa20_profile(c: QuicConn) int ! str {
+    if c.st[1] != QUIC_STATE_INIT { fail "quic: CNSA 2.0 profile only configurable in INIT state" }
+    if (c.st[39] == QUIC_AUTH_ED25519) or (c.st[39] == QUIC_AUTH_ML_DSA_65) {
+        fail "quic: non-CNSA auth algorithm already configured (must use ML-DSA-87)"
+    }
+    if (c.st[44] == 1) and (c.st[40] == QUIC_KEM_X25519_MLKEM768) {
+        fail "quic: X25519+ML-KEM-768 explicitly pinned; incompatible with CNSA 2.0"
+    }
+    c.st[42] = 1
+    if c.st[40] == QUIC_KEM_X25519_MLKEM768 {
+        c.st[40] = QUIC_KEM_P384_MLKEM1024
+    }
+    c.st[41] = QUIC_AEAD_AES256_GCM
+    c.st[43] = 1
+    return 0
+}
+
+pure fn quic_auth_alg(c: QuicConn) int { return c.st[39] }
+
+pure fn quic_kem_profile(c: QuicConn) int { return c.st[40] }
+
+pure fn quic_aead_alg(c: QuicConn) int { return c.st[41] }
+
+pure fn quic_is_cnsa20(c: QuicConn) bool { return c.st[42] == 1 }
+
+pure fn quic_state(c: QuicConn) int { return c.st[1] }
+
+pure fn quic_epoch(c: QuicConn) int { return c.st[2] }
+
+pure fn quic_key_phase(c: QuicConn) int { return c.st[3] }
+
+pure fn quic_key_updates(c: QuicConn) int { return c.st[5] }
+
+pure fn quic_next_pn(c: QuicConn) int { return c.st[6] }
+
+pure fn quic_unacked(c: QuicConn) int { return c.st[7] }
+
+pure fn quic_acked(c: QuicConn) int { return c.st[8] }
+
+pure fn quic_lost(c: QuicConn) int { return c.st[9] }
+
+pure fn quic_cwnd(c: QuicConn) int { return c.st[10] }
+
+pure fn quic_conn_max_data(c: QuicConn) int { return c.st[11] }
+
+pure fn quic_conn_sent(c: QuicConn) int { return c.st[12] }
+
+pure fn quic_conn_credit(c: QuicConn) int { return c.st[13] }
+
+pure fn quic_last_close_err(c: QuicConn) int { return c.st[25] }
+
+pure fn quic_stream_state(c: QuicConn, sid: int) int {
+    idx = _q_find_stream(c, sid)
+    if idx < 0 { return QUIC_STREAM_IDLE }
+    return c.streams[(idx * 8) + 1]
+}
+
+pure fn quic_stream_credit(c: QuicConn, sid: int) int {
+    idx = _q_find_stream(c, sid)
+    if idx < 0 { return 0 }
+    return c.streams[(idx * 8) + 4]
+}
+
+pure fn quic_stream_sent(c: QuicConn, sid: int) int {
+    idx = _q_find_stream(c, sid)
+    if idx < 0 { return 0 }
+    return c.streams[(idx * 8) + 3]
+}
+
+# -----------------------------------------------------------------------------
+# 8. Handshake Initiation & Atomic Packet Processing Engine
+# -----------------------------------------------------------------------------
+
+fn quic_client_start_handshake(c: QuicConn) bytes ! str {
+    if c.st[0] != 0 { fail "quic: only client can initiate handshake" }
+    if c.st[1] != QUIC_STATE_INIT { fail "quic: handshake already started or closed" }
+    if c.st[7] >= c.st[10] { fail "quic: congestion window full" }
+    # F3-09: Fail closed on unauthenticated QUIC_AUTH_NONE unless explicitly opted in
+    if ((c.st[31] == 0) or (c.st[39] == QUIC_AUTH_NONE)) and (c.st[45] == 0) {
+        if c.st[42] == 1 {
+            fail "quic: CNSA 2.0 client requires pinned ML-DSA-87 server pubkey (call quic_client_pin_server_mldsa87)"
+        }
+        fail "quic: client requires pinned server pubkey (call quic_client_pin_server_mldsa87/65/pk or explicit quic_allow_external_auth_insecure)"
+    }
+    if (c.st[42] == 1) and ((c.st[39] != QUIC_AUTH_ML_DSA_87) and (c.st[45] == 0)) {
+        fail "quic: CNSA 2.0 client requires ML-DSA-87 server authentication"
+    }
+
+    kem_prof = c.st[40]
+    aead_alg = c.st[41]
+    use384 = c.st[43]
+    cli_rand = bytes_new(32)
+    d32 = bytes_new(32)
+    z32 = bytes_new(32)
+    _ = rand_bytes(cli_rand, 32)
+    _ = rand_bytes(d32, 32)
+    _ = rand_bytes(z32, 32)
+    if ((len(cli_rand) != 32) or (len(d32) != 32)) or (len(z32) != 32) {
+        _q_zeroize(d32); _q_zeroize(z32)
+        fail "quic: kernel CSPRNG failure"
+    }
+
+    tp = _q_encode_tps(c.st[14], c.st[16])
+    ch = bytes_new(1)
+    if (kem_prof == QUIC_KEM_X25519_MLKEM768) and (aead_alg == QUIC_AEAD_CHACHA20_POLY1305) {
+        x_priv = bytes_new(32)
+        _ = rand_bytes(x_priv, 32)
+        if len(x_priv) != 32 {
+            _q_zeroize(x_priv); _q_zeroize(d32); _q_zeroize(z32)
+            fail "quic: kernel CSPRNG failure"
+        }
+        x_pk = x25519_public_key(x_priv)
+        ek = bytes_new(1184)
+        dk = bytes_new(2400)
+        if ml_kem_768_keygen(d32, z32, ek, dk) != 0 {
+            _q_zeroize(x_priv); _q_zeroize(d32); _q_zeroize(z32); _q_zeroize(dk)
+            fail "quic: ML-KEM-768 keygen failed"
+        }
+        _q_replace(c.x_priv, x_priv)
+        _q_replace(c.mlkem_dk, dk)
+        _q_zeroize(x_priv); _q_zeroize(dk)
+        ch = _q_build_client_hello(cli_rand, x_pk, ek, tp)
+    } elif kem_prof == QUIC_KEM_P384_MLKEM1024 {
+        p384_priv = bytes_new(48)
+        _ = rand_bytes(p384_priv, 48)
+        if len(p384_priv) != 48 {
+            _q_zeroize(p384_priv); _q_zeroize(d32); _q_zeroize(z32)
+            fail "quic: kernel CSPRNG failure"
+        }
+        bytes_set(p384_priv, 0, bytes_get(p384_priv, 0) & 0x7F)
+        if bytes_is_all_zero(p384_priv) { bytes_set(p384_priv, 47, 1) }
+        hyb_pk = bytes_new(1680)
+        hyb_sk = bytes_new(3232)
+        if hybrid_kem_p384_1024_keygen(d32, z32, p384_priv, hyb_pk, hyb_sk) != 0 {
+            _q_zeroize(p384_priv); _q_zeroize(d32); _q_zeroize(z32); _q_zeroize(hyb_sk)
+            fail "quic: SecP384r1MLKEM1024 keygen failed"
+        }
+        _q_replace(c.mlkem_dk, hyb_sk)
+        _q_zeroize(p384_priv); _q_zeroize(hyb_sk)
+        ch = _q_build_client_hello_v2(kem_prof, aead_alg, cli_rand, hyb_pk, tp)
+    } elif kem_prof == QUIC_KEM_MLKEM1024 {
+        ek = bytes_new(1584)
+        dk = bytes_new(3184)
+        if ml_kem_1024_keygen(d32, z32, ek, dk) != 0 {
+            _q_zeroize(d32); _q_zeroize(z32); _q_zeroize(dk)
+            fail "quic: ML-KEM-1024 keygen failed"
+        }
+        _q_replace(c.mlkem_dk, dk)
+        _q_zeroize(dk)
+        ch = _q_build_client_hello_v2(kem_prof, aead_alg, cli_rand, ek, tp)
+    } else {
+        # kem_prof == 1 with AES-256-GCM
+        x_priv = bytes_new(32)
+        _ = rand_bytes(x_priv, 32)
+        if len(x_priv) != 32 {
+            _q_zeroize(x_priv); _q_zeroize(d32); _q_zeroize(z32)
+            fail "quic: kernel CSPRNG failure"
+        }
+        x_pk = x25519_public_key(x_priv)
+        ek = bytes_new(1184)
+        dk = bytes_new(2400)
+        if ml_kem_768_keygen(d32, z32, ek, dk) != 0 {
+            _q_zeroize(x_priv); _q_zeroize(d32); _q_zeroize(z32); _q_zeroize(dk)
+            fail "quic: ML-KEM-768 keygen failed"
+        }
+        _q_replace(c.x_priv, x_priv)
+        _q_replace(c.mlkem_dk, dk)
+        _q_zeroize(x_priv); _q_zeroize(dk)
+        share = _q_concat2(x_pk, ek)
+        ch = _q_build_client_hello_v2(kem_prof, aead_alg, cli_rand, share, tp)
+    }
+    _q_zeroize(d32); _q_zeroize(z32)
+    _q_replace(c.hs_transcript, ch)
+
+    frames = bytes_new(len(ch) + 1024)
+    quic_encode_crypto_frame(frames, 0, ch)
+    # RFC 9000 §14.1 & §8.1 (F3-15): Pad Client Initial so unvalidated server Flight 2 fits within 3x budget
+    min_init_frames = 1160
+    if (c.st[39] == QUIC_AUTH_ML_DSA_87) or (c.st[42] == 1) {
+        min_init_frames = 2250
+    } elif c.st[39] == QUIC_AUTH_ML_DSA_65 {
+        min_init_frames = 1650
+    }
+    for len(frames) < min_init_frames {
+        bytes_push(frames, 0)
+    }
+
+    k = bytes_new(32); iv = bytes_new(12); hp = bytes_new(32)
+    _q_derive_initial_keys_mode(use384, c.orig_dcid, true, k, iv, hp)
+    pn = c.st[6]
+    pkt = _q_seal_long_packet(c, 0, k, iv, hp, pn, frames) catch e {
+        _q_zeroize(k); _q_zeroize(iv); _q_zeroize(hp)
+        fail e
+    }
+    _q_zeroize(k); _q_zeroize(iv); _q_zeroize(hp)
+
+    _ = try _q_track_unacked(c, pn, QUIC_EPOCH_INITIAL, frames)
+    c.st[1] = QUIC_STATE_INITIAL_SENT
+    c.st[6] = pn + 1
+    c.st[7] = c.st[7] + 1
+    return pkt
+}
+
+priv fn _q_handle_server_initial(c: QuicConn, ch_buf: bytes, ch_off: int, ch_len: int, rx_pn: int, rx_pkt_len: int) bytes ! str {
+    if ch_len < 41 { fail "quic: truncated ClientHello" }
+    if bytes_get(ch_buf, ch_off) != 0x01 { fail "quic: unsupported ClientHello header" }
+    ch_ver = be_u16(ch_buf, ch_off + 1)
+
+    srv_rand = bytes_new(32)
+    m32 = bytes_new(32)
+    _ = rand_bytes(srv_rand, 32)
+    _ = rand_bytes(m32, 32)
+    if (len(srv_rand) != 32) or (len(m32) != 32) {
+        _q_zeroize(m32)
+        fail "quic: kernel CSPRNG failure"
+    }
+
+    sh = bytes_new(1)
+    ikm_hybrid = bytes_new(1)
+    eff_kem = c.st[40]
+
+    if ch_ver == 1 {
+        if c.st[42] == 1 {
+            _q_zeroize(m32)
+            fail "quic: legacy v1 ClientHello rejected under CNSA 2.0 strict mode"
+        }
+        if (c.st[40] != QUIC_KEM_X25519_MLKEM768) or (c.st[41] != QUIC_AEAD_CHACHA20_POLY1305) {
+            _q_zeroize(m32)
+            fail "quic: ClientHello v1 incompatible with server profile"
+        }
+        if ch_len < 1253 {
+            _q_zeroize(m32)
+            fail "quic: truncated ClientHello"
+        }
+        cli_x_pk = _q_slice(ch_buf, ch_off + 35, 32)
+        cli_ek = _q_slice(ch_buf, ch_off + 67, 1184)
+        tp_len = be_u16(ch_buf, ch_off + 1251)
+        if tp_len < 0 or (1253 + tp_len) != ch_len {
+            _q_zeroize(m32)
+            fail "quic: malformed ClientHello transport params"
+        }
+        if _q_parse_tps(c, ch_buf, ch_off + 1253, tp_len) != 0 {
+            _q_zeroize(m32)
+            fail "quic: invalid client transport params"
+        }
+        srv_x_sk = bytes_new(32)
+        _ = rand_bytes(srv_x_sk, 32)
+        if len(srv_x_sk) != 32 {
+            _q_zeroize(srv_x_sk); _q_zeroize(m32)
+            fail "quic: kernel CSPRNG failure"
+        }
+        srv_x_pk = x25519_public_key(srv_x_sk)
+        x_ss = x25519_checked(srv_x_sk, cli_x_pk) catch e {
+            _q_zeroize(srv_x_sk); _q_zeroize(m32)
+            fail e
+        }
+        _q_zeroize(srv_x_sk)
+        mlkem_ct = bytes_new(1088)
+        pq_ss = ml_kem_768_encaps(cli_ek, m32, mlkem_ct) catch e {
+            _q_zeroize(m32); _q_zeroize(x_ss)
+            fail e
+        }
+        _q_zeroize(m32)
+        tp = _q_encode_tps(c.st[14], c.st[16])
+        sh = _q_build_server_hello(srv_rand, srv_x_pk, mlkem_ct, tp)
+        ikm_hybrid = _q_concat2(x_ss, pq_ss)
+        _q_zeroize(x_ss); _q_zeroize(pq_ss)
+    } elif ch_ver == 2 {
+        cli_kem = bytes_get(ch_buf, ch_off + 3)
+        cli_aead = bytes_get(ch_buf, ch_off + 4)
+        share_len = be_u16(ch_buf, ch_off + 37)
+        if (share_len <= 0) or ((41 + share_len) > ch_len) {
+            _q_zeroize(m32)
+            fail "quic: malformed v2 ClientHello key share"
+        }
+        tp_len = be_u16(ch_buf, (ch_off + 39) + share_len)
+        if (tp_len < 0) or ((41 + share_len + tp_len) != ch_len) {
+            _q_zeroize(m32)
+            fail "quic: malformed v2 ClientHello transport params"
+        }
+        if cli_aead != c.st[41] {
+            _q_zeroize(m32)
+            fail "quic: ClientHello AEAD mismatch"
+        }
+        if c.st[42] == 1 {
+            if ((cli_kem != QUIC_KEM_P384_MLKEM1024) and (cli_kem != QUIC_KEM_MLKEM1024)) or (cli_aead != QUIC_AEAD_AES256_GCM) {
+                _q_zeroize(m32)
+                fail "quic: non-CNSA 2.0 ClientHello rejected fail-closed"
+            }
+            if (c.st[44] == 1) and (cli_kem != c.st[40]) {
+                _q_zeroize(m32)
+                fail "quic: ClientHello KEM does not match pinned server KEM profile"
+            }
+            eff_kem = cli_kem
+        } else {
+            if cli_kem != c.st[40] {
+                _q_zeroize(m32)
+                fail "quic: ClientHello KEM profile mismatch"
+            }
+            eff_kem = cli_kem
+        }
+        # Validate expected key share length BEFORE mutating transport params or state
+        if eff_kem == QUIC_KEM_P384_MLKEM1024 {
+            if share_len != 1665 {
+                _q_zeroize(m32)
+                fail "quic: invalid SecP384r1MLKEM1024 key share length"
+            }
+        } elif eff_kem == QUIC_KEM_MLKEM1024 {
+            if share_len != 1568 {
+                _q_zeroize(m32)
+                fail "quic: invalid ML-KEM-1024 key share length"
+            }
+        } elif eff_kem == QUIC_KEM_X25519_MLKEM768 {
+            if share_len != 1216 {
+                _q_zeroize(m32)
+                fail "quic: invalid X25519+ML-KEM-768 key share length"
+            }
+        } else {
+            _q_zeroize(m32)
+            fail "quic: unsupported KEM profile in ClientHello"
+        }
+        if _q_parse_tps(c, ch_buf, (ch_off + 41) + share_len, tp_len) != 0 {
+            _q_zeroize(m32)
+            fail "quic: invalid client transport params"
+        }
+        cli_share = _q_slice(ch_buf, ch_off + 39, share_len)
+        tp = _q_encode_tps(c.st[14], c.st[16])
+        if eff_kem == QUIC_KEM_P384_MLKEM1024 {
+            srv_p384_sk = bytes_new(48)
+            _ = rand_bytes(srv_p384_sk, 48)
+            if len(srv_p384_sk) != 48 {
+                _q_zeroize(srv_p384_sk); _q_zeroize(m32)
+                fail "quic: kernel CSPRNG failure"
+            }
+            bytes_set(srv_p384_sk, 0, bytes_get(srv_p384_sk, 0) & 0x7F)
+            if bytes_is_all_zero(srv_p384_sk) { bytes_set(srv_p384_sk, 47, 1) }
+            hyb_ct = bytes_new(1680)
+            ikm_hybrid = hybrid_kem_p384_1024_encaps_raw(cli_share, m32, srv_p384_sk, hyb_ct) catch e {
+                _q_zeroize(srv_p384_sk); _q_zeroize(m32)
+                fail e
+            }
+            _q_zeroize(srv_p384_sk); _q_zeroize(m32)
+            sh = _q_build_server_hello_v2(eff_kem, cli_aead, srv_rand, hyb_ct, tp)
+        } elif eff_kem == QUIC_KEM_MLKEM1024 {
+            ml_ct = bytes_new(1584)
+            ikm_hybrid = ml_kem_1024_encaps(cli_share, m32, ml_ct) catch e {
+                _q_zeroize(m32)
+                fail e
+            }
+            _q_zeroize(m32)
+            sh = _q_build_server_hello_v2(eff_kem, cli_aead, srv_rand, ml_ct, tp)
+        } else {
+            cli_x_pk = _q_slice(cli_share, 0, 32)
+            cli_ek = _q_slice(cli_share, 32, 1184)
+            srv_x_sk = bytes_new(32)
+            _ = rand_bytes(srv_x_sk, 32)
+            if len(srv_x_sk) != 32 {
+                _q_zeroize(srv_x_sk); _q_zeroize(m32)
+                fail "quic: kernel CSPRNG failure"
+            }
+            srv_x_pk = x25519_public_key(srv_x_sk)
+            x_ss = x25519_checked(srv_x_sk, cli_x_pk) catch e {
+                _q_zeroize(srv_x_sk); _q_zeroize(m32)
+                fail e
+            }
+            _q_zeroize(srv_x_sk)
+            mlkem_ct = bytes_new(1088)
+            pq_ss = ml_kem_768_encaps(cli_ek, m32, mlkem_ct) catch e {
+                _q_zeroize(m32); _q_zeroize(x_ss)
+                fail e
+            }
+            _q_zeroize(m32)
+            ikm_hybrid = _q_concat2(x_ss, pq_ss)
+            _q_zeroize(x_ss); _q_zeroize(pq_ss)
+            sh = _q_build_server_hello_v2(eff_kem, cli_aead, srv_rand, _q_concat2(srv_x_pk, mlkem_ct), tp)
+        }
+        # Commit negotiated KEM profile ONLY after validation, TP parsing, and KEM encaps all succeeded
+        c.st[40] = eff_kem
+    } else {
+        _q_zeroize(m32)
+        fail "quic: unsupported ClientHello version"
+    }
+
+    use384 = c.st[43]
+    # Bind orig_dcid + ClientHello + ServerHello into H1 (M3: CID transcript binding!)
+    ch_exact = _q_slice(ch_buf, ch_off, ch_len)
+    tr1 = _q_concat2(_q_concat2(c.orig_dcid, ch_exact), sh)
+    h1 = _q_hash_mode(use384, tr1)
+    _q_derive_hs_keys(c, ikm_hybrid, h1)
+    _q_zeroize(ikm_hybrid)
+
+    srv_fin = try _q_build_finished(use384, c.s_fin_key, h1, c.st[39], c.auth_sk)
+    h2 = _q_hash_mode(use384, _q_concat2(h1, srv_fin))
+    _q_replace(c.hs_transcript, h2)
+
+    init_frames = bytes_new(len(sh) + 24)
+    quic_encode_crypto_frame(init_frames, 0, sh)
+    _q_encode_ack_frame(init_frames, rx_pn)
+
+    ik = bytes_new(32); iiv = bytes_new(12); ihp = bytes_new(32)
+    _q_derive_initial_keys_mode(use384, c.orig_dcid, false, ik, iiv, ihp)
+    pn0 = c.st[6]
+    p_init = _q_seal_long_packet(c, 0, ik, iiv, ihp, pn0, init_frames) catch e {
+        _q_zeroize(ik); _q_zeroize(iiv); _q_zeroize(ihp)
+        fail e
+    }
+    _q_zeroize(ik); _q_zeroize(iiv); _q_zeroize(ihp)
+
+    hs_frames = bytes_new(len(srv_fin) + 32)
+    quic_encode_crypto_frame(hs_frames, 0, srv_fin)
+    _q_encode_ack_frame(hs_frames, rx_pn)
+    bytes_push(hs_frames, 0x1E)
+    pn1 = pn0 + 1
+    p_hs = try _q_seal_long_packet(c, 2, c.s_hs_key, c.s_hs_iv, c.s_hs_hp, pn1, hs_frames)
+
+    # RFC 9000 §8.1 (F3-15): Enforce 3x anti-amplification budget on unvalidated peer BEFORE committing state!
+    rep = _q_concat2(p_init, p_hs)
+    if (c.st[46] == 0) and (len(rep) > (rx_pkt_len * 3)) {
+        _q_zeroize(c.hs_secret); bytes_clear(c.hs_secret)
+        _q_zeroize(c.c_hs_key); bytes_clear(c.c_hs_key)
+        _q_zeroize(c.c_hs_iv); bytes_clear(c.c_hs_iv)
+        _q_zeroize(c.c_hs_hp); bytes_clear(c.c_hs_hp)
+        _q_zeroize(c.s_hs_key); bytes_clear(c.s_hs_key)
+        _q_zeroize(c.s_hs_iv); bytes_clear(c.s_hs_iv)
+        _q_zeroize(c.s_hs_hp); bytes_clear(c.s_hs_hp)
+        _q_zeroize(c.c_fin_key); bytes_clear(c.c_fin_key)
+        _q_zeroize(c.s_fin_key); bytes_clear(c.s_fin_key)
+        fail "quic: RFC 9000 §8.1 3x anti-amplification budget exceeded"
+    }
+
+    _ = try _q_track_unacked(c, pn0, QUIC_EPOCH_INITIAL, init_frames)
+    _ = try _q_track_unacked(c, pn1, QUIC_EPOCH_HANDSHAKE, hs_frames)
+    c.st[6] = pn1 + 1
+    c.st[7] = c.st[7] + 2
+    c.st[1] = QUIC_STATE_HANDSHAKE
+    c.st[2] = QUIC_EPOCH_HANDSHAKE
+    c.st[47] = c.st[47] + rx_pkt_len
+    c.st[48] = c.st[48] + len(rep)
+    return rep
+}
+
+# Stages Client Handshake keys WITHOUT destroying c.x_priv / c.mlkem_dk until ServerFinished verifies (C5!)
+priv fn _q_handle_client_initial(c: QuicConn, sh_buf: bytes, sh_off: int, sh_len: int) int ! str {
+    if sh_len < 41 { fail "quic: truncated ServerHello" }
+    if bytes_get(sh_buf, sh_off) != 0x02 { fail "quic: unsupported ServerHello header" }
+    sh_ver = be_u16(sh_buf, sh_off + 1)
+    kem_prof = c.st[40]
+    aead_alg = c.st[41]
+    use384 = c.st[43]
+    ikm_hybrid = bytes_new(1)
+
+    if sh_ver == 1 {
+        if (c.st[42] == 1) or ((kem_prof != QUIC_KEM_X25519_MLKEM768) or (aead_alg != QUIC_AEAD_CHACHA20_POLY1305)) {
+            fail "quic: ServerHello v1 rejected (profile downgrade)"
+        }
+        if sh_len < 1157 { fail "quic: truncated ServerHello" }
+        srv_x_pk = _q_slice(sh_buf, sh_off + 35, 32)
+        mlkem_ct = _q_slice(sh_buf, sh_off + 67, 1088)
+        tp_len = be_u16(sh_buf, sh_off + 1155)
+        if tp_len < 0 or (1157 + tp_len) != sh_len { fail "quic: malformed ServerHello transport params" }
+        if _q_parse_tps(c, sh_buf, sh_off + 1157, tp_len) != 0 { fail "quic: invalid server transport params" }
+        x_ss = try x25519_checked(c.x_priv, srv_x_pk)
+        pq_ss = ml_kem_768_decaps(c.mlkem_dk, mlkem_ct) catch e {
+            _q_zeroize(x_ss)
+            fail e
+        }
+        ikm_hybrid = _q_concat2(x_ss, pq_ss)
+        _q_zeroize(x_ss); _q_zeroize(pq_ss)
+    } elif sh_ver == 2 {
+        srv_kem = bytes_get(sh_buf, sh_off + 3)
+        srv_aead = bytes_get(sh_buf, sh_off + 4)
+        if (srv_kem != kem_prof) or (srv_aead != aead_alg) {
+            fail "quic: ServerHello profile mismatch or downgrade"
+        }
+        ct_len = be_u16(sh_buf, sh_off + 37)
+        if (ct_len <= 0) or ((41 + ct_len) > sh_len) { fail "quic: malformed v2 ServerHello ciphertext" }
+        tp_len = be_u16(sh_buf, (sh_off + 39) + ct_len)
+        if (tp_len < 0) or ((41 + ct_len + tp_len) != sh_len) { fail "quic: malformed v2 ServerHello transport params" }
+        if _q_parse_tps(c, sh_buf, (sh_off + 41) + ct_len, tp_len) != 0 { fail "quic: invalid server transport params" }
+        srv_ct = _q_slice(sh_buf, sh_off + 39, ct_len)
+        if kem_prof == QUIC_KEM_P384_MLKEM1024 {
+            if ct_len != 1665 { fail "quic: invalid SecP384r1MLKEM1024 ciphertext length" }
+            ikm_hybrid = try hybrid_kem_p384_1024_decaps_raw(c.mlkem_dk, srv_ct)
+        } elif kem_prof == QUIC_KEM_MLKEM1024 {
+            if ct_len != 1568 { fail "quic: invalid ML-KEM-1024 ciphertext length" }
+            ikm_hybrid = try ml_kem_1024_decaps(c.mlkem_dk, srv_ct)
+        } elif kem_prof == QUIC_KEM_X25519_MLKEM768 {
+            if ct_len != 1120 { fail "quic: invalid X25519+ML-KEM-768 ciphertext length" }
+            srv_x_pk = _q_slice(srv_ct, 0, 32)
+            mlkem_ct = _q_slice(srv_ct, 32, 1088)
+            x_ss = try x25519_checked(c.x_priv, srv_x_pk)
+            pq_ss = ml_kem_768_decaps(c.mlkem_dk, mlkem_ct) catch e {
+                _q_zeroize(x_ss)
+                fail e
+            }
+            ikm_hybrid = _q_concat2(x_ss, pq_ss)
+            _q_zeroize(x_ss); _q_zeroize(pq_ss)
+        } else {
+            fail "quic: unsupported KEM profile"
+        }
+    } else {
+        fail "quic: unsupported ServerHello version"
+    }
+
+    sh_exact = _q_slice(sh_buf, sh_off, sh_len)
+    h1 = _q_hash_mode(use384, _q_concat2(_q_concat2(c.orig_dcid, c.hs_transcript), sh_exact))
+    _q_derive_hs_keys(c, ikm_hybrid, h1)
+    _q_zeroize(ikm_hybrid)
+    _q_replace(c.hs_transcript, h1)
+
+    c.st[1] = QUIC_STATE_HANDSHAKE
+    c.st[2] = QUIC_EPOCH_HANDSHAKE
+    return 0
+}
+
+priv fn _q_process_app_frames(c: QuicConn, plain: bytes) int ! str {
+    bl = len(plain)
+    if bl == 0 { fail "quic: empty 1-RTT packet payload (RFC 9000 §12.4)" }
+    p = 0
+    frm = [0, 0, 0, 0, 0, 0]
+    vl = [0, 0]
+    for p < bl {
+        ft_n = quic_varint_decode(plain, p, vl)
+        if ft_n < 0 { fail "quic: malformed 1-RTT frame type varint" }
+        ft = vl[0]
+        if ft == 0x10 {
+            if c.st[1] != QUIC_STATE_ESTABLISHED { fail "quic: MAX_DATA outside ESTABLISHED" }
+            n1 = quic_varint_decode(plain, p + ft_n, vl)
+            if n1 < 0 { fail "quic: malformed MAX_DATA" }
+            new_max = vl[0]
+            if new_max > QUIC_MAX_VARINT { fail "quic: MAX_DATA exceeds varint bound" }
+            if new_max > c.st[11] {
+                delta = new_max - c.st[11]
+                c.st[11] = new_max
+                c.st[13] = c.st[13] + delta
+            }
+            p = (p + ft_n) + n1
+            continue
+        }
+        if ft == 0x11 {
+            if c.st[1] != QUIC_STATE_ESTABLISHED { fail "quic: MAX_STREAM_DATA outside ESTABLISHED" }
+            n1 = quic_varint_decode(plain, p + ft_n, vl)
+            if n1 < 0 { fail "quic: malformed MAX_STREAM_DATA sid" }
+            sid = vl[0]
+            n2 = quic_varint_decode(plain, (p + ft_n) + n1, vl)
+            if n2 < 0 { fail "quic: malformed MAX_STREAM_DATA val" }
+            new_smax = vl[0]
+            if new_smax > QUIC_MAX_VARINT { fail "quic: MAX_STREAM_DATA exceeds varint bound" }
+            sidx = _q_find_stream(c, sid)
+            if sidx >= 0 {
+                sb = sidx * 8
+                if new_smax > c.streams[sb + 2] {
+                    sdelta = new_smax - c.streams[sb + 2]
+                    c.streams[sb + 2] = new_smax
+                    c.streams[sb + 4] = c.streams[sb + 4] + sdelta
+                }
+            }
+            p = ((p + ft_n) + n1) + n2
+            continue
+        }
+        consumed = quic_parse_frame_head(plain, p, frm)
+        if consumed < 0 { fail "quic: malformed 1-RTT frame" }
+        ftype = frm[0]
+        if (ftype == 0x00 or ftype == 0x01) or ftype == 0x1E {
+            p = frm[5]
+            continue
+        }
+        if ftype == 0x02 or ftype == 0x03 {
+            _q_process_ack_frame(c, plain, frm[3], frm[4], QUIC_EPOCH_APP_1RTT)
+            p = frm[5]
+            continue
+        }
+        if ftype == 0x1C or ftype == 0x1D {
+            c.st[25] = frm[1]
+            c.st[1] = QUIC_STATE_DRAINING
+            c.st[22] = 1
+            _q_zeroize(c.exporter_secret); bytes_clear(c.exporter_secret)
+            _q_close_all_streams(c)
+            p = frm[5]
+            continue
+        }
+        if ftype >= 0x08 and ftype <= 0x0F {
+            if c.st[1] != QUIC_STATE_ESTABLISHED or c.st[2] < QUIC_EPOCH_APP_1RTT {
+                fail "quic: STREAM frame rejected before ESTABLISHED"
+            }
+            sid = frm[1]
+            soff = frm[2]
+            poff = frm[3]
+            plen = frm[4]
+            fin = ftype & 1
+            # H1: Enforce RFC 9000 §2.1 bidi stream ID directionality & initiator parity BEFORE allocating!
+            if (sid & 2) != 0 { fail "quic: unidirectional streams unsupported in v0.1" }
+            existing = _q_find_stream(c, sid)
+            sidx = -1
+            sb = 0
+            sst = 0
+            if existing < 0 {
+                if (sid & 1) != (1 - c.st[0]) { fail "quic: peer attempted to open local-parity stream ID" }
+                if sid > 1024 or c.st[26] >= QUIC_MAX_REMOTE_STREAMS { fail "quic: peer stream quota exceeded" }
+                # M2: Validate flow-control & offset BEFORE allocating stream slot!
+                if plen > (c.st[14] - c.st[15]) { fail "quic: connection flow-control limit exceeded" }
+                if soff != 0 or plen > c.st[16] { fail "quic: initial stream offset or flow-control invalid" }
+                sidx = try _q_alloc_stream_slot(c, sid, 1)
+                sb = sidx * 8
+                c.streams[sb + 1] = QUIC_STREAM_OPEN
+                sst = QUIC_STREAM_OPEN
+            } else {
+                sidx = existing
+                sb = sidx * 8
+                sst = c.streams[sb + 1]
+                if sst == QUIC_STREAM_HALF_CLOSED_REMOTE or sst == QUIC_STREAM_CLOSED {
+                    fail "quic: STREAM data received after remote FIN"
+                }
+                if plen > (c.st[14] - c.st[15]) { fail "quic: connection flow-control limit exceeded" }
+                if soff != c.streams[sb + 5] { fail "quic: out-of-order stream offset" }
+                if plen > (c.streams[sb + 6] - soff) { fail "quic: stream flow-control limit exceeded" }
+            }
+            if plen > 0 {
+                bytes_copy_slice(c.stream_rx[sidx], plain, poff, poff + plen)
+                c.streams[sb + 5] = soff + plen
+                c.st[15] = c.st[15] + plen
+            }
+            if fin == 1 {
+                c.streams[sb + 7] = c.streams[sb + 7] | 2
+                if sst == QUIC_STREAM_OPEN {
+                    c.streams[sb + 1] = QUIC_STREAM_HALF_CLOSED_REMOTE
+                } else {
+                    c.streams[sb + 1] = QUIC_STREAM_CLOSED
+                }
+            }
+            p = frm[5]
+            continue
+        }
+        fail "quic: unsupported 1-RTT frame type"
+    }
+    return 0
+}
+
+priv fn _q_rollback_cli_staged(c: QuicConn, sv_dcid: bytes, sv_tr: bytes, sv_st11: int, sv_st13: int, sv_st17: int, sv_st38: int, sv_init_pn: int, sv_init_mk: int, sv_hs_pn: int, sv_hs_mk: int) {
+    c.st[1] = QUIC_STATE_INITIAL_SENT
+    c.st[2] = QUIC_EPOCH_INITIAL
+    c.st[11] = sv_st11; c.st[13] = sv_st13; c.st[17] = sv_st17; c.st[38] = sv_st38
+    c.st[29] = sv_init_pn; c.st[30] = sv_init_mk
+    c.st[36] = sv_hs_pn; c.st[37] = sv_hs_mk
+    _q_replace(c.dcid, sv_dcid)
+    _q_replace(c.hs_transcript, sv_tr)
+    _q_zeroize(c.hs_secret); bytes_clear(c.hs_secret)
+    _q_zeroize(c.c_hs_key); bytes_clear(c.c_hs_key)
+    _q_zeroize(c.c_hs_iv); bytes_clear(c.c_hs_iv)
+    _q_zeroize(c.c_hs_hp); bytes_clear(c.c_hs_hp)
+    _q_zeroize(c.s_hs_key); bytes_clear(c.s_hs_key)
+    _q_zeroize(c.s_hs_iv); bytes_clear(c.s_hs_iv)
+    _q_zeroize(c.s_hs_hp); bytes_clear(c.s_hs_hp)
+    _q_zeroize(c.c_fin_key); bytes_clear(c.c_fin_key)
+    _q_zeroize(c.s_fin_key); bytes_clear(c.s_fin_key)
+}
+
+fn quic_process_packet(c: QuicConn, pkt: bytes) bytes ! str {
+    if c.st[1] == QUIC_STATE_CLOSED { fail "quic: connection is CLOSED" }
+    if len(pkt) < 22 { fail "quic: truncated QUIC packet" }
+
+    # C5 / F3-08: Snapshot client pre-Initial state so ANY unauthenticated Server Initial
+    # (standalone, forged Handshake, or unauthenticated CONNECTION_CLOSE) rolls back atomically!
+    cli_staged = 0
+    staged_init_pn = -1
+    staged_ack_plain = bytes_new(1)
+    staged_ack_off = -1
+    staged_ack_len = 0
+    sv_dcid = bytes_new(1)
+    sv_orig_dcid = bytes_new(1)
+    sv_tr = bytes_new(1)
+    sv_st11 = c.st[11]; sv_st13 = c.st[13]; sv_st17 = c.st[17]; sv_st38 = c.st[38]
+    sv_init_pn = c.st[29]; sv_init_mk = c.st[30]
+    sv_hs_pn = c.st[36]; sv_hs_mk = c.st[37]
+    sv_kem = c.st[40]
+    if c.st[0] == 0 and c.st[1] == QUIC_STATE_INITIAL_SENT {
+        sv_dcid = _q_clone(c.dcid)
+        sv_tr = _q_clone(c.hs_transcript)
+    } elif c.st[0] == 1 and c.st[1] == QUIC_STATE_INIT {
+        sv_dcid = _q_clone(c.dcid)
+        sv_orig_dcid = _q_clone(c.orig_dcid)
+        sv_tr = _q_clone(c.hs_transcript)
+    }
+
+    off = 0
+    pkt_len = len(pkt)
+    hdr = [0, 0, 0, 0, 0, 0, 0, 0]
+    vl = [0, 0]
+    frm = [0, 0, 0, 0, 0, 0]
+    out_reply = bytes_new(16)
+    empty_b = bytes_new(1)
+    ik = bytes_new(32)
+    iiv = bytes_new(12)
+    ihp = bytes_new(32)
+    cf_frames = bytes_new(128)
+    cand_rx_sec = bytes_new(48)
+    cand_tx_sec = bytes_new(48)
+    cand_rx_k = bytes_new(32)
+    cand_rx_iv = bytes_new(12)
+    cand_tx_k = bytes_new(32)
+    cand_tx_iv = bytes_new(12)
+
+    for off < pkt_len {
+        # RFC 9000 §14.1: Skip trailing 0x00 UDP padding after a processed Long Header packet
+        if off > 0 and bytes_get(pkt, off) == 0 {
+            all_zero = 1
+            for zi in off..pkt_len {
+                if bytes_get(pkt, zi) != 0 { all_zero = 0; break }
+            }
+            if all_zero == 1 { break }
+        }
+        h_cons = quic_parse_header(pkt, off, hdr)
+        if h_cons < 0 {
+            if cli_staged == 1 {
+                _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+            }
+            fail "quic: malformed QUIC header"
+        }
+        b0 = bytes_get(pkt, off)
+        is_long = hdr[0]
+
+        if is_long == 1 {
+            ptype = hdr[1]
+            ver = hdr[2]
+            if ver != QUIC_VERSION_1 {
+                if cli_staged == 1 {
+                    _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                }
+                fail "quic: unsupported QUIC version"
+            }
+            dcid_off = hdr[3]; dcid_len = hdr[4]
+            scid_off = hdr[5]; scid_len = hdr[6]
+            p = hdr[7]
+
+            if ptype == 0 {
+                tn = quic_varint_decode(pkt, p, vl)
+                if tn < 0 or vl[0] != 0 {
+                    if cli_staged == 1 {
+                        _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                    }
+                    fail "quic: invalid Initial token"
+                }
+                p = p + tn
+            } elif ptype != 2 {
+                if cli_staged == 1 {
+                    _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                }
+                fail "quic: unsupported Long Header packet type"
+            }
+
+            ln = quic_varint_decode(pkt, p, vl)
+            if ln < 0 {
+                if cli_staged == 1 {
+                    _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                }
+                fail "quic: invalid Long Header length"
+            }
+            rem_len = vl[0]
+            p = p + ln
+            if rem_len < 20 or rem_len > (pkt_len - p) {
+                if cli_staged == 1 {
+                    _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                }
+                fail "quic: truncated Long Header payload"
+            }
+            ct_tag = _q_slice(pkt, p + 4, rem_len - 4)
+            sample16 = _q_slice(pkt, p + 4, 16)
+            next_off = p + rem_len
+
+            if ptype == 0 {
+                # C1: Strict state gate BEFORE any decryption or state mutation!
+                if c.st[0] == 1 {
+                    if (c.st[1] != QUIC_STATE_INIT or c.st[2] != QUIC_EPOCH_INITIAL) or c.st[28] != 0 {
+                        fail "quic: server Initial rejected in current state"
+                    }
+                    # F3-09: Server requires configured auth key unless explicitly opted into external auth
+                    if (c.st[39] == QUIC_AUTH_NONE) and (c.st[45] == 0) {
+                        if c.st[42] == 1 {
+                            fail "quic: CNSA 2.0 server requires ML-DSA-87 auth key (call quic_server_set_auth_mldsa87)"
+                        }
+                        fail "quic: server requires auth key (call quic_server_set_auth_mldsa87/65/seed or explicit quic_allow_external_auth_insecure)"
+                    }
+                    if (c.st[42] == 1) and ((c.st[39] != QUIC_AUTH_ML_DSA_87) and (c.st[45] == 0)) {
+                        fail "quic: CNSA 2.0 server requires ML-DSA-87 authentication"
+                    }
+                    # C5: Verify no non-zero malformed trailing coalesced data after Client Initial!
+                    for zi in next_off..pkt_len {
+                        if bytes_get(pkt, zi) != 0 { fail "quic: unexpected trailing data after Client Initial" }
+                    }
+                } else {
+                    if c.st[1] != QUIC_STATE_INITIAL_SENT or c.st[2] != QUIC_EPOCH_INITIAL {
+                        if cli_staged == 1 {
+                            _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                        }
+                        fail "quic: client Initial rejected in current state"
+                    }
+                }
+                dcid_wire = _q_slice(pkt, dcid_off, dcid_len)
+                if c.st[0] == 1 {
+                    if dcid_len < 8 { fail "quic: client Initial DCID < 8 bytes" }
+                } else {
+                    # H6: Verify Server Initial DCID matches Client SCID
+                    if len(c.scid) != dcid_len or (dcid_len > 0 and not ct_eq_bytes(dcid_wire, c.scid)) {
+                        fail "quic: Server Initial DCID mismatch"
+                    }
+                }
+
+                key_dcid = c.orig_dcid
+                if c.st[0] == 1 { key_dcid = dcid_wire }
+                bytes_clear(ik); bytes_clear(iiv); bytes_clear(ihp)
+                _q_derive_initial_keys_mode(c.st[43], key_dcid, c.st[0] == 1, ik, iiv, ihp)
+                # RFC 9001 §5.4: Remove Initial header protection BEFORE checking reserved bits / PN / AEAD
+                hp_mask = _q_hp_mask(c.st[41], ihp, sample16) catch e {
+                    _q_zeroize(ik); _q_zeroize(iiv); _q_zeroize(ihp)
+                    fail e
+                }
+                _q_zeroize(ihp)
+                b0_plain = b0 ^ (bytes_get(hp_mask, 0) & 0x0F)
+                if (b0_plain & 0x0F) != 0x03 {
+                    _q_zeroize(ik); _q_zeroize(iiv); _q_zeroize(hp_mask)
+                    fail "quic: invalid Long Header reserved/PN-length bits"
+                }
+                aad = _q_slice(pkt, off, (p + 4) - off)
+                bytes_set(aad, 0, b0_plain)
+                pn_rel = p - off
+                for mi in 0..4 {
+                    bytes_set(aad, pn_rel + mi, bytes_get(aad, pn_rel + mi) ^ bytes_get(hp_mask, 1 + mi))
+                }
+                _q_zeroize(hp_mask)
+                rx_pn = be_u32(aad, pn_rel)
+                if rx_pn < 0 {
+                    _q_zeroize(ik); _q_zeroize(iiv)
+                    fail "quic: invalid Long Header PN"
+                }
+                if _q_pn_is_replay(c.st[29], c.st[30], rx_pn) {
+                    _q_zeroize(ik); _q_zeroize(iiv)
+                    fail "quic: replayed Initial packet"
+                }
+                nonce = _q_make_nonce(iiv, rx_pn)
+                plain = _q_aead_open(c.st[41], ik, nonce, aad, ct_tag) catch e {
+                    _q_zeroize(ik); _q_zeroize(iiv); _q_zeroize(nonce)
+                    fail e
+                }
+                _q_zeroize(ik); _q_zeroize(iiv); _q_zeroize(nonce)
+
+                fp = 0
+                fend = len(plain)
+                got_crypto = 0
+                got_close = 0
+                close_err = 0
+                ch_off = 0
+                ch_len = 0
+                ack_off = -1
+                ack_len = 0
+                for fp < fend {
+                    fc = quic_parse_frame_head(plain, fp, frm)
+                    if fc < 0 { fail "quic: malformed Initial frame" }
+                    ft = frm[0]
+                    if ft == 0x06 {
+                        if frm[1] != 0 or got_crypto != 0 { fail "quic: invalid Initial CRYPTO offset" }
+                        got_crypto = 1
+                        ch_off = frm[3]
+                        ch_len = frm[4]
+                    } elif ft == 0x02 or ft == 0x03 {
+                        ack_off = frm[3]; ack_len = frm[4]
+                    } elif ft == 0x1C {
+                        got_close = 1; close_err = frm[1]
+                    } elif ft == 0x00 or ft == 0x01 {
+                        # PADDING / PING
+                    } else {
+                        fail "quic: forbidden frame in Initial packet"
+                    }
+                    fp = frm[5]
+                }
+                # F3-08: NEVER accept unauthenticated Initial CONNECTION_CLOSE before handshake authentication!
+                if got_close == 1 {
+                    _ = close_err
+                    fail "quic: unauthenticated CONNECTION_CLOSE in Initial packet rejected"
+                }
+                if got_crypto == 0 { fail "quic: missing CRYPTO frame in Initial packet" }
+
+                if c.st[0] == 1 {
+                    _q_replace(c.orig_dcid, dcid_wire)
+                    # H6: Always adopt peer's Initial SCID as our DCID (even when scid_len == 0!)
+                    _q_replace(c.dcid, _q_slice(pkt, scid_off, scid_len))
+                    rep = _q_handle_server_initial(c, plain, ch_off, ch_len, rx_pn, pkt_len) catch e {
+                        c.st[1] = QUIC_STATE_INIT; c.st[2] = QUIC_EPOCH_INITIAL
+                        c.st[11] = sv_st11; c.st[13] = sv_st13; c.st[17] = sv_st17; c.st[38] = sv_st38
+                        c.st[29] = sv_init_pn; c.st[30] = sv_init_mk; c.st[40] = sv_kem
+                        _q_replace(c.dcid, sv_dcid); _q_replace(c.orig_dcid, sv_orig_dcid)
+                        _q_replace(c.hs_transcript, sv_tr)
+                        fail e
+                    }
+                    _q_pn_record(c, 29, 30, rx_pn)
+                    if ack_off >= 0 { _q_process_ack_frame(c, plain, ack_off, ack_len, QUIC_EPOCH_INITIAL) }
+                    c.st[28] = 1
+                    _q_replace(out_reply, rep)
+                } else {
+                    # F3-08: Stage Server Initial transactionally; DO NOT commit rx_init_pn or ACK until ServerFinished verifies!
+                    _q_replace(c.dcid, _q_slice(pkt, scid_off, scid_len))
+                    _ = _q_handle_client_initial(c, plain, ch_off, ch_len) catch e {
+                        _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                        fail e
+                    }
+                    cli_staged = 1
+                    staged_init_pn = rx_pn
+                    if ack_off >= 0 {
+                        _q_replace(staged_ack_plain, plain)
+                        staged_ack_off = ack_off
+                        staged_ack_len = ack_len
+                    }
+                }
+            } else {
+                # --- Handshake packet (separate PN space st[36..37], H4!) ---
+                if c.st[1] != QUIC_STATE_HANDSHAKE or c.st[2] != QUIC_EPOCH_HANDSHAKE {
+                    if cli_staged == 1 {
+                        _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                    }
+                    fail "quic: Handshake packet outside HANDSHAKE state"
+                }
+                # H6: Verify Handshake DCID == c.scid and SCID == c.dcid
+                dcid_w = _q_slice(pkt, dcid_off, dcid_len)
+                scid_w = _q_slice(pkt, scid_off, scid_len)
+                cids_ok = (len(c.scid) == dcid_len and (dcid_len == 0 or ct_eq_bytes(dcid_w, c.scid))) and (len(c.dcid) == scid_len and (scid_len == 0 or ct_eq_bytes(scid_w, c.dcid)))
+                if not cids_ok {
+                    if cli_staged == 1 {
+                        _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                    }
+                    fail "quic: Handshake CID mismatch"
+                }
+                rx_k = c.s_hs_key; rx_iv = c.s_hs_iv; rx_hp = c.s_hs_hp
+                if c.st[0] == 1 { rx_k = c.c_hs_key; rx_iv = c.c_hs_iv; rx_hp = c.c_hs_hp }
+                # RFC 9001 §5.4: Remove Handshake header protection BEFORE checking reserved bits / PN / AEAD
+                hp_mask = _q_hp_mask(c.st[41], rx_hp, sample16) catch e {
+                    if cli_staged == 1 {
+                        _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                    }
+                    fail e
+                }
+                b0_plain = b0 ^ (bytes_get(hp_mask, 0) & 0x0F)
+                if (b0_plain & 0x0F) != 0x03 {
+                    _q_zeroize(hp_mask)
+                    if cli_staged == 1 {
+                        _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                    }
+                    fail "quic: invalid Long Header reserved/PN-length bits"
+                }
+                aad = _q_slice(pkt, off, (p + 4) - off)
+                bytes_set(aad, 0, b0_plain)
+                pn_rel = p - off
+                for mi in 0..4 {
+                    bytes_set(aad, pn_rel + mi, bytes_get(aad, pn_rel + mi) ^ bytes_get(hp_mask, 1 + mi))
+                }
+                _q_zeroize(hp_mask)
+                rx_pn = be_u32(aad, pn_rel)
+                if rx_pn < 0 {
+                    if cli_staged == 1 {
+                        _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                    }
+                    fail "quic: invalid Long Header PN"
+                }
+                if _q_pn_is_replay(c.st[36], c.st[37], rx_pn) {
+                    if cli_staged == 1 {
+                        _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                    }
+                    fail "quic: replayed Handshake packet"
+                }
+                nonce = _q_make_nonce(rx_iv, rx_pn)
+                plain = _q_aead_open(c.st[41], rx_k, nonce, aad, ct_tag) catch e {
+                    _q_zeroize(nonce)
+                    if cli_staged == 1 {
+                        _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                    }
+                    fail e
+                }
+                _q_zeroize(nonce)
+
+                fp = 0
+                fend = len(plain)
+                got_fin = 0
+                fin_off = 0
+                fin_len = 0
+                got_done = 0
+                got_close = 0
+                close_err = 0
+                ack_off = -1
+                ack_len = 0
+                for fp < fend {
+                    fc = quic_parse_frame_head(plain, fp, frm)
+                    if fc < 0 {
+                        if cli_staged == 1 {
+                            _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                        }
+                        fail "quic: malformed Handshake frame"
+                    }
+                    ft = frm[0]
+                    if ft == 0x06 {
+                        if frm[1] != 0 or got_fin != 0 {
+                            if cli_staged == 1 {
+                                _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                            }
+                            fail "quic: invalid Handshake CRYPTO offset"
+                        }
+                        got_fin = 1; fin_off = frm[3]; fin_len = frm[4]
+                    } elif ft == 0x02 or ft == 0x03 {
+                        ack_off = frm[3]; ack_len = frm[4]
+                    } elif ft == 0x1E {
+                        got_done = 1
+                    } elif ft == 0x1C {
+                        got_close = 1; close_err = frm[1]
+                    } elif ft == 0x00 or ft == 0x01 {
+                        # PADDING / PING
+                    } else {
+                        # M3: 0x1D (app CONNECTION_CLOSE) & STREAM forbidden in Handshake packets!
+                        if cli_staged == 1 {
+                            _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                        }
+                        fail "quic: forbidden frame in Handshake packet"
+                    }
+                    fp = frm[5]
+                }
+                if got_close == 1 {
+                    # F3-08: Reject unauthenticated Handshake CONNECTION_CLOSE before ServerFinished verifies!
+                    if cli_staged == 1 {
+                        _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                        fail "quic: unauthenticated CONNECTION_CLOSE before ServerFinished rejected"
+                    }
+                    _q_pn_record(c, 36, 37, rx_pn)
+                    c.st[25] = close_err
+                    c.st[1] = QUIC_STATE_DRAINING
+                    c.st[22] = 1
+                    _q_zeroize(c.exporter_secret); bytes_clear(c.exporter_secret)
+                    _q_close_all_streams(c)
+                    return empty_b
+                }
+                if got_fin == 0 {
+                    if cli_staged == 1 {
+                        _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                    }
+                    fail "quic: missing Finished in Handshake packet"
+                }
+
+                if c.st[0] == 0 {
+                    # C5: Verify no non-zero malformed trailing coalesced data before committing Client ESTABLISHED
+                    for zi in next_off..pkt_len {
+                        if bytes_get(pkt, zi) != 0 {
+                            if cli_staged == 1 {
+                                _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                            }
+                            fail "quic: unexpected trailing data after Server Handshake"
+                        }
+                    }
+                    # F3-09: Enforce pinned server authentication unless explicit external-auth opt-in is set
+                    if (c.st[31] == 0) and (c.st[45] == 0) {
+                        if cli_staged == 1 {
+                            _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                        }
+                        fail "quic: ServerFinished rejected without pinned server key"
+                    }
+                    h1 = _q_clone(c.hs_transcript)
+                    if got_done == 0 or not _q_verify_finished(c.st[43], c.st[42], c.s_fin_key, h1, plain, fin_off, fin_len, c.st[31], 0, c.st[39], c.auth_pk) {
+                        if cli_staged == 1 {
+                            _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                        }
+                        fail "quic: ServerFinished verification failed"
+                    }
+                    if c.st[7] >= c.st[10] {
+                        if cli_staged == 1 {
+                            _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                        }
+                        fail "quic: congestion window full for ClientFinished"
+                    }
+                    # ServerFinished authenticated! Now commit staged Initial PN & ACK (F3-08 & F3-17)!
+                    if staged_init_pn >= 0 {
+                        _q_pn_record(c, 29, 30, staged_init_pn)
+                    }
+                    if staged_ack_off >= 0 {
+                        _q_process_ack_frame(c, staged_ack_plain, staged_ack_off, staged_ack_len, QUIC_EPOCH_INITIAL)
+                    }
+                    _q_pn_record(c, 36, 37, rx_pn)
+                    if ack_off >= 0 { _q_process_ack_frame(c, plain, ack_off, ack_len, QUIC_EPOCH_HANDSHAKE) }
+
+                    srv_fin_exact = _q_slice(plain, fin_off, fin_len)
+                    h2 = _q_hash_mode(c.st[43], _q_concat2(h1, srv_fin_exact))
+                    _q_derive_app_keys(c, h2)
+                    cli_fin = try _q_build_finished(c.st[43], c.c_fin_key, h2, QUIC_AUTH_NONE, empty_b)
+                    bytes_clear(cf_frames)
+                    quic_encode_crypto_frame(cf_frames, 0, cli_fin)
+                    _q_encode_ack_frame(cf_frames, rx_pn)
+                    pn_cf = c.st[6]
+                    p_cf = try _q_seal_long_packet(c, 2, c.c_hs_key, c.c_hs_iv, c.c_hs_hp, pn_cf, cf_frames)
+                    _ = try _q_track_unacked(c, pn_cf, QUIC_EPOCH_HANDSHAKE, cf_frames)
+                    c.st[6] = pn_cf + 1
+                    c.st[7] = c.st[7] + 1
+                    _q_replace(out_reply, p_cf)
+
+                    c.st[1] = QUIC_STATE_ESTABLISHED
+                    c.st[2] = QUIC_EPOCH_APP_1RTT
+                    c.st[35] = 1 # C3: Keep c.c_hs_key/iv/hp until ClientFinished is ACKed or 1-RTT arrives!
+                    cli_staged = 0
+                    # Zeroize ephemeral KEM/X25519 keys & server-side handshake keys now that ServerFinished is authenticated!
+                    _q_zeroize(c.x_priv); bytes_clear(c.x_priv)
+                    _q_zeroize(c.mlkem_dk); bytes_clear(c.mlkem_dk)
+                    _q_zeroize(c.s_hs_key); _q_zeroize(c.s_hs_iv); _q_zeroize(c.s_hs_hp)
+                    _q_zeroize(c.c_fin_key); _q_zeroize(c.s_fin_key)
+                } else {
+                    h2 = _q_clone(c.hs_transcript)
+                    # M3: ClientFinished strictly requires sig_len == 0 (allow_opt_sig == 0)
+                    if not _q_verify_finished(c.st[43], c.st[42], c.c_fin_key, h2, plain, fin_off, fin_len, 0, 0, QUIC_AUTH_NONE, empty_b) {
+                        fail "quic: ClientFinished verification failed"
+                    }
+                    _q_pn_record(c, 36, 37, rx_pn)
+                    if ack_off >= 0 { _q_process_ack_frame(c, plain, ack_off, ack_len, QUIC_EPOCH_HANDSHAKE) }
+                    _q_derive_app_keys(c, h2)
+                    c.st[1] = QUIC_STATE_ESTABLISHED
+                    c.st[2] = QUIC_EPOCH_APP_1RTT
+                    c.st[46] = 1 # Peer address validated via authenticated ClientFinished (lifts 3x cap)
+                    _q_zeroize(c.c_hs_key); _q_zeroize(c.c_hs_iv); _q_zeroize(c.c_hs_hp)
+                    _q_zeroize(c.s_hs_key); _q_zeroize(c.s_hs_iv); _q_zeroize(c.s_hs_hp)
+                    _q_zeroize(c.c_fin_key); _q_zeroize(c.s_fin_key)
+                }
+            }
+            off = next_off
+        } else {
+            # --- Short Header 1-RTT packet ---
+            if cli_staged == 1 {
+                _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+                fail "quic: 1-RTT packet rejected before ServerFinished"
+            }
+            if (c.st[1] != QUIC_STATE_ESTABLISHED and c.st[1] != QUIC_STATE_DRAINING) or c.st[2] < QUIC_EPOCH_APP_1RTT {
+                fail "quic: 1-RTT packet rejected before ESTABLISHED"
+            }
+            scid_len_exp = len(c.scid)
+            p = hdr[7]
+            # M2: Require >= 1 byte plaintext (4 PN + 16 tag + 1 frame = 21 bytes minimum, guarantees 16B HP sample!)
+            if (p + scid_len_exp + 21) > pkt_len { fail "quic: truncated Short Header packet" }
+            if scid_len_exp > 0 {
+                if not ct_eq_bytes(_q_slice(pkt, p, scid_len_exp), c.scid) {
+                    fail "quic: Short Header DCID mismatch"
+                }
+            }
+            p = p + scid_len_exp
+            # RFC 9001 §5.4: Remove 1-RTT Short Header protection BEFORE reading reserved bits / key_phase / PN!
+            rx_hp = c.s_app_hp
+            if c.st[0] == 1 { rx_hp = c.c_app_hp }
+            sample16 = _q_slice(pkt, p + 4, 16)
+            hp_mask = try _q_hp_mask(c.st[41], rx_hp, sample16)
+            b0_plain = b0 ^ (bytes_get(hp_mask, 0) & 0x1F)
+            if ((b0_plain >> 3) & 3) != 0 {
+                _q_zeroize(hp_mask)
+                fail "quic: invalid Short Header reserved bits"
+            }
+            if (b0_plain & 3) != 3 {
+                _q_zeroize(hp_mask)
+                fail "quic: v0.1 requires 4-byte 1-RTT PN"
+            }
+            kp_wire = (b0_plain >> 2) & 1
+            aad = _q_slice(pkt, off, (p + 4) - off)
+            bytes_set(aad, 0, b0_plain)
+            pn_rel = p - off
+            for mi in 0..4 {
+                bytes_set(aad, pn_rel + mi, bytes_get(aad, pn_rel + mi) ^ bytes_get(hp_mask, 1 + mi))
+            }
+            _q_zeroize(hp_mask)
+            rx_pn = be_u32(aad, pn_rel)
+            if rx_pn < 0 { fail "quic: invalid 1-RTT PN" }
+            if _q_pn_is_replay(c.st[18], c.st[19], rx_pn) { fail "quic: replayed 1-RTT packet" }
+
+            ct_tag = _q_slice(pkt, p + 4, pkt_len - (p + 4))
+
+            # C2: RFC 9001 §6 Key-Update & Previous-Generation In-Flight Packet Handling
+            is_ku_step = 0
+            used_prev_rx = 0
+            bytes_clear(cand_rx_sec); bytes_clear(cand_tx_sec)
+            bytes_clear(cand_rx_k); bytes_clear(cand_rx_iv)
+            bytes_clear(cand_tx_k); bytes_clear(cand_tx_iv)
+            plain = empty_b
+
+            if kp_wire == (c.st[4] & 1) {
+                if c.st[0] == 0 {
+                    _q_replace(cand_rx_k, c.s_app_key); _q_replace(cand_rx_iv, c.s_app_iv)
+                } else {
+                    _q_replace(cand_rx_k, c.c_app_key); _q_replace(cand_rx_iv, c.c_app_iv)
+                }
+                nonce = _q_make_nonce(cand_rx_iv, rx_pn)
+                plain = _q_aead_open(c.st[41], cand_rx_k, nonce, aad, ct_tag) catch e {
+                    _q_zeroize(nonce); _q_zeroize(cand_rx_k); _q_zeroize(cand_rx_iv)
+                    fail e
+                }
+                _q_zeroize(nonce)
+            } else {
+                # Mismatched key_phase: first check if this is a delayed/in-flight packet from the previous generation!
+                prev_ok = 0
+                if c.st[32] == 1 and (c.st[34] < 0 or rx_pn < c.st[34]) {
+                    p_nonce = _q_make_nonce(c.prev_rx_iv, rx_pn)
+                    plain = _q_aead_open(c.st[41], c.prev_rx_key, p_nonce, aad, ct_tag) catch _ {
+                        prev_ok = -1
+                        empty_b
+                    }
+                    _q_zeroize(p_nonce)
+                    if prev_ok == 0 {
+                        prev_ok = 1
+                        used_prev_rx = 1
+                    }
+                }
+                if used_prev_rx == 0 {
+                    # Peer-initiated key update! Enforce ESTABLISHED (C2.4) & rx_pn > largest_rx (RFC 9001 §6.1, C2.3)!
+                    if c.st[1] != QUIC_STATE_ESTABLISHED { fail "quic: key update rejected outside ESTABLISHED" }
+                    if c.st[18] >= 0 and rx_pn <= c.st[18] { fail "quic: delayed packet cannot trigger key update" }
+                    if c.st[5] >= c.st[27] { fail "quic: max key updates exceeded" }
+                    is_ku_step = 1
+                    if c.st[0] == 0 {
+                        _q_next_app_key_mode(c.st[43], c.s_app_secret, cand_rx_sec, cand_rx_k, cand_rx_iv)
+                    } else {
+                        _q_next_app_key_mode(c.st[43], c.c_app_secret, cand_rx_sec, cand_rx_k, cand_rx_iv)
+                    }
+                    nonce = _q_make_nonce(cand_rx_iv, rx_pn)
+                    plain = _q_aead_open(c.st[41], cand_rx_k, nonce, aad, ct_tag) catch e {
+                        # H5: Zeroize speculative next-gen secrets on AEAD failure (anti-DoS heap hygiene!)
+                        _q_zeroize(nonce); _q_zeroize(cand_rx_sec); _q_zeroize(cand_rx_k); _q_zeroize(cand_rx_iv)
+                        fail e
+                    }
+                    _q_zeroize(nonce)
+                }
+            }
+
+            # AEAD authenticated! Commit replay PN, drop client HS keys if still retained, and commit key update if triggered.
+            _q_pn_record(c, 18, 19, rx_pn)
+            if c.st[0] == 0 and c.st[35] == 1 {
+                _q_zeroize(c.c_hs_key); bytes_clear(c.c_hs_key)
+                _q_zeroize(c.c_hs_iv); bytes_clear(c.c_hs_iv)
+                _q_zeroize(c.c_hs_hp); bytes_clear(c.c_hs_hp)
+                c.st[35] = 0
+            }
+            if is_ku_step == 1 {
+                if c.st[0] == 0 {
+                    _q_replace(c.prev_rx_key, c.s_app_key); _q_replace(c.prev_rx_iv, c.s_app_iv)
+                    _q_next_app_key_mode(c.st[43], c.c_app_secret, cand_tx_sec, cand_tx_k, cand_tx_iv)
+                    _q_replace(c.s_app_secret, cand_rx_sec); _q_replace(c.s_app_key, cand_rx_k); _q_replace(c.s_app_iv, cand_rx_iv)
+                    _q_replace(c.c_app_secret, cand_tx_sec); _q_replace(c.c_app_key, cand_tx_k); _q_replace(c.c_app_iv, cand_tx_iv)
+                } else {
+                    _q_replace(c.prev_rx_key, c.c_app_key); _q_replace(c.prev_rx_iv, c.c_app_iv)
+                    _q_next_app_key_mode(c.st[43], c.s_app_secret, cand_tx_sec, cand_tx_k, cand_tx_iv)
+                    _q_replace(c.c_app_secret, cand_rx_sec); _q_replace(c.c_app_key, cand_rx_k); _q_replace(c.c_app_iv, cand_rx_iv)
+                    _q_replace(c.s_app_secret, cand_tx_sec); _q_replace(c.s_app_key, cand_tx_k); _q_replace(c.s_app_iv, cand_tx_iv)
+                }
+                c.st[32] = 1
+                c.st[33] = c.st[6]
+                c.st[34] = rx_pn
+                c.st[3] = kp_wire & 1
+                c.st[4] = kp_wire & 1
+                c.st[2] = QUIC_EPOCH_KEY_UPDATE
+                c.st[5] = c.st[5] + 1
+            } elif (used_prev_rx == 0) and (c.st[32] == 1) {
+                # F3-16: Peer authenticated under current/next key phase -> latch ku_first_rx_pn
+                # and immediately zeroize + invalidate prev_rx_key so stale old-gen packets are rejected!
+                if c.st[34] < 0 { c.st[34] = rx_pn }
+                _q_zeroize(c.prev_rx_key); bytes_clear(c.prev_rx_key)
+                _q_zeroize(c.prev_rx_iv); bytes_clear(c.prev_rx_iv)
+                c.st[32] = 0
+            }
+            _q_zeroize(cand_rx_sec); _q_zeroize(cand_tx_sec)
+            _q_zeroize(cand_rx_k); _q_zeroize(cand_rx_iv)
+            _q_zeroize(cand_tx_k); _q_zeroize(cand_tx_iv)
+
+            _ = try _q_process_app_frames(c, plain)
+            off = pkt_len
+        }
+    }
+    # F3-08: Standalone Server Initial without coalesced verified ServerFinished MUST roll back!
+    if cli_staged == 1 {
+        _q_rollback_cli_staged(c, sv_dcid, sv_tr, sv_st11, sv_st13, sv_st17, sv_st38, sv_init_pn, sv_init_mk, sv_hs_pn, sv_hs_mk)
+        fail "quic: unauthenticated Server Initial without verified ServerFinished"
+    }
+    return out_reply
+}
+
+# -----------------------------------------------------------------------------
+# 9. Application Streams, Flow Control, Key Update, Loss Recovery & Close
+# -----------------------------------------------------------------------------
+
+fn quic_open_stream(c: QuicConn) int ! str {
+    if c.st[1] != QUIC_STATE_ESTABLISHED or c.st[2] < QUIC_EPOCH_APP_1RTT {
+        fail "quic: cannot open stream before ESTABLISHED"
+    }
+    nidx = c.st[21]
+    if nidx >= QUIC_MAX_LOCAL_STREAMS { fail "quic: max local streams reached" }
+    sid = (nidx * 4) + c.st[0]
+    if _q_find_stream(c, sid) >= 0 { fail "quic: local stream ID already in use" }
+    slot = try _q_alloc_stream_slot(c, sid, 0)
+    c.streams[(slot * 8) + 1] = QUIC_STREAM_OPEN
+    c.st[21] = nidx + 1
+    return sid
+}
+
+fn quic_send_stream(c: QuicConn, sid: int, data: bytes, fin: bool) bytes ! str {
+    if c.st[1] != QUIC_STATE_ESTABLISHED or c.st[2] < QUIC_EPOCH_APP_1RTT {
+        fail "quic: cannot send 1-RTT stream data before ESTABLISHED"
+    }
+    slot = _q_find_stream(c, sid)
+    if slot < 0 { fail "quic: unknown stream ID" }
+    sb = slot * 8
+    sst = c.streams[sb + 1]
+    if sst != QUIC_STREAM_OPEN and sst != QUIC_STREAM_HALF_CLOSED_REMOTE {
+        fail "quic: stream is closed for local writes"
+    }
+    dlen = len(data)
+    if dlen > c.streams[sb + 4] { fail "quic: insufficient per-stream flow-control credit" }
+    if dlen > c.st[13] { fail "quic: insufficient connection flow-control credit" }
+    if c.st[7] >= c.st[10] { fail "quic: congestion window full" }
+
+    fin_bit = 0
+    if fin { fin_bit = 1 }
+    off = c.streams[sb + 3]
+    frames = bytes_new(dlen + 32)
+    if quic_encode_stream_frame(frames, sid, off, fin_bit, data) < 0 {
+        fail "quic: failed to encode STREAM frame"
+    }
+    if c.st[18] >= 0 { _q_encode_ack_frame(frames, c.st[18]) }
+
+    tx_k = c.c_app_key; tx_iv = c.c_app_iv; tx_hp = c.c_app_hp
+    if c.st[0] == 1 { tx_k = c.s_app_key; tx_iv = c.s_app_iv; tx_hp = c.s_app_hp }
+    pn = c.st[6]
+    pkt = try _q_seal_short_packet(c, tx_k, tx_iv, tx_hp, pn, frames)
+    _ = try _q_track_unacked(c, pn, c.st[2], frames)
+
+    c.streams[sb + 3] = off + dlen
+    c.streams[sb + 4] = c.streams[sb + 4] - dlen
+    c.st[12] = c.st[12] + dlen
+    c.st[13] = c.st[13] - dlen
+    c.st[6] = pn + 1
+    c.st[7] = c.st[7] + 1
+    c.st[24] = c.st[24] + 1
+    if fin {
+        c.streams[sb + 7] = c.streams[sb + 7] | 1
+        if sst == QUIC_STREAM_OPEN {
+            c.streams[sb + 1] = QUIC_STREAM_HALF_CLOSED_LOCAL
+        } else {
+            c.streams[sb + 1] = QUIC_STREAM_CLOSED
+        }
+    }
+    return pkt
+}
+
+fn quic_recv_stream(c: QuicConn, sid: int) bytes {
+    slot = _q_find_stream(c, sid)
+    if slot < 0 { return bytes_new(1) }
+    out = _q_clone(c.stream_rx[slot])
+    _q_zeroize(c.stream_rx[slot])
+    bytes_clear(c.stream_rx[slot])
+    return out
+}
+
+# RFC 9002 §2: ACK-only packets are non-ack-eliciting (immediately retired in accounting; never trigger PTO loops!)
+fn quic_send_ack(c: QuicConn) bytes ! str {
+    if c.st[1] != QUIC_STATE_ESTABLISHED or c.st[2] < QUIC_EPOCH_APP_1RTT {
+        fail "quic: 1-RTT ACK requires ESTABLISHED"
+    }
+    if c.st[18] < 0 { fail "quic: no 1-RTT packets received to ACK" }
+    frames = bytes_new(16)
+    _q_encode_ack_frame(frames, c.st[18])
+    tx_k = c.c_app_key; tx_iv = c.c_app_iv; tx_hp = c.c_app_hp
+    if c.st[0] == 1 { tx_k = c.s_app_key; tx_iv = c.s_app_iv; tx_hp = c.s_app_hp }
+    pn = c.st[6]
+    pkt = try _q_seal_short_packet(c, tx_k, tx_iv, tx_hp, pn, frames)
+    c.st[6] = pn + 1
+    c.st[8] = c.st[8] + 1
+    return pkt
+}
+
+fn quic_send_flow_credit(c: QuicConn, sid: int, add_conn: int, add_stream: int) bytes ! str {
+    if c.st[1] != QUIC_STATE_ESTABLISHED or c.st[2] < QUIC_EPOCH_APP_1RTT {
+        fail "quic: flow credit update requires ESTABLISHED"
+    }
+    if add_conn < 0 or add_stream < 0 { fail "quic: negative flow credit" }
+    if add_conn == 0 and add_stream == 0 { fail "quic: zero flow credit" }
+    if c.st[7] >= c.st[10] { fail "quic: congestion window full" }
+
+    # H2: Validate ALL inputs & varint overflow bounds BEFORE mutating ANY state!
+    if add_conn > (QUIC_MAX_VARINT - c.st[14]) { fail "quic: MAX_DATA varint overflow" }
+    slot = -1
+    if add_stream > 0 {
+        slot = _q_find_stream(c, sid)
+        if slot < 0 { fail "quic: unknown stream ID for MAX_STREAM_DATA" }
+        sb = slot * 8
+        if add_stream > (QUIC_MAX_VARINT - c.streams[sb + 6]) { fail "quic: MAX_STREAM_DATA varint overflow" }
+    }
+
+    new_conn_max = c.st[14] + add_conn
+    frames = bytes_new(32)
+    if add_conn > 0 { _q_encode_max_data(frames, new_conn_max) }
+    if add_stream > 0 {
+        sb = slot * 8
+        _q_encode_max_stream_data(frames, sid, c.streams[sb + 6] + add_stream)
+    }
+    if c.st[18] >= 0 { _q_encode_ack_frame(frames, c.st[18]) }
+
+    tx_k = c.c_app_key; tx_iv = c.c_app_iv; tx_hp = c.c_app_hp
+    if c.st[0] == 1 { tx_k = c.s_app_key; tx_iv = c.s_app_iv; tx_hp = c.s_app_hp }
+    pn = c.st[6]
+    pkt = try _q_seal_short_packet(c, tx_k, tx_iv, tx_hp, pn, frames)
+    _ = try _q_track_unacked(c, pn, c.st[2], frames)
+
+    # Commit state only after seal + track succeed
+    if add_conn > 0 { c.st[14] = new_conn_max }
+    if add_stream > 0 {
+        sb = slot * 8
+        c.streams[sb + 6] = c.streams[sb + 6] + add_stream
+    }
+    c.st[6] = pn + 1
+    c.st[7] = c.st[7] + 1
+    return pkt
+}
+
+# RFC 9001 §6.2 Key Update: enforces ACK gate + retains previous RX keys for in-flight packets (C2!)
+fn quic_initiate_key_update(c: QuicConn) int ! str {
+    if c.st[1] != QUIC_STATE_ESTABLISHED or c.st[2] < QUIC_EPOCH_APP_1RTT {
+        fail "quic: key update requires ESTABLISHED"
+    }
+    if c.st[33] >= 0 and c.st[20] < c.st[33] {
+        fail "quic: previous key update not yet acknowledged (RFC 9001 §6.2)"
+    }
+    if c.st[5] >= c.st[27] { fail "quic: max key updates reached" }
+
+    # Retain previous RX key/iv so in-flight peer packets from generation G still decrypt cleanly!
+    if c.st[0] == 0 {
+        _q_replace(c.prev_rx_key, c.s_app_key); _q_replace(c.prev_rx_iv, c.s_app_iv)
+    } else {
+        _q_replace(c.prev_rx_key, c.c_app_key); _q_replace(c.prev_rx_iv, c.c_app_iv)
+    }
+    c.st[32] = 1
+    c.st[34] = -1 # Any in-flight packet with old key_phase may decrypt with prev_rx until peer rotates
+
+    nc_sec = bytes_new(48); nc_k = bytes_new(32); nc_iv = bytes_new(12)
+    ns_sec = bytes_new(48); ns_k = bytes_new(32); ns_iv = bytes_new(12)
+    _q_next_app_key_mode(c.st[43], c.c_app_secret, nc_sec, nc_k, nc_iv)
+    _q_next_app_key_mode(c.st[43], c.s_app_secret, ns_sec, ns_k, ns_iv)
+    _q_replace(c.c_app_secret, nc_sec); _q_replace(c.c_app_key, nc_k); _q_replace(c.c_app_iv, nc_iv)
+    _q_replace(c.s_app_secret, ns_sec); _q_replace(c.s_app_key, ns_k); _q_replace(c.s_app_iv, ns_iv)
+    _q_zeroize(nc_sec); _q_zeroize(nc_k); _q_zeroize(nc_iv)
+    _q_zeroize(ns_sec); _q_zeroize(ns_k); _q_zeroize(ns_iv)
+
+    c.st[3] = (c.st[3] ^ 1) & 1
+    c.st[4] = c.st[3]
+    c.st[33] = c.st[6] # Next TX PN must be ACKed before another local key update
+    c.st[2] = QUIC_EPOCH_KEY_UPDATE
+    c.st[5] = c.st[5] + 1
+    return c.st[3]
+}
+
+# PTO Loss Detection & Retransmission (RFC 9002 + TLA+ DetectLoss conservation + C3/C4 fixes!)
+fn quic_on_pto_loss(c: QuicConn) bytes ! str {
+    if c.st[1] == QUIC_STATE_CLOSED or c.st[1] == QUIC_STATE_INIT {
+        fail "quic: no active packets to retransmit"
+    }
+    if c.st[7] <= 0 { fail "quic: no unacked packets in flight" }
+    best_i = -1
+    best_pn = 9223372036854775807
+    for i in 0..QUIC_MAX_UNACKED_Q {
+        pn = c.unacked_pns[i]
+        if pn >= 0 and pn < best_pn {
+            best_pn = pn
+            best_i = i
+        }
+    }
+    if best_i < 0 { fail "quic: unacked frame buffer empty" }
+
+    saved_frame = _q_clone(c.unacked_frames[best_i])
+    saved_ep = c.unacked_epoch[best_i]
+
+    # C3: In DRAINING, retire lost packets cleanly without sending new packets (RFC 9000 §10.2.2)
+    if c.st[1] == QUIC_STATE_DRAINING {
+        c.unacked_pns[best_i] = -1
+        _q_zeroize(c.unacked_frames[best_i]); bytes_clear(c.unacked_frames[best_i])
+        c.st[7] = c.st[7] - 1
+        c.st[9] = c.st[9] + 1
+        return bytes_new(1)
+    }
+
+    # C3: Validate epoch compatibility BEFORE mutating ANY state!
+    can_retx = 0
+    if saved_ep == QUIC_EPOCH_INITIAL and c.st[2] == QUIC_EPOCH_INITIAL { can_retx = 1 }
+    elif saved_ep == QUIC_EPOCH_HANDSHAKE and (c.st[2] == QUIC_EPOCH_HANDSHAKE or (c.st[0] == 0 and c.st[35] == 1)) { can_retx = 2 }
+    elif saved_ep >= QUIC_EPOCH_APP_1RTT and c.st[2] >= QUIC_EPOCH_APP_1RTT { can_retx = 3 }
+    if can_retx == 0 {
+        # Retire obsolete-epoch packet cleanly as lost without transmitting cross-epoch garbage!
+        c.unacked_pns[best_i] = -1
+        _q_zeroize(c.unacked_frames[best_i]); bytes_clear(c.unacked_frames[best_i])
+        c.st[7] = c.st[7] - 1
+        c.st[9] = c.st[9] + 1
+        return bytes_new(1)
+    }
+
+    new_cwnd = c.st[10] / 2
+    if new_cwnd < QUIC_MIN_CWND { new_cwnd = QUIC_MIN_CWND }
+    rem_unacked = c.st[7] - 1
+
+    # C4: If still >= halved cwnd, retire as lost without exceeding cwnd (preserves unacked <= cwnd!)
+    if rem_unacked >= new_cwnd {
+        c.unacked_pns[best_i] = -1
+        _q_zeroize(c.unacked_frames[best_i]); bytes_clear(c.unacked_frames[best_i])
+        c.st[7] = rem_unacked
+        c.st[9] = c.st[9] + 1
+        c.st[10] = new_cwnd
+        return bytes_new(1)
+    }
+
+    new_pn = c.st[6]
+    pkt = bytes_new(1)
+    if can_retx == 1 {
+        ik = bytes_new(32); iiv = bytes_new(12); ihp = bytes_new(32)
+        _q_derive_initial_keys_mode(c.st[43], c.orig_dcid, c.st[0] == 0, ik, iiv, ihp)
+        pkt = _q_seal_long_packet(c, 0, ik, iiv, ihp, new_pn, saved_frame) catch e {
+            _q_zeroize(ik); _q_zeroize(iiv); _q_zeroize(ihp)
+            fail e
+        }
+        _q_zeroize(ik); _q_zeroize(iiv); _q_zeroize(ihp)
+    } elif can_retx == 2 {
+        tx_k = c.c_hs_key; tx_iv = c.c_hs_iv; tx_hp = c.c_hs_hp
+        if c.st[0] == 1 { tx_k = c.s_hs_key; tx_iv = c.s_hs_iv; tx_hp = c.s_hs_hp }
+        pkt = try _q_seal_long_packet(c, 2, tx_k, tx_iv, tx_hp, new_pn, saved_frame)
+    } else {
+        tx_k = c.c_app_key; tx_iv = c.c_app_iv; tx_hp = c.c_app_hp
+        if c.st[0] == 1 { tx_k = c.s_app_key; tx_iv = c.s_app_iv; tx_hp = c.s_app_hp }
+        pkt = try _q_seal_short_packet(c, tx_k, tx_iv, tx_hp, new_pn, saved_frame)
+    }
+
+    # RFC 9000 §8.1 (F3-15): Enforce 3x anti-amplification budget on unvalidated server PTO retx
+    if (c.st[0] == 1) and (c.st[46] == 0) {
+        if (c.st[48] + len(pkt)) > (c.st[47] * 3) {
+            fail "quic: RFC 9000 §8.1 3x anti-amplification budget exceeded"
+        }
+        c.st[48] = c.st[48] + len(pkt)
+    }
+
+    # Commit loss + retransmission atomically after sealing succeeds
+    c.unacked_pns[best_i] = new_pn
+    c.unacked_epoch[best_i] = saved_ep
+    _q_replace(c.unacked_frames[best_i], saved_frame)
+    c.st[6] = new_pn + 1
+    c.st[9] = c.st[9] + 1
+    c.st[10] = new_cwnd
+    return pkt
+}
+
+fn quic_build_close(c: QuicConn, err_code: int, reason: str) bytes ! str {
+    if c.st[1] == QUIC_STATE_CLOSED { fail "quic: already CLOSED" }
+    if err_code < 0 or err_code > QUIC_MAX_VARINT { fail "quic: close error code out of varint range" }
+    if c.st[1] != QUIC_STATE_ESTABLISHED or c.st[2] < QUIC_EPOCH_APP_1RTT {
+        c.st[25] = err_code
+        c.st[1] = QUIC_STATE_DRAINING
+        c.st[22] = 1
+        _q_zeroize(c.exporter_secret); bytes_clear(c.exporter_secret)
+        _q_close_all_streams(c)
+        return bytes_new(1)
+    }
+    frames = bytes_new(len(reason) + 24)
+    _q_encode_conn_close(frames, err_code, reason)
+    tx_k = c.c_app_key; tx_iv = c.c_app_iv; tx_hp = c.c_app_hp
+    if c.st[0] == 1 { tx_k = c.s_app_key; tx_iv = c.s_app_iv; tx_hp = c.s_app_hp }
+    pn = c.st[6]
+    pkt = try _q_seal_short_packet(c, tx_k, tx_iv, tx_hp, pn, frames)
+    # CONNECTION_CLOSE is non-ack-eliciting (C4: never violates cwnd!)
+    c.st[6] = pn + 1
+    c.st[8] = c.st[8] + 1
+    c.st[25] = err_code
+    c.st[1] = QUIC_STATE_DRAINING
+    c.st[22] = 1
+    _q_zeroize(c.exporter_secret); bytes_clear(c.exporter_secret)
+    _q_close_all_streams(c)
+    return pkt
+}
+
+# RFC 8446 §7.5 / RFC 9001 §4.1 Keying Material Exporter (channel binding for PQC tunnels)
+fn quic_export_keying_material(c: QuicConn, label: str, context: bytes, out_len: int) bytes ! str {
+    use384 = c.st[43]
+    exp_hlen = 32
+    if use384 == 1 { exp_hlen = 48 }
+    if (c.st[1] != QUIC_STATE_ESTABLISHED) or ((c.st[2] < QUIC_EPOCH_APP_1RTT) or (len(c.exporter_secret) != exp_hlen)) {
+        fail "quic: exporter requires ESTABLISHED 1-RTT connection"
+    }
+    llen = len(label)
+    if (llen == 0) or (llen > 240) {
+        fail "quic: invalid exporter label length"
+    }
+    for i in 0..llen {
+        ch = str_byte(label, i)
+        if (ch < 32) or (ch > 126) {
+            fail "quic: exporter label must be printable ASCII"
+        }
+    }
+    if (out_len <= 0) or (out_len > 64) {
+        fail "quic: exporter out_len must be 1..64"
+    }
+    empty_hash = _q_hash_mode(use384, bytes_new(1))
+    dsec = _q_hkdf_expand_label_mode(use384, c.exporter_secret, label, empty_hash, exp_hlen)
+    ctx_hash = _q_hash_mode(use384, context)
+    ekm = _q_hkdf_expand_label_mode(use384, dsec, "exporter", ctx_hash, out_len)
+    _q_zeroize(dsec)
+    return ekm
+}
+
+# Strictly terminal close + complete cryptographic & buffer zeroization (TLA+ TerminalClosed + H5/L1)
+fn quic_close(c: QuicConn) {
+    c.st[9] = c.st[9] + c.st[7]
+    c.st[7] = 0
+    c.st[22] = 1
+    c.st[23] = 1
+    c.st[32] = 0
+    c.st[35] = 0
+    c.st[1] = QUIC_STATE_CLOSED
+    _q_close_all_streams(c)
+    for i in 0..QUIC_MAX_STREAMS {
+        _q_zeroize(c.stream_rx[i])
+        bytes_clear(c.stream_rx[i])
+    }
+    for i in 0..QUIC_MAX_UNACKED_Q {
+        c.unacked_pns[i] = -1
+        _q_zeroize(c.unacked_frames[i])
+        bytes_clear(c.unacked_frames[i])
+    }
+    _q_zeroize(c.x_priv); bytes_clear(c.x_priv)
+    _q_zeroize(c.mlkem_dk); bytes_clear(c.mlkem_dk)
+    _q_zeroize(c.hs_secret); bytes_clear(c.hs_secret)
+    _q_zeroize(c.c_hs_key); bytes_clear(c.c_hs_key)
+    _q_zeroize(c.c_hs_iv); bytes_clear(c.c_hs_iv)
+    _q_zeroize(c.c_hs_hp); bytes_clear(c.c_hs_hp)
+    _q_zeroize(c.s_hs_key); bytes_clear(c.s_hs_key)
+    _q_zeroize(c.s_hs_iv); bytes_clear(c.s_hs_iv)
+    _q_zeroize(c.s_hs_hp); bytes_clear(c.s_hs_hp)
+    _q_zeroize(c.c_fin_key); bytes_clear(c.c_fin_key)
+    _q_zeroize(c.s_fin_key); bytes_clear(c.s_fin_key)
+    _q_zeroize(c.c_app_secret); bytes_clear(c.c_app_secret)
+    _q_zeroize(c.s_app_secret); bytes_clear(c.s_app_secret)
+    _q_zeroize(c.c_app_key); bytes_clear(c.c_app_key)
+    _q_zeroize(c.c_app_iv); bytes_clear(c.c_app_iv)
+    _q_zeroize(c.c_app_hp); bytes_clear(c.c_app_hp)
+    _q_zeroize(c.s_app_key); bytes_clear(c.s_app_key)
+    _q_zeroize(c.s_app_iv); bytes_clear(c.s_app_iv)
+    _q_zeroize(c.s_app_hp); bytes_clear(c.s_app_hp)
+    _q_zeroize(c.prev_rx_key); bytes_clear(c.prev_rx_key)
+    _q_zeroize(c.prev_rx_iv); bytes_clear(c.prev_rx_iv)
+    _q_zeroize(c.auth_sk); bytes_clear(c.auth_sk)
+    _q_zeroize(c.exporter_secret); bytes_clear(c.exporter_secret)
+}

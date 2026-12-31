@@ -1,0 +1,108 @@
+# Step 5: Distributed AI Mesh — SPMS v2 HMAC-SHA256 tensor sync & deterministic fault replay
+# Normal run:         `./bin/spar run --sandbox examples/ai_data/05_distributed_ai_mesh.spar`
+# Deterministic sim:  `./bin/spar sim --seed=42 --sandbox examples/ai_data/05_distributed_ai_mesh.spar`
+allow stdout
+allow alloc
+allow clock
+allow net.listen
+allow net.connect
+
+use std/crypto allow alloc
+use std/mesh allow net.listen, net.connect, alloc, clock
+
+run {
+    print("=== Step 5: Distributed AI Mesh & Deterministic Fault Replay ===")
+
+    # Shared 32-byte cluster session key (derived via SHA-256)
+    session_key = sha256_bytes(str_to_bytes("spar-ai-mesh-cluster-epoch-1"))
+
+    # 1. Node A packs a 2x4 gradient Tensor and signs it with SPMS v2 HMAC-SHA256
+    grad_a = tensor_zeros(2, 4)
+    grad_b = tensor_zeros(2, 4)
+    for r in 0..2 {
+        for c in 0..4 {
+            v_a = 0.25 * (((r * 4) + c + 1) as float)
+            v_b = 0.15 * (((r * 4) + c + 2) as float)
+            tensor_set(grad_a, r, c, v_a)
+            tensor_set(grad_b, r, c, v_b)
+        }
+    }
+
+    packed_a = mesh_pack_tensor(grad_a)
+    wire_frame = mesh_encode_frame_auth(mesh_kind_tensor(), 1, packed_a, session_key) catch err {
+        print("ERROR encoding SPMS v2 frame: {err}")
+        exit(1)
+        bytes_new(1)
+    }
+
+    # Node B verifies HMAC-SHA256 in constant time, unpacks the gradient, and runs 2-node AllReduce
+    recv_frame = mesh_decode_frame_auth(wire_frame, session_key) catch err {
+        print("ERROR verifying SPMS v2 frame: {err}")
+        exit(1)
+        MeshFrame(kind: 0, flags: 0, seq: 0, payload: bytes_new(1))
+    }
+    remote_a = mesh_unpack_tensor(recv_frame.payload) catch err {
+        print("ERROR unpacking tensor: {err}")
+        exit(1)
+        tensor_zeros(1, 1)
+    }
+
+    summed = tensor_add(remote_a, grad_b)
+    avg_grad = tensor_scale_add(summed, 0.5, 0.0)
+    print("Node A -> Node B SPMS v2 sync: frame={len(wire_frame)}B kind={recv_frame.kind} seq={recv_frame.seq}")
+    print("  2-node AllReduce avg_grad[0,0]={tensor_get(avg_grad, 0, 0)} avg_grad[1,3]={tensor_get(avg_grad, 1, 3)} sum={tensor_sum(avg_grad)}")
+
+    # Prove 1-bit wire tampering is rejected by HMAC-SHA256
+    tampered = bytes_slice(wire_frame, 0, len(wire_frame))
+    last = len(tampered) - 1
+    bytes_set(tampered, last, bytes_get(tampered, last) ^ 1)
+    tamper_rejected = not is_ok(mesh_decode_frame_auth(tampered, session_key))
+    print("  SPMS v2 tamper rejection (1-bit flip): {tamper_rejected}")
+
+    # 2. Content-addressed chunked model payload broadcast (3 chunks x 256B)
+    weight_blob = bytes_new(768)
+    for i in 0..768 {
+        bytes_push(weight_blob, ((i * 37) + 11) & 255)
+    }
+    expected_sha = mesh_artifact_sha256_hex(weight_blob)
+    reassembled = bytes_new(768)
+    chunk_size = 256
+    chunks_ok = 0
+    for seq in 0..3 {
+        lo = seq * chunk_size
+        hi = lo + chunk_size
+        chunk = bytes_slice(weight_blob, lo, hi)
+        cf = mesh_encode_frame_auth(mesh_kind_sparow_chunk(), seq, chunk, session_key) catch err { bytes_new(1) }
+        df = mesh_decode_frame_auth(cf, session_key) catch err {
+            MeshFrame(kind: 0, flags: 0, seq: -1, payload: bytes_new(1))
+        }
+        if (df.kind == mesh_kind_sparow_chunk()) and (df.seq == seq) {
+            chunks_ok += 1
+            for k in 0..len(df.payload) {
+                bytes_push(reassembled, bytes_get(df.payload, k))
+            }
+        }
+    }
+    sha_match = mesh_verify_artifact(reassembled, expected_sha)
+    print("Chunked weight broadcast: chunks={chunks_ok}/3 bytes={len(reassembled)} sha256_verified={sha_match}")
+
+    # 3. Deterministic fault-tolerant distributed sync (`MeshSimPipe` under `spar sim`)
+    if sim_is_active() {
+        pipe = MeshSimPipe()
+        pipe.init(3, 25, 35)
+        pipe.set_partition_window(1, 80, 260)
+        deliv = pipe.run(16)
+        print("Deterministic MeshSimPipe (seed={sim_seed()}):")
+        print("  delivered={deliv}/16 retries={pipe.retries} stalls={pipe.backpressure_stalls} nacks={pipe.nacks} net_dropped={pipe.net_dropped}")
+        print("  sim_elapsed={pipe.sim_elapsed_ms}ms trace_hash={pipe.trace_hash}")
+    } else {
+        print("Deterministic fault-replay mode: inactive (normal run).")
+        print("  Run `./bin/spar sim --seed=42 examples/ai_data/05_distributed_ai_mesh.spar` to simulate drops, jitter & node partitions.")
+    }
+
+    tensor_free(grad_a)
+    tensor_free(grad_b)
+    tensor_free(remote_a)
+    tensor_free(summed)
+    tensor_free(avg_grad)
+}

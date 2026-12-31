@@ -1,0 +1,2228 @@
+# std/ml.spar — Pure-Spar Classical ML, Pre-Training, Post-Training (LoRA/DPO) & Distributed Sync
+# Zero C, Zero BLAS, Zero Python, Zero ambient I/O — import with: `use std/ml allow alloc`
+
+allow alloc
+
+use std/math
+use std/stats allow alloc
+
+# -----------------------------------------------------------------------------
+# 0. Internal Validation, Allocation & Deterministic Overflow-Free PRNG
+# -----------------------------------------------------------------------------
+
+pure fn _ml_is_finite(v: float) bool {
+    return (v - v) == 0.0
+}
+
+pure fn _ml_dbl_max() float {
+    p32 = 4294967296.0
+    p64 = p32 * p32
+    p128 = p64 * p64
+    p256 = p128 * p128
+    p512 = p256 * p256
+    p511 = p512 * 0.5
+    m52 = 1.0 / (p32 * 1048576.0)
+    return ((2.0 - m52) * p511) * p512
+}
+
+pure fn _ml_all_finite(xs: [float]) bool {
+    n = len(xs)
+    for i in 0..n {
+        v = xs[i]
+        if (v - v) != 0.0 {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn _ml_safe_mul(a: int, b: int) int {
+    if (a <= 0) or (b <= 0) {
+        return -1
+    }
+    if a > (2147483647 / b) {
+        return -1
+    }
+    return a * b
+}
+
+pure fn _ml_check_matrix(x: [float], rows: int, cols: int) bool {
+    total = _ml_safe_mul(rows, cols)
+    if total <= 0 {
+        return false
+    }
+    if len(x) != total {
+        return false
+    }
+    return _ml_all_finite(x)
+}
+
+fn _ml_zeros_f(n: int)[float] {
+    out: [float] = seq_new(n)
+    for i in 0..n {
+        push(out, 0.0)
+    }
+    return out
+}
+
+fn _ml_zeros_i(n: int)[int] {
+    out: [int] = seq_new(n)
+    for i in 0..n {
+        push(out, 0)
+    }
+    return out
+}
+
+pure fn _ml_lsr64(x: int, n: int) int {
+    mask = 0x7FFFFFFFFFFFFFFF >> (n - 1)
+    return (x >> n) & mask
+}
+
+pure fn _ml_rng_next(state: int) int {
+    x = state
+    if x == 0 {
+        x = 0x2545F4914F6CDD1D
+    }
+    x = x ^ (x << 13)
+    x = x ^ _ml_lsr64(x, 7)
+    x = x ^ (x << 17)
+    return x
+}
+
+pure fn _ml_rng_seed(seed: int) int {
+    s = seed ^ 0x517CC1B727220A95
+    if s == 0 {
+        s = 0x2545F4914F6CDD1D
+    }
+    s = _ml_rng_next(s)
+    s = _ml_rng_next(s)
+    s = _ml_rng_next(s)
+    return _ml_rng_next(s)
+}
+
+pure fn _ml_rng_u53(state: int) int {
+    # Mixed 31-bit products (max < 2^62, zero signed 64-bit overflow risk!)
+    lo = state & 0x7FFFFFFF
+    hi = _ml_lsr64(state, 31) & 0x7FFFFFFF
+    m1 = lo * 0x4F6CDD1D
+    m2 = hi * 0x2545F491
+    mixed = (m1 ^ (m2 << 11)) ^ _ml_lsr64(m2, 17)
+    return _ml_lsr64(mixed, 11) & 0x001FFFFFFFFFFFFF
+}
+
+pure fn _ml_rng_f01(state: int) float {
+    return (_ml_rng_u53(state) as float) / (9007199254740992 as float)
+}
+
+pure fn _ml_rng_int_bound(state: int, bound: int) int {
+    return _ml_rng_u53(state) % bound
+}
+
+pure fn _ml_rng_normal(s1: int, s2: int) float {
+    u1 = ((_ml_rng_u53(s1) as float) + 0.5) / (9007199254740992 as float)
+    u2 = _ml_rng_f01(s2)
+    return f64_sqrt((-2.0) * math_ln(u1)) * math_cos(6.283185307179586 * u2)
+}
+
+pure fn _ml_softplus(u: float) float {
+    if u > 35.0 {
+        return u
+    }
+    if u < -35.0 {
+        return math_exp(u)
+    }
+    return math_ln(1.0 + math_exp(u))
+}
+
+# -----------------------------------------------------------------------------
+# 1. Preprocessing & Splitting
+# -----------------------------------------------------------------------------
+
+record StandardScaler {
+    means: [float]
+    stds: [float]
+    n_features: int
+}
+
+fn ml_scaler_fit(x: [float], n_samples: int, n_features: int) StandardScaler ! str {
+    if not _ml_check_matrix(x, n_samples, n_features) {
+        fail "ml_scaler_fit: invalid shape or non-finite input"
+    }
+    means: [float] = seq_new(n_features)
+    stds: [float] = seq_new(n_features)
+    nf = n_samples as float
+    for j in 0..n_features {
+        # Welford single-pass mean & variance (numerically stable for offset data)
+        mu = 0.0
+        m2 = 0.0
+        for i in 0..n_samples {
+            v = x[(i * n_features) + j]
+            k = (i + 1) as float
+            d1 = v - mu
+            mu = mu + (d1 / k)
+            d2 = v - mu
+            m2 = m2 + (d1 * d2)
+        }
+        if (not _ml_is_finite(mu)) or (not _ml_is_finite(m2)) {
+            fail "ml_scaler_fit: numeric overflow computing feature statistics"
+        }
+        if m2 < 0.0 {
+            m2 = 0.0
+        }
+        sd = f64_sqrt(m2 / nf)
+        if not _ml_is_finite(sd) {
+            fail "ml_scaler_fit: non-finite standard deviation"
+        }
+        if sd == 0.0 {
+            sd = 1.0
+        }
+        push(means, mu)
+        push(stds, sd)
+    }
+    return StandardScaler(means: means, stds: stds, n_features: n_features)
+}
+
+fn ml_scaler_transform(sc: StandardScaler, x: [float], n_samples: int)[float] ! str {
+    d = sc.n_features
+    if (d <= 0) or ((len(sc.means) != d) or (len(sc.stds) != d)) {
+        fail "ml_scaler_transform: invalid StandardScaler state"
+    }
+    for j in 0..d {
+        if (not _ml_is_finite(sc.means[j])) or ((not _ml_is_finite(sc.stds[j])) or (sc.stds[j] <= 0.0)) {
+            fail "ml_scaler_transform: invalid mean or non-positive std"
+        }
+    }
+    if not _ml_check_matrix(x, n_samples, d) {
+        fail "ml_scaler_transform: invalid shape or non-finite input"
+    }
+    inv_stds: [float] = seq_new(d)
+    for j in 0..d {
+        inv = 1.0 / sc.stds[j]
+        if _ml_is_finite(inv) {
+            push(inv_stds, inv)
+        } else {
+            push(inv_stds, 0.0)
+        }
+    }
+    out: [float] = seq_new(n_samples * d)
+    for i in 0..n_samples {
+        base = i * d
+        for j in 0..d {
+            inv = inv_stds[j]
+            v = 0.0
+            if inv > 0.0 {
+                v = (x[base + j] - sc.means[j]) * inv
+            } else {
+                v = (x[base + j] - sc.means[j]) / sc.stds[j]
+            }
+            if not _ml_is_finite(v) {
+                fail "ml_scaler_transform: scaled output overflow"
+            }
+            push(out, v)
+        }
+    }
+    return out
+}
+
+fn ml_scaler_fit_transform(x: [float], n_samples: int, n_features: int)[float] ! str {
+    sc = try ml_scaler_fit(x, n_samples, n_features)
+    return try ml_scaler_transform(sc, x, n_samples)
+}
+
+record MinMaxScaler {
+    mins: [float]
+    ranges: [float]
+    n_features: int
+}
+
+fn ml_minmax_fit(x: [float], n_samples: int, n_features: int) MinMaxScaler ! str {
+    if not _ml_check_matrix(x, n_samples, n_features) {
+        fail "ml_minmax_fit: invalid shape or non-finite input"
+    }
+    mins: [float] = seq_new(n_features)
+    ranges: [float] = seq_new(n_features)
+    for j in 0..n_features {
+        mn = x[j]
+        mx = mn
+        for i in 1..n_samples {
+            v = x[(i * n_features) + j]
+            if v < mn {
+                mn = v
+            }
+            if v > mx {
+                mx = v
+            }
+        }
+        rng = mx - mn
+        if not _ml_is_finite(rng) {
+            fail "ml_minmax_fit: feature range overflow"
+        }
+        if rng == 0.0 {
+            rng = 1.0
+        }
+        push(mins, mn)
+        push(ranges, rng)
+    }
+    return MinMaxScaler(mins: mins, ranges: ranges, n_features: n_features)
+}
+
+fn ml_minmax_transform(sc: MinMaxScaler, x: [float], n_samples: int)[float] ! str {
+    d = sc.n_features
+    if (d <= 0) or ((len(sc.mins) != d) or (len(sc.ranges) != d)) {
+        fail "ml_minmax_transform: invalid MinMaxScaler state"
+    }
+    for j in 0..d {
+        if (not _ml_is_finite(sc.mins[j])) or ((not _ml_is_finite(sc.ranges[j])) or (sc.ranges[j] <= 0.0)) {
+            fail "ml_minmax_transform: invalid min or non-positive range"
+        }
+    }
+    if not _ml_check_matrix(x, n_samples, d) {
+        fail "ml_minmax_transform: invalid shape or non-finite input"
+    }
+    inv_r: [float] = seq_new(d)
+    for j in 0..d {
+        inv = 1.0 / sc.ranges[j]
+        if _ml_is_finite(inv) {
+            push(inv_r, inv)
+        } else {
+            push(inv_r, 0.0)
+        }
+    }
+    out: [float] = seq_new(n_samples * d)
+    for i in 0..n_samples {
+        base = i * d
+        for j in 0..d {
+            inv = inv_r[j]
+            v = 0.0
+            if inv > 0.0 {
+                v = (x[base + j] - sc.mins[j]) * inv
+            } else {
+                v = (x[base + j] - sc.mins[j]) / sc.ranges[j]
+            }
+            if not _ml_is_finite(v) {
+                fail "ml_minmax_transform: scaled output overflow"
+            }
+            push(out, v)
+        }
+    }
+    return out
+}
+
+record SplitIndices {
+    train_idx: [int]
+    test_idx: [int]
+}
+
+fn ml_train_test_split(n_samples: int, test_ratio: float, seed: int) SplitIndices ! str {
+    if n_samples < 2 {
+        fail "ml_train_test_split: n_samples must be >= 2"
+    }
+    if (not _ml_is_finite(test_ratio)) or ((test_ratio <= 0.0) or (test_ratio >= 1.0)) {
+        fail "ml_train_test_split: test_ratio must be in (0.0, 1.0)"
+    }
+    n_test = math_round((n_samples as float) * test_ratio) as int
+    if n_test < 1 {
+        n_test = 1
+    }
+    if n_test >= n_samples {
+        n_test = n_samples - 1
+    }
+    n_train = n_samples - n_test
+    perm: [int] = seq_new(n_samples)
+    for i in 0..n_samples {
+        push(perm, i)
+    }
+    rng = _ml_rng_seed(seed)
+    i = n_samples - 1
+    for i > 0 {
+        rng = _ml_rng_next(rng)
+        j = _ml_rng_int_bound(rng, i + 1)
+        tmp = perm[i]
+        perm[i] = perm[j]
+        perm[j] = tmp
+        i -= 1
+    }
+    train_idx: [int] = seq_new(n_train)
+    test_idx: [int] = seq_new(n_test)
+    for t in 0..n_train {
+        push(train_idx, perm[t])
+    }
+    for t in n_train..n_samples {
+        push(test_idx, perm[t])
+    }
+    return SplitIndices(train_idx: train_idx, test_idx: test_idx)
+}
+
+fn ml_one_hot(labels: [int], n_classes: int)[float] ! str {
+    n = len(labels)
+    total = _ml_safe_mul(n, n_classes)
+    if total <= 0 {
+        fail "ml_one_hot: labels must be non-empty and n_classes > 0"
+    }
+    for i in 0..n {
+        lbl = labels[i]
+        if (lbl < 0) or (lbl >= n_classes) {
+            fail "ml_one_hot: label out of [0, n_classes)"
+        }
+    }
+    out = _ml_zeros_f(total)
+    for i in 0..n {
+        out[(i * n_classes) + labels[i]] = 1.0
+    }
+    return out
+}
+
+# -----------------------------------------------------------------------------
+# 2. Optimizers & Schedulers (Needed by Classical & Deep Learning Models)
+# -----------------------------------------------------------------------------
+
+record AdamWState {
+    m: [float]
+    v: [float]
+    step: int
+}
+
+fn ml_adamw_new(n_params: int) AdamWState ! str {
+    if n_params <= 0 {
+        fail "ml_adamw_new: n_params must be > 0"
+    }
+    return AdamWState(m: _ml_zeros_f(n_params), v: _ml_zeros_f(n_params), step: 0)
+}
+
+fn ml_adamw_step(state: AdamWState, params: [float], grads: [float], lr: float, beta1: float, beta2: float, eps: float, weight_decay: float) AdamWState ! str {
+    n = len(params)
+    if (n <= 0) or ((len(grads) != n) or ((len(state.m) != n) or (len(state.v) != n))) {
+        fail "ml_adamw_step: mismatched or empty parameter arrays"
+    }
+    if (state.step < 0) or (state.step >= 2147483647) {
+        fail "ml_adamw_step: invalid or overflowing step"
+    }
+    if (not _ml_is_finite(lr)) or (lr < 0.0) {
+        fail "ml_adamw_step: lr must be finite and >= 0"
+    }
+    if (not _ml_is_finite(beta1)) or ((beta1 < 0.0) or (beta1 >= 1.0)) {
+        fail "ml_adamw_step: beta1 must be in [0, 1)"
+    }
+    if (not _ml_is_finite(beta2)) or ((beta2 < 0.0) or (beta2 >= 1.0)) {
+        fail "ml_adamw_step: beta2 must be in [0, 1)"
+    }
+    if (not _ml_is_finite(eps)) or (eps <= 0.0) {
+        fail "ml_adamw_step: eps must be finite and > 0"
+    }
+    if (not _ml_is_finite(weight_decay)) or (weight_decay < 0.0) {
+        fail "ml_adamw_step: weight_decay must be finite and >= 0"
+    }
+    m_arr = state.m
+    v_arr = state.v
+    next_step = state.step + 1
+    bc1 = 1.0 - math_pow(beta1, next_step as float)
+    bc2 = 1.0 - math_pow(beta2, next_step as float)
+    if ((not _ml_is_finite(bc1)) or (bc1 <= 0.0)) or ((not _ml_is_finite(bc2)) or (bc2 <= 0.0)) {
+        fail "ml_adamw_step: invalid bias correction factor"
+    }
+    step_size = lr / bc1
+    inv_sqrt_bc2 = 1.0 / f64_sqrt(bc2)
+    decay = 1.0 - (lr * weight_decay)
+    if ((not _ml_is_finite(step_size)) or (not _ml_is_finite(inv_sqrt_bc2))) or (not _ml_is_finite(decay)) {
+        fail "ml_adamw_step: non-finite optimizer scale factor"
+    }
+    # Fused single validation pass: checks finiteness of params, grads, m, v,
+    # non-negativity of v, and safe magnitude bounds for zero-allocation atomic in-place update.
+    safe_lim = 1000000000000000.0
+    in_place_ok = ((step_size <= safe_lim) and (inv_sqrt_bc2 <= safe_lim)) and (((f64_abs(decay) <= safe_lim) and (eps <= safe_lim)) and (eps >= 0.000000000000001))
+    for i in 0..n {
+        pi = params[i]
+        gi = grads[i]
+        mi0 = m_arr[i]
+        vi0 = v_arr[i]
+        if (((pi - pi) != 0.0) or ((gi - gi) != 0.0)) or (((mi0 - mi0) != 0.0) or ((vi0 - vi0) != 0.0)) {
+            fail "ml_adamw_step: non-finite parameter, gradient, or moment"
+        }
+        if vi0 < 0.0 {
+            fail "ml_adamw_step: negative second moment in AdamWState"
+        }
+        if in_place_ok {
+            if ((f64_abs(pi) > safe_lim) or (f64_abs(gi) > safe_lim)) or ((f64_abs(mi0) > safe_lim) or (vi0 > safe_lim)) {
+                in_place_ok = false
+            }
+        }
+    }
+    one_m_b1 = 1.0 - beta1
+    one_m_b2 = 1.0 - beta2
+    if in_place_ok {
+        for i in 0..n {
+            g = grads[i]
+            mi = (beta1 * m_arr[i]) + (one_m_b1 * g)
+            vi = (beta2 * v_arr[i]) + (one_m_b2 * (g * g))
+            denom = (f64_sqrt(vi) * inv_sqrt_bc2) + eps
+            m_arr[i] = mi
+            v_arr[i] = vi
+            params[i] = (params[i] * decay) - (step_size * (mi / denom))
+        }
+        return AdamWState(m: m_arr, v: v_arr, step: next_step)
+    }
+    new_m: [float] = seq_new(n)
+    new_v: [float] = seq_new(n)
+    new_p: [float] = seq_new(n)
+    for i in 0..n {
+        g = grads[i]
+        mi = (beta1 * m_arr[i]) + (one_m_b1 * g)
+        vi = (beta2 * v_arr[i]) + (one_m_b2 * (g * g))
+        if ((mi - mi) != 0.0) or ((vi - vi) != 0.0) {
+            fail "ml_adamw_step: non-finite moment during update"
+        }
+        denom = (f64_sqrt(vi) * inv_sqrt_bc2) + eps
+        if ((denom - denom) != 0.0) or (denom <= 0.0) {
+            fail "ml_adamw_step: non-finite denominator during update"
+        }
+        p = (params[i] * decay) - (step_size * (mi / denom))
+        if (p - p) != 0.0 {
+            fail "ml_adamw_step: non-finite parameter after update"
+        }
+        push(new_m, mi)
+        push(new_v, vi)
+        push(new_p, p)
+    }
+    for i in 0..n {
+        m_arr[i] = new_m[i]
+        v_arr[i] = new_v[i]
+        params[i] = new_p[i]
+    }
+    return AdamWState(m: m_arr, v: v_arr, step: next_step)
+}
+
+fn ml_clip_grad_norm(grads: [float], max_norm: float) float ! str {
+    n = len(grads)
+    if n == 0 {
+        fail "ml_clip_grad_norm: empty gradient array"
+    }
+    if (not _ml_is_finite(max_norm)) or (max_norm <= 0.0) {
+        fail "ml_clip_grad_norm: max_norm must be finite and > 0"
+    }
+    norm = stats_l2_norm(grads)
+    if (norm - norm) != 0.0 {
+        if not _ml_all_finite(grads) {
+            fail "ml_clip_grad_norm: non-finite gradient"
+        }
+        fail "ml_clip_grad_norm: gradient norm overflow"
+    }
+    if norm > max_norm {
+        scale = max_norm / norm
+        p32 = 4294967296.0
+        p64 = p32 * p32
+        p128 = p64 * p64
+        p256 = p128 * p128
+        p512 = p256 * p256
+        tiny_scale = (1.0 / p512) * (1.0 / p256)
+        if scale < tiny_scale {
+            for i in 0..n {
+                grads[i] = (grads[i] / norm) * max_norm
+            }
+        } else {
+            for i in 0..n {
+                grads[i] = grads[i] * scale
+            }
+        }
+    }
+    return norm
+}
+
+pure fn ml_cosine_lr(step: int, warmup_steps: int, total_steps: int, max_lr: float, min_lr: float) float ! str {
+    if (step < 0) or ((warmup_steps < 0) or ((total_steps <= 0) or (warmup_steps > total_steps))) {
+        fail "ml_cosine_lr: invalid step/warmup/total schedule parameters"
+    }
+    if (not _ml_is_finite(max_lr)) or ((not _ml_is_finite(min_lr)) or ((min_lr < 0.0) or (min_lr > max_lr))) {
+        fail "ml_cosine_lr: invalid min_lr or max_lr"
+    }
+    if (warmup_steps > 0) and (step < warmup_steps) {
+        return max_lr * ((step as float) / (warmup_steps as float))
+    }
+    if step >= total_steps {
+        return min_lr
+    }
+    decay_steps = total_steps - warmup_steps
+    if decay_steps <= 0 {
+        return min_lr
+    }
+    progress = ((step - warmup_steps) as float) / (decay_steps as float)
+    cosine = 0.5 * (1.0 + math_cos(math_pi() * progress))
+    return min_lr + ((max_lr - min_lr) * cosine)
+}
+
+# -----------------------------------------------------------------------------
+# 3. Classical ML Models (Ridge, Logistic, K-Means++, k-NN, CART Tree)
+# -----------------------------------------------------------------------------
+
+record LinearModel {
+    weights: [float]
+    bias: float
+    n_features: int
+}
+
+fn ml_ridge_fit(x: [float], n_samples: int, n_features: int, y: [float], l2_alpha: float, lr: float, epochs: int) LinearModel ! str {
+    if not _ml_check_matrix(x, n_samples, n_features) {
+        fail "ml_ridge_fit: invalid x shape or non-finite input"
+    }
+    if (len(y) != n_samples) or (not _ml_all_finite(y)) {
+        fail "ml_ridge_fit: invalid y length or non-finite target"
+    }
+    if (not _ml_is_finite(l2_alpha)) or (l2_alpha < 0.0) {
+        fail "ml_ridge_fit: l2_alpha must be finite and >= 0"
+    }
+    if (not _ml_is_finite(lr)) or (lr <= 0.0) {
+        fail "ml_ridge_fit: lr must be finite and > 0"
+    }
+    if epochs <= 0 {
+        fail "ml_ridge_fit: epochs must be > 0"
+    }
+    # Pack [w_0..w_{d-1}, bias] into params[d + 1] and optimize exact Ridge objective with Adam
+    params = _ml_zeros_f(n_features + 1)
+    grads = _ml_zeros_f(n_features + 1)
+    opt = try ml_adamw_new(n_features + 1)
+    inv_n = 1.0 / (n_samples as float)
+    for ep in 0..epochs {
+        for j in 0..(n_features + 1) {
+            grads[j] = 0.0
+        }
+        bias = params[n_features]
+        for i in 0..n_samples {
+            base = i * n_features
+            pred = bias + f64_dot(x, base, params, 0, n_features)
+            err = (pred - y[i]) * inv_n
+            f64_axpy(grads, 0, x, base, err, n_features)
+            grads[n_features] = grads[n_features] + err
+        }
+        f64_axpy(grads, 0, params, 0, l2_alpha, n_features)
+        opt = try ml_adamw_step(opt, params, grads, lr, 0.9, 0.999, 0.00000001, 0.0)
+    }
+    w: [float] = seq_new(n_features)
+    for j in 0..n_features {
+        push(w, params[j])
+    }
+    return LinearModel(weights: w, bias: params[n_features], n_features: n_features)
+}
+
+fn ml_linear_predict(m: LinearModel, x: [float], n_samples: int)[float] ! str {
+    d = m.n_features
+    if (d <= 0) or ((len(m.weights) != d) or ((not _ml_all_finite(m.weights)) or (not _ml_is_finite(m.bias)))) {
+        fail "ml_linear_predict: invalid LinearModel state"
+    }
+    if not _ml_check_matrix(x, n_samples, d) {
+        fail "ml_linear_predict: invalid x shape or non-finite input"
+    }
+    out: [float] = seq_new(n_samples)
+    for i in 0..n_samples {
+        base = i * d
+        acc = m.bias + f64_dot(x, base, m.weights, 0, d)
+        if (acc - acc) != 0.0 {
+            fail "ml_linear_predict: prediction overflow"
+        }
+        push(out, acc)
+    }
+    return out
+}
+
+record LogisticModel {
+    weights: [float]
+    bias: float
+    n_features: int
+}
+
+fn ml_logistic_fit(x: [float], n_samples: int, n_features: int, y: [float], l2_alpha: float, lr: float, epochs: int) LogisticModel ! str {
+    if not _ml_check_matrix(x, n_samples, n_features) {
+        fail "ml_logistic_fit: invalid x shape or non-finite input"
+    }
+    if (len(y) != n_samples) or (not _ml_all_finite(y)) {
+        fail "ml_logistic_fit: invalid y length or non-finite target"
+    }
+    for i in 0..n_samples {
+        if (y[i] < 0.0) or (y[i] > 1.0) {
+            fail "ml_logistic_fit: y targets must be in [0.0, 1.0]"
+        }
+    }
+    if (not _ml_is_finite(l2_alpha)) or (l2_alpha < 0.0) {
+        fail "ml_logistic_fit: l2_alpha must be finite and >= 0"
+    }
+    if (not _ml_is_finite(lr)) or (lr <= 0.0) {
+        fail "ml_logistic_fit: lr must be finite and > 0"
+    }
+    if epochs <= 0 {
+        fail "ml_logistic_fit: epochs must be > 0"
+    }
+    w = _ml_zeros_f(n_features)
+    gw = _ml_zeros_f(n_features)
+    b_arr = _ml_zeros_f(1)
+    gb_arr = _ml_zeros_f(1)
+    opt_w = try ml_adamw_new(n_features)
+    opt_b = try ml_adamw_new(1)
+    inv_n = 1.0 / (n_samples as float)
+    for ep in 0..epochs {
+        for j in 0..n_features {
+            gw[j] = 0.0
+        }
+        gb = 0.0
+        bias = b_arr[0]
+        for i in 0..n_samples {
+            base = i * n_features
+            z = bias + f64_dot(x, base, w, 0, n_features)
+            err = (math_sigmoid(z) - y[i]) * inv_n
+            f64_axpy(gw, 0, x, base, err, n_features)
+            gb = gb + err
+        }
+        gb_arr[0] = gb
+        opt_w = try ml_adamw_step(opt_w, w, gw, lr, 0.9, 0.999, 0.00000001, l2_alpha)
+        opt_b = try ml_adamw_step(opt_b, b_arr, gb_arr, lr, 0.9, 0.999, 0.00000001, 0.0)
+    }
+    return LogisticModel(weights: w, bias: b_arr[0], n_features: n_features)
+}
+
+fn ml_logistic_predict_proba(m: LogisticModel, x: [float], n_samples: int)[float] ! str {
+    d = m.n_features
+    if (d <= 0) or ((len(m.weights) != d) or ((not _ml_all_finite(m.weights)) or (not _ml_is_finite(m.bias)))) {
+        fail "ml_logistic_predict_proba: invalid LogisticModel state"
+    }
+    if not _ml_check_matrix(x, n_samples, d) {
+        fail "ml_logistic_predict_proba: invalid x shape or non-finite input"
+    }
+    out: [float] = seq_new(n_samples)
+    for i in 0..n_samples {
+        base = i * d
+        z = m.bias + f64_dot(x, base, m.weights, 0, d)
+        if (z - z) != 0.0 {
+            fail "ml_logistic_predict_proba: logit overflow"
+        }
+        push(out, math_sigmoid(z))
+    }
+    return out
+}
+
+fn ml_logistic_predict(m: LogisticModel, x: [float], n_samples: int, threshold: float)[int] ! str {
+    if (not _ml_is_finite(threshold)) or ((threshold < 0.0) or (threshold > 1.0)) {
+        fail "ml_logistic_predict: threshold must be in [0.0, 1.0]"
+    }
+    probs = try ml_logistic_predict_proba(m, x, n_samples)
+    out: [int] = seq_new(n_samples)
+    for i in 0..n_samples {
+        if probs[i] >= threshold {
+            push(out, 1)
+        } else {
+            push(out, 0)
+        }
+    }
+    return out
+}
+
+record KMeansModel {
+    centroids: [float]
+    k: int
+    n_dims: int
+    inertia: float
+    iters: int
+}
+
+pure fn _ml_sq_dist_rows(a: [float], off_a: int, b: [float], off_b: int, d: int) float {
+    return f64_l2_sq(a, off_a, b, off_b, d)
+}
+
+fn ml_kmeans_fit(x: [float], n_samples: int, n_dims: int, k: int, max_iters: int, seed: int) KMeansModel ! str {
+    if not _ml_check_matrix(x, n_samples, n_dims) {
+        fail "ml_kmeans_fit: invalid x shape or non-finite input"
+    }
+    if (k <= 0) or (k > n_samples) {
+        fail "ml_kmeans_fit: k must be in [1, n_samples]"
+    }
+    if max_iters <= 0 {
+        fail "ml_kmeans_fit: max_iters must be > 0"
+    }
+    k_dims = _ml_safe_mul(k, n_dims)
+    if k_dims <= 0 {
+        fail "ml_kmeans_fit: centroid buffer size overflow"
+    }
+    centroids = _ml_zeros_f(k_dims)
+    rng = _ml_rng_seed(seed)
+
+    # 1. Deterministic k-means++ seeding
+    rng = _ml_rng_next(rng)
+    c0 = _ml_rng_int_bound(rng, n_samples)
+    for j in 0..n_dims {
+        centroids[j] = x[(c0 * n_dims) + j]
+    }
+    min_d2: [float] = seq_new(n_samples)
+    for i in 0..n_samples {
+        d2 = _ml_sq_dist_rows(x, i * n_dims, centroids, 0, n_dims)
+        if not _ml_is_finite(d2) {
+            fail "ml_kmeans_fit: squared distance overflow"
+        }
+        push(min_d2, d2)
+    }
+    for c in 1..k {
+        total_d2 = 0.0
+        for i in 0..n_samples {
+            total_d2 = total_d2 + min_d2[i]
+        }
+        chosen = 0
+        if (not _ml_is_finite(total_d2)) or (total_d2 <= 0.0) {
+            rng = _ml_rng_next(rng)
+            chosen = _ml_rng_int_bound(rng, n_samples)
+        } else {
+            rng = _ml_rng_next(rng)
+            target = _ml_rng_f01(rng) * total_d2
+            cum = 0.0
+            chosen = n_samples - 1
+            for i in 0..n_samples {
+                cum = cum + min_d2[i]
+                if cum >= target {
+                    chosen = i
+                    break
+                }
+            }
+        }
+        c_off = c * n_dims
+        x_off = chosen * n_dims
+        for j in 0..n_dims {
+            centroids[c_off + j] = x[x_off + j]
+        }
+        for i in 0..n_samples {
+            d2 = _ml_sq_dist_rows(x, i * n_dims, centroids, c_off, n_dims)
+            if not _ml_is_finite(d2) {
+                fail "ml_kmeans_fit: squared distance overflow"
+            }
+            if d2 < min_d2[i] {
+                min_d2[i] = d2
+            }
+        }
+    }
+
+    # 2. Lloyd iterations with empty-cluster recovery
+    assign: [int] = seq_new(n_samples)
+    for i in 0..n_samples {
+        push(assign, -1)
+    }
+    sums = _ml_zeros_f(k_dims)
+    counts = _ml_zeros_i(k)
+    iters = 0
+    for it in 0..max_iters {
+        iters = it + 1
+        changed = false
+        for i in 0..k_dims {
+            sums[i] = 0.0
+        }
+        for c in 0..k {
+            counts[c] = 0
+        }
+        for i in 0..n_samples {
+            x_off = i * n_dims
+            best_c = 0
+            best_d2 = _ml_sq_dist_rows(x, x_off, centroids, 0, n_dims)
+            if (best_d2 - best_d2) != 0.0 {
+                fail "ml_kmeans_fit: squared distance overflow"
+            }
+            for c in 1..k {
+                d2 = _ml_sq_dist_rows(x, x_off, centroids, c * n_dims, n_dims)
+                if (d2 - d2) != 0.0 {
+                    fail "ml_kmeans_fit: squared distance overflow"
+                }
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_c = c
+                }
+            }
+            min_d2[i] = best_d2
+            if assign[i] != best_c {
+                assign[i] = best_c
+                changed = true
+            }
+            counts[best_c] = counts[best_c] + 1
+            s_off = best_c * n_dims
+            f64_axpy(sums, s_off, x, x_off, 1.0, n_dims)
+        }
+        for c in 0..k {
+            c_off = c * n_dims
+            cnt = counts[c]
+            if cnt == 0 {
+                # Recover empty cluster by placing it at the worst-represented point
+                far_i = 0
+                far_d2 = min_d2[0]
+                for i in 1..n_samples {
+                    if min_d2[i] > far_d2 {
+                        far_d2 = min_d2[i]
+                        far_i = i
+                    }
+                }
+                min_d2[far_i] = -1.0
+                f_off = far_i * n_dims
+                for j in 0..n_dims {
+                    centroids[c_off + j] = x[f_off + j]
+                }
+                changed = true
+            } else {
+                inv_c = 1.0 / (cnt as float)
+                overflowed = false
+                for j in 0..n_dims {
+                    cv = sums[c_off + j] * inv_c
+                    if (cv - cv) != 0.0 {
+                        overflowed = true
+                        break
+                    }
+                    centroids[c_off + j] = cv
+                }
+                if overflowed {
+                    # Overflow-safe Welford incremental mean fallback for extreme-magnitude points
+                    for j in 0..n_dims {
+                        centroids[c_off + j] = 0.0
+                    }
+                    seen_c = 0
+                    for i in 0..n_samples {
+                        if assign[i] == c {
+                            seen_c += 1
+                            inv_s = 1.0 / (seen_c as float)
+                            x_off = i * n_dims
+                            for j in 0..n_dims {
+                                cur_m = centroids[c_off + j]
+                                centroids[c_off + j] = cur_m + ((x[x_off + j] - cur_m) * inv_s)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (not changed) and (it > 0) {
+            break
+        }
+    }
+
+    # Final exact inertia with final centroids
+    inertia = 0.0
+    for i in 0..n_samples {
+        x_off = i * n_dims
+        best_d2 = _ml_sq_dist_rows(x, x_off, centroids, 0, n_dims)
+        if (best_d2 - best_d2) != 0.0 {
+            fail "ml_kmeans_fit: squared distance overflow"
+        }
+        for c in 1..k {
+            d2 = _ml_sq_dist_rows(x, x_off, centroids, c * n_dims, n_dims)
+            if (d2 - d2) != 0.0 {
+                fail "ml_kmeans_fit: squared distance overflow"
+            }
+            if d2 < best_d2 {
+                best_d2 = d2
+            }
+        }
+        inertia = inertia + best_d2
+    }
+    if not _ml_is_finite(inertia) {
+        fail "ml_kmeans_fit: non-finite inertia"
+    }
+    return KMeansModel(centroids: centroids, k: k, n_dims: n_dims, inertia: inertia, iters: iters)
+}
+
+fn ml_kmeans_predict(m: KMeansModel, x: [float], n_samples: int)[int] ! str {
+    if (m.k <= 0) or ((m.n_dims <= 0) or (not _ml_check_matrix(m.centroids, m.k, m.n_dims))) {
+        fail "ml_kmeans_predict: invalid KMeansModel state"
+    }
+    if not _ml_check_matrix(x, n_samples, m.n_dims) {
+        fail "ml_kmeans_predict: invalid x shape or non-finite input"
+    }
+    out: [int] = seq_new(n_samples)
+    for i in 0..n_samples {
+        x_off = i * m.n_dims
+        best_c = 0
+        best_d2 = _ml_sq_dist_rows(x, x_off, m.centroids, 0, m.n_dims)
+        if (best_d2 - best_d2) != 0.0 {
+            fail "ml_kmeans_predict: squared distance overflow"
+        }
+        for c in 1..m.k {
+            d2 = _ml_sq_dist_rows(x, x_off, m.centroids, c * m.n_dims, m.n_dims)
+            if (d2 - d2) != 0.0 {
+                fail "ml_kmeans_predict: squared distance overflow"
+            }
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_c = c
+            }
+        }
+        push(out, best_c)
+    }
+    return out
+}
+
+fn ml_knn_predict_class(x_train: [float], y_train: [int], n_train: int, n_dims: int, x_query: [float], n_query: int, k: int, n_classes: int)[int] ! str {
+    if not _ml_check_matrix(x_train, n_train, n_dims) {
+        fail "ml_knn_predict_class: invalid x_train shape or non-finite input"
+    }
+    if not _ml_check_matrix(x_query, n_query, n_dims) {
+        fail "ml_knn_predict_class: invalid x_query shape or non-finite input"
+    }
+    if (n_classes <= 0) or (len(y_train) != n_train) {
+        fail "ml_knn_predict_class: invalid y_train length or n_classes"
+    }
+    if (k <= 0) or (k > n_train) {
+        fail "ml_knn_predict_class: k must be in [1, n_train]"
+    }
+    for i in 0..n_train {
+        if (y_train[i] < 0) or (y_train[i] >= n_classes) {
+            fail "ml_knn_predict_class: y_train label out of [0, n_classes)"
+        }
+    }
+    best_d = _ml_zeros_f(k)
+    best_l = _ml_zeros_i(k)
+    votes = _ml_zeros_i(n_classes)
+    out: [int] = seq_new(n_query)
+    inf_v = math_inf()
+    for q in 0..n_query {
+        q_off = q * n_dims
+        for t in 0..k {
+            best_d[t] = inf_v
+            best_l[t] = 0
+        }
+        for i in 0..n_train {
+            d2 = _ml_sq_dist_rows(x_query, q_off, x_train, i * n_dims, n_dims)
+            if not _ml_is_finite(d2) {
+                fail "ml_knn_predict_class: squared distance overflow"
+            }
+            if d2 < best_d[k - 1] {
+                pos = k - 1
+                for (pos > 0) and (d2 < best_d[pos - 1]) {
+                    best_d[pos] = best_d[pos - 1]
+                    best_l[pos] = best_l[pos - 1]
+                    pos -= 1
+                }
+                best_d[pos] = d2
+                best_l[pos] = y_train[i]
+            }
+        }
+        for c in 0..n_classes {
+            votes[c] = 0
+        }
+        for t in 0..k {
+            lbl = best_l[t]
+            votes[lbl] = votes[lbl] + 1
+        }
+        win_c = 0
+        win_v = votes[0]
+        for c in 1..n_classes {
+            if votes[c] > win_v {
+                win_v = votes[c]
+                win_c = c
+            }
+        }
+        push(out, win_c)
+    }
+    return out
+}
+
+record DecisionTree {
+    feat: [int]
+    thresh: [float]
+    left: [int]
+    right: [int]
+    leaf_class: [int]
+    n_features: int
+    n_classes: int
+}
+
+fn _ml_tree_sift_down(vals: [float], lbls: [int], start: int, end_i: int) {
+    root = start
+    for ((root * 2) + 1) <= end_i {
+        child = (root * 2) + 1
+        swap_i = root
+        if vals[swap_i] < vals[child] {
+            swap_i = child
+        }
+        if ((child + 1) <= end_i) and (vals[swap_i] < vals[child + 1]) {
+            swap_i = child + 1
+        }
+        if swap_i == root {
+            return
+        }
+        tv = vals[root]
+        vals[root] = vals[swap_i]
+        vals[swap_i] = tv
+        tl = lbls[root]
+        lbls[root] = lbls[swap_i]
+        lbls[swap_i] = tl
+        root = swap_i
+    }
+}
+
+fn _ml_tree_heapsort(vals: [float], lbls: [int], m: int) {
+    if m <= 1 {
+        return
+    }
+    start = (m / 2) - 1
+    for start >= 0 {
+        _ml_tree_sift_down(vals, lbls, start, m - 1)
+        start -= 1
+    }
+    end_i = m - 1
+    for end_i > 0 {
+        tv = vals[end_i]
+        vals[end_i] = vals[0]
+        vals[0] = tv
+        tl = lbls[end_i]
+        lbls[end_i] = lbls[0]
+        lbls[0] = tl
+        end_i -= 1
+        _ml_tree_sift_down(vals, lbls, 0, end_i)
+    }
+}
+
+fn ml_tree_fit(x: [float], n_samples: int, n_features: int, y: [int], n_classes: int, max_depth: int, min_samples_split: int) DecisionTree ! str {
+    if not _ml_check_matrix(x, n_samples, n_features) {
+        fail "ml_tree_fit: invalid x shape or non-finite input"
+    }
+    if (n_classes <= 0) or (len(y) != n_samples) {
+        fail "ml_tree_fit: invalid y length or n_classes"
+    }
+    for i in 0..n_samples {
+        if (y[i] < 0) or (y[i] >= n_classes) {
+            fail "ml_tree_fit: label out of [0, n_classes)"
+        }
+    }
+    if (max_depth < 0) or (max_depth > 16) {
+        fail "ml_tree_fit: max_depth must be in [0, 16]"
+    }
+    if min_samples_split < 2 {
+        fail "ml_tree_fit: min_samples_split must be >= 2"
+    }
+
+    # Flat node arrays (root is node 0)
+    t_feat: [int] = seq_new(64)
+    t_thresh: [float] = seq_new(64)
+    t_left: [int] = seq_new(64)
+    t_right: [int] = seq_new(64)
+    t_leaf: [int] = seq_new(64)
+    push(t_feat, -1)
+    push(t_thresh, 0.0)
+    push(t_left, -1)
+    push(t_right, -1)
+    push(t_leaf, 0)
+
+    # Sample index array partitioned in-place by DFS stack
+    order: [int] = seq_new(n_samples)
+    for i in 0..n_samples {
+        push(order, i)
+    }
+
+    # Reusable scratch buffers (zero per-node allocation!)
+    vals = _ml_zeros_f(n_samples)
+    lbls = _ml_zeros_i(n_samples)
+    cc = _ml_zeros_i(n_classes)
+    lc = _ml_zeros_i(n_classes)
+    rc = _ml_zeros_i(n_classes)
+
+    # Explicit DFS stack (max depth 16 -> max active stack size <= 34)
+    stk_node = _ml_zeros_i(64)
+    stk_depth = _ml_zeros_i(64)
+    stk_lo = _ml_zeros_i(64)
+    stk_hi = _ml_zeros_i(64)
+    stk_top = 1
+    stk_node[0] = 0
+    stk_depth[0] = 0
+    stk_lo[0] = 0
+    stk_hi[0] = n_samples
+
+    for stk_top > 0 {
+        stk_top -= 1
+        nid = stk_node[stk_top]
+        depth = stk_depth[stk_top]
+        lo = stk_lo[stk_top]
+        hi = stk_hi[stk_top]
+        cnt = hi - lo
+
+        for c in 0..n_classes {
+            cc[c] = 0
+        }
+        for i in lo..hi {
+            lbl = y[order[i]]
+            cc[lbl] = cc[lbl] + 1
+        }
+        maj_c = 0
+        maj_cnt = cc[0]
+        sq_total = cc[0] * cc[0]
+        for c in 1..n_classes {
+            if cc[c] > maj_cnt {
+                maj_cnt = cc[c]
+                maj_c = c
+            }
+            sq_total = sq_total + (cc[c] * cc[c])
+        }
+        t_leaf[nid] = maj_c
+        parent_gini = 1.0 - ((sq_total as float) / ((cnt * cnt) as float))
+        if ((depth >= max_depth) or (cnt < min_samples_split)) or (parent_gini <= 0.0) {
+            continue
+        }
+
+        best_gini = parent_gini
+        best_feat = -1
+        best_thresh = 0.0
+        fb_feat = -1
+        fb_thresh = 0.0
+        fb_imbal = cnt + 1
+        fcnt = cnt as float
+        for f in 0..n_features {
+            for i in 0..cnt {
+                s_idx = order[lo + i]
+                vals[i] = x[(s_idx * n_features) + f]
+                lbls[i] = y[s_idx]
+            }
+            _ml_tree_heapsort(vals, lbls, cnt)
+            for c in 0..n_classes {
+                lc[c] = 0
+                rc[c] = cc[c]
+            }
+            sq_l = 0
+            sq_r = sq_total
+            for i in 0..(cnt - 1) {
+                cl = lbls[i]
+                sq_l = sq_l + ((2 * lc[cl]) + 1)
+                lc[cl] = lc[cl] + 1
+                rc[cl] = rc[cl] - 1
+                sq_r = sq_r - ((2 * rc[cl]) + 1)
+                if vals[i] < vals[i + 1] {
+                    n_l = i + 1
+                    n_r = cnt - n_l
+                    gl = 1.0 - ((sq_l as float) / ((n_l * n_l) as float))
+                    gr = 1.0 - ((sq_r as float) / ((n_r * n_r) as float))
+                    wg = (((n_l as float) * gl) + ((n_r as float) * gr)) / fcnt
+                    if wg < best_gini {
+                        best_gini = wg
+                        best_feat = f
+                        th = (vals[i] * 0.5) + (vals[i + 1] * 0.5)
+                        if th >= vals[i + 1] {
+                            th = vals[i]
+                        }
+                        best_thresh = th
+                    } elif (best_feat < 0) and ((depth + 1) < max_depth) {
+                        imbal = abs(n_l - n_r)
+                        if imbal < fb_imbal {
+                            fb_imbal = imbal
+                            fb_feat = f
+                            th = (vals[i] * 0.5) + (vals[i + 1] * 0.5)
+                            if th >= vals[i + 1] {
+                                th = vals[i]
+                            }
+                            fb_thresh = th
+                        }
+                    }
+                }
+            }
+        }
+        if best_feat < 0 {
+            if fb_feat < 0 {
+                continue
+            }
+            best_feat = fb_feat
+            best_thresh = fb_thresh
+        }
+
+        # In-place partition of order[lo..hi) around best_feat <= best_thresh
+        mid = lo
+        for i in lo..hi {
+            s_idx = order[i]
+            if x[(s_idx * n_features) + best_feat] <= best_thresh {
+                tmp = order[mid]
+                order[mid] = s_idx
+                order[i] = tmp
+                mid += 1
+            }
+        }
+        if (mid == lo) or (mid == hi) {
+            continue
+        }
+
+        l_id = len(t_feat)
+        push(t_feat, -1)
+        push(t_thresh, 0.0)
+        push(t_left, -1)
+        push(t_right, -1)
+        push(t_leaf, maj_c)
+
+        r_id = len(t_feat)
+        push(t_feat, -1)
+        push(t_thresh, 0.0)
+        push(t_left, -1)
+        push(t_right, -1)
+        push(t_leaf, maj_c)
+
+        t_feat[nid] = best_feat
+        t_thresh[nid] = best_thresh
+        t_left[nid] = l_id
+        t_right[nid] = r_id
+
+        stk_node[stk_top] = r_id
+        stk_depth[stk_top] = depth + 1
+        stk_lo[stk_top] = mid
+        stk_hi[stk_top] = hi
+        stk_top += 1
+
+        stk_node[stk_top] = l_id
+        stk_depth[stk_top] = depth + 1
+        stk_lo[stk_top] = lo
+        stk_hi[stk_top] = mid
+        stk_top += 1
+    }
+
+    return DecisionTree(feat: t_feat, thresh: t_thresh, left: t_left, right: t_right, leaf_class: t_leaf, n_features: n_features, n_classes: n_classes)
+}
+
+fn ml_tree_predict(tree: DecisionTree, x: [float], n_samples: int)[int] ! str {
+    n_nodes = len(tree.feat)
+    if (tree.n_features <= 0) or ((tree.n_classes <= 0) or (n_nodes == 0)) {
+        fail "ml_tree_predict: invalid DecisionTree metadata"
+    }
+    if ((len(tree.thresh) != n_nodes) or (len(tree.left) != n_nodes)) or ((len(tree.right) != n_nodes) or (len(tree.leaf_class) != n_nodes)) {
+        fail "ml_tree_predict: inconsistent DecisionTree node array lengths"
+    }
+    if not _ml_check_matrix(x, n_samples, tree.n_features) {
+        fail "ml_tree_predict: invalid x shape or non-finite input"
+    }
+    out: [int] = seq_new(n_samples)
+    d = tree.n_features
+    for i in 0..n_samples {
+        base = i * d
+        cur = 0
+        hops = 0
+        for tree.feat[cur] >= 0 {
+            hops += 1
+            if hops > n_nodes {
+                fail "ml_tree_predict: cyclic DecisionTree detected"
+            }
+            f = tree.feat[cur]
+            if f >= d {
+                fail "ml_tree_predict: split feature index out of bounds"
+            }
+            th = tree.thresh[cur]
+            if not _ml_is_finite(th) {
+                fail "ml_tree_predict: non-finite split threshold"
+            }
+            nxt = tree.right[cur]
+            if x[base + f] <= th {
+                nxt = tree.left[cur]
+            }
+            if (nxt < 0) or (nxt >= n_nodes) {
+                fail "ml_tree_predict: child node index out of bounds"
+            }
+            cur = nxt
+        }
+        lbl = tree.leaf_class[cur]
+        if (lbl < 0) or (lbl >= tree.n_classes) {
+            fail "ml_tree_predict: leaf class out of bounds"
+        }
+        push(out, lbl)
+    }
+    return out
+}
+
+# -----------------------------------------------------------------------------
+# 4. Evaluation Metrics
+# -----------------------------------------------------------------------------
+
+pure fn ml_mse(y_true: [float], y_pred: [float]) float ! str {
+    n = len(y_true)
+    if (n == 0) or (n != len(y_pred)) {
+        fail "ml_mse: empty or mismatched input lengths"
+    }
+    acc = 0.0
+    for i in 0..n {
+        vt = y_true[i]
+        vp = y_pred[i]
+        if (not _ml_is_finite(vt)) or (not _ml_is_finite(vp)) {
+            fail "ml_mse: non-finite input"
+        }
+        d = vt - vp
+        acc = acc + (d * d)
+    }
+    res = acc / (n as float)
+    if not _ml_is_finite(res) {
+        fail "ml_mse: numeric overflow"
+    }
+    return res
+}
+
+pure fn ml_rmse(y_true: [float], y_pred: [float]) float ! str {
+    n = len(y_true)
+    if (n == 0) or (n != len(y_pred)) {
+        fail "ml_rmse: empty or mismatched input lengths"
+    }
+    max_d = 0.0
+    for i in 0..n {
+        vt = y_true[i]
+        vp = y_pred[i]
+        if (not _ml_is_finite(vt)) or (not _ml_is_finite(vp)) {
+            fail "ml_rmse: non-finite input"
+        }
+        d = abs(vt - vp)
+        if not _ml_is_finite(d) {
+            fail "ml_rmse: difference overflow"
+        }
+        if d > max_d {
+            max_d = d
+        }
+    }
+    if max_d == 0.0 {
+        return 0.0
+    }
+    acc = 0.0
+    for i in 0..n {
+        u = (y_true[i] - y_pred[i]) / max_d
+        acc = acc + (u * u)
+    }
+    res = max_d * f64_sqrt(acc / (n as float))
+    if not _ml_is_finite(res) {
+        fail "ml_rmse: numeric overflow"
+    }
+    return res
+}
+
+pure fn ml_mae(y_true: [float], y_pred: [float]) float ! str {
+    n = len(y_true)
+    if (n == 0) or (n != len(y_pred)) {
+        fail "ml_mae: empty or mismatched input lengths"
+    }
+    acc = 0.0
+    for i in 0..n {
+        vt = y_true[i]
+        vp = y_pred[i]
+        if (not _ml_is_finite(vt)) or (not _ml_is_finite(vp)) {
+            fail "ml_mae: non-finite input"
+        }
+        acc = acc + abs(vt - vp)
+    }
+    res = acc / (n as float)
+    if not _ml_is_finite(res) {
+        fail "ml_mae: numeric overflow"
+    }
+    return res
+}
+
+pure fn ml_r2_score(y_true: [float], y_pred: [float]) float ! str {
+    n = len(y_true)
+    if (n == 0) or (n != len(y_pred)) {
+        fail "ml_r2_score: empty or mismatched input lengths"
+    }
+    if (not _ml_all_finite(y_true)) or (not _ml_all_finite(y_pred)) {
+        fail "ml_r2_score: non-finite input"
+    }
+    mu = try stats_mean(y_true)
+    ss_res = 0.0
+    ss_tot = 0.0
+    for i in 0..n {
+        dr = y_true[i] - y_pred[i]
+        dt = y_true[i] - mu
+        ss_res = ss_res + (dr * dr)
+        ss_tot = ss_tot + (dt * dt)
+    }
+    if not _ml_is_finite(ss_tot) {
+        fail "ml_r2_score: total sum overflow"
+    }
+    if ss_tot <= 0.0 {
+        fail "ml_r2_score: zero variance in y_true"
+    }
+    if not _ml_is_finite(ss_res) {
+        fail "ml_r2_score: residual sum overflow"
+    }
+    r2 = 1.0 - (ss_res / ss_tot)
+    if not _ml_is_finite(r2) {
+        fail "ml_r2_score: R2 overflow"
+    }
+    return r2
+}
+
+pure fn ml_accuracy(y_true: [int], y_pred: [int]) float ! str {
+    n = len(y_true)
+    if (n == 0) or (n != len(y_pred)) {
+        fail "ml_accuracy: empty or mismatched input lengths"
+    }
+    hits = 0
+    for i in 0..n {
+        if y_true[i] == y_pred[i] {
+            hits += 1
+        }
+    }
+    return (hits as float) / (n as float)
+}
+
+pure fn _ml_check_binary_pair(y_true: [int], y_pred: [int]) bool {
+    n = len(y_true)
+    if (n == 0) or (n != len(y_pred)) {
+        return false
+    }
+    for i in 0..n {
+        yt = y_true[i]
+        yp = y_pred[i]
+        if ((yt != 0) and (yt != 1)) or ((yp != 0) and (yp != 1)) {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn ml_precision_binary(y_true: [int], y_pred: [int]) float ! str {
+    if not _ml_check_binary_pair(y_true, y_pred) {
+        fail "ml_precision_binary: requires non-empty equal-length binary 0/1 labels"
+    }
+    n = len(y_true)
+    tp = 0
+    fp = 0
+    for i in 0..n {
+        if y_pred[i] == 1 {
+            if y_true[i] == 1 {
+                tp += 1
+            } else {
+                fp += 1
+            }
+        }
+    }
+    if (tp + fp) == 0 {
+        return 0.0
+    }
+    return (tp as float) / ((tp + fp) as float)
+}
+
+pure fn ml_recall_binary(y_true: [int], y_pred: [int]) float ! str {
+    if not _ml_check_binary_pair(y_true, y_pred) {
+        fail "ml_recall_binary: requires non-empty equal-length binary 0/1 labels"
+    }
+    n = len(y_true)
+    tp = 0
+    fn_c = 0
+    for i in 0..n {
+        if y_true[i] == 1 {
+            if y_pred[i] == 1 {
+                tp += 1
+            } else {
+                fn_c += 1
+            }
+        }
+    }
+    if (tp + fn_c) == 0 {
+        return 0.0
+    }
+    return (tp as float) / ((tp + fn_c) as float)
+}
+
+pure fn ml_f1_binary(y_true: [int], y_pred: [int]) float ! str {
+    if not _ml_check_binary_pair(y_true, y_pred) {
+        fail "ml_f1_binary: requires non-empty equal-length binary 0/1 labels"
+    }
+    n = len(y_true)
+    tp = 0
+    fp = 0
+    fn_c = 0
+    for i in 0..n {
+        if y_pred[i] == 1 {
+            if y_true[i] == 1 {
+                tp += 1
+            } else {
+                fp += 1
+            }
+        } elif y_true[i] == 1 {
+            fn_c += 1
+        }
+    }
+    denom = ((2 * tp) + fp) + fn_c
+    if denom == 0 {
+        return 0.0
+    }
+    return ((2 * tp) as float) / (denom as float)
+}
+
+fn ml_confusion_matrix(y_true: [int], y_pred: [int], n_classes: int)[int] ! str {
+    n = len(y_true)
+    if (n == 0) or (n != len(y_pred)) {
+        fail "ml_confusion_matrix: empty or mismatched input lengths"
+    }
+    total = _ml_safe_mul(n_classes, n_classes)
+    if total <= 0 {
+        fail "ml_confusion_matrix: n_classes must be > 0"
+    }
+    cm = _ml_zeros_i(total)
+    for i in 0..n {
+        yt = y_true[i]
+        yp = y_pred[i]
+        if ((yt < 0) or (yt >= n_classes)) or ((yp < 0) or (yp >= n_classes)) {
+            fail "ml_confusion_matrix: label out of [0, n_classes)"
+        }
+        idx = (yt * n_classes) + yp
+        cm[idx] = cm[idx] + 1
+    }
+    return cm
+}
+
+pure fn ml_cross_entropy_loss(probs: [float], targets: [int], batch: int, n_classes: int) float ! str {
+    if not _ml_check_matrix(probs, batch, n_classes) {
+        fail "ml_cross_entropy_loss: invalid probs shape or non-finite input"
+    }
+    if len(targets) != batch {
+        fail "ml_cross_entropy_loss: targets length must equal batch"
+    }
+    for i in 0..len(probs) {
+        if (probs[i] < 0.0) or (probs[i] > 1.000001) {
+            fail "ml_cross_entropy_loss: probability out of [0.0, 1.0]"
+        }
+    }
+    eps = 0.000000000000001
+    total = 0.0
+    for b in 0..batch {
+        t = targets[b]
+        if (t < 0) or (t >= n_classes) {
+            fail "ml_cross_entropy_loss: target class out of [0, n_classes)"
+        }
+        p = probs[(b * n_classes) + t]
+        if p < eps {
+            p = eps
+        }
+        if p > 1.0 {
+            p = 1.0
+        }
+        total = total - math_ln(p)
+    }
+    return total / (batch as float)
+}
+
+# -----------------------------------------------------------------------------
+# 5. Differentiable Layers (Exact Forward + Backward for Pre-Training)
+# -----------------------------------------------------------------------------
+
+fn ml_linear_forward(x: [float], w: [float], b: [float], batch: int, in_d: int, out_d: int)[float] ! str {
+    if (not _ml_check_matrix(x, batch, in_d)) or (not _ml_check_matrix(w, in_d, out_d)) {
+        fail "ml_linear_forward: invalid x/w shape or non-finite input"
+    }
+    if (len(b) != out_d) or (not _ml_all_finite(b)) {
+        fail "ml_linear_forward: invalid bias shape or non-finite bias"
+    }
+    total = _ml_safe_mul(batch, out_d)
+    if total <= 0 {
+        fail "ml_linear_forward: output size overflow"
+    }
+    out = _ml_zeros_f(total)
+    f64_gemm(x, w, out, batch, in_d, out_d, 0, 0, 0)
+    for n in 0..batch {
+        f64_axpy(out, n * out_d, b, 0, 1.0, out_d)
+    }
+    if not _ml_all_finite(out) {
+        fail "ml_linear_forward: output overflow"
+    }
+    return out
+}
+
+fn ml_linear_backward(x: [float], w: [float], dout: [float], batch: int, in_d: int, out_d: int, dx: [float], dw: [float], db: [float]) bool ! str {
+    if (not _ml_check_matrix(x, batch, in_d)) or ((not _ml_check_matrix(w, in_d, out_d)) or (not _ml_check_matrix(dout, batch, out_d))) {
+        fail "ml_linear_backward: invalid x/w/dout shape or non-finite input"
+    }
+    if (len(dx) != (batch * in_d)) or ((len(dw) != (in_d * out_d)) or (len(db) != out_d)) {
+        fail "ml_linear_backward: mismatched dx/dw/db output buffer sizes"
+    }
+    for o in 0..out_d {
+        db[o] = 0.0
+    }
+    for n in 0..batch {
+        f64_axpy(db, 0, dout, n * out_d, 1.0, out_d)
+    }
+    f64_gemm(dout, w, dx, batch, out_d, in_d, 0, 1, 0)
+    f64_gemm(x, dout, dw, in_d, batch, out_d, 1, 0, 0)
+    if (not _ml_all_finite(dx)) or ((not _ml_all_finite(dw)) or (not _ml_all_finite(db))) {
+        fail "ml_linear_backward: gradient overflow"
+    }
+    return true
+}
+
+fn ml_relu_forward(x: [float])[float] {
+    n = len(x)
+    out: [float] = seq_new(n)
+    for i in 0..n {
+        v = x[i]
+        if v != v {
+            push(out, v)
+        } elif v > 0.0 {
+            push(out, v)
+        } else {
+            push(out, 0.0)
+        }
+    }
+    return out
+}
+
+fn ml_relu_backward(x: [float], dout: [float])[float] ! str {
+    n = len(x)
+    if (n == 0) or (n != len(dout)) {
+        fail "ml_relu_backward: empty or mismatched input lengths"
+    }
+    if (not _ml_all_finite(x)) or (not _ml_all_finite(dout)) {
+        fail "ml_relu_backward: non-finite input"
+    }
+    out: [float] = seq_new(n)
+    for i in 0..n {
+        if x[i] > 0.0 {
+            push(out, dout[i])
+        } else {
+            push(out, 0.0)
+        }
+    }
+    return out
+}
+
+fn ml_gelu_forward(x: [float])[float] {
+    n = len(x)
+    out: [float] = seq_new(n)
+    c = 0.7978845608028654
+    k = 0.044715
+    for i in 0..n {
+        v = x[i]
+        if v != v {
+            push(out, v)
+        } elif v > 30.0 {
+            push(out, v)
+        } elif v < -30.0 {
+            push(out, 0.0)
+        } else {
+            v3 = (v * v) * v
+            u = c * (v + (k * v3))
+            push(out, (0.5 * v) * (1.0 + math_tanh(u)))
+        }
+    }
+    return out
+}
+
+fn ml_gelu_backward(x: [float], dout: [float])[float] ! str {
+    n = len(x)
+    if (n == 0) or (n != len(dout)) {
+        fail "ml_gelu_backward: empty or mismatched input lengths"
+    }
+    if (not _ml_all_finite(x)) or (not _ml_all_finite(dout)) {
+        fail "ml_gelu_backward: non-finite input"
+    }
+    out: [float] = seq_new(n)
+    c = 0.7978845608028654
+    k = 0.044715
+    k3 = 0.134145
+    for i in 0..n {
+        v = x[i]
+        g = 0.0
+        if v > 30.0 {
+            g = 1.0
+        } elif v < -30.0 {
+            g = 0.0
+        } else {
+            v2 = v * v
+            u = c * (v + ((k * v2) * v))
+            t = math_tanh(u)
+            sech2 = 1.0 - (t * t)
+            du = c * (1.0 + (k3 * v2))
+            g = (0.5 * (1.0 + t)) + (((0.5 * v) * sech2) * du)
+        }
+        push(out, dout[i] * g)
+    }
+    return out
+}
+
+fn ml_silu_forward(x: [float])[float] {
+    n = len(x)
+    out: [float] = seq_new(n)
+    for i in 0..n {
+        v = x[i]
+        if v != v {
+            push(out, v)
+        } elif v > 40.0 {
+            push(out, v)
+        } elif v < -40.0 {
+            push(out, 0.0)
+        } else {
+            push(out, v * math_sigmoid(v))
+        }
+    }
+    return out
+}
+
+fn ml_silu_backward(x: [float], dout: [float])[float] ! str {
+    n = len(x)
+    if (n == 0) or (n != len(dout)) {
+        fail "ml_silu_backward: empty or mismatched input lengths"
+    }
+    if (not _ml_all_finite(x)) or (not _ml_all_finite(dout)) {
+        fail "ml_silu_backward: non-finite input"
+    }
+    out: [float] = seq_new(n)
+    for i in 0..n {
+        v = x[i]
+        g = 0.0
+        if v > 40.0 {
+            g = 1.0
+        } elif v < -40.0 {
+            g = 0.0
+        } else {
+            s = math_sigmoid(v)
+            g = s * (1.0 + (v * (1.0 - s)))
+        }
+        push(out, dout[i] * g)
+    }
+    return out
+}
+
+fn ml_rmsnorm_forward(x: [float], weight: [float], batch: int, dim: int, eps: float)[float] ! str {
+    if not _ml_check_matrix(x, batch, dim) {
+        fail "ml_rmsnorm_forward: invalid x shape or non-finite input"
+    }
+    if (len(weight) != dim) or (not _ml_all_finite(weight)) {
+        fail "ml_rmsnorm_forward: invalid weight length or non-finite weight"
+    }
+    if (not _ml_is_finite(eps)) or (eps <= 0.0) {
+        fail "ml_rmsnorm_forward: eps must be finite and > 0"
+    }
+    out: [float] = seq_new(batch * dim)
+    inv_d = 1.0 / (dim as float)
+    p32 = 4294967296.0
+    p64 = p32 * p32
+    p128 = p64 * p64
+    p256 = p128 * p128
+    scale_thresh = ((p256 * p128) * p64) * (p32 * 65536.0)
+    for r in 0..batch {
+        off = r * dim
+        max_abs = 0.0
+        for d in 0..dim {
+            av = abs(x[off + d])
+            if av > max_abs {
+                max_abs = av
+            }
+        }
+        use_scaled = max_abs > scale_thresh
+        ss = 0.0
+        if not use_scaled {
+            ss = f64_dot(x, off, x, off, dim)
+            if (ss - ss) != 0.0 {
+                use_scaled = true
+            }
+        }
+        if use_scaled {
+            ss_s = 0.0
+            for d in 0..dim {
+                u = x[off + d] / max_abs
+                ss_s = ss_s + (u * u)
+            }
+            eps_s = (eps / max_abs) / max_abs
+            inv_rms_s = 1.0 / f64_sqrt((ss_s * inv_d) + eps_s)
+            if not _ml_is_finite(inv_rms_s) {
+                fail "ml_rmsnorm_forward: non-finite inv_rms"
+            }
+            for d in 0..dim {
+                y = ((x[off + d] / max_abs) * inv_rms_s) * weight[d]
+                if not _ml_is_finite(y) {
+                    fail "ml_rmsnorm_forward: output overflow"
+                }
+                push(out, y)
+            }
+        } else {
+            inv_rms = 1.0 / f64_sqrt((ss * inv_d) + eps)
+            if not _ml_is_finite(inv_rms) {
+                fail "ml_rmsnorm_forward: non-finite inv_rms"
+            }
+            for d in 0..dim {
+                y = (x[off + d] * inv_rms) * weight[d]
+                if not _ml_is_finite(y) {
+                    fail "ml_rmsnorm_forward: output overflow"
+                }
+                push(out, y)
+            }
+        }
+    }
+    return out
+}
+
+fn ml_rmsnorm_backward(x: [float], weight: [float], dout: [float], batch: int, dim: int, eps: float, dx: [float], dweight: [float]) bool ! str {
+    if (not _ml_check_matrix(x, batch, dim)) or (not _ml_check_matrix(dout, batch, dim)) {
+        fail "ml_rmsnorm_backward: invalid x/dout shape or non-finite input"
+    }
+    if (len(weight) != dim) or (not _ml_all_finite(weight)) {
+        fail "ml_rmsnorm_backward: invalid weight length or non-finite weight"
+    }
+    if (not _ml_is_finite(eps)) or (eps <= 0.0) {
+        fail "ml_rmsnorm_backward: eps must be finite and > 0"
+    }
+    if (len(dx) != (batch * dim)) or (len(dweight) != dim) {
+        fail "ml_rmsnorm_backward: mismatched dx/dweight output buffer sizes"
+    }
+    dx_tmp = _ml_zeros_f(batch * dim)
+    dw_tmp = _ml_zeros_f(dim)
+    inv_d = 1.0 / (dim as float)
+    p32 = 4294967296.0
+    p64 = p32 * p32
+    p128 = p64 * p64
+    p256 = p128 * p128
+    scale_thresh = ((p256 * p128) * p64) * (p32 * 65536.0)
+    for r in 0..batch {
+        off = r * dim
+        max_abs = 0.0
+        for d in 0..dim {
+            av = abs(x[off + d])
+            if av > max_abs {
+                max_abs = av
+            }
+        }
+        use_scaled = max_abs > scale_thresh
+        ss = 0.0
+        if not use_scaled {
+            ss = f64_dot(x, off, x, off, dim)
+            if (ss - ss) != 0.0 {
+                use_scaled = true
+            }
+        }
+        if use_scaled {
+            ss_s = 0.0
+            for d in 0..dim {
+                u = x[off + d] / max_abs
+                ss_s = ss_s + (u * u)
+            }
+            eps_s = (eps / max_abs) / max_abs
+            inv_rms_s = 1.0 / f64_sqrt((ss_s * inv_d) + eps_s)
+            if not _ml_is_finite(inv_rms_s) {
+                fail "ml_rmsnorm_backward: non-finite inv_rms"
+            }
+            dot_norm = 0.0
+            for d in 0..dim {
+                x_norm = (x[off + d] / max_abs) * inv_rms_s
+                gv = dout[off + d]
+                dw_tmp[d] = dw_tmp[d] + (gv * x_norm)
+                dot_norm = dot_norm + ((gv * weight[d]) * x_norm)
+            }
+            if not _ml_is_finite(dot_norm) {
+                fail "ml_rmsnorm_backward: dot product overflow"
+            }
+            coeff = dot_norm * inv_d
+            for d in 0..dim {
+                x_norm = (x[off + d] / max_abs) * inv_rms_s
+                dx_v = (((dout[off + d] * weight[d]) - (x_norm * coeff)) * inv_rms_s) / max_abs
+                if not _ml_is_finite(dx_v) {
+                    fail "ml_rmsnorm_backward: non-finite dx output"
+                }
+                dx_tmp[off + d] = dx_v
+            }
+        } else {
+            inv_rms = 1.0 / f64_sqrt((ss * inv_d) + eps)
+            if not _ml_is_finite(inv_rms) {
+                fail "ml_rmsnorm_backward: non-finite inv_rms"
+            }
+            dot_norm = 0.0
+            for d in 0..dim {
+                x_norm = x[off + d] * inv_rms
+                gv = dout[off + d]
+                dw_tmp[d] = dw_tmp[d] + (gv * x_norm)
+                dot_norm = dot_norm + ((gv * weight[d]) * x_norm)
+            }
+            if not _ml_is_finite(dot_norm) {
+                fail "ml_rmsnorm_backward: dot product overflow"
+            }
+            coeff = dot_norm * inv_d
+            for d in 0..dim {
+                x_norm = x[off + d] * inv_rms
+                dx_v = inv_rms * ((dout[off + d] * weight[d]) - (x_norm * coeff))
+                if not _ml_is_finite(dx_v) {
+                    fail "ml_rmsnorm_backward: non-finite dx output"
+                }
+                dx_tmp[off + d] = dx_v
+            }
+        }
+    }
+    if not _ml_all_finite(dw_tmp) {
+        fail "ml_rmsnorm_backward: non-finite dweight output"
+    }
+    for i in 0..(batch * dim) {
+        dx[i] = dx_tmp[i]
+    }
+    for d in 0..dim {
+        dweight[d] = dw_tmp[d]
+    }
+    return true
+}
+
+fn ml_softmax_ce_forward_backward(logits: [float], targets: [int], batch: int, vocab: int, dlogits: [float]) float ! str {
+    if not _ml_check_matrix(logits, batch, vocab) {
+        fail "ml_softmax_ce_forward_backward: invalid logits shape or non-finite input"
+    }
+    if (len(targets) != batch) or (len(dlogits) != (batch * vocab)) {
+        fail "ml_softmax_ce_forward_backward: mismatched targets or dlogits length"
+    }
+    for b in 0..batch {
+        if (targets[b] < 0) or (targets[b] >= vocab) {
+            fail "ml_softmax_ce_forward_backward: target class out of [0, vocab)"
+        }
+    }
+    total_elems = batch * vocab
+    tmp_dl = _ml_zeros_f(total_elems)
+    inv_b = 1.0 / (batch as float)
+    total_loss = 0.0
+    for b in 0..batch {
+        off = b * vocab
+        max_v = logits[off]
+        for v in 1..vocab {
+            lv = logits[off + v]
+            if lv > max_v {
+                max_v = lv
+            }
+        }
+        sum_e = 0.0
+        for v in 0..vocab {
+            ev = math_exp(logits[off + v] - max_v)
+            tmp_dl[off + v] = ev
+            sum_e = sum_e + ev
+        }
+        t = targets[b]
+        loss_b = (max_v - logits[off + t]) + math_ln(sum_e)
+        if not _ml_is_finite(loss_b) {
+            fail "ml_softmax_ce_forward_backward: loss overflow"
+        }
+        total_loss = total_loss + loss_b
+        if not _ml_is_finite(total_loss) {
+            fail "ml_softmax_ce_forward_backward: total loss overflow"
+        }
+        inv_sum = 1.0 / sum_e
+        for v in 0..vocab {
+            p = tmp_dl[off + v] * inv_sum
+            if v == t {
+                p = p - 1.0
+            }
+            tmp_dl[off + v] = p * inv_b
+        }
+    }
+    out_loss = total_loss * inv_b
+    if not _ml_is_finite(out_loss) {
+        fail "ml_softmax_ce_forward_backward: output loss overflow"
+    }
+    for i in 0..total_elems {
+        dlogits[i] = tmp_dl[i]
+    }
+    return out_loss
+}
+
+# -----------------------------------------------------------------------------
+# 6. Post-Training: LoRA Adapter, DPO Alignment, Distributed Sync & Init
+# -----------------------------------------------------------------------------
+
+record LoraAdapter {
+    a: [float]
+    b: [float]
+    in_d: int
+    out_d: int
+    rank: int
+    alpha: float
+}
+
+pure fn _ml_check_lora(ad: LoraAdapter) bool {
+    if ((ad.in_d <= 0) or (ad.out_d <= 0)) or (ad.rank <= 0) {
+        return false
+    }
+    if (not _ml_is_finite(ad.alpha)) or (ad.alpha <= 0.0) {
+        return false
+    }
+    if (not _ml_check_matrix(ad.a, ad.in_d, ad.rank)) or (not _ml_check_matrix(ad.b, ad.rank, ad.out_d)) {
+        return false
+    }
+    return true
+}
+
+fn ml_lora_new(in_d: int, out_d: int, rank: int, alpha: float, seed: int) LoraAdapter ! str {
+    na = _ml_safe_mul(in_d, rank)
+    nb = _ml_safe_mul(rank, out_d)
+    nw = _ml_safe_mul(in_d, out_d)
+    if ((na <= 0) or (nb <= 0)) or (nw <= 0) {
+        fail "ml_lora_new: invalid dimensions or size overflow"
+    }
+    if (not _ml_is_finite(alpha)) or (alpha <= 0.0) {
+        fail "ml_lora_new: alpha must be finite and > 0"
+    }
+    a: [float] = seq_new(na)
+    std_a = 1.0 / f64_sqrt(in_d as float)
+    rng = _ml_rng_seed(seed)
+    for i in 0..na {
+        rng = _ml_rng_next(rng)
+        s1 = rng
+        rng = _ml_rng_next(rng)
+        s2 = rng
+        push(a, _ml_rng_normal(s1, s2) * std_a)
+    }
+    b = _ml_zeros_f(nb)
+    return LoraAdapter(a: a, b: b, in_d: in_d, out_d: out_d, rank: rank, alpha: alpha)
+}
+
+fn ml_lora_forward(ad: LoraAdapter, x: [float], batch: int)[float] ! str {
+    if not _ml_check_lora(ad) {
+        fail "ml_lora_forward: invalid LoraAdapter state"
+    }
+    if not _ml_check_matrix(x, batch, ad.in_d) {
+        fail "ml_lora_forward: invalid x shape or non-finite input"
+    }
+    nh = _ml_safe_mul(batch, ad.rank)
+    no = _ml_safe_mul(batch, ad.out_d)
+    if (nh <= 0) or (no <= 0) {
+        fail "ml_lora_forward: intermediate or output size overflow"
+    }
+    h = _ml_zeros_f(nh)
+    f64_gemm(x, ad.a, h, batch, ad.in_d, ad.rank, 0, 0, 0)
+    if not _ml_all_finite(h) {
+        fail "ml_lora_forward: intermediate overflow"
+    }
+    scale = ad.alpha / (ad.rank as float)
+    for i in 0..nh {
+        h[i] = h[i] * scale
+    }
+    out = _ml_zeros_f(no)
+    f64_gemm(h, ad.b, out, batch, ad.rank, ad.out_d, 0, 0, 0)
+    if not _ml_all_finite(out) {
+        fail "ml_lora_forward: output overflow"
+    }
+    return out
+}
+
+fn ml_lora_backward(ad: LoraAdapter, x: [float], dout: [float], batch: int, dx: [float], da: [float], db: [float]) bool ! str {
+    if not _ml_check_lora(ad) {
+        fail "ml_lora_backward: invalid LoraAdapter state"
+    }
+    if (not _ml_check_matrix(x, batch, ad.in_d)) or (not _ml_check_matrix(dout, batch, ad.out_d)) {
+        fail "ml_lora_backward: invalid x/dout shape or non-finite input"
+    }
+    if (len(dx) != (batch * ad.in_d)) or ((len(da) != (ad.in_d * ad.rank)) or (len(db) != (ad.rank * ad.out_d))) {
+        fail "ml_lora_backward: mismatched dx/da/db buffer sizes"
+    }
+    nh = _ml_safe_mul(batch, ad.rank)
+    if nh <= 0 {
+        fail "ml_lora_backward: intermediate size overflow"
+    }
+    h = _ml_zeros_f(nh)
+    dh = _ml_zeros_f(nh)
+    scale = ad.alpha / (ad.rank as float)
+
+    # 1. Recompute h = x @ A
+    f64_gemm(x, ad.a, h, batch, ad.in_d, ad.rank, 0, 0, 0)
+    if not _ml_all_finite(h) {
+        fail "ml_lora_backward: intermediate activation overflow"
+    }
+
+    # 2. dB = (scale * h)^T @ dout, dh = scale * (dout @ B^T)
+    for i in 0..nh {
+        h[i] = h[i] * scale
+    }
+    f64_gemm(h, dout, db, ad.rank, batch, ad.out_d, 1, 0, 0)
+    f64_gemm(dout, ad.b, dh, batch, ad.out_d, ad.rank, 0, 1, 0)
+    for i in 0..nh {
+        dh[i] = dh[i] * scale
+    }
+    if not _ml_all_finite(dh) {
+        fail "ml_lora_backward: intermediate gradient overflow"
+    }
+
+    # 3. dA = x^T @ dh, dx = dh @ A^T
+    f64_gemm(x, dh, da, ad.in_d, batch, ad.rank, 1, 0, 0)
+    f64_gemm(dh, ad.a, dx, batch, ad.rank, ad.in_d, 0, 1, 0)
+    if (not _ml_all_finite(dx)) or ((not _ml_all_finite(da)) or (not _ml_all_finite(db))) {
+        fail "ml_lora_backward: gradient overflow"
+    }
+    return true
+}
+
+fn ml_lora_merge(ad: LoraAdapter, base_w: [float])[float] ! str {
+    if not _ml_check_lora(ad) {
+        fail "ml_lora_merge: invalid LoraAdapter state"
+    }
+    if not _ml_check_matrix(base_w, ad.in_d, ad.out_d) {
+        fail "ml_lora_merge: invalid base_w shape or non-finite input"
+    }
+    scale = ad.alpha / (ad.rank as float)
+    nw = ad.in_d * ad.out_d
+    out: [float] = seq_new(nw)
+    for i in 0..nw {
+        push(out, base_w[i])
+    }
+    na = ad.in_d * ad.rank
+    a_sc: [float] = seq_new(na)
+    for i in 0..na {
+        push(a_sc, ad.a[i] * scale)
+    }
+    f64_gemm(a_sc, ad.b, out, ad.in_d, ad.rank, ad.out_d, 0, 0, 1)
+    if not _ml_all_finite(out) {
+        fail "ml_lora_merge: merged weight overflow"
+    }
+    return out
+}
+
+pure fn ml_dpo_loss(pi_chosen: float, pi_rejected: float, ref_chosen: float, ref_rejected: float, beta: float) float ! str {
+    if ((not _ml_is_finite(pi_chosen)) or (not _ml_is_finite(pi_rejected))) or ((not _ml_is_finite(ref_chosen)) or (not _ml_is_finite(ref_rejected))) {
+        fail "ml_dpo_loss: non-finite log-probability input"
+    }
+    if (not _ml_is_finite(beta)) or (beta <= 0.0) {
+        fail "ml_dpo_loss: beta must be finite and > 0"
+    }
+    margin = (pi_chosen - ref_chosen) - (pi_rejected - ref_rejected)
+    z = beta * margin
+    if not _ml_is_finite(z) {
+        fail "ml_dpo_loss: margin overflow"
+    }
+    return _ml_softplus(0.0 - z)
+}
+
+fn ml_dpo_grad(pi_chosen: float, pi_rejected: float, ref_chosen: float, ref_rejected: float, beta: float, out_grads: [float]) float ! str {
+    if ((not _ml_is_finite(pi_chosen)) or (not _ml_is_finite(pi_rejected))) or ((not _ml_is_finite(ref_chosen)) or (not _ml_is_finite(ref_rejected))) {
+        fail "ml_dpo_grad: non-finite log-probability input"
+    }
+    if (not _ml_is_finite(beta)) or (beta <= 0.0) {
+        fail "ml_dpo_grad: beta must be finite and > 0"
+    }
+    if len(out_grads) < 2 {
+        fail "ml_dpo_grad: out_grads must have length >= 2"
+    }
+    margin = (pi_chosen - ref_chosen) - (pi_rejected - ref_rejected)
+    z = beta * margin
+    if not _ml_is_finite(z) {
+        fail "ml_dpo_grad: margin overflow"
+    }
+    sig_neg = math_sigmoid(0.0 - z)
+    out_grads[0] = (0.0 - beta) * sig_neg
+    out_grads[1] = beta * sig_neg
+    return _ml_softplus(0.0 - z)
+}
+
+fn ml_allreduce_mean(worker_grads_flat: [float], n_workers: int, n_params: int)[float] ! str {
+    if not _ml_check_matrix(worker_grads_flat, n_workers, n_params) {
+        fail "ml_allreduce_mean: invalid shape or non-finite worker gradient"
+    }
+    out = _ml_zeros_f(n_params)
+    inv_w = 1.0 / (n_workers as float)
+    for w in 0..n_workers {
+        f64_axpy(out, 0, worker_grads_flat, w * n_params, inv_w, n_params)
+    }
+    for p in 0..n_params {
+        v = out[p]
+        if (v - v) != 0.0 {
+            # Overflow-safe half-scaled fallback for extreme-magnitude finite gradients
+            acc = 0.0
+            for w in 0..n_workers {
+                acc = acc + ((worker_grads_flat[(w * n_params) + p] * 0.5) * inv_w)
+            }
+            res = acc * 2.0
+            if (res - res) != 0.0 {
+                if acc >= 0.0 {
+                    res = _ml_dbl_max()
+                } else {
+                    res = 0.0 - _ml_dbl_max()
+                }
+            }
+            out[p] = res
+        }
+    }
+    return out
+}
+
+fn ml_init_xavier(n_in: int, n_out: int, seed: int)[float] ! str {
+    total = _ml_safe_mul(n_in, n_out)
+    if total <= 0 {
+        fail "ml_init_xavier: n_in and n_out must be > 0"
+    }
+    limit = f64_sqrt(6.0 / ((n_in + n_out) as float))
+    out: [float] = seq_new(total)
+    rng = _ml_rng_seed(seed)
+    for i in 0..total {
+        rng = _ml_rng_next(rng)
+        u = (2.0 * _ml_rng_f01(rng)) - 1.0
+        push(out, u * limit)
+    }
+    return out
+}

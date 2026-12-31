@@ -1,0 +1,1202 @@
+# std/json.spar — Pure JSON encoder, validator, and single-pass object scanner
+# Zero C, Zero ambient authority — import with: `use std/json` (ZERO `allow`)
+
+record JsonKey {
+    start: int
+    end: int
+    has_esc: bool
+    val_pos: int
+}
+
+record JsonIntVal {
+    val: int
+    next_pos: int
+}
+
+record JsonBoolVal {
+    val: bool
+    next_pos: int
+}
+
+record JsonStrVal {
+    val: str
+    next_pos: int
+}
+
+pure fn _json_hex_digit(v: int) str {
+    digits = "0123456789abcdef"
+    return str_slice(digits, v & 15, (v & 15) + 1)
+}
+
+pure fn _json_is_ws(c: int) bool {
+    return ((c == 32) or (c == 9)) or ((c == 10) or (c == 13))
+}
+
+pure fn _json_is_hex(c: int) bool {
+    return ((c >= 48) and (c <= 57)) or (((c >= 65) and (c <= 70)) or ((c >= 97) and (c <= 102)))
+}
+
+pure fn _json_hex_val(c: int) int {
+    if (c >= 48) and (c <= 57) { return c - 48 }
+    if (c >= 65) and (c <= 70) { return (c - 65) + 10 }
+    return (c - 97) + 10
+}
+
+pure fn _json_is_delim(c: int) bool {
+    return (_json_is_ws(c) or (c == 44)) or ((c == 125) or (c == 93))
+}
+
+pure fn _json_skip_ws(doc: str, pos: int) int {
+    n = len(doc)
+    p = pos
+    for p < n {
+        c = str_byte(doc, p)
+        if c > 32 { break }
+        if (c != 32) and ((c != 9) and ((c != 10) and (c != 13))) { break }
+        p += 1
+    }
+    return p
+}
+
+pure fn json_escape(s: str) str {
+    n = len(s)
+    first = bytes_find_json_esc(s, 0)
+    if first < 0 { return s }
+    out = ""
+    seg = 0
+    i = first
+    for i >= 0 and i < n {
+        c = str_byte(s, i)
+        esc = ""
+        if c == 34 {
+            esc = "\\\""
+        } elif c == 92 {
+            esc = "\\\\"
+        } elif c == 10 {
+            esc = "\\n"
+        } elif c == 13 {
+            esc = "\\r"
+        } elif c == 9 {
+            esc = "\\t"
+        } elif c == 8 {
+            esc = "\\b"
+        } elif c == 12 {
+            esc = "\\f"
+        } else {
+            esc = "\\u00" + _json_hex_digit((c >> 4) & 15) + _json_hex_digit(c & 15)
+        }
+        if i > seg {
+            out = out + str_slice(s, seg, i)
+        }
+        out = out + esc
+        seg = i + 1
+        if seg >= n { break }
+        i = bytes_find_json_esc(s, seg)
+    }
+    if seg < n {
+        out = out + str_slice(s, seg, n)
+    }
+    return out
+}
+
+pure fn json_str(s: str) str {
+    return "\"" + json_escape(s) + "\""
+}
+
+pure fn json_int(n: int) str {
+    return int_to_str(n)
+}
+
+pure fn json_bool(b: bool) str {
+    if b { return "true" }
+    return "false"
+}
+
+pure fn json_kv_str(k: str, v: str) str {
+    return json_str(k) + ":" + json_str(v)
+}
+
+pure fn json_kv_int(k: str, v: int) str {
+    return json_str(k) + ":" + int_to_str(v)
+}
+
+pure fn json_kv_bool(k: str, v: bool) str {
+    return json_str(k) + ":" + json_bool(v)
+}
+
+pure fn _json_parse_u4(doc: str, pos: int, limit: int) int {
+    if (pos + 4) > limit { return -1 }
+    c0 = str_byte(doc, pos)
+    c1 = str_byte(doc, pos + 1)
+    c2 = str_byte(doc, pos + 2)
+    c3 = str_byte(doc, pos + 3)
+    if (not _json_is_hex(c0)) or (not _json_is_hex(c1)) { return -1 }
+    if (not _json_is_hex(c2)) or (not _json_is_hex(c3)) { return -1 }
+    return (((_json_hex_val(c0) << 12) | (_json_hex_val(c1) << 8)) |
+        (_json_hex_val(c2) << 4)) | _json_hex_val(c3)
+}
+
+pure fn _json_utf8_byte(b: int) str {
+    # Exact raw control bytes 0x01..0x1F (and 0x7F below) keep std/json pure & zero-allow
+    # (bytes_new requires allow alloc / fails E0402 in pure fn); editors may render them blank.
+    if (b >= 1) and (b <= 31) {
+        ctrl = "\t\n\r"
+        return str_slice(ctrl, b - 1, b)
+    }
+    if (b >= 32) and (b <= 126) {
+        ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz\{|\}~"
+        idx = b - 32
+        return str_slice(ascii, idx, idx + 1)
+    }
+    if b == 127 {
+        return ""
+    }
+    if (b >= 128) and (b <= 191) {
+        cont = "ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ"
+        k = b - 128
+        return str_slice(cont, (k * 2) + 1, (k * 2) + 2)
+    }
+    if (b >= 194) and (b <= 223) {
+        lead2 = " àĠŠƠǠȠɠʠˠ̠͠ΠϠРѠҠӠԠՠ֠נؠ٠ڠ۠ܠݠޠߠ"
+        k = b - 194
+        return str_slice(lead2, k * 2, (k * 2) + 1)
+    }
+    if (b >= 224) and (b <= 239) {
+        lead3 = "ऀᄀ℀㄀䄀儀愀焀脀鄀ꄀ넀섀턀"
+        k = b - 224
+        return str_slice(lead3, k * 3, (k * 3) + 1)
+    }
+    if (b >= 240) and (b <= 244) {
+        lead4 = "𐀀񀀀򀀀󀀀􀀀"
+        k = b - 240
+        return str_slice(lead4, k * 4, (k * 4) + 1)
+    }
+    return ""
+}
+
+# Note: \u0000 (cp == 0) is intentionally rejected for NUL-injection hardening.
+pure fn _json_encode_utf8(cp: int) str ! str {
+    if (cp <= 0) or (cp > 1114111) {
+        fail "unsupported unicode code point in json string"
+    }
+    if (cp >= 55296) and (cp <= 57343) {
+        fail "unpaired UTF-16 surrogate in json string"
+    }
+    if cp <= 127 {
+        return _json_utf8_byte(cp)
+    }
+    if cp <= 2047 {
+        b0 = 192 | ((cp >> 6) & 31)
+        b1 = 128 | (cp & 63)
+        return _json_utf8_byte(b0) + _json_utf8_byte(b1)
+    }
+    if cp <= 65535 {
+        b0 = 224 | ((cp >> 12) & 15)
+        b1 = 128 | ((cp >> 6) & 63)
+        b2 = 128 | (cp & 63)
+        return (_json_utf8_byte(b0) + _json_utf8_byte(b1)) + _json_utf8_byte(b2)
+    }
+    b0 = 240 | ((cp >> 18) & 7)
+    b1 = 128 | ((cp >> 12) & 63)
+    b2 = 128 | ((cp >> 6) & 63)
+    b3 = 128 | (cp & 63)
+    return (_json_utf8_byte(b0) + _json_utf8_byte(b1)) + (_json_utf8_byte(b2) + _json_utf8_byte(b3))
+}
+
+# RFC 3629 UTF-8 sequence validator (called only for non-ASCII lead bytes >= 0x80).
+pure fn _json_skip_utf8(doc: str, p: int, n: int) int {
+    if (p < 0) or (p >= n) { return -1 }
+    b0 = str_byte(doc, p)
+    if (b0 >= 194) and (b0 <= 223) {
+        if (p + 1) >= n { return -1 }
+        b1 = str_byte(doc, p + 1)
+        if (b1 < 128) or (b1 > 191) { return -1 }
+        return p + 2
+    }
+    if b0 == 224 {
+        if (p + 2) >= n { return -1 }
+        b1 = str_byte(doc, p + 1)
+        b2 = str_byte(doc, p + 2)
+        if ((b1 < 160) or (b1 > 191)) or ((b2 < 128) or (b2 > 191)) { return -1 }
+        return p + 3
+    }
+    if ((b0 >= 225) and (b0 <= 236)) or ((b0 == 238) or (b0 == 239)) {
+        if (p + 2) >= n { return -1 }
+        b1 = str_byte(doc, p + 1)
+        b2 = str_byte(doc, p + 2)
+        if ((b1 < 128) or (b1 > 191)) or ((b2 < 128) or (b2 > 191)) { return -1 }
+        return p + 3
+    }
+    if b0 == 237 {
+        if (p + 2) >= n { return -1 }
+        b1 = str_byte(doc, p + 1)
+        b2 = str_byte(doc, p + 2)
+        if ((b1 < 128) or (b1 > 159)) or ((b2 < 128) or (b2 > 191)) { return -1 }
+        return p + 3
+    }
+    if b0 == 240 {
+        if (p + 3) >= n { return -1 }
+        b1 = str_byte(doc, p + 1)
+        b2 = str_byte(doc, p + 2)
+        b3 = str_byte(doc, p + 3)
+        if ((b1 < 144) or (b1 > 191)) or (((b2 < 128) or (b2 > 191)) or ((b3 < 128) or (b3 > 191))) {
+            return -1
+        }
+        return p + 4
+    }
+    if (b0 >= 241) and (b0 <= 243) {
+        if (p + 3) >= n { return -1 }
+        b1 = str_byte(doc, p + 1)
+        b2 = str_byte(doc, p + 2)
+        b3 = str_byte(doc, p + 3)
+        if ((b1 < 128) or (b1 > 191)) or (((b2 < 128) or (b2 > 191)) or ((b3 < 128) or (b3 > 191))) {
+            return -1
+        }
+        return p + 4
+    }
+    if b0 == 244 {
+        if (p + 3) >= n { return -1 }
+        b1 = str_byte(doc, p + 1)
+        b2 = str_byte(doc, p + 2)
+        b3 = str_byte(doc, p + 3)
+        if ((b1 < 128) or (b1 > 143)) or (((b2 < 128) or (b2 > 191)) or ((b3 < 128) or (b3 > 191))) {
+            return -1
+        }
+        return p + 4
+    }
+    return -1
+}
+
+pure fn _json_skip_str(doc: str, pos: int) int {
+    n = len(doc)
+    if (pos < 0) or ((pos >= n) or (str_byte(doc, pos) != 34)) {
+        return -1
+    }
+    p = pos + 1
+    for p < n {
+        # SIMD NEON/AVX2 scan to next '"', '\\', or control byte < 32 (16-32 B/cycle)
+        q = bytes_find_json_esc(doc, p)
+        if q < 0 { return -1 }
+        # Validate any non-ASCII UTF-8 bytes in [p .. q) via SIMD range check
+        na = bytes_find_non_ascii_range(doc, p, q)
+        if na >= 0 {
+            u = na
+            for u < q {
+                uc = str_byte(doc, u)
+                if uc < 128 {
+                    nu = bytes_find_non_ascii_range(doc, u, q)
+                    if nu < 0 { break }
+                    u = nu
+                } else {
+                    np = _json_skip_utf8(doc, u, q)
+                    if np < 0 { return -1 }
+                    u = np
+                }
+            }
+        }
+        p = q
+        c = str_byte(doc, p)
+        if c == 34 {
+            return p + 1
+        }
+        if c < 32 {
+            return -1
+        }
+        if c == 92 {
+            p += 1
+            if p >= n { return -1 }
+            e = str_byte(doc, p)
+            if (((e == 34) or (e == 92)) or ((e == 47) or (e == 98))) or
+                (((e == 102) or (e == 110)) or ((e == 114) or (e == 116))) {
+                p += 1
+                continue
+            }
+            if e == 117 {
+                cp = _json_parse_u4(doc, p + 1, n)
+                if cp <= 0 { return -1 }
+                if (cp >= 55296) and (cp <= 56319) {
+                    if (p + 10) >= n { return -1 }
+                    if (str_byte(doc, p + 5) != 92) or (str_byte(doc, p + 6) != 117) {
+                        return -1
+                    }
+                    lo = _json_parse_u4(doc, p + 7, n)
+                    if (lo < 56320) or (lo > 57343) { return -1 }
+                    p += 11
+                    continue
+                }
+                if (cp >= 56320) and (cp <= 57343) {
+                    return -1
+                }
+                p += 5
+                continue
+            }
+            return -1
+        }
+        p += 1
+    }
+    return -1
+}
+
+pure fn _json_skip_number(doc: str, pos: int) int {
+    n = len(doc)
+    p = pos
+    if (p < n) and (str_byte(doc, p) == 45) {
+        p += 1
+    }
+    if p >= n { return -1 }
+    d0 = str_byte(doc, p)
+    if d0 == 48 {
+        p += 1
+    } elif (d0 >= 49) and (d0 <= 57) {
+        p += 1
+        for p < n {
+            c = str_byte(doc, p)
+            if (c < 48) or (c > 57) { break }
+            p += 1
+        }
+    } else {
+        return -1
+    }
+    if (p < n) and (str_byte(doc, p) == 46) {
+        p += 1
+        if p >= n { return -1 }
+        fd = str_byte(doc, p)
+        if (fd < 48) or (fd > 57) { return -1 }
+        p += 1
+        for p < n {
+            c = str_byte(doc, p)
+            if (c < 48) or (c > 57) { break }
+            p += 1
+        }
+    }
+    if (p < n) and ((str_byte(doc, p) == 101) or (str_byte(doc, p) == 69)) {
+        p += 1
+        if (p < n) and ((str_byte(doc, p) == 43) or (str_byte(doc, p) == 45)) {
+            p += 1
+        }
+        if p >= n { return -1 }
+        ed = str_byte(doc, p)
+        if (ed < 48) or (ed > 57) { return -1 }
+        p += 1
+        for p < n {
+            c = str_byte(doc, p)
+            if (c < 48) or (c > 57) { break }
+            p += 1
+        }
+    }
+    return p
+}
+
+pure fn _json_skip_obj(doc: str, pos: int, depth: int) int {
+    if depth > 64 { return -1 }
+    n = len(doc)
+    if (pos >= n) or (str_byte(doc, pos) != 123) {
+        return -1
+    }
+    p = pos + 1
+    if (p < n) and (str_byte(doc, p) <= 32) { p = _json_skip_ws(doc, p) }
+    if (p < n) and (str_byte(doc, p) == 125) {
+        return p + 1
+    }
+    for p < n {
+        if str_byte(doc, p) <= 32 { p = _json_skip_ws(doc, p) }
+        ke = _json_skip_str(doc, p)
+        if ke < 0 { return -1 }
+        p = ke
+        if (p < n) and (str_byte(doc, p) <= 32) { p = _json_skip_ws(doc, p) }
+        if (p >= n) or (str_byte(doc, p) != 58) {
+            return -1
+        }
+        p += 1
+        if (p < n) and (str_byte(doc, p) <= 32) { p = _json_skip_ws(doc, p) }
+        ve = _json_skip_value(doc, p, depth + 1)
+        if ve < 0 { return -1 }
+        p = ve
+        if (p < n) and (str_byte(doc, p) <= 32) { p = _json_skip_ws(doc, p) }
+        if p >= n { return -1 }
+        c = str_byte(doc, p)
+        if c == 125 { return p + 1 }
+        if c != 44 { return -1 }
+        p += 1
+    }
+    return -1
+}
+
+pure fn _json_skip_arr(doc: str, pos: int, depth: int) int {
+    if depth > 64 { return -1 }
+    n = len(doc)
+    if (pos >= n) or (str_byte(doc, pos) != 91) {
+        return -1
+    }
+    p = pos + 1
+    if (p < n) and (str_byte(doc, p) <= 32) { p = _json_skip_ws(doc, p) }
+    if (p < n) and (str_byte(doc, p) == 93) {
+        return p + 1
+    }
+    for p < n {
+        if str_byte(doc, p) <= 32 { p = _json_skip_ws(doc, p) }
+        ve = _json_skip_value(doc, p, depth + 1)
+        if ve < 0 { return -1 }
+        p = ve
+        if (p < n) and (str_byte(doc, p) <= 32) { p = _json_skip_ws(doc, p) }
+        if p >= n { return -1 }
+        c = str_byte(doc, p)
+        if c == 93 { return p + 1 }
+        if c != 44 { return -1 }
+        p += 1
+    }
+    return -1
+}
+
+pure fn _json_skip_value(doc: str, pos: int, depth: int) int {
+    if depth > 64 { return -1 }
+    n = len(doc)
+    p = pos
+    if (p < n) and (str_byte(doc, p) <= 32) { p = _json_skip_ws(doc, p) }
+    if p >= n { return -1 }
+    c = str_byte(doc, p)
+    if c == 34 { return _json_skip_str(doc, p) }
+    if c == 123 { return _json_skip_obj(doc, p, depth) }
+    if c == 91 { return _json_skip_arr(doc, p, depth) }
+    if (c == 45) or ((c >= 48) and (c <= 57)) { return _json_skip_number(doc, p) }
+    if c == 116 {
+        if ((p + 4) <= n) and
+            ((str_byte(doc, p + 1) == 114) and
+            ((str_byte(doc, p + 2) == 117) and (str_byte(doc, p + 3) == 101))) {
+            return p + 4
+        }
+        return -1
+    }
+    if c == 102 {
+        if ((p + 5) <= n) and
+            ((str_byte(doc, p + 1) == 97) and
+            ((str_byte(doc, p + 2) == 108) and
+            ((str_byte(doc, p + 3) == 115) and (str_byte(doc, p + 4) == 101)))) {
+            return p + 5
+        }
+        return -1
+    }
+    if c == 110 {
+        if ((p + 4) <= n) and
+            ((str_byte(doc, p + 1) == 117) and
+            ((str_byte(doc, p + 2) == 108) and (str_byte(doc, p + 3) == 108))) {
+            return p + 4
+        }
+        return -1
+    }
+    return -1
+}
+
+pure fn _json_unescape(doc: str, start: int, end: int) str ! str {
+    bs = bytes_find_byte_range(doc, 92, start, end)
+    if bs < 0 {
+        return str_slice(doc, start, end)
+    }
+    out = ""
+    seg = start
+    p = bs
+    for p >= 0 and p < end {
+        if p > seg {
+            out = out + str_slice(doc, seg, p)
+        }
+        p += 1
+        if p >= end { fail "truncated json escape" }
+        e = str_byte(doc, p)
+        if e == 34 {
+            out = out + "\""
+            p += 1
+        } elif e == 92 {
+            out = out + "\\"
+            p += 1
+        } elif e == 47 {
+            out = out + "/"
+            p += 1
+        } elif e == 110 {
+            out = out + "\n"
+            p += 1
+        } elif e == 114 {
+            out = out + "\r"
+            p += 1
+        } elif e == 116 {
+            out = out + "\t"
+            p += 1
+        } elif e == 98 {
+            out = out + _json_utf8_byte(8)
+            p += 1
+        } elif e == 102 {
+            out = out + _json_utf8_byte(12)
+            p += 1
+        } elif e == 117 {
+            cp = _json_parse_u4(doc, p + 1, end)
+            if cp < 0 { fail "invalid \\u escape" }
+            if (cp >= 55296) and (cp <= 56319) {
+                if (p + 10) >= end { fail "unpaired high surrogate in json string" }
+                if (str_byte(doc, p + 5) != 92) or (str_byte(doc, p + 6) != 117) {
+                    fail "unpaired high surrogate in json string"
+                }
+                lo = _json_parse_u4(doc, p + 7, end)
+                if (lo < 56320) or (lo > 57343) {
+                    fail "unpaired high surrogate in json string"
+                }
+                full = 65536 + (((cp - 55296) << 10) | (lo - 56320))
+                u8 = try _json_encode_utf8(full)
+                out = out + u8
+                p += 11
+            } elif (cp >= 56320) and (cp <= 57343) {
+                fail "unpaired low surrogate in json string"
+            } else {
+                u8 = try _json_encode_utf8(cp)
+                out = out + u8
+                p += 5
+            }
+        } else {
+            fail "invalid json escape sequence"
+        }
+        seg = p
+        if p >= end { break }
+        p = bytes_find_byte_range(doc, 92, p, end)
+    }
+    if seg < end {
+        out = out + str_slice(doc, seg, end)
+    }
+    return out
+}
+
+# -----------------------------------------------------------------------------
+# Single-Pass Streaming JSON Object Scanner API (100% pure, RFC 8259-strict)
+# - Intentionally rejects \u0000 escapes for NUL-injection hardening.
+# - json_read_int / json_read_bool / json_read_str are object-field readers:
+#   each parses one field value and advances next_pos past ',' or stops at '}'.
+# -----------------------------------------------------------------------------
+
+pure fn json_obj_begin(doc: str) int ! str {
+    n = len(doc)
+    p = 0
+    for p < n {
+        c = str_byte(doc, p)
+        if c > 32 { break }
+        if (c != 32) and ((c != 9) and ((c != 10) and (c != 13))) { break }
+        p += 1
+    }
+    if (p >= n) or (str_byte(doc, p) != 123) {
+        fail "expected top-level json object '\{'"
+    }
+    p += 1
+    for p < n {
+        c = str_byte(doc, p)
+        if c > 32 { break }
+        if (c != 32) and ((c != 9) and ((c != 10) and (c != 13))) { break }
+        p += 1
+    }
+    if p >= n {
+        fail "unterminated json object"
+    }
+    return p
+}
+
+pure fn json_obj_end(doc: str, pos: int) bool ! str {
+    if pos < 0 { fail "invalid json cursor position" }
+    n = len(doc)
+    p = pos
+    if p < n {
+        c0 = str_byte(doc, p)
+        if c0 > 32 {
+            if c0 != 125 {
+                return false
+            }
+            p += 1
+            for p < n {
+                c = str_byte(doc, p)
+                if c > 32 { break }
+                if (c != 32) and ((c != 9) and ((c != 10) and (c != 13))) { break }
+                p += 1
+            }
+            if p != n {
+                fail "unexpected trailing characters after json object"
+            }
+            return true
+        }
+    }
+    for p < n {
+        c = str_byte(doc, p)
+        if c > 32 { break }
+        if (c != 32) and ((c != 9) and ((c != 10) and (c != 13))) { break }
+        p += 1
+    }
+    if (p < n) and (str_byte(doc, p) == 125) {
+        p += 1
+        for p < n {
+            c = str_byte(doc, p)
+            if c > 32 { break }
+            if (c != 32) and ((c != 9) and ((c != 10) and (c != 13))) { break }
+            p += 1
+        }
+        if p != n {
+            fail "unexpected trailing characters after json object"
+        }
+        return true
+    }
+    return false
+}
+
+pure fn json_obj_next_key(doc: str, pos: int) JsonKey ! str {
+    if pos < 0 { fail "invalid json cursor position" }
+    n = len(doc)
+    p = pos
+    if (p < n) and (str_byte(doc, p) <= 32) {
+        for p < n {
+            c = str_byte(doc, p)
+            if c > 32 { break }
+            if (c != 32) and ((c != 9) and ((c != 10) and (c != 13))) { break }
+            p += 1
+        }
+    }
+    if p >= n {
+        fail "unterminated json object"
+    }
+    if str_byte(doc, p) != 34 {
+        fail "expected string key in json object"
+    }
+    kstart = p + 1
+    p = kstart
+    has_esc = false
+    kend = -1
+    for p < n {
+        c = str_byte(doc, p)
+        if (c > 92) and (c < 128) {
+            p += 1
+            continue
+        }
+        if c >= 128 {
+            np = _json_skip_utf8(doc, p, n)
+            if np < 0 {
+                fail "invalid UTF-8 sequence in json key"
+            }
+            p = np
+            continue
+        }
+        if c == 34 {
+            kend = p
+            p += 1
+            break
+        }
+        if c < 32 {
+            fail "unescaped control character in json key"
+        }
+        if c == 92 {
+            has_esc = true
+            p += 1
+            if p >= n { fail "unterminated escape in json key" }
+            e = str_byte(doc, p)
+            if (((e == 34) or (e == 92)) or ((e == 47) or (e == 98))) or
+                (((e == 102) or (e == 110)) or ((e == 114) or (e == 116))) {
+                p += 1
+                continue
+            }
+            if e == 117 {
+                cp = _json_parse_u4(doc, p + 1, n)
+                if cp <= 0 { fail "invalid \\u escape in json key" }
+                if (cp >= 55296) and (cp <= 56319) {
+                    if (p + 10) >= n { fail "unpaired high surrogate in json key" }
+                    if (str_byte(doc, p + 5) != 92) or (str_byte(doc, p + 6) != 117) {
+                        fail "unpaired high surrogate in json key"
+                    }
+                    lo = _json_parse_u4(doc, p + 7, n)
+                    if (lo < 56320) or (lo > 57343) {
+                        fail "unpaired high surrogate in json key"
+                    }
+                    p += 11
+                    continue
+                }
+                if (cp >= 56320) and (cp <= 57343) {
+                    fail "unpaired low surrogate in json key"
+                }
+                p += 5
+                continue
+            }
+            fail "invalid escape sequence in json key"
+        }
+        p += 1
+    }
+    if kend < 0 {
+        fail "unterminated json object key"
+    }
+    if (p < n) and (str_byte(doc, p) == 58) {
+        p += 1
+    } else {
+        for p < n {
+            c = str_byte(doc, p)
+            if c > 32 { break }
+            if (c != 32) and ((c != 9) and ((c != 10) and (c != 13))) { break }
+            p += 1
+        }
+        if (p >= n) or (str_byte(doc, p) != 58) {
+            fail "expected ':' after json key"
+        }
+        p += 1
+    }
+    if (p < n) and (str_byte(doc, p) <= 32) {
+        for p < n {
+            c = str_byte(doc, p)
+            if c > 32 { break }
+            if (c != 32) and ((c != 9) and ((c != 10) and (c != 13))) { break }
+            p += 1
+        }
+    }
+    if p >= n {
+        fail "missing value after ':' in json object"
+    }
+    return JsonKey(start: kstart, end: kend, has_esc: has_esc, val_pos: p)
+}
+
+pure fn json_key_is(doc: str, k: JsonKey, target: str) bool ! str {
+    if (k.start < 0) or ((k.end < k.start) or (k.end > len(doc))) {
+        fail "invalid json key span"
+    }
+    if not k.has_esc {
+        klen = k.end - k.start
+        if klen != len(target) {
+            return false
+        }
+        s = k.start
+        for i in 0..klen {
+            if str_byte(doc, s + i) != str_byte(target, i) {
+                return false
+            }
+        }
+        return true
+    }
+    unesc = try _json_unescape(doc, k.start, k.end)
+    return unesc == target
+}
+
+pure fn json_key_str(doc: str, k: JsonKey) str ! str {
+    if (k.start < 0) or ((k.end < k.start) or (k.end > len(doc))) {
+        fail "invalid json key span"
+    }
+    if not k.has_esc {
+        return str_slice(doc, k.start, k.end)
+    }
+    return try _json_unescape(doc, k.start, k.end)
+}
+
+pure fn _json_after_field(doc: str, after_val: int) int ! str {
+    n = len(doc)
+    p = after_val
+    for p < n {
+        c = str_byte(doc, p)
+        if c > 32 { break }
+        if (c != 32) and ((c != 9) and ((c != 10) and (c != 13))) { break }
+        p += 1
+    }
+    if p >= n {
+        fail "unterminated json object"
+    }
+    c = str_byte(doc, p)
+    if c == 125 {
+        return p
+    }
+    if c == 44 {
+        p += 1
+        for p < n {
+            c2 = str_byte(doc, p)
+            if c2 > 32 { break }
+            if (c2 != 32) and ((c2 != 9) and ((c2 != 10) and (c2 != 13))) { break }
+            p += 1
+        }
+        if (p >= n) or (str_byte(doc, p) != 34) {
+            fail "trailing comma or invalid key in json object"
+        }
+        return p
+    }
+    fail "expected ',' or '\}' in json object"
+}
+
+pure fn json_read_int(doc: str, pos: int) JsonIntVal ! str {
+    if pos < 0 { fail "invalid json cursor position" }
+    n = len(doc)
+    p = pos
+    if (p < n) and (str_byte(doc, p) <= 32) {
+        for p < n {
+            c = str_byte(doc, p)
+            if c > 32 { break }
+            if (c != 32) and ((c != 9) and ((c != 10) and (c != 13))) { break }
+            p += 1
+        }
+    }
+    neg = false
+    if (p < n) and (str_byte(doc, p) == 45) {
+        neg = true
+        p += 1
+    }
+    if p >= n {
+        fail "expected integer value"
+    }
+    d0 = str_byte(doc, p)
+    if (d0 < 48) or (d0 > 57) {
+        fail "expected integer value"
+    }
+    acc = 0
+    if d0 == 48 {
+        p += 1
+        if p < n {
+            d1 = str_byte(doc, p)
+            if (d1 >= 48) and (d1 <= 57) {
+                fail "leading zero in json integer"
+            }
+        }
+    } else {
+        acc = 48 - d0
+        p += 1
+        lim_div = -922337203685477580
+        lim_rem = 7
+        if neg { lim_rem = 8 }
+        for p < n {
+            c = str_byte(doc, p)
+            if (c < 48) or (c > 57) { break }
+            d = c - 48
+            if acc <= lim_div {
+                if (acc < lim_div) or (d > lim_rem) {
+                    fail "integer out of range"
+                }
+            }
+            acc = (acc * 10) - d
+            p += 1
+        }
+    }
+    next_p = 0
+    if p < n {
+        ac = str_byte(doc, p)
+        if (ac == 44) and (((p + 1) < n) and (str_byte(doc, p + 1) == 34)) {
+            next_p = p + 1
+        } elif ac == 125 {
+            next_p = p
+        } else {
+            next_p = try _json_after_field(doc, p)
+        }
+    } else {
+        fail "unterminated json object"
+    }
+    if neg {
+        return JsonIntVal(val: acc, next_pos: next_p)
+    }
+    return JsonIntVal(val: 0 - acc, next_pos: next_p)
+}
+
+pure fn json_read_bool(doc: str, pos: int) JsonBoolVal ! str {
+    if pos < 0 { fail "invalid json cursor position" }
+    n = len(doc)
+    p = pos
+    if (p < n) and (str_byte(doc, p) <= 32) {
+        for p < n {
+            c = str_byte(doc, p)
+            if c > 32 { break }
+            if (c != 32) and ((c != 9) and ((c != 10) and (c != 13))) { break }
+            p += 1
+        }
+    }
+    if p >= n {
+        fail "expected boolean value"
+    }
+    c0 = str_byte(doc, p)
+    if c0 == 116 {
+        if ((p + 4) <= n) and
+            ((str_byte(doc, p + 1) == 114) and
+            ((str_byte(doc, p + 2) == 117) and (str_byte(doc, p + 3) == 101))) {
+            ap = p + 4
+            next_p = 0
+            if ap < n {
+                ac = str_byte(doc, ap)
+                if (ac == 44) and (((ap + 1) < n) and (str_byte(doc, ap + 1) == 34)) {
+                    next_p = ap + 1
+                } elif ac == 125 {
+                    next_p = ap
+                } else {
+                    next_p = try _json_after_field(doc, ap)
+                }
+            } else {
+                fail "unterminated json object"
+            }
+            return JsonBoolVal(val: true, next_pos: next_p)
+        }
+        fail "expected boolean value"
+    }
+    if c0 == 102 {
+        if ((p + 5) <= n) and
+            ((str_byte(doc, p + 1) == 97) and
+            ((str_byte(doc, p + 2) == 108) and
+            ((str_byte(doc, p + 3) == 115) and (str_byte(doc, p + 4) == 101)))) {
+            ap = p + 5
+            next_p = 0
+            if ap < n {
+                ac = str_byte(doc, ap)
+                if (ac == 44) and (((ap + 1) < n) and (str_byte(doc, ap + 1) == 34)) {
+                    next_p = ap + 1
+                } elif ac == 125 {
+                    next_p = ap
+                } else {
+                    next_p = try _json_after_field(doc, ap)
+                }
+            } else {
+                fail "unterminated json object"
+            }
+            return JsonBoolVal(val: false, next_pos: next_p)
+        }
+        fail "expected boolean value"
+    }
+    fail "expected boolean value"
+}
+
+pure fn json_read_str(doc: str, pos: int) JsonStrVal ! str {
+    if pos < 0 { fail "invalid json cursor position" }
+    n = len(doc)
+    p = pos
+    if (p < n) and (str_byte(doc, p) <= 32) {
+        for p < n {
+            c = str_byte(doc, p)
+            if c > 32 { break }
+            if (c != 32) and ((c != 9) and ((c != 10) and (c != 13))) { break }
+            p += 1
+        }
+    }
+    if (p >= n) or (str_byte(doc, p) != 34) {
+        fail "expected string value"
+    }
+    sstart = p + 1
+    p = sstart
+    has_esc = false
+    send = -1
+    for p < n {
+        # SIMD NEON/AVX2 scan to next '"', '\\', or control byte < 32
+        q = bytes_find_json_esc(doc, p)
+        if q < 0 {
+            fail "unterminated json string"
+        }
+        na = bytes_find_non_ascii_range(doc, p, q)
+        if na >= 0 {
+            u = na
+            for u < q {
+                uc = str_byte(doc, u)
+                if uc < 128 {
+                    nu = bytes_find_non_ascii_range(doc, u, q)
+                    if nu < 0 { break }
+                    u = nu
+                } else {
+                    np = _json_skip_utf8(doc, u, q)
+                    if np < 0 {
+                        fail "invalid UTF-8 sequence in json string"
+                    }
+                    u = np
+                }
+            }
+        }
+        p = q
+        c = str_byte(doc, p)
+        if c == 34 {
+            send = p
+            break
+        }
+        if c < 32 {
+            fail "unescaped control character in json string"
+        }
+        if c == 92 {
+            has_esc = true
+            p += 1
+            if p >= n { fail "unterminated escape in json string" }
+            e = str_byte(doc, p)
+            if (((e == 34) or (e == 92)) or ((e == 47) or (e == 98))) or
+                (((e == 102) or (e == 110)) or ((e == 114) or (e == 116))) {
+                p += 1
+                continue
+            }
+            if e == 117 {
+                cp = _json_parse_u4(doc, p + 1, n)
+                if cp <= 0 { fail "invalid \\u escape in json string" }
+                if (cp >= 55296) and (cp <= 56319) {
+                    if (p + 10) >= n { fail "unpaired high surrogate in json string" }
+                    if (str_byte(doc, p + 5) != 92) or (str_byte(doc, p + 6) != 117) {
+                        fail "unpaired high surrogate in json string"
+                    }
+                    lo = _json_parse_u4(doc, p + 7, n)
+                    if (lo < 56320) or (lo > 57343) {
+                        fail "unpaired high surrogate in json string"
+                    }
+                    p += 11
+                    continue
+                }
+                if (cp >= 56320) and (cp <= 57343) {
+                    fail "unpaired low surrogate in json string"
+                }
+                p += 5
+                continue
+            }
+            fail "invalid escape sequence in json string"
+        }
+        p += 1
+    }
+    if send < 0 {
+        fail "unterminated json string"
+    }
+    val = ""
+    if not has_esc {
+        val = str_slice(doc, sstart, send)
+    } else {
+        val = try _json_unescape(doc, sstart, send)
+    }
+    ap = send + 1
+    next_p = 0
+    if ap < n {
+        ac = str_byte(doc, ap)
+        if (ac == 44) and (((ap + 1) < n) and (str_byte(doc, ap + 1) == 34)) {
+            next_p = ap + 1
+        } elif ac == 125 {
+            next_p = ap
+        } else {
+            next_p = try _json_after_field(doc, ap)
+        }
+    } else {
+        fail "unterminated json object"
+    }
+    return JsonStrVal(val: val, next_pos: next_p)
+}
+
+pure fn json_skip_field(doc: str, pos: int) int ! str {
+    if pos < 0 { fail "invalid json cursor position" }
+    ve = _json_skip_value(doc, pos, 1)
+    if ve < 0 {
+        fail "malformed json value"
+    }
+    return try _json_after_field(doc, ve)
+}
+
+pure fn _json_find_key_val_pos(doc: str, key: str) int ! str {
+    n = len(doc)
+    p = try json_obj_begin(doc)
+    if (p < n) and (str_byte(doc, p) == 125) {
+        fail "json key not found: " + key
+    }
+    for p < n {
+        k = try json_obj_next_key(doc, p)
+        matched = try json_key_is(doc, k, key)
+        if matched {
+            return k.val_pos
+        }
+        p = try json_skip_field(doc, k.val_pos)
+        if (p < n) and (str_byte(doc, p) == 125) {
+            fail "json key not found: " + key
+        }
+    }
+    fail "unterminated json object"
+}
+
+# Legacy convenience extractors use first-key-wins semantics; use the single-pass
+# streaming scanner above with a caller-maintained `seen` mask to reject duplicate keys.
+pure fn json_get_str(doc: str, key: str) str ! str {
+    _valid = try json_validate_obj(doc) with "validating json object"
+    vpos = try _json_find_key_val_pos(doc, key) with "looking up string key"
+    if str_byte(doc, vpos) != 34 {
+        fail "expected string value for key: " + key
+    }
+    vend = _json_skip_str(doc, vpos)
+    if vend < 0 {
+        fail "unterminated string value for key: " + key
+    }
+    return try _json_unescape(doc, vpos + 1, vend - 1) with "unescaping string value"
+}
+
+pure fn json_get_int(doc: str, key: str) int ! str {
+    _valid = try json_validate_obj(doc) with "validating json object"
+    vpos = try _json_find_key_val_pos(doc, key) with "looking up int key"
+    n = len(doc)
+    p = vpos
+    neg = false
+    if (p < n) and (str_byte(doc, p) == 45) {
+        neg = true
+        p += 1
+    }
+    if p >= n {
+        fail "expected integer value for key: " + key
+    }
+    d0 = str_byte(doc, p)
+    if (d0 < 48) or (d0 > 57) {
+        fail "expected integer value for key: " + key
+    }
+    if (d0 == 48) and ((p + 1) < n) {
+        d1 = str_byte(doc, p + 1)
+        if (d1 >= 48) and (d1 <= 57) {
+            fail "leading zero in integer value for key: " + key
+        }
+    }
+    lim_div = -922337203685477580
+    lim_rem = 7
+    if neg { lim_rem = 8 }
+    acc = 0
+    for p < n {
+        c = str_byte(doc, p)
+        if (c < 48) or (c > 57) { break }
+        d = c - 48
+        if acc <= lim_div {
+            if (acc < lim_div) or (d > lim_rem) {
+                fail "integer out of range for key: " + key
+            }
+        }
+        acc = (acc * 10) - d
+        p += 1
+    }
+    if (p < n) and (not _json_is_delim(str_byte(doc, p))) {
+        fail "invalid integer token for key: " + key
+    }
+    if neg {
+        return acc
+    }
+    return 0 - acc
+}
+
+pure fn json_get_bool(doc: str, key: str) bool ! str {
+    _valid = try json_validate_obj(doc) with "validating json object"
+    vpos = try _json_find_key_val_pos(doc, key) with "looking up bool key"
+    n = len(doc)
+    if vpos >= n {
+        fail "expected boolean value for key: " + key
+    }
+    c0 = str_byte(doc, vpos)
+    if c0 == 116 {
+        if ((vpos + 4) <= n) and
+            ((str_byte(doc, vpos + 1) == 114) and
+            ((str_byte(doc, vpos + 2) == 117) and (str_byte(doc, vpos + 3) == 101))) {
+            end_t = vpos + 4
+            if (end_t == n) or _json_is_delim(str_byte(doc, end_t)) {
+                return true
+            }
+        }
+    }
+    if c0 == 102 {
+        if ((vpos + 5) <= n) and
+            ((str_byte(doc, vpos + 1) == 97) and
+            ((str_byte(doc, vpos + 2) == 108) and
+            ((str_byte(doc, vpos + 3) == 115) and (str_byte(doc, vpos + 4) == 101)))) {
+            end_f = vpos + 5
+            if (end_f == n) or _json_is_delim(str_byte(doc, end_f)) {
+                return false
+            }
+        }
+    }
+    fail "expected boolean value for key: " + key
+}
+
+pure fn json_validate_obj(doc: str) bool ! str {
+    n = len(doc)
+    p = _json_skip_ws(doc, 0)
+    if (p >= n) or (str_byte(doc, p) != 123) {
+        fail "expected top-level json object '\{'"
+    }
+    end = _json_skip_obj(doc, p, 0)
+    if end < 0 {
+        fail "malformed json object (unbalanced braces, brackets, or quotes)"
+    }
+    tail = _json_skip_ws(doc, end)
+    if tail != n {
+        fail "unexpected trailing characters after json object"
+    }
+    return true
+}

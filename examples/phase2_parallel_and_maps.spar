@@ -1,0 +1,46 @@
+allow stdout
+allow alloc
+allow clock
+
+pure fn find_threshold(x: int) int? {
+    if x > 10 { return x * 2 }
+    return none
+}
+
+pure fn fib(n: int) int {
+    if n <= 1 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+pure fn square(x: int) int {
+    return x * x
+}
+
+run {
+    # 1. Host auto-regulation probe (Linux sched_getaffinity + sysinfo)
+    print("Host: {sys_cores()} cores, {sys_ram_mb()} MB RAM")
+
+    # 2. Unified {K: V} map + T? optionals + `or` fallback
+    cfg = {"port": 8080, "workers": sys_cores()}
+    cfg["timeout"] = 30
+    port = cfg["port"] or 3000
+    missing = cfg["absent"] or 9999
+    tval = find_threshold(5) or 42
+    has_to = has(cfg, "timeout")
+    print("Map len={len(cfg)} port={port} missing={missing} has_timeout={has_to} opt={tval}")
+
+    # 3. Growable [int] + auto NEON SIMD / multi-core sum
+    xs = seq_new(16)
+    for i in 1..11 { push(xs, i) }
+    print("Growable seq len={len(xs)} sum={sum(xs)}")
+
+    # 4. Compile-time race-free parallel { ... } + par_map
+    parallel {
+        f1 = fib(30)
+        f2 = fib(30)
+    }
+    big = ints_new(10000)
+    for i in 0..10000 { ints_set(big, i, i & 7) }
+    sq = par_map(big, square)
+    print("parallel fib(30)={f1},{f2} par_map sum={sum(sq)}")
+}

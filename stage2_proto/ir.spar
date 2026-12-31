@@ -1,0 +1,648 @@
+# stage2_proto/ir.spar — Flat-Arena Typed SSA IR (SCIR-SSA) Definitions & Helpers
+# 100% PURE (0 allow): operates solely on caller-provided flat arena buffers.
+#
+# Architecture:
+#   Every SSA instruction, basic block, function, record type, and phi/call argument
+#   lives in contiguous flat `[int]` arrays inside `record SSA`.
+#   Per-block instructions form an intrusive doubly-linked list (`ins_next`, `ins_prev`)
+#   for O(1) insertion, hoisting (LICM), rewriting (SROA/GVN), and deletion (DCE).
+
+# ---- Types ----
+pure fn TY_VOID() int { return 0 }
+pure fn TY_I64() int { return 1 }
+pure fn TY_F64() int { return 2 }
+pure fn TY_BOOL() int { return 3 }
+pure fn TY_STR() int { return 4 }
+pure fn TY_BYTES() int { return 5 }
+pure fn TY_INTS() int { return 6 }
+pure fn TY_PTR() int { return 7 }
+pure fn TY_CONST_INTS() int { return 8 }
+pure fn TY_REC_BASE() int { return 100 }
+pure fn TY_RSLICE_BASE() int { return 300 }
+
+pure fn ty_is_rec(t: int) int {
+    if t >= 100 and t < 256 { return 1 }
+    return 0
+}
+
+pure fn ty_rec_id(t: int) int { return t - 100 }
+
+pure fn ty_is_rslice(t: int) int {
+    if t >= 300 and t < (300 + MAX_RECS()) { return 1 }
+    return 0
+}
+
+pure fn ty_rslice_rid(t: int) int { return t - 300 }
+pure fn ty_rslice(rid: int) int { return 300 + rid }
+
+pure fn ty_is_fp(t: int) int {
+    if t == 2 { return 1 }
+    return 0
+}
+
+# ---- SSA Opcodes ----
+pure fn OP_NOP() int { return 0 }
+pure fn OP_CONST_I64() int { return 1 }
+pure fn OP_CONST_F64() int { return 2 }    # imm = raw IEEE-754 f64 bits
+pure fn OP_CONST_STR() int { return 3 }    # imm = str_id
+pure fn OP_PARAM() int { return 4 }        # imm = param index
+pure fn OP_PHI() int { return 5 }          # a = arg_base, b = n_incoming (pairs: blk_id, val_id)
+pure fn OP_COPY() int { return 6 }         # a = src_val
+
+# Integer arithmetic
+pure fn OP_ADD() int { return 10 }         # checked i64 add (or wrapping if flag bit 0 set)
+pure fn OP_SUB() int { return 11 }
+pure fn OP_MUL() int { return 12 }
+pure fn OP_SDIV() int { return 13 }
+pure fn OP_SREM() int { return 14 }
+pure fn OP_ADD_W() int { return 15 }       # wrapping +%
+pure fn OP_SUB_W() int { return 16 }       # wrapping -%
+pure fn OP_MUL_W() int { return 17 }       # wrapping *%
+pure fn OP_UMULH() int { return 18 }       # unsigned high 64-bit product
+pure fn OP_NEG() int { return 19 }
+pure fn OP_MADD_W() int { return 27 }      # a *% b +% c (AArch64 MADD!)
+pure fn OP_EOR_LSL() int { return 28 }     # a ^ (b << imm) (AArch64 EOR shifted-reg!)
+pure fn OP_EOR_ASR() int { return 29 }     # a ^ (b >> imm) (AArch64 EOR shifted-reg!)
+pure fn OP_CINC() int { return 53 }        # branchless: a + (b != 0 ? 1 : 0) (AArch64 CINC!)
+pure fn OP_BITSET128() int { return 54 }   # branchless 0..127 membership: a=x, b=mask_lo_val, c=mask_hi_val -> 0/1
+pure fn OP_SELECT() int { return 55 }      # branchless select: a=cond, b=true_val, c=false_val -> b if a != 0 else c
+pure fn OP_COUNT_BITSET128() int { return 56 } # counted SIMD byte-set reduction: a=arg_base, b=5 [ptr,start,end,lo,hi] -> i64 count
+
+# Bitwise & shifts
+pure fn OP_AND() int { return 20 }
+pure fn OP_OR() int { return 21 }
+pure fn OP_XOR() int { return 22 }
+pure fn OP_SHL() int { return 23 }
+pure fn OP_ASR() int { return 24 }
+pure fn OP_LSR() int { return 25 }
+pure fn OP_BITNOT() int { return 26 }
+
+# Float64 arithmetic
+pure fn OP_FADD() int { return 30 }
+pure fn OP_FSUB() int { return 31 }
+pure fn OP_FMUL() int { return 32 }
+pure fn OP_FDIV() int { return 33 }
+pure fn OP_FNEG() int { return 34 }
+pure fn OP_FSQRT() int { return 35 }
+pure fn OP_I2F() int { return 36 }
+pure fn OP_F2I() int { return 37 }
+pure fn OP_FMADD() int { return 38 }       # a * b + c (fused!)
+
+# Comparisons (produce TY_BOOL = 0 or 1)
+pure fn OP_EQ() int { return 40 }
+pure fn OP_NE() int { return 41 }
+pure fn OP_LT() int { return 42 }
+pure fn OP_LE() int { return 43 }
+pure fn OP_GT() int { return 44 }
+pure fn OP_GE() int { return 45 }
+pure fn OP_FEQ() int { return 46 }
+pure fn OP_FNE() int { return 47 }
+pure fn OP_FLT() int { return 48 }
+pure fn OP_FLE() int { return 49 }
+pure fn OP_FGT() int { return 50 }
+pure fn OP_FGE() int { return 51 }
+pure fn OP_NOT() int { return 52 }
+
+# Aggregates (Records — eliminated by SROA!)
+pure fn OP_REC_NEW() int { return 60 }     # imm = rec_id, a = arg_base, b = nfields
+pure fn OP_REC_GET() int { return 61 }     # a = rec_val, imm = field_idx
+pure fn OP_REC_SET() int { return 62 }     # a = rec_val, b = new_field_val, imm = field_idx (functional update)
+
+# Heap Buffers (`bytes` and `[int]`)
+pure fn OP_BYTES_NEW() int { return 70 }   # a = len_val (allocates zeroed bytes of len)
+pure fn OP_BYTES_LEN() int { return 71 }   # a = buf_val
+pure fn OP_BYTES_PTR() int { return 72 }   # a = buf_val -> raw data ptr (TY_PTR)
+pure fn OP_BYTES_GET() int { return 73 }   # a = buf_val, b = idx_val (bounds checked!)
+pure fn OP_BYTES_SET() int { return 74 }   # a = buf_val, b = idx_val, c = val (bounds checked!)
+pure fn OP_LOAD_U8() int { return 75 }     # a = ptr_val, b = idx_val (BCE-proved!)
+pure fn OP_STORE_U8() int { return 76 }    # a = ptr_val, b = idx_val, c = val (BCE-proved!)
+
+pure fn OP_INTS_NEW() int { return 80 }    # a = len_val
+pure fn OP_INTS_LEN() int { return 81 }    # a = arr_val
+pure fn OP_INTS_PTR() int { return 82 }    # a = arr_val -> raw data ptr (TY_PTR)
+pure fn OP_INTS_GET() int { return 83 }    # a = arr_val, b = idx_val (bounds checked!)
+pure fn OP_INTS_SET() int { return 84 }    # a = arr_val, b = idx_val, c = val (bounds checked!)
+pure fn OP_LOAD_I64() int { return 85 }    # a = ptr_val, b = idx_val (BCE-proved!)
+pure fn OP_STORE_I64() int { return 86 }   # a = ptr_val, b = idx_val, c = val (BCE-proved!)
+pure fn OP_CONST_INTS_PTR() int { return 87 } # imm = cint_id -> raw .rodata ptr (TY_PTR, pure!)
+pure fn OP_CONST_INTS_GET() int { return 88 } # a = idx_val, imm = cint_id (bounds checked -> trap 102!)
+pure fn OP_STR_LEN() int { return 89 }        # a = str_val -> i64 len ([str_ptr - 8], pure!)
+
+# Calls & I/O
+pure fn OP_CALL() int { return 90 }        # imm = fn_id, a = arg_base, b = nargs
+pure fn OP_PRINT_STR() int { return 91 }   # a = str_val (any runtime TY_STR!)
+pure fn OP_PRINT_INT() int { return 92 }   # a = int_val
+pure fn OP_PRINT_F64() int { return 93 }   # a = f64_val
+pure fn OP_STR_GET() int { return 94 }     # a = str_val, b = idx_val (bounds checked -> trap 102!)
+pure fn OP_ARENA_ENTER() int { return 95 } # a = budget_bytes -> arena handle TY_PTR (trap 104 on <=0 / OOM)
+pure fn OP_ARENA_EXIT() int { return 96 }  # a = arena handle TY_PTR -> munmap/VirtualFree/Wasm reclaim
+pure fn OP_CHK_IDX() int { return 97 }     # a = idx, b = lim -> trap 102 if u64(a) >= u64(b) (BCE-eliminated!)
+pure fn OP_F2BITS() int { return 98 }      # a = f64 -> i64 IEEE-754 bitcast (pure!)
+pure fn OP_BITS2F() int { return 99 }      # a = i64 -> f64 IEEE-754 bitcast (pure!)
+pure fn OP_AXPY_I64() int { return 100 }   # a = arg_base, b = 6 [c_ptr, c_base, b_ptr, b_base, scale, count] -> void
+pure fn OP_AXPY_F64() int { return 101 }   # a = arg_base, b = 6 [c_ptr, c_base, b_ptr, b_base, scale_f64, count] -> void
+pure fn OP_DOT_I64() int { return 102 }    # a = arg_base, b = 5 [a_ptr, a_base, b_ptr, b_base, count] -> i64
+
+pure fn op_uses_arg_pool(op: int) int {
+    if op == 60 or op == 90 or op == 56 or op == 100 or op == 101 or op == 102 { return 1 }
+    return 0
+}
+
+# ---- Block Terminators ----
+pure fn TERM_NONE() int { return 0 }
+pure fn TERM_JMP() int { return 1 }        # target = blk_term_t
+pure fn TERM_BR() int { return 2 }         # cond = blk_term_cond, true = blk_term_t, false = blk_term_f
+pure fn TERM_RET() int { return 3 }        # val = blk_term_cond (-1 if void)
+pure fn TERM_TRAP() int { return 4 }       # code = blk_term_cond
+
+# ---- Capacities (flat arena sizes) ----
+pure fn MAX_INS() int { return 65536 }
+pure fn MAX_BLKS() int { return 8192 }
+pure fn MAX_FNS() int { return 1024 }
+pure fn MAX_PARAMS() int { return 4096 }
+pure fn MAX_RECS() int { return 128 }
+pure fn MAX_FIELDS() int { return 1024 }
+pure fn MAX_ARGS() int { return 131072 }
+pure fn MAX_STRS() int { return 1024 }
+pure fn MAX_CINTS() int { return 128 }
+pure fn MAX_CINT_ELEMS() int { return 8192 }
+pure fn MAX_TOKS() int { return 131072 }
+pure fn MAX_VARS() int { return 256 }
+pure fn BRK_STRIDE() int { return 258 }
+pure fn MAX_SNAP() int { return 16384 }
+pure fn MAX_BR_PATCH() int { return 16384 }
+pure fn MAX_CALL_PATCH() int { return 8192 }
+pure fn MAX_STR_PATCH() int { return 4096 }
+
+# ---- Flat Arena Container ----
+# Meta indices in `meta[64]`:
+#   0 = n_ins, 1 = n_blks, 2 = n_fns, 3 = n_recs, 4 = n_fields,
+#   5 = n_args, 6 = n_strs, 7 = allow_mask (1=stdout, 2=alloc),
+#   8 = main_fn_id, 9 = err_code, 10 = err_pos, 11 = n_toks,
+#   12 = uses_alloc_rt, 13 = uses_print_int_rt, 14 = uses_trap_rt,
+#   15 = uses_print_f64_rt, 16 = opt_enabled, 17 = uses_count_bitset128_rt,
+#   18 = win_uses_print_str, 19 = nmods_cap, 20 = n_cints, 21 = cint_used,
+#   22 = opt_main_only (Wave 26I: 1 = prune unreachable non-main fns before opt/lowering on native targets),
+#   23 = uses_arena_rt (Wave 26K: 1 = tree-shaken scoped arena runtime helpers needed),
+#   24 = uses_vec_rt (Wave 26M: bit0=AXPY_I64, bit1=AXPY_F64, bit2=DOT_I64),
+#   25 = debug_traps (Wave 26N: 1 = emit stderr `trap <code> at line <line>`, 0 = 0 B release floor),
+#   26 = cur_src_line (Wave 26N: 1-based source line stamped into ins_flags[vid] >> 8 when meta[25] != 0)
+record SSA {
+    meta: [int]
+    # Per-instruction arrays (stride = 1, length MAX_INS):
+    ins_op: [int]
+    ins_ty: [int]
+    ins_a: [int]
+    ins_b: [int]
+    ins_c: [int]
+    ins_imm: [int]
+    ins_blk: [int]
+    ins_next: [int]
+    ins_prev: [int]
+    ins_flags: [int]
+    # Per-block arrays (length MAX_BLKS):
+    blk_head: [int]
+    blk_tail: [int]
+    blk_term_op: [int]
+    blk_term_cond: [int]
+    blk_term_t: [int]
+    blk_term_f: [int]
+    blk_fn: [int]
+    blk_idom: [int]
+    blk_loop_depth: [int]
+    blk_rpo: [int]
+    blk_pred_base: [int]
+    blk_pred_cnt: [int]
+    # Per-function arrays (length MAX_FNS):
+    fn_name_pos: [int]
+    fn_name_len: [int]
+    fn_ret_ty: [int]
+    fn_nparams: [int]
+    fn_param_base: [int]   # into param_ty / param_name_pos / param_name_len
+    fn_entry_blk: [int]
+    fn_is_pure: [int]
+    fn_ins_cnt: [int]
+    fn_code_off: [int]
+    # Parameter metadata (length 2048):
+    param_ty: [int]
+    param_pos: [int]
+    param_len: [int]
+    # Record metadata (length MAX_RECS / MAX_FIELDS):
+    rec_name_pos: [int]
+    rec_name_len: [int]
+    rec_nfields: [int]
+    rec_field_base: [int]
+    fld_name_pos: [int]
+    fld_name_len: [int]
+    fld_ty: [int]
+    # Shared pools:
+    arg_pool: [int]        # MAX_ARGS
+    str_off: [int]         # MAX_STRS
+    str_len: [int]         # MAX_STRS
+    str_buf: bytes         # concatenated string literal payloads
+    cint_off: [int]        # MAX_CINTS (Wave 26G: zero-alloc read-only const [int] pool)
+    cint_len: [int]        # MAX_CINTS
+    cint_buf: [int]        # concatenated 64-bit const [int] payloads
+    # Regalloc outputs (length MAX_INS):
+    val_reg: [int]         # physical reg (0..31) or -1 if spilled/unallocated
+    val_spill: [int]       # stack spill slot (>=0) or -1
+    # Scratch buffers for passes & regalloc (length MAX_INS / MAX_BLKS):
+    work1: [int]
+    work2: [int]
+    work3: [int]
+    work4: [int]
+    bwork1: [int]
+    bwork2: [int]
+}
+
+# ---- Pure Op Classification ----
+pure fn op_is_pure(op: int) int {
+    if op == 1 or op == 2 or op == 3 or op == 4 or op == 5 or op == 6 { return 1 }
+    if op >= 10 and op <= 55 {
+        # sdiv/srem can trap on div-by-zero; keep them non-speculative for LICM unless divisor != 0
+        if op == 13 or op == 14 { return 0 }
+        return 1
+    }
+    if op == 60 or op == 61 or op == 62 { return 1 }
+    if op == 71 or op == 72 or op == 81 or op == 82 or op == 87 or op == 89 or op == 98 or op == 99 { return 1 }
+    return 0
+}
+
+pure fn op_has_side_effect(op: int) int {
+    if op == 70 or op == 73 or op == 74 or op == 76 { return 1 }
+    if op == 80 or op == 83 or op == 84 or op == 86 or op == 88 { return 1 }
+    if op == 90 or op == 91 or op == 92 or op == 93 or op == 94 or op == 95 or op == 96 or op == 97 or op == 100 or op == 101 { return 1 }
+    if op == 13 or op == 14 { return 1 }
+    return 0
+}
+
+pure fn op_is_commutative(op: int) int {
+    if op == 10 or op == 12 or op == 15 or op == 17 or op == 18 { return 1 }
+    if op == 20 or op == 21 or op == 22 { return 1 }
+    if op == 30 or op == 32 { return 1 }
+    if op == 40 or op == 41 or op == 46 or op == 47 { return 1 }
+    return 0
+}
+
+# ---- Arena Construction Primitives ----
+pure fn ssa_new_blk(ir: SSA, fid: int) int {
+    bid = ir.meta[1]
+    if bid >= MAX_BLKS() {
+        ints_set(ir.meta, 9, 9001)
+        return MAX_BLKS() - 1
+    }
+    ints_set(ir.meta, 1, bid + 1)
+    ints_set(ir.blk_head, bid, -1)
+    ints_set(ir.blk_tail, bid, -1)
+    ints_set(ir.blk_term_op, bid, 0)
+    ints_set(ir.blk_term_cond, bid, -1)
+    ints_set(ir.blk_term_t, bid, -1)
+    ints_set(ir.blk_term_f, bid, -1)
+    ints_set(ir.blk_fn, bid, fid)
+    ints_set(ir.blk_idom, bid, -1)
+    ints_set(ir.blk_loop_depth, bid, 0)
+    ints_set(ir.blk_rpo, bid, -1)
+    ints_set(ir.blk_pred_base, bid, 0)
+    ints_set(ir.blk_pred_cnt, bid, 0)
+    return bid
+}
+
+pure fn ssa_alloc_args(ir: SSA, cnt: int) int {
+    base = ir.meta[5]
+    if base + cnt > MAX_ARGS() {
+        ints_set(ir.meta, 9, 9002)
+        return 0
+    }
+    ints_set(ir.meta, 5, base + cnt)
+    return base
+}
+
+pure fn ssa_init_arena_taint(ir: SSA, vid: int, op: int, ty: int, a: int, b: int) {
+    ints_set(ir.work1, vid, 0)
+    if ir.meta[23] == 0 { return }
+    if ty != TY_BYTES() and ty != TY_INTS() and ty_is_rec(ty) == 0 and ty_is_rslice(ty) == 0 { return }
+    mx = 0
+    if op == OP_COPY() or op == OP_REC_GET() {
+        if a >= 0 and a < vid { mx = ir.work1[a] }
+    } elif op == OP_REC_SET() {
+        if a >= 0 and a < vid and ir.work1[a] > mx { mx = ir.work1[a] }
+        if b >= 0 and b < vid and ir.work1[b] > mx { mx = ir.work1[b] }
+    } elif op == OP_REC_NEW() or op == OP_CALL() {
+        for k in 0..b {
+            av = ir.arg_pool[a + k]
+            if av >= 0 and av < vid and ir.work1[av] > mx { mx = ir.work1[av] }
+        }
+    } elif op == OP_PHI() {
+        for k in 0..b {
+            iv = ir.arg_pool[a + (k * 2) + 1]
+            if iv >= 0 and iv < vid and ir.work1[iv] > mx { mx = ir.work1[iv] }
+        }
+    }
+    if mx > 0 { ints_set(ir.work1, vid, mx) }
+}
+
+pure fn ssa_append_ins(ir: SSA, bid: int, op: int, ty: int, a: int, b: int, c: int, imm: int) int {
+    vid = ir.meta[0]
+    if vid >= MAX_INS() {
+        ints_set(ir.meta, 9, 9003)
+        return MAX_INS() - 1
+    }
+    ints_set(ir.meta, 0, vid + 1)
+    ints_set(ir.ins_op, vid, op)
+    ints_set(ir.ins_ty, vid, ty)
+    ints_set(ir.ins_a, vid, a)
+    ints_set(ir.ins_b, vid, b)
+    ints_set(ir.ins_c, vid, c)
+    ints_set(ir.ins_imm, vid, imm)
+    ints_set(ir.ins_blk, vid, bid)
+    if ir.meta[25] != 0 { ints_set(ir.ins_flags, vid, ir.meta[26] << 8) }
+    else { ints_set(ir.ins_flags, vid, 0) }
+    ssa_init_arena_taint(ir, vid, op, ty, a, b)
+    ints_set(ir.ins_next, vid, -1)
+    tail = ir.blk_tail[bid]
+    ints_set(ir.ins_prev, vid, tail)
+    if tail >= 0 {
+        ints_set(ir.ins_next, tail, vid)
+    } else {
+        ints_set(ir.blk_head, bid, vid)
+    }
+    ints_set(ir.blk_tail, bid, vid)
+    return vid
+}
+
+pure fn ssa_prepend_ins(ir: SSA, bid: int, op: int, ty: int, a: int, b: int, c: int, imm: int) int {
+    vid = ir.meta[0]
+    if vid >= MAX_INS() {
+        ints_set(ir.meta, 9, 9003)
+        return MAX_INS() - 1
+    }
+    ints_set(ir.meta, 0, vid + 1)
+    ints_set(ir.ins_op, vid, op)
+    ints_set(ir.ins_ty, vid, ty)
+    ints_set(ir.ins_a, vid, a)
+    ints_set(ir.ins_b, vid, b)
+    ints_set(ir.ins_c, vid, c)
+    ints_set(ir.ins_imm, vid, imm)
+    ints_set(ir.ins_blk, vid, bid)
+    if ir.meta[25] != 0 { ints_set(ir.ins_flags, vid, ir.meta[26] << 8) }
+    else { ints_set(ir.ins_flags, vid, 0) }
+    ssa_init_arena_taint(ir, vid, op, ty, a, b)
+    head = ir.blk_head[bid]
+    ints_set(ir.ins_prev, vid, -1)
+    ints_set(ir.ins_next, vid, head)
+    if head >= 0 {
+        ints_set(ir.ins_prev, head, vid)
+    } else {
+        ints_set(ir.blk_tail, bid, vid)
+    }
+    ints_set(ir.blk_head, bid, vid)
+    return vid
+}
+
+# Insert existing unlinked instruction `vid` at end of block `bid`
+pure fn ssa_link_tail(ir: SSA, bid: int, vid: int) {
+    ints_set(ir.ins_blk, vid, bid)
+    ints_set(ir.ins_next, vid, -1)
+    tail = ir.blk_tail[bid]
+    ints_set(ir.ins_prev, vid, tail)
+    if tail >= 0 {
+        ints_set(ir.ins_next, tail, vid)
+    } else {
+        ints_set(ir.blk_head, bid, vid)
+    }
+    ints_set(ir.blk_tail, bid, vid)
+}
+
+# Unlink instruction `vid` from its current block (O(1))
+pure fn ssa_unlink(ir: SSA, vid: int) {
+    bid = ir.ins_blk[vid]
+    if bid < 0 { return }
+    p = ir.ins_prev[vid]
+    n = ir.ins_next[vid]
+    if p >= 0 {
+        ints_set(ir.ins_next, p, n)
+    } else {
+        ints_set(ir.blk_head, bid, n)
+    }
+    if n >= 0 {
+        ints_set(ir.ins_prev, n, p)
+    } else {
+        ints_set(ir.blk_tail, bid, p)
+    }
+    ints_set(ir.ins_prev, vid, -1)
+    ints_set(ir.ins_next, vid, -1)
+    ints_set(ir.ins_blk, vid, -1)
+}
+
+# Move existing instruction `vid` to tail of target block `dst_blk` (LICM!)
+pure fn ssa_move_to_tail(ir: SSA, vid: int, dst_blk: int) {
+    ssa_unlink(ir, vid)
+    ssa_link_tail(ir, dst_blk, vid)
+}
+
+pure fn ssa_set_term(ir: SSA, bid: int, op: int, cond: int, t_blk: int, f_blk: int) {
+    ints_set(ir.blk_term_op, bid, op)
+    ints_set(ir.blk_term_cond, bid, cond)
+    ints_set(ir.blk_term_t, bid, t_blk)
+    ints_set(ir.blk_term_f, bid, f_blk)
+}
+
+# Add a string literal to the IR string pool (returns str_id)
+pure fn ssa_add_str(ir: SSA, src: bytes, pos: int, slen: int) int {
+    sid = ir.meta[6]
+    if sid >= MAX_STRS() {
+        ints_set(ir.meta, 9, 9004)
+        return 0
+    }
+    off = len(ir.str_buf)
+    i = 0
+    for i < slen {
+        c = bytes_get(src, pos + i)
+        if c == 92 and (i + 1) < slen {
+            nc = bytes_get(src, pos + i + 1)
+            if nc == 110 { bytes_push(ir.str_buf, 10); i += 2; continue }
+            if nc == 114 { bytes_push(ir.str_buf, 13); i += 2; continue }
+            if nc == 116 { bytes_push(ir.str_buf, 9); i += 2; continue }
+            if nc == 92 { bytes_push(ir.str_buf, 92); i += 2; continue }
+            if nc == 34 { bytes_push(ir.str_buf, 34); i += 2; continue }
+            if nc == 48 { bytes_push(ir.str_buf, 0); i += 2; continue }
+        }
+        bytes_push(ir.str_buf, c)
+        i += 1
+    }
+    actual_len = len(ir.str_buf) - off
+    ints_set(ir.str_off, sid, off)
+    ints_set(ir.str_len, sid, actual_len)
+    ints_set(ir.meta, 6, sid + 1)
+    return sid
+}
+
+# Wave 26H Red-Team M1: Intern a valid 0-length string in `ir.str_buf` so no TY_STR can ever be null!
+pure fn ssa_add_empty_str(ir: SSA) int {
+    sid = ir.meta[6]
+    if sid >= MAX_STRS() {
+        ints_set(ir.meta, 9, 9004)
+        return 0
+    }
+    ints_set(ir.str_off, sid, len(ir.str_buf))
+    ints_set(ir.str_len, sid, 0)
+    ints_set(ir.meta, 6, sid + 1)
+    return sid
+}
+
+# Wave 26G: Allocate & append elements to a read-only const [int] table in `ir.cint_buf`
+pure fn ssa_cint_begin(ir: SSA) int {
+    cid = ir.meta[20]
+    if cid >= MAX_CINTS() {
+        ints_set(ir.meta, 9, 9005)
+        return -1
+    }
+    ints_set(ir.cint_off, cid, ir.meta[21])
+    ints_set(ir.cint_len, cid, 0)
+    ints_set(ir.meta, 20, cid + 1)
+    return cid
+}
+
+pure fn ssa_cint_push(ir: SSA, cid: int, val: int) int {
+    used = ir.meta[21]
+    if used >= len(ir.cint_buf) {
+        ints_set(ir.meta, 9, 9005)
+        return 0
+    }
+    ints_set(ir.cint_buf, used, val)
+    ints_set(ir.meta, 21, used + 1)
+    ints_set(ir.cint_len, cid, ir.cint_len[cid] + 1)
+    return 1
+}
+
+# Helper: compare source slice against string literal
+pure fn s2_slice_eq(src: bytes, pos: int, slen: int, lit: str) int {
+    if slen != len(lit) { return 0 }
+    for i in 0..slen {
+        if bytes_get(src, pos + i) != str_byte(lit, i) { return 0 }
+    }
+    return 1
+}
+
+pure fn s2_slices_eq(src: bytes, p1: int, l1: int, p2: int, l2: int) int {
+    if l1 != l2 { return 0 }
+    for i in 0..l1 {
+        if bytes_get(src, p1 + i) != bytes_get(src, p2 + i) { return 0 }
+    }
+    return 1
+}
+
+# Resolve value through COPY chains
+pure fn ssa_resolve(ir: SSA, v: int) int {
+    cur = v
+    steps = 0
+    for cur >= 0 and steps < 32 {
+        if ir.ins_op[cur] != 6 { return cur }
+        cur = ir.ins_a[cur]
+        steps += 1
+    }
+    return cur
+}
+
+# Replace all uses of `old_v` with `new_v` inside function `fid`
+pure fn ssa_replace_uses_in_fn(ir: SSA, fid: int, old_v: int, new_v: int) {
+    if old_v == new_v { return }
+    nblks = ir.meta[1]
+    for b in 0..nblks {
+        if ir.blk_fn[b] != fid { continue }
+        v = ir.blk_head[b]
+        for v >= 0 {
+            op = ir.ins_op[v]
+            if op == 5 {
+                # PHI: arg_pool pairs (pred_blk, val)
+                base = ir.ins_a[v]
+                cnt = ir.ins_b[v]
+                for k in 0..cnt {
+                    if ir.arg_pool[base + (k * 2) + 1] == old_v {
+                        ints_set(ir.arg_pool, base + (k * 2) + 1, new_v)
+                    }
+                }
+            } elif op_uses_arg_pool(op) == 1 {
+                # REC_NEW / CALL / COUNT_BITSET128 / AXPY_I64 / AXPY_F64 / DOT_I64: arg_pool values
+                base = ir.ins_a[v]
+                cnt = ir.ins_b[v]
+                for k in 0..cnt {
+                    if ir.arg_pool[base + k] == old_v {
+                        ints_set(ir.arg_pool, base + k, new_v)
+                    }
+                }
+            } else {
+                if ir.ins_a[v] == old_v { ints_set(ir.ins_a, v, new_v) }
+                if ir.ins_b[v] == old_v { ints_set(ir.ins_b, v, new_v) }
+                if ir.ins_c[v] == old_v { ints_set(ir.ins_c, v, new_v) }
+            }
+            v = ir.ins_next[v]
+        }
+        top = ir.blk_term_op[b]
+        if (top == 2 or top == 3) and ir.blk_term_cond[b] == old_v {
+            ints_set(ir.blk_term_cond, b, new_v)
+        }
+    }
+}
+
+# Recompute predecessor lists (`blk_pred_base`, `blk_pred_cnt`) in `arg_pool` for a function
+pure fn ssa_rebuild_preds(ir: SSA, fid: int) {
+    nblks = ir.meta[1]
+    for b in 0..nblks {
+        if ir.blk_fn[b] == fid {
+            ints_set(ir.blk_pred_cnt, b, 0)
+        }
+    }
+    # Pass 1: count incoming edges
+    for b in 0..nblks {
+        if ir.blk_fn[b] != fid { continue }
+        top = ir.blk_term_op[b]
+        if top == 1 {
+            t = ir.blk_term_t[b]
+            if t >= 0 { ints_set(ir.blk_pred_cnt, t, ir.blk_pred_cnt[t] + 1) }
+        } elif top == 2 {
+            t = ir.blk_term_t[b]
+            f = ir.blk_term_f[b]
+            if t >= 0 { ints_set(ir.blk_pred_cnt, t, ir.blk_pred_cnt[t] + 1) }
+            if f >= 0 and f != t { ints_set(ir.blk_pred_cnt, f, ir.blk_pred_cnt[f] + 1) }
+        }
+    }
+    # Pass 2: allocate slices in arg_pool and reset fill cursor in bwork1
+    for b in 0..nblks {
+        if ir.blk_fn[b] != fid { continue }
+        cnt = ir.blk_pred_cnt[b]
+        if cnt > 0 {
+            base = ssa_alloc_args(ir, cnt)
+            ints_set(ir.blk_pred_base, b, base)
+        } else {
+            ints_set(ir.blk_pred_base, b, 0)
+        }
+        ints_set(ir.bwork1, b, 0)
+    }
+    # Pass 3: populate
+    for b in 0..nblks {
+        if ir.blk_fn[b] != fid { continue }
+        top = ir.blk_term_op[b]
+        if top == 1 {
+            t = ir.blk_term_t[b]
+            if t >= 0 {
+                k = ir.bwork1[t]
+                ints_set(ir.arg_pool, ir.blk_pred_base[t] + k, b)
+                ints_set(ir.bwork1, t, k + 1)
+            }
+        } elif top == 2 {
+            t = ir.blk_term_t[b]
+            f = ir.blk_term_f[b]
+            if t >= 0 {
+                k = ir.bwork1[t]
+                ints_set(ir.arg_pool, ir.blk_pred_base[t] + k, b)
+                ints_set(ir.bwork1, t, k + 1)
+            }
+            if f >= 0 and f != t {
+                k = ir.bwork1[f]
+                ints_set(ir.arg_pool, ir.blk_pred_base[f] + k, b)
+                ints_set(ir.bwork1, f, k + 1)
+            }
+        }
+    }
+}

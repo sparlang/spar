@@ -1,0 +1,29 @@
+allow stdout
+
+# Demonstrates compiler auto-packing of ranged fields & field reordering:
+# 6 fields naive = 48 bytes -> compiler auto-packs to 16 bytes (67% RAM saved!)
+record PacketHeader {
+    version: 0..15 = 1           # 1 byte (u8)
+    timestamp: int = 1000        # 8 bytes (i64)
+    flags: 0..255 = 42           # 1 byte (u8)
+    port: 1024..65535 = 9000     # 2 bytes (u16)
+    temp_c: -50..150 = -12       # 2 bytes (i16, signed!)
+    valid: bool = true           # 1 byte (bool)
+    check version <= 15
+
+    fn set_temp(t: -50..150) {
+        temp_c = t
+    }
+}
+
+example packet_header {
+    PacketHeader().port == 9000
+    PacketHeader(port: 4430, temp_c: -40).temp_c == -40
+}
+
+run {
+    p = PacketHeader(port: 8443, flags: 128, temp_c: -25)
+    print("v={p.version} port={p.port} flags={p.flags} temp={p.temp_c} valid={p.valid}")
+    p.set_temp(37)
+    print("updated temp={p.temp_c}")
+}

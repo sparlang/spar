@@ -1,0 +1,53 @@
+allow stdout
+allow clock
+allow alloc 64KB
+
+pure fn fib(n: int) int {
+    given n >= 0
+    ensure it >= 0
+    if n <= 1 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+pure fn sum_indexed(nums: [int]) int {
+    total = 0
+    # Compiler statically proves 0 <= i < len(nums) and elides bounds check!
+    for i in 0..len(nums) {
+        total += nums[i]
+    }
+    return total
+}
+
+pure fn binary_search(xs: [int], target: int) int {
+    given len(xs) > 0
+    lo = 0
+    hi = len(xs)
+    for lo < hi {
+        mid = lo + ((hi - lo) / 2)
+        if xs[mid] == target { return mid }
+        elif xs[mid] < target { lo = mid + 1 }
+        else { hi = mid }
+    }
+    return -1
+}
+
+example algorithms {
+    fib(0) == 0
+    fib(1) == 1
+    fib(10) == 55
+    sum_indexed([1, 2, 3, 4, 5]) == 15
+    binary_search([2, 5, 9, 14, 21, 33], 14) == 3
+    binary_search([2, 5, 9, 14, 21, 33], 7) == -1
+}
+
+run {
+    t0 = clock_ns()
+    arena 64KB {
+        f20 = fib(20)
+        s = sum_indexed([10, 20, 30, 40, 50])
+        idx = binary_search([3, 8, 12, 19, 27, 42], 27)
+        t1 = clock_ns()
+        elapsed_us = (t1 - t0) / 1000
+        print("fib(20)={f20} sum={s} idx={idx} elapsed_us={elapsed_us}")
+    }
+}

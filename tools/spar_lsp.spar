@@ -1,0 +1,2611 @@
+# tools/spar_lsp.spar — Standalone Zero-C Language Server Protocol (LSP 3.17) Binary
+# Speaks standard `Content-Length` framed JSON-RPC 2.0 over stdio to provide live
+# diagnostics, hover, go-to-definition, document symbols, formatting, and safe quick-fixes
+# via capability-attenuated `bin/spar` subprocesses without bloating the compiler binary.
+
+allow stdin
+allow stdout
+allow alloc
+allow clock
+allow fs.read(".")
+allow fs.read("/tmp")
+allow fs.write("/tmp")
+allow proc("bin/spar")
+
+use std/json
+use std/path
+use std/proc allow proc, alloc
+
+pure fn spar_bin_path() str {
+    return "bin/spar"
+}
+
+pure fn max_content_length() int {
+    return 4194304
+}
+
+# -----------------------------------------------------------------------------
+# 1. Pure Parsing, UTF-16 Position, URI Security & Linear O(L) JSON Helpers
+# -----------------------------------------------------------------------------
+
+pure fn is_ident_start(c: int) bool {
+    return (((c >= 65) and (c <= 90)) or ((c >= 97) and (c <= 122))) or (c == 95)
+}
+
+pure fn is_ident_char(c: int) bool {
+    return is_ident_start(c) or ((c >= 48) and (c <= 57))
+}
+
+pure fn ascii_lower(c: int) int {
+    if (c >= 65) and (c <= 90) {
+        return c + 32
+    }
+    return c
+}
+
+pure fn str_eq_ci(a: str, b: str) bool {
+    na = len(a)
+    if na != len(b) {
+        return false
+    }
+    for i in 0..na {
+        if ascii_lower(str_byte(a, i)) != ascii_lower(str_byte(b, i)) {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn parse_cl_value(raw: str) int {
+    s = str_trim(raw)
+    n = len(s)
+    if (n == 0) or (n > 10) {
+        return -1
+    }
+    acc = 0
+    cap = max_content_length()
+    for i in 0..n {
+        c = str_byte(s, i)
+        if (c < 48) or (c > 57) {
+            return -1
+        }
+        acc = (acc * 10) + (c - 48)
+        if acc > cap {
+            return -2
+        }
+    }
+    return acc
+}
+
+pure fn hex_digit_val(c: int) int {
+    if (c >= 48) and (c <= 57) {
+        return c - 48
+    }
+    if (c >= 65) and (c <= 70) {
+        return (c - 65) + 10
+    }
+    if (c >= 97) and (c <= 102) {
+        return (c - 97) + 10
+    }
+    return -1
+}
+
+pure fn hex_char_byte(v: int) int {
+    d = v & 15
+    if d < 10 {
+        return 48 + d
+    }
+    return 87 + d
+}
+
+pure fn has_dotdot_segment(p: str) bool {
+    n = len(p)
+    seg_start = 0
+    for i in 0..n {
+        if str_byte(p, i) == 47 {
+            if (i - seg_start) == 2 {
+                if (str_byte(p, seg_start) == 46) and (str_byte(p, seg_start + 1) == 46) {
+                    return true
+                }
+            }
+            seg_start = i + 1
+        }
+    }
+    if (n - seg_start) == 2 {
+        if (str_byte(p, seg_start) == 46) and (str_byte(p, seg_start + 1) == 46) {
+            return true
+        }
+    }
+    return false
+}
+
+pure fn is_safe_abs_path(p: str) bool {
+    n = len(p)
+    if n == 0 {
+        return false
+    }
+    if str_byte(p, 0) != 47 {
+        return false
+    }
+    for i in 0..n {
+        c = str_byte(p, i)
+        if ((c < 32) or (c == 127)) or (c == 92) {
+            return false
+        }
+    }
+    if has_dotdot_segment(p) {
+        return false
+    }
+    return true
+}
+
+pure fn utf8_char_byte_len(b: int) int {
+    if b < 128 {
+        return 1
+    }
+    if (b >= 192) and (b <= 223) {
+        return 2
+    }
+    if (b >= 224) and (b <= 239) {
+        return 3
+    }
+    if (b >= 240) and (b <= 247) {
+        return 4
+    }
+    return 1
+}
+
+pure fn utf16_col_to_byte(line: str, utf16_col: int) int {
+    if utf16_col < 0 {
+        return -1
+    }
+    n = len(line)
+    b = 0
+    u16 = 0
+    for (b < n) and (u16 < utf16_col) {
+        step = utf8_char_byte_len(str_byte(line, b))
+        if (b + step) > n {
+            step = n - b
+        }
+        units = 1
+        if step == 4 {
+            units = 2
+        }
+        if (u16 + units) > utf16_col {
+            return b
+        }
+        u16 += units
+        b += step
+    }
+    if utf16_col > u16 {
+        return n + 1
+    }
+    return b
+}
+
+pure fn utf8_trunc(s: str, max_bytes: int) str {
+    n = len(s)
+    if (max_bytes <= 0) or (n <= max_bytes) {
+        return s
+    }
+    b = 0
+    for b < n {
+        step = utf8_char_byte_len(str_byte(s, b))
+        if (b + step) > max_bytes {
+            break
+        }
+        b += step
+    }
+    return str_slice(s, 0, b)
+}
+
+pure fn byte_col_to_utf16(line: str, byte_col: int) int {
+    if byte_col <= 0 {
+        return 0
+    }
+    n = len(line)
+    lim = byte_col
+    if lim > n {
+        lim = n
+    }
+    b = 0
+    u16 = 0
+    for b < lim {
+        step = utf8_char_byte_len(str_byte(line, b))
+        if (b + step) > n {
+            step = n - b
+        }
+        if step == 4 {
+            u16 += 2
+        } else {
+            u16 += 1
+        }
+        b += step
+    }
+    return u16
+}
+
+fn buf_push_str(buf: bytes, s: str) {
+    n = len(s)
+    for i in 0..n {
+        bytes_push(buf, str_byte(s, i))
+    }
+}
+
+fn buf_push_utf8(buf: bytes, cp: int) bool ! str {
+    if (cp <= 0) or (cp > 1114111) {
+        fail "unsupported unicode code point in json string"
+    }
+    if (cp >= 55296) and (cp <= 57343) {
+        fail "unpaired UTF-16 surrogate in json string"
+    }
+    if cp <= 127 {
+        bytes_push(buf, cp)
+    } elif cp <= 2047 {
+        bytes_push(buf, 192 | ((cp >> 6) & 31))
+        bytes_push(buf, 128 | (cp & 63))
+    } elif cp <= 65535 {
+        bytes_push(buf, 224 | ((cp >> 12) & 15))
+        bytes_push(buf, 128 | ((cp >> 6) & 63))
+        bytes_push(buf, 128 | (cp & 63))
+    } else {
+        bytes_push(buf, 240 | ((cp >> 18) & 7))
+        bytes_push(buf, 128 | ((cp >> 12) & 63))
+        bytes_push(buf, 128 | ((cp >> 6) & 63))
+        bytes_push(buf, 128 | (cp & 63))
+    }
+    return true
+}
+
+fn lsp_json_escape(s: str) str {
+    n = len(s)
+    extra = 0
+    for i in 0..n {
+        c = str_byte(s, i)
+        if (((c == 34) or (c == 92)) or ((c == 10) or (c == 13))) or
+            (((c == 9) or (c == 8)) or (c == 12)) {
+            extra += 1
+        } elif c < 32 {
+            extra += 5
+        }
+    }
+    if extra == 0 {
+        return s
+    }
+    buf = bytes_new((n + extra) + 8)
+    for i in 0..n {
+        c = str_byte(s, i)
+        if c == 34 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 34)
+        } elif c == 92 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 92)
+        } elif c == 10 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 110)
+        } elif c == 13 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 114)
+        } elif c == 9 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 116)
+        } elif c == 8 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 98)
+        } elif c == 12 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 102)
+        } elif c < 32 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 117)
+            bytes_push(buf, 48)
+            bytes_push(buf, 48)
+            bytes_push(buf, hex_char_byte((c >> 4) & 15))
+            bytes_push(buf, hex_char_byte(c & 15))
+        } else {
+            bytes_push(buf, c)
+        }
+    }
+    return str_slice(buf, 0, len(buf))
+}
+
+fn lsp_json_unescape(raw: str) str ! str {
+    n = len(raw)
+    has_bs = false
+    for i in 0..n {
+        if str_byte(raw, i) == 92 {
+            has_bs = true
+            break
+        }
+    }
+    if not has_bs {
+        return raw
+    }
+    buf = bytes_new(n + 8)
+    p = 0
+    for p < n {
+        c = str_byte(raw, p)
+        if c != 92 {
+            bytes_push(buf, c)
+            p += 1
+            continue
+        }
+        p += 1
+        if p >= n {
+            fail "truncated json escape"
+        }
+        e = str_byte(raw, p)
+        if e == 34 {
+            bytes_push(buf, 34)
+            p += 1
+        } elif e == 92 {
+            bytes_push(buf, 92)
+            p += 1
+        } elif e == 47 {
+            bytes_push(buf, 47)
+            p += 1
+        } elif e == 110 {
+            bytes_push(buf, 10)
+            p += 1
+        } elif e == 114 {
+            bytes_push(buf, 13)
+            p += 1
+        } elif e == 116 {
+            bytes_push(buf, 9)
+            p += 1
+        } elif e == 98 {
+            bytes_push(buf, 8)
+            p += 1
+        } elif e == 102 {
+            bytes_push(buf, 12)
+            p += 1
+        } elif e == 117 {
+            cp = _json_parse_u4(raw, p + 1, n)
+            if cp < 0 {
+                fail "invalid \\u escape"
+            }
+            if (cp >= 55296) and (cp <= 56319) {
+                if (p + 10) >= n {
+                    fail "unpaired high surrogate in json string"
+                }
+                if (str_byte(raw, p + 5) != 92) or (str_byte(raw, p + 6) != 117) {
+                    fail "unpaired high surrogate in json string"
+                }
+                lo = _json_parse_u4(raw, p + 7, n)
+                if (lo < 56320) or (lo > 57343) {
+                    fail "unpaired high surrogate in json string"
+                }
+                full = 65536 + (((cp - 55296) << 10) | (lo - 56320))
+                _ok = try buf_push_utf8(buf, full)
+                p += 11
+            } elif (cp >= 56320) and (cp <= 57343) {
+                fail "unpaired low surrogate in json string"
+            } else {
+                _ok = try buf_push_utf8(buf, cp)
+                p += 5
+            }
+        } else {
+            fail "invalid json escape sequence"
+        }
+    }
+    return str_slice(buf, 0, len(buf))
+}
+
+fn lsp_json_str(s: str) str {
+    return "\"" + lsp_json_escape(s) + "\""
+}
+
+fn lsp_json_kv_str(k: str, v: str) str {
+    return lsp_json_str(k) + ":" + lsp_json_str(v)
+}
+
+fn lsp_json_get_str(doc: str, key: str) str ! str {
+    _valid = try json_validate_obj(doc) with "validating json object"
+    vpos = try _json_find_key_val_pos(doc, key) with "looking up string key"
+    if str_byte(doc, vpos) != 34 {
+        fail "expected string value for key: " + key
+    }
+    vend = _json_skip_str(doc, vpos)
+    if vend < 0 {
+        fail "unterminated string value for key: " + key
+    }
+    return try lsp_json_unescape(str_slice(doc, vpos + 1, vend - 1)) with "unescaping string value"
+}
+
+pure fn json_has_str_key(doc: str, key: str) bool {
+    vpos = _json_find_key_val_pos(doc, key) catch _e { -1 }
+    if (vpos < 0) or (vpos >= len(doc)) {
+        return false
+    }
+    return str_byte(doc, vpos) == 34
+}
+
+fn uri_to_path(uri: str) str ! str {
+    if not str_starts_with(uri, "file://") {
+        fail "unsupported URI scheme (expected file://)"
+    }
+    rest = str_slice(uri, 7, len(uri))
+    if str_starts_with(rest, "localhost/") {
+        rest = str_slice(rest, 9, len(rest))
+    }
+    if len(rest) == 0 {
+        fail "empty file URI path"
+    }
+    # Percent-decode safely while rejecting NUL, control bytes, and backslashes
+    n = len(rest)
+    buf = bytes_new(n + 8)
+    i = 0
+    for i < n {
+        c = str_byte(rest, i)
+        if c == 37 {
+            if (i + 2) >= n {
+                fail "truncated percent escape in URI"
+            }
+            hi = hex_digit_val(str_byte(rest, i + 1))
+            lo = hex_digit_val(str_byte(rest, i + 2))
+            if (hi < 0) or (lo < 0) {
+                fail "invalid percent escape in URI"
+            }
+            b = (hi << 4) | lo
+            if ((b < 32) or (b == 127)) or (b == 92) {
+                fail "forbidden byte in URI path"
+            }
+            bytes_push(buf, b)
+            i += 3
+            continue
+        }
+        if ((c < 32) or (c == 127)) or (c == 92) {
+            fail "forbidden character in URI path"
+        }
+        bytes_push(buf, c)
+        i += 1
+    }
+    out = str_slice(buf, 0, len(buf))
+    if len(out) == 0 {
+        fail "empty decoded URI path"
+    }
+    if str_byte(out, 0) != 47 {
+        fail "file URI must resolve to an absolute path"
+    }
+    if has_dotdot_segment(out) {
+        fail "path traversal '..' rejected in URI"
+    }
+    return out
+}
+
+fn path_to_uri(p: str, ws_root: str) str {
+    if str_starts_with(p, "file://") {
+        return p
+    }
+    full = p
+    if (len(full) > 0) and (str_byte(full, 0) != 47) {
+        if len(ws_root) > 0 {
+            full = path_join(ws_root, full)
+        } else {
+            full = "/" + full
+        }
+    }
+    n = len(full)
+    buf = bytes_new((n * 3) + 16)
+    buf_push_str(buf, "file://")
+    for i in 0..n {
+        c = str_byte(full, i)
+        if c == 32 {
+            buf_push_str(buf, "%20")
+        } elif c == 37 {
+            buf_push_str(buf, "%25")
+        } elif c == 35 {
+            buf_push_str(buf, "%23")
+        } elif c == 63 {
+            buf_push_str(buf, "%3F")
+        } else {
+            bytes_push(buf, c)
+        }
+    }
+    return str_slice(buf, 0, len(buf))
+}
+
+pure fn json_get_raw(doc: str, key: str) str ! str {
+    _ok = try json_validate_obj(doc) with "validating json object"
+    vpos = try _json_find_key_val_pos(doc, key) with "finding key"
+    vend = _json_skip_value(doc, vpos, 1)
+    if vend < 0 {
+        fail "malformed json value for key: " + key
+    }
+    return str_slice(doc, vpos, vend)
+}
+
+fn json_arr_items(arr_json: str)[str] {
+    out = seq_new(16)
+    n = len(arr_json)
+    p = _json_skip_ws(arr_json, 0)
+    if (p >= n) or (str_byte(arr_json, p) != 91) {
+        return out
+    }
+    p = _json_skip_ws(arr_json, p + 1)
+    if (p < n) and (str_byte(arr_json, p) == 93) {
+        return out
+    }
+    for p < n {
+        p = _json_skip_ws(arr_json, p)
+        ve = _json_skip_value(arr_json, p, 1)
+        if ve < 0 {
+            break
+        }
+        push(out, str_slice(arr_json, p, ve))
+        p = _json_skip_ws(arr_json, ve)
+        if p >= n {
+            break
+        }
+        c = str_byte(arr_json, p)
+        if c == 93 {
+            break
+        }
+        if c != 44 {
+            break
+        }
+        p += 1
+    }
+    return out
+}
+
+pure fn is_valid_rpc_id(id_raw: str) bool {
+    n = len(id_raw)
+    if n == 0 {
+        return false
+    }
+    if id_raw == "null" {
+        return true
+    }
+    c0 = str_byte(id_raw, 0)
+    if c0 == 34 {
+        return _json_skip_str(id_raw, 0) == n
+    }
+    p = 0
+    if c0 == 45 {
+        p = 1
+        if p >= n {
+            return false
+        }
+    }
+    d0 = str_byte(id_raw, p)
+    if (d0 < 48) or (d0 > 57) {
+        return false
+    }
+    if (d0 == 48) and ((p + 1) < n) {
+        return false
+    }
+    for i in (p + 1)..n {
+        d = str_byte(id_raw, i)
+        if (d < 48) or (d > 57) {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn rpc_ok(id_raw: str, result_json: str) str {
+    return "\{\"jsonrpc\":\"2.0\",\"id\":" + id_raw + ",\"result\":" + result_json + "\}"
+}
+
+fn rpc_err(id_raw: str, code: int, msg: str) str {
+    return "\{\"jsonrpc\":\"2.0\",\"id\":" + id_raw + ",\"error\":\{" +
+        json_kv_int("code", code) + "," + lsp_json_kv_str("message", msg) + "\}\}"
+}
+
+fn rpc_notif(method: str, params_json: str) str {
+    return "\{\"jsonrpc\":\"2.0\"," + lsp_json_kv_str("method", method) + ",\"params\":" + params_json + "\}"
+}
+
+pure fn lsp_range_json(sl: int, sc: int, el: int, ec: int) str {
+    return "\{\"start\":\{" + json_kv_int("line", sl) + "," + json_kv_int("character", sc) +
+        "\},\"end\":\{" + json_kv_int("line", el) + "," + json_kv_int("character", ec) + "\}\}"
+}
+
+# -----------------------------------------------------------------------------
+# 2. LSP 3.17 Stdio Transport (`Content-Length` Framing)
+# -----------------------------------------------------------------------------
+
+fn lsp_send(body: str) {
+    hdr = "Content-Length: " + int_to_str(len(body)) + "\r\n\r\n"
+    stdout_write(hdr)
+    n = len(body)
+    off = 0
+    for off < n {
+        end_i = off + 32768
+        if end_i > n {
+            end_i = n
+        }
+        stdout_write(str_slice(body, off, end_i))
+        off = end_i
+    }
+}
+
+fn read_exact_stdin(want: int) str {
+    buf = bytes_new(want + 8)
+    rem = want
+    for rem > 0 {
+        chunk_max = rem
+        if chunk_max > 65536 {
+            chunk_max = 65536
+        }
+        chunk = stdin_read_n(chunk_max)
+        got = len(chunk)
+        if got <= 0 {
+            return ""
+        }
+        buf_push_str(buf, chunk)
+        rem -= got
+    }
+    return str_slice(buf, 0, len(buf))
+}
+
+# Reads one framed LSP message from stdin.
+# status_box[0]: 1 = ok, 0 = EOF, -1 = invalid/oversized/duplicate Content-Length
+fn lsp_read_frame(status_box: [int]) str {
+    ints_set(status_box, 0, 0)
+    cl = -1
+    saw_header = false
+    saw_cl = false
+    bad_cl = false
+    for true {
+        line = stdin_read_line()
+        if len(line) == 0 {
+            ints_set(status_box, 0, 0)
+            return ""
+        }
+        trimmed = str_trim(line)
+        if len(trimmed) == 0 {
+            if not saw_header {
+                continue
+            }
+            break
+        }
+        saw_header = true
+        colon = str_index_of(trimmed, ":")
+        if colon <= 0 {
+            bad_cl = true
+            continue
+        }
+        hname = str_trim(str_slice(trimmed, 0, colon))
+        hval = str_trim(str_slice(trimmed, colon + 1, len(trimmed)))
+        if str_eq_ci(hname, "Content-Length") {
+            if saw_cl {
+                bad_cl = true
+            }
+            saw_cl = true
+            parsed = parse_cl_value(hval)
+            if parsed <= 0 {
+                bad_cl = true
+            } else {
+                cl = parsed
+            }
+        }
+    }
+    if bad_cl or (cl <= 0) {
+        ints_set(status_box, 0, -1)
+        return ""
+    }
+    body = read_exact_stdin(cl)
+    if len(body) != cl {
+        ints_set(status_box, 0, 0)
+        return ""
+    }
+    ints_set(status_box, 0, 1)
+    return body
+}
+
+# -----------------------------------------------------------------------------
+# 3. Document Helpers, Sibling `use` Bridge, Temp Files & Compiler Invocation
+# -----------------------------------------------------------------------------
+
+fn next_tmp_path(state: [int]) str {
+    seq = state[0] + 1
+    ints_set(state, 0, seq)
+    pid = sys_getpid()
+    t = clock_ns()
+    if t < 0 {
+        t = 0 - t
+    }
+    return "/tmp/spar_lsp_" + int_to_str(pid) + "_" + int_to_str(t) + "_" + int_to_str(seq) + ".spar"
+}
+
+fn get_doc_text(docs: {str: str}, uri: str, path: str) str {
+    if has(docs, uri) {
+        return docs[uri]
+    }
+    raw = fs_read(path)
+    if len(raw) >= 0 {
+        return str_slice(raw, 0, len(raw))
+    }
+    return ""
+}
+
+fn is_clean_on_disk(dirty: {str: int}, uri: str, path: str) bool {
+    if has(dirty, uri) and (dirty[uri] != 0) {
+        return false
+    }
+    raw = fs_read(path)
+    return len(raw) >= 0
+}
+
+pure fn is_valid_use_path(m: str) bool {
+    n = len(m)
+    if n == 0 {
+        return false
+    }
+    seg_start = 0
+    for i in 0..n {
+        c = str_byte(m, i)
+        if c == 47 {
+            if i == seg_start {
+                return false
+            }
+            seg_start = i + 1
+            continue
+        }
+        if i == seg_start {
+            if not is_ident_start(c) {
+                return false
+            }
+        } else {
+            if not is_ident_char(c) {
+                return false
+            }
+        }
+    }
+    return seg_start < n
+}
+
+pure fn trim_trailing_slash(p: str) str {
+    n = len(p)
+    for (n > 1) and (str_byte(p, n - 1) == 47) {
+        n -= 1
+    }
+    return str_slice(p, 0, n)
+}
+
+fn find_rel_use_dir(doc_dir: str, ws_root: str, mod_name: str) str {
+    sib = path_join(doc_dir, mod_name + ".spar")
+    if len(fs_read(sib)) < 0 {
+        return ""
+    }
+    if len(ws_root) > 0 {
+        ws_norm = trim_trailing_slash(ws_root)
+        prefix = ws_norm + "/"
+        if str_starts_with(doc_dir, prefix) {
+            cand = str_slice(doc_dir, len(prefix), len(doc_dir))
+            if is_valid_use_path(cand) {
+                return cand
+            }
+        }
+    }
+    if str_starts_with(doc_dir, "/tmp/") {
+        cand2 = str_slice(doc_dir, 5, len(doc_dir))
+        if is_valid_use_path(cand2) {
+            return cand2
+        }
+    }
+    if (len(doc_dir) > 0) and (str_byte(doc_dir, 0) != 47) {
+        if is_valid_use_path(doc_dir) {
+            return doc_dir
+        }
+    }
+    # Fallback when rootUri was omitted: locate a CWD-relative suffix matching sibling on disk
+    dn = len(doc_dir)
+    for i in 0..dn {
+        if str_byte(doc_dir, i) == 47 {
+            suf = str_slice(doc_dir, i + 1, dn)
+            if is_valid_use_path(suf) {
+                if len(fs_read(suf + "/" + mod_name + ".spar")) >= 0 {
+                    return suf
+                }
+            }
+        }
+    }
+    return ""
+}
+
+# Rewrites bare sibling `use <mod>` lines to `use <rel_dir>/<mod>` in dirty scratch buffers,
+# preserving exact 1-to-1 line count so diagnostic line numbers remain identical.
+fn rewrite_sibling_uses(text: str, doc_path: str, ws_root: str) str {
+    doc_dir = path_dirname(doc_path)
+    if ((len(doc_dir) == 0) or (doc_dir == ".")) or (doc_dir == "/") {
+        return text
+    }
+    n = len(text)
+    if n == 0 {
+        return text
+    }
+    cap = (n * 2) + 4096
+    buf = bytes_new(cap)
+    changed = false
+    pos = 0
+    for pos < n {
+        nl = pos
+        for (nl < n) and (str_byte(text, nl) != 10) {
+            nl += 1
+        }
+        has_nl = nl < n
+        end_i = nl
+        has_cr = false
+        if (end_i > pos) and (str_byte(text, end_i - 1) == 13) {
+            end_i -= 1
+            has_cr = true
+        }
+        line = str_slice(text, pos, end_i)
+        rewritten = line
+        if str_starts_with(line, "use ") {
+            ln_len = len(line)
+            mstart = 4
+            for (mstart < ln_len) and (str_byte(line, mstart) == 32) {
+                mstart += 1
+            }
+            mend = mstart
+            for mend < ln_len {
+                mc = str_byte(line, mend)
+                if (not is_ident_char(mc)) and (mc != 47) {
+                    break
+                }
+                mend += 1
+            }
+            mod_name = str_slice(line, mstart, mend)
+            tail = str_slice(line, mend, ln_len)
+            tail_ok = (len(tail) == 0) or
+                (((str_byte(tail, 0) == 32) or (str_byte(tail, 0) == 9)) or (str_byte(tail, 0) == 35))
+            if ((len(mod_name) > 0) and tail_ok) and
+                ((not str_starts_with(mod_name, "std/")) and is_valid_use_path(mod_name)) {
+                rel_dir = find_rel_use_dir(doc_dir, ws_root, mod_name)
+                if (len(rel_dir) > 0) and (not str_starts_with(mod_name, rel_dir + "/")) {
+                    rewritten = "use " + rel_dir + "/" + mod_name + tail
+                    changed = true
+                }
+            }
+        }
+        if ((len(buf) + len(rewritten)) + 4) < cap {
+            buf_push_str(buf, rewritten)
+            if has_cr {
+                bytes_push(buf, 13)
+            }
+            if has_nl {
+                bytes_push(buf, 10)
+            }
+        }
+        pos = nl + 1
+    }
+    if not changed {
+        return text
+    }
+    return str_slice(buf, 0, len(buf))
+}
+
+pure fn doc_end_line(text: str) int {
+    n = len(text)
+    lines = 0
+    for i in 0..n {
+        if str_byte(text, i) == 10 {
+            lines += 1
+        }
+    }
+    return lines
+}
+
+pure fn doc_end_char_utf16(text: str) int {
+    n = len(text)
+    last_nl = -1
+    for i in 0..n {
+        if str_byte(text, i) == 10 {
+            last_nl = i
+        }
+    }
+    start = last_nl + 1
+    end_i = n
+    if (end_i > start) and (str_byte(text, end_i - 1) == 13) {
+        end_i -= 1
+    }
+    if start >= end_i {
+        return 0
+    }
+    last_line = str_slice(text, start, end_i)
+    return byte_col_to_utf16(last_line, len(last_line))
+}
+
+pure fn get_line_text(text: str, want_line: int) str {
+    if want_line < 0 {
+        return ""
+    }
+    n = len(text)
+    cur = 0
+    pos = 0
+    for pos <= n {
+        nl = pos
+        for (nl < n) and (str_byte(text, nl) != 10) {
+            nl += 1
+        }
+        if cur == want_line {
+            end_i = nl
+            if (end_i > pos) and (str_byte(text, end_i - 1) == 13) {
+                end_i -= 1
+            }
+            return str_slice(text, pos, end_i)
+        }
+        if nl >= n {
+            break
+        }
+        pos = nl + 1
+        cur += 1
+    }
+    return ""
+}
+
+pure fn word_at_pos(text: str, line_no: int, utf16_ch: int) str {
+    if (line_no < 0) or (utf16_ch < 0) {
+        return ""
+    }
+    line = get_line_text(text, line_no)
+    n = len(line)
+    if n == 0 {
+        return ""
+    }
+    bch = utf16_col_to_byte(line, utf16_ch)
+    if (bch < 0) or (bch > n) {
+        return ""
+    }
+    idx = bch
+    if idx == n {
+        if not is_ident_char(str_byte(line, n - 1)) {
+            return ""
+        }
+        idx = n - 1
+    } elif not is_ident_char(str_byte(line, idx)) {
+        if (idx > 0) and is_ident_char(str_byte(line, idx - 1)) {
+            idx -= 1
+        } else {
+            return ""
+        }
+    }
+    s = idx
+    for (s > 0) and is_ident_char(str_byte(line, s - 1)) {
+        s -= 1
+    }
+    e = idx + 1
+    for (e < n) and is_ident_char(str_byte(line, e)) {
+        e += 1
+    }
+    if not is_ident_start(str_byte(line, s)) {
+        return ""
+    }
+    return str_slice(line, s, e)
+}
+
+pure fn token_end_byte_col(line: str, bcol0: int) int {
+    n = len(line)
+    if (bcol0 < 0) or (bcol0 >= n) {
+        return bcol0 + 1
+    }
+    c0 = str_byte(line, bcol0)
+    if is_ident_char(c0) {
+        e = bcol0 + 1
+        for (e < n) and is_ident_char(str_byte(line, e)) {
+            e += 1
+        }
+        return e
+    }
+    step = utf8_char_byte_len(c0)
+    if (bcol0 + step) > n {
+        return n
+    }
+    return bcol0 + step
+}
+
+fn run_spar_cmd(argv: [str], rc_box: [int]) str ! str {
+    return try proc_run_code(spar_bin_path(), argv, 512, 10, rc_box) with "running bin/spar"
+}
+
+# -----------------------------------------------------------------------------
+# 4. Diagnostics (`textDocument/publishDiagnostics`)
+# -----------------------------------------------------------------------------
+
+fn publish_diagnostics(uri: str, path: str, text: str, dirty: {str: int}, state: [int], ws_root: str) {
+    target_path = path
+    used_tmp = false
+    if not is_clean_on_disk(dirty, uri, path) {
+        target_path = next_tmp_path(state)
+        used_tmp = true
+        payload = rewrite_sibling_uses(text, path, ws_root)
+        wrc = fs_write_file(target_path, payload)
+        if wrc < 0 {
+            _u = sys_unlink(target_path)
+            return
+        }
+    }
+    argv = seq_new(8)
+    push(argv, "spar")
+    push(argv, "check")
+    push(argv, "--format=agent")
+    push(argv, target_path)
+    rc_box = ints_new(1)
+    cmd_failed = false
+    out = run_spar_cmd(argv, rc_box) catch _e {
+        cmd_failed = true
+        ""
+    }
+    if used_tmp {
+        _u = sys_unlink(target_path)
+    }
+
+    diags_cap = 262144
+    diags_buf = bytes_new(diags_cap)
+    count = 0
+    trimmed = str_trim(out)
+    truncated = len(out) >= 65536
+    parse_ok = true
+    if (len(trimmed) > 0) and (not truncated) {
+        _v = json_validate_obj(trimmed) catch _e {
+            parse_ok = false
+            false
+        }
+        if parse_ok {
+            raw_arr = json_get_raw(trimmed, "diagnostics") catch _e {
+                parse_ok = false
+                "[]"
+            }
+            if parse_ok {
+                items = json_arr_items(raw_arr)
+                for i in 0..len(items) {
+                    item = items[i]
+                    code = lsp_json_get_str(item, "code") catch _e { "" }
+                    sev_s = lsp_json_get_str(item, "severity") catch _e { "error" }
+                    tech = lsp_json_get_str(item, "technical") catch _e { "" }
+                    hint = lsp_json_get_str(item, "fix_hint") catch _e { "" }
+                    line1 = json_get_int(item, "line") catch _e { 1 }
+                    col1 = json_get_int(item, "col") catch _e { 1 }
+                    line0 = line1 - 1
+                    if line0 < 0 {
+                        line0 = 0
+                    }
+                    bcol0 = col1 - 1
+                    if bcol0 < 0 {
+                        bcol0 = 0
+                    }
+                    dline = get_line_text(text, line0)
+                    bend_col = token_end_byte_col(dline, bcol0)
+                    sc_u16 = byte_col_to_utf16(dline, bcol0)
+                    ec_u16 = byte_col_to_utf16(dline, bend_col)
+                    if ec_u16 <= sc_u16 {
+                        ec_u16 = sc_u16 + 1
+                    }
+                    sev = 1
+                    if sev_s == "warning" {
+                        sev = 2
+                    } elif (sev_s == "perf") or (sev_s == "info") {
+                        sev = 3
+                    }
+                    msg = tech
+                    if len(msg) == 0 {
+                        msg = lsp_json_get_str(item, "plain") catch _e { "SparLang diagnostic" }
+                    }
+                    full_msg = msg
+                    if len(hint) > 0 {
+                        full_msg = msg + " — " + hint
+                    }
+                    entry = "\{\"range\":" + lsp_range_json(line0, sc_u16, line0, ec_u16) + "," +
+                        json_kv_int("severity", sev) + "," +
+                        lsp_json_kv_str("code", code) + "," +
+                        lsp_json_kv_str("source", "sparlang") + "," +
+                        lsp_json_kv_str("message", full_msg) + "\}"
+                    if ((len(diags_buf) + len(entry)) + 4) < diags_cap {
+                        if count > 0 {
+                            bytes_push(diags_buf, 44)
+                        }
+                        buf_push_str(diags_buf, entry)
+                        count += 1
+                    }
+                }
+            }
+        }
+    } elif (rc_box[0] != 0) or cmd_failed {
+        parse_ok = false
+    }
+
+    if (truncated or cmd_failed) or ((rc_box[0] != 0) and (not parse_ok)) {
+        err_entry = "\{\"range\":" + lsp_range_json(0, 0, 0, 1) + "," +
+            json_kv_int("severity", 1) + "," +
+            lsp_json_kv_str("code", "E0000") + "," +
+            lsp_json_kv_str("source", "sparlang") + "," +
+            lsp_json_kv_str("message", "SparLang diagnostics output exceeded 64 KiB or failed to parse") + "\}"
+        if ((len(diags_buf) + len(err_entry)) + 4) < diags_cap {
+            if count > 0 {
+                bytes_push(diags_buf, 44)
+            }
+            buf_push_str(diags_buf, err_entry)
+            count += 1
+        }
+    }
+
+    diags_json = str_slice(diags_buf, 0, len(diags_buf))
+    params = "\{" + lsp_json_kv_str("uri", uri) + ",\"diagnostics\":[" + diags_json + "]\}"
+    lsp_send(rpc_notif("textDocument/publishDiagnostics", params))
+}
+
+fn publish_clear_diagnostics(uri: str) {
+    params = "\{" + lsp_json_kv_str("uri", uri) + ",\"diagnostics\":[]\}"
+    lsp_send(rpc_notif("textDocument/publishDiagnostics", params))
+}
+
+# -----------------------------------------------------------------------------
+# 5. Symbol Scanner (`definition`, `documentSymbol`, fallback `hover`)
+# -----------------------------------------------------------------------------
+
+# Checks if `line` defines top-level symbol `want_name`.
+# Returns byte column start of `want_name` (>= 0) or -1.
+pure fn match_decl_name_col(line: str, want_name: str) int {
+    n = len(line)
+    if (n == 0) or (str_byte(line, 0) <= 32) {
+        return -1
+    }
+    prefix_len = 0
+    if str_starts_with(line, "pure fn ") {
+        prefix_len = 8
+    } elif str_starts_with(line, "fn ") {
+        prefix_len = 3
+    } elif str_starts_with(line, "record ") {
+        prefix_len = 7
+    } elif str_starts_with(line, "choice ") {
+        prefix_len = 7
+    } elif str_starts_with(line, "trait ") {
+        prefix_len = 6
+    } elif str_starts_with(line, "const ") {
+        prefix_len = 6
+    } else {
+        return -1
+    }
+    p = prefix_len
+    for (p < n) and (str_byte(line, p) == 32) {
+        p += 1
+    }
+    if (p >= n) or (not is_ident_start(str_byte(line, p))) {
+        return -1
+    }
+    e = p + 1
+    for (e < n) and is_ident_char(str_byte(line, e)) {
+        e += 1
+    }
+    found = str_slice(line, p, e)
+    if found == want_name {
+        return p
+    }
+    return -1
+}
+
+# Scans `text` for top-level definition of `sym`.
+# Populates out_loc[0] = line0, out_loc[1] = utf16_col0, out_loc[2] = utf16_col1.
+fn find_def_in_text(text: str, sym: str, out_loc: [int]) bool {
+    n = len(text)
+    pos = 0
+    line_no = 0
+    for pos < n {
+        nl = pos
+        for (nl < n) and (str_byte(text, nl) != 10) {
+            nl += 1
+        }
+        end_i = nl
+        if (end_i > pos) and (str_byte(text, end_i - 1) == 13) {
+            end_i -= 1
+        }
+        line = str_slice(text, pos, end_i)
+        col = match_decl_name_col(line, sym)
+        if col >= 0 {
+            ints_set(out_loc, 0, line_no)
+            ints_set(out_loc, 1, byte_col_to_utf16(line, col))
+            ints_set(out_loc, 2, byte_col_to_utf16(line, col + len(sym)))
+            return true
+        }
+        pos = nl + 1
+        line_no += 1
+    }
+    return false
+}
+
+fn collect_use_modules(text: str)[str] {
+    mods = seq_new(8)
+    n = len(text)
+    pos = 0
+    for pos < n {
+        nl = pos
+        for (nl < n) and (str_byte(text, nl) != 10) {
+            nl += 1
+        }
+        end_i = nl
+        if (end_i > pos) and (str_byte(text, end_i - 1) == 13) {
+            end_i -= 1
+        }
+        line = str_slice(text, pos, end_i)
+        if str_starts_with(line, "use ") {
+            rest = str_trim(str_slice(line, 4, len(line)))
+            sp = str_index_of(rest, " ")
+            if sp > 0 {
+                rest = str_slice(rest, 0, sp)
+            }
+            if len(rest) > 0 {
+                push(mods, rest)
+            }
+        }
+        pos = nl + 1
+    }
+    return mods
+}
+
+pure fn is_safe_mod_name(m: str) bool {
+    n = len(m)
+    if n == 0 {
+        return false
+    }
+    if str_byte(m, 0) == 47 {
+        return false
+    }
+    for i in 0..n {
+        c = str_byte(m, i)
+        if ((c <= 32) or (c >= 127)) or (c == 92) {
+            return false
+        }
+    }
+    if has_dotdot_segment(m) {
+        return false
+    }
+    return true
+}
+
+fn resolve_module_path(doc_path: str, mod_name: str) str {
+    if not is_safe_mod_name(mod_name) {
+        return ""
+    }
+    if str_starts_with(mod_name, "std/") {
+        p_std = mod_name + ".spar"
+        if len(fs_read(p_std)) >= 0 {
+            return p_std
+        }
+        return ""
+    }
+    clean = mod_name
+    if str_starts_with(clean, "./") {
+        clean = str_slice(clean, 2, len(clean))
+    }
+    if (len(clean) == 0) or (not is_valid_use_path(clean)) {
+        return ""
+    }
+    dir = path_dirname(doc_path)
+    p1 = path_join(dir, clean + ".spar")
+    if (not has_dotdot_segment(p1)) and (len(fs_read(p1)) >= 0) {
+        return p1
+    }
+    p2 = clean + ".spar"
+    if (not has_dotdot_segment(p2)) and (len(fs_read(p2)) >= 0) {
+        return p2
+    }
+    p3 = "std/" + clean + ".spar"
+    if (not has_dotdot_segment(p3)) and (len(fs_read(p3)) >= 0) {
+        return p3
+    }
+    return ""
+}
+
+fn handle_definition(docs: {str: str}, uri: str, path: str, line_no: int, ch: int, ws_root: str) str {
+    text = get_doc_text(docs, uri, path)
+    sym = word_at_pos(text, line_no, ch)
+    if len(sym) == 0 {
+        return "null"
+    }
+    loc = ints_new(3)
+    if find_def_in_text(text, sym, loc) {
+        return "\{" + lsp_json_kv_str("uri", uri) + ",\"range\":" +
+            lsp_range_json(loc[0], loc[1], loc[0], loc[2]) + "\}"
+    }
+    mods = collect_use_modules(text)
+    for i in 0..len(mods) {
+        mpath = resolve_module_path(path, mods[i])
+        if len(mpath) == 0 {
+            continue
+        }
+        raw = fs_read(mpath)
+        if len(raw) < 0 {
+            continue
+        }
+        msrc = str_slice(raw, 0, len(raw))
+        if find_def_in_text(msrc, sym, loc) {
+            muri = path_to_uri(mpath, ws_root)
+            return "\{" + lsp_json_kv_str("uri", muri) + ",\"range\":" +
+                lsp_range_json(loc[0], loc[1], loc[0], loc[2]) + "\}"
+        }
+    }
+    return "null"
+}
+
+fn hover_from_source(text: str, sym: str) str {
+    loc = ints_new(3)
+    if not find_def_in_text(text, sym, loc) {
+        return ""
+    }
+    decl_line = get_line_text(text, loc[0])
+    sig = str_trim(decl_line)
+    if (len(sig) > 0) and (str_byte(sig, len(sig) - 1) == 123) {
+        sig = str_trim(str_slice(sig, 0, len(sig) - 1))
+    }
+    md_cap = 16384
+    md_buf = bytes_new(md_cap)
+    head_md = "```spar\n" + sig + "\n```"
+    if (len(head_md) + 4) < md_cap {
+        buf_push_str(md_buf, head_md)
+    }
+    # Gather immediately following given/ensure/check clauses
+    has_extra = false
+    for offset in 1..6 {
+        nxt = str_trim(get_line_text(text, loc[0] + offset))
+        if (str_starts_with(nxt, "given ") or str_starts_with(nxt, "ensure ")) or
+            str_starts_with(nxt, "check ") {
+            add_s = "\n- `" + nxt + "`"
+            if not has_extra {
+                add_s = "\n" + add_s
+                has_extra = true
+            }
+            if ((len(md_buf) + len(add_s)) + 4) < md_cap {
+                buf_push_str(md_buf, add_s)
+            }
+        } elif len(nxt) == 0 {
+            continue
+        } else {
+            break
+        }
+    }
+    return str_slice(md_buf, 0, len(md_buf))
+}
+
+pure fn keyword_hover_md(sym: str) str {
+    if sym == "arena" {
+        return "```spar\narena <budget_bytes> \{ ... \}\n```\nScoped zero-leak bump arena with compile-time escape safety (`9025`) and instant O(1) bulk release on scope exit (`trap 104` on budget exhaustion)."
+    }
+    if sym == "recs_new" {
+        return "```spar\nrecs_new(RecordType, count: int) [RecordType]\n```\nAllocates a contiguous flat value-record slice `[RecordType]` with 100% bounds-check elimination in counted loops."
+    }
+    if sym == "given" {
+        return "```spar\ngiven <bool_expr>\n```\nFunction precondition contract verified statically where decidable and enforced fail-closed at runtime (`trap 106`)."
+    }
+    if sym == "ensure" {
+        return "```spar\nensure <bool_expr>\n```\nFunction postcondition contract (referencing return value `it`), checked on every exit path (`trap 106`)."
+    }
+    if sym == "pure" {
+        return "```spar\npure fn name(params) RetType \{ ... \}\n```\nZero-capability pure function: guaranteed 0 ambient effects and safe inside contracts."
+    }
+    if sym == "allow" {
+        return "```spar\nallow <capability>\n```\nDeclares an explicit fail-closed capability grant (`stdout`, `stdin`, `alloc`, `clock`, `fs.read(...)`, `fs.write(...)`, `proc(...)`, `net(...)`)."
+    }
+    if sym == "record" {
+        return "```spar\nrecord Name \{ field: Type, ... \}\n```\nPacked value-type record layout."
+    }
+    if sym == "choice" {
+        return "```spar\nchoice Name \{ VariantA, VariantB(T) \}\n```\nExhaustive tagged algebraic union."
+    }
+    if sym == "fail" {
+        return "```spar\nfail <err_expr>\n```\nPropagates a typed error value from a fallible `T ! E` function."
+    }
+    if sym == "try" {
+        return "```spar\ntry <fallible_expr> [with \"context\"]\n```\nUnwraps a `T ! E` result or propagates its error to the caller."
+    }
+    if sym == "catch" {
+        return "```spar\n<fallible_expr> catch e \{ <fallback> \}\n```\nHandles a typed error from a `T ! E` expression inline."
+    }
+    if sym == "const" {
+        return "```spar\nconst NAME = <compile_time_value>\n```\nImmutable compile-time constant (`int`, `str`, or `[int]` lookup table placed in read-only `.rodata`)."
+    }
+    return ""
+}
+
+fn handle_hover(docs: {str: str}, dirty: {str: int}, uri: str, path: str, line_no: int, ch: int, state: [int], ws_root: str) str {
+    text = get_doc_text(docs, uri, path)
+    sym = word_at_pos(text, line_no, ch)
+    if len(sym) == 0 {
+        return "null"
+    }
+    # Primary path: ask `bin/spar doc --md --symbol <sym>` for full compiler-verified hover
+    target_path = path
+    used_tmp = false
+    write_ok = true
+    if not is_clean_on_disk(dirty, uri, path) {
+        target_path = next_tmp_path(state)
+        used_tmp = true
+        payload = rewrite_sibling_uses(text, path, ws_root)
+        if fs_write_file(target_path, payload) < 0 {
+            _u = sys_unlink(target_path)
+            write_ok = false
+        }
+    }
+    md = ""
+    if write_ok {
+        argv = seq_new(8)
+        push(argv, "spar")
+        push(argv, "doc")
+        push(argv, "--md")
+        push(argv, "--symbol")
+        push(argv, sym)
+        push(argv, target_path)
+        rc_box = ints_new(1)
+        out = run_spar_cmd(argv, rc_box) catch _e { "" }
+        if used_tmp {
+            _u = sys_unlink(target_path)
+        }
+        trimmed = str_trim(out)
+        if ((rc_box[0] == 0) and (len(trimmed) > 0)) and
+            ((not str_starts_with(trimmed, "Symbol not found:")) and
+            (not str_contains(trimmed, "Compilation failed"))) {
+            md = trimmed
+        }
+    }
+    if len(md) == 0 {
+        md = hover_from_source(text, sym)
+    }
+    if len(md) == 0 {
+        mods = collect_use_modules(text)
+        for i in 0..len(mods) {
+            mpath = resolve_module_path(path, mods[i])
+            if len(mpath) == 0 {
+                continue
+            }
+            raw = fs_read(mpath)
+            if len(raw) < 0 {
+                continue
+            }
+            md = hover_from_source(str_slice(raw, 0, len(raw)), sym)
+            if len(md) > 0 {
+                break
+            }
+        }
+    }
+    if len(md) == 0 {
+        md = keyword_hover_md(sym)
+    }
+    if len(md) == 0 {
+        return "null"
+    }
+    return "\{\"contents\":\{\"kind\":\"markdown\"," + lsp_json_kv_str("value", md) + "\}\}"
+}
+
+# -----------------------------------------------------------------------------
+# 5b. Completion (`textDocument/completion`) & Signature Help (`textDocument/signatureHelp`)
+# -----------------------------------------------------------------------------
+
+pure fn ident_prefix_at_pos(text: str, line_no: int, utf16_ch: int) str {
+    if (line_no < 0) or (utf16_ch < 0) {
+        return ""
+    }
+    line = get_line_text(text, line_no)
+    n = len(line)
+    if n == 0 {
+        return ""
+    }
+    bch = utf16_col_to_byte(line, utf16_ch)
+    if bch < 0 {
+        return ""
+    }
+    if bch > n {
+        bch = n
+    }
+    s = bch
+    for (s > 0) and is_ident_char(str_byte(line, s - 1)) {
+        s -= 1
+    }
+    if s >= bch {
+        return ""
+    }
+    if not is_ident_start(str_byte(line, s)) {
+        return ""
+    }
+    return str_slice(line, s, bch)
+}
+
+fn comp_push_item(out_buf: bytes, out_cap: int, seen: {str: int}, count_box: [int], prefix: str, label: str, kind: int, detail: str) {
+    if count_box[0] >= 128 {
+        return
+    }
+    if (len(prefix) > 0) and (not str_starts_with(label, prefix)) {
+        return
+    }
+    if has(seen, label) {
+        return
+    }
+    entry = "\{" + lsp_json_kv_str("label", label) + "," + json_kv_int("kind", kind)
+    if len(detail) > 0 {
+        entry = entry + "," + lsp_json_kv_str("detail", detail)
+    }
+    entry = entry + "\}"
+    if ((len(out_buf) + len(entry)) + 4) >= out_cap {
+        return
+    }
+    seen[label] = 1
+    if count_box[0] > 0 {
+        bytes_push(out_buf, 44)
+    }
+    buf_push_str(out_buf, entry)
+    ints_set(count_box, 0, count_box[0] + 1)
+}
+
+fn handle_completion(docs: {str: str}, uri: str, path: str, line_no: int, ch: int) str {
+    if (line_no < 0) or (ch < 0) {
+        return "[]"
+    }
+    text = get_doc_text(docs, uri, path)
+    prefix = ident_prefix_at_pos(text, line_no, ch)
+    out_cap = 131072
+    out_buf = bytes_new(out_cap)
+    bytes_push(out_buf, 91)
+    seen: {str: int} = {}
+    count_box = ints_new(1)
+    ints_set(count_box, 0, 0)
+
+    # 1. Live in-document top-level declarations
+    n = len(text)
+    pos = 0
+    for (pos < n) and (count_box[0] < 128) {
+        nl = pos
+        for (nl < n) and (str_byte(text, nl) != 10) {
+            nl += 1
+        }
+        end_i = nl
+        if (end_i > pos) and (str_byte(text, end_i - 1) == 13) {
+            end_i -= 1
+        }
+        line = str_slice(text, pos, end_i)
+        ln_len = len(line)
+        if (ln_len > 0) and (str_byte(line, 0) > 32) {
+            plen = 0
+            ckind = 0
+            if str_starts_with(line, "pure fn ") {
+                plen = 8
+                ckind = 3
+            } elif str_starts_with(line, "fn ") {
+                plen = 3
+                ckind = 3
+            } elif str_starts_with(line, "record ") {
+                plen = 7
+                ckind = 22
+            } elif str_starts_with(line, "choice ") {
+                plen = 7
+                ckind = 13
+            } elif str_starts_with(line, "trait ") {
+                plen = 6
+                ckind = 8
+            } elif str_starts_with(line, "const ") {
+                plen = 6
+                ckind = 21
+            }
+            if plen > 0 {
+                p = plen
+                for (p < ln_len) and (str_byte(line, p) == 32) {
+                    p += 1
+                }
+                if (p < ln_len) and is_ident_start(str_byte(line, p)) {
+                    e = p + 1
+                    for (e < ln_len) and is_ident_char(str_byte(line, e)) {
+                        e += 1
+                    }
+                    nm = str_slice(line, p, e)
+                    det = str_trim(line)
+                    if (len(det) > 0) and (str_byte(det, len(det) - 1) == 123) {
+                        det = str_trim(str_slice(det, 0, len(det) - 1))
+                    }
+                    det = utf8_trunc(det, 256)
+                    comp_push_item(out_buf, out_cap, seen, count_box, prefix, nm, ckind, det)
+                }
+            }
+        }
+        pos = nl + 1
+    }
+
+    # 2. Core SparLang builtins (Stage 1 + Stage 2)
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "recs_new", 3, "recs_new(RecordType, count: int) [RecordType]")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "bytes_new", 3, "bytes_new(cap: int) bytes")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "bytes_zeroed", 3, "bytes_zeroed(len: int) bytes")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "bytes_get", 3, "bytes_get(b: bytes, idx: int) int")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "bytes_set", 3, "bytes_set(b: bytes, idx: int, val: int)")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "bytes_push", 3, "bytes_push(b: bytes, val: int)")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "ints_new", 3, "ints_new(len: int) [int]")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "ints_set", 3, "ints_set(a: [int], idx: int, val: int)")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "len", 3, "len(x) int")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "print", 3, "print(s: str)")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "print_int", 3, "print_int(n: int)")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "str_byte", 3, "str_byte(s: str, idx: int) int")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "str_slice", 3, "str_slice(s: str, start: int, end: int) str")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "str_eq", 3, "str_eq(a: str, b: str) bool")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "str_starts_with", 3, "str_starts_with(s: str, prefix: str) bool")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "str_contains", 3, "str_contains(s: str, sub: str) bool")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "str_trim", 3, "str_trim(s: str) str")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "int_to_str", 3, "int_to_str(n: int) str")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "to_float", 3, "to_float(n: int) float")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "to_int", 3, "to_int(f: float) int")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "clamp", 3, "clamp(x: int, lo: int, hi: int) int")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "seq_new", 3, "seq_new(cap: int)")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "push", 3, "push(seq, item)")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "has", 3, "has(map, key) bool")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "exit", 3, "exit(code: int)")
+
+    # 3. SparLang keywords
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "arena", 14, "Scoped zero-leak bump arena")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "allow", 14, "Explicit capability grant")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "pure", 14, "Zero-capability pure function")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "fn", 14, "Function declaration")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "record", 14, "Packed value record")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "choice", 14, "Exhaustive tagged union")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "trait", 14, "Trait interface")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "const", 14, "Compile-time .rodata constant")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "given", 14, "Precondition contract")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "ensure", 14, "Postcondition contract")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "check", 14, "Compile-time check")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "if", 14, "Conditional branch")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "elif", 14, "Else-if branch")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "else", 14, "Else branch")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "for", 14, "Loop statement")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "in", 14, "Range or slice iterator")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "match", 14, "Exhaustive pattern match")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "return", 14, "Return from function")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "break", 14, "Exit innermost loop")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "continue", 14, "Next loop iteration")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "try", 14, "Unwrap or propagate T ! E")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "catch", 14, "Handle T ! E error")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "fail", 14, "Return error from T ! E")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "use", 14, "Import module")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "run", 14, "Program entry block")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "true", 14, "Boolean true")
+    comp_push_item(out_buf, out_cap, seen, count_box, prefix, "false", 14, "Boolean false")
+
+    bytes_push(out_buf, 93)
+    return str_slice(out_buf, 0, len(out_buf))
+}
+
+pure fn builtin_signature(sym: str) str {
+    if sym == "recs_new" {
+        return "recs_new(RecordType, count: int) [RecordType]"
+    }
+    if sym == "bytes_new" {
+        return "bytes_new(cap: int) bytes"
+    }
+    if sym == "bytes_zeroed" {
+        return "bytes_zeroed(len: int) bytes"
+    }
+    if sym == "bytes_get" {
+        return "bytes_get(b: bytes, idx: int) int"
+    }
+    if sym == "bytes_set" {
+        return "bytes_set(b: bytes, idx: int, val: int)"
+    }
+    if sym == "bytes_push" {
+        return "bytes_push(b: bytes, val: int)"
+    }
+    if sym == "ints_new" {
+        return "ints_new(len: int) [int]"
+    }
+    if sym == "ints_set" {
+        return "ints_set(a: [int], idx: int, val: int)"
+    }
+    if sym == "str_byte" {
+        return "str_byte(s: str, idx: int) int"
+    }
+    if sym == "str_slice" {
+        return "str_slice(s: str, start: int, end: int) str"
+    }
+    if sym == "str_eq" {
+        return "str_eq(a: str, b: str) bool"
+    }
+    if sym == "str_starts_with" {
+        return "str_starts_with(s: str, prefix: str) bool"
+    }
+    if sym == "str_contains" {
+        return "str_contains(s: str, sub: str) bool"
+    }
+    if sym == "str_trim" {
+        return "str_trim(s: str) str"
+    }
+    if sym == "int_to_str" {
+        return "int_to_str(n: int) str"
+    }
+    if sym == "to_float" {
+        return "to_float(n: int) float"
+    }
+    if sym == "to_int" {
+        return "to_int(f: float) int"
+    }
+    if sym == "clamp" {
+        return "clamp(x: int, lo: int, hi: int) int"
+    }
+    if sym == "len" {
+        return "len(x) int"
+    }
+    if sym == "print" {
+        return "print(s: str)"
+    }
+    if sym == "print_int" {
+        return "print_int(n: int)"
+    }
+    if sym == "seq_new" {
+        return "seq_new(cap: int)"
+    }
+    if sym == "push" {
+        return "push(seq, item)"
+    }
+    if sym == "has" {
+        return "has(map, key) bool"
+    }
+    if sym == "exit" {
+        return "exit(code: int)"
+    }
+    return ""
+}
+
+fn find_fn_sig_in_text(text: str, sym: str) str {
+    loc = ints_new(3)
+    if not find_def_in_text(text, sym, loc) {
+        return ""
+    }
+    decl = str_trim(get_line_text(text, loc[0]))
+    if (not str_starts_with(decl, "fn ")) and (not str_starts_with(decl, "pure fn ")) {
+        return ""
+    }
+    if (len(decl) > 0) and (str_byte(decl, len(decl) - 1) == 123) {
+        decl = str_trim(str_slice(decl, 0, len(decl) - 1))
+    }
+    return utf8_trunc(decl, 4096)
+}
+
+fn build_params_json(sig: str, out_count: [int]) str {
+    ints_set(out_count, 0, 0)
+    lp = str_index_of(sig, "(")
+    if lp < 0 {
+        return "[]"
+    }
+    n = len(sig)
+    rp = -1
+    depth = 0
+    for i in lp..n {
+        c = str_byte(sig, i)
+        if c == 40 {
+            depth += 1
+        } elif c == 41 {
+            depth -= 1
+            if depth == 0 {
+                rp = i
+                break
+            }
+        }
+    }
+    if rp <= (lp + 1) {
+        return "[]"
+    }
+    inner = str_slice(sig, lp + 1, rp)
+    in_len = len(inner)
+    out_cap = 16384
+    buf = bytes_new(out_cap)
+    bytes_push(buf, 91)
+    start = 0
+    nest = 0
+    cnt = 0
+    for i in 0..(in_len + 1) {
+        if cnt >= 64 {
+            break
+        }
+        is_sep = i == in_len
+        if not is_sep {
+            c = str_byte(inner, i)
+            if ((c == 40) or (c == 91)) or (c == 123) {
+                nest += 1
+            } elif ((c == 41) or (c == 93)) or (c == 125) {
+                if nest > 0 {
+                    nest -= 1
+                }
+            } elif (c == 44) and (nest == 0) {
+                is_sep = true
+            }
+        }
+        if is_sep {
+            part = utf8_trunc(str_trim(str_slice(inner, start, i)), 256)
+            if len(part) > 0 {
+                entry = "\{" + lsp_json_kv_str("label", part) + "\}"
+                if ((len(buf) + len(entry)) + 4) >= out_cap {
+                    break
+                }
+                if cnt > 0 {
+                    bytes_push(buf, 44)
+                }
+                buf_push_str(buf, entry)
+                cnt += 1
+            }
+            start = i + 1
+        }
+    }
+    bytes_push(buf, 93)
+    ints_set(out_count, 0, cnt)
+    return str_slice(buf, 0, len(buf))
+}
+
+fn handle_signature_help(docs: {str: str}, uri: str, path: str, line_no: int, ch: int) str {
+    if (line_no < 0) or (ch < 0) {
+        return "null"
+    }
+    text = get_doc_text(docs, uri, path)
+    line = get_line_text(text, line_no)
+    n = len(line)
+    if n == 0 {
+        return "null"
+    }
+    bch = utf16_col_to_byte(line, ch)
+    if bch <= 0 {
+        return "null"
+    }
+    if bch > n {
+        bch = n
+    }
+    # Forward scan [0..bch) tracking innermost open delimiter '(', '[', '{' & commas, respecting strings & comments
+    p_pos = ints_new(64)
+    p_com = ints_new(64)
+    depth = 0
+    in_str = false
+    i = 0
+    for i < bch {
+        c = str_byte(line, i)
+        if in_str {
+            if c == 92 {
+                i += 2
+                continue
+            }
+            if c == 34 {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if c == 35 {
+            return "null"
+        }
+        if c == 34 {
+            in_str = true
+        } elif ((c == 40) or (c == 91)) or (c == 123) {
+            if depth < 64 {
+                ints_set(p_pos, depth, i)
+                ints_set(p_com, depth, 0)
+            }
+            depth += 1
+        } elif ((c == 41) or (c == 93)) or (c == 125) {
+            if depth <= 0 {
+                return "null"
+            }
+            if depth <= 64 {
+                oc = str_byte(line, p_pos[depth - 1])
+                ok_match = ((oc == 40) and (c == 41)) or (((oc == 91) and (c == 93)) or ((oc == 123) and (c == 125)))
+                if not ok_match {
+                    return "null"
+                }
+            }
+            depth -= 1
+        } elif (c == 44) and ((depth > 0) and (depth <= 64)) {
+            ints_set(p_com, depth - 1, p_com[depth - 1] + 1)
+        }
+        i += 1
+    }
+    if (depth <= 0) or (depth > 64) {
+        return "null"
+    }
+    open_idx = p_pos[depth - 1]
+    if str_byte(line, open_idx) != 40 {
+        return "null"
+    }
+    active_param = p_com[depth - 1]
+    e = open_idx
+    for (e > 0) and (str_byte(line, e - 1) == 32) {
+        e -= 1
+    }
+    s = e
+    for (s > 0) and is_ident_char(str_byte(line, s - 1)) {
+        s -= 1
+    }
+    if (s >= e) or (not is_ident_start(str_byte(line, s))) {
+        return "null"
+    }
+    callee = str_slice(line, s, e)
+    sig = find_fn_sig_in_text(text, callee)
+    if len(sig) == 0 {
+        mods = collect_use_modules(text)
+        for mi in 0..len(mods) {
+            mpath = resolve_module_path(path, mods[mi])
+            if len(mpath) == 0 {
+                continue
+            }
+            raw = fs_read(mpath)
+            if len(raw) < 0 {
+                continue
+            }
+            sig = find_fn_sig_in_text(str_slice(raw, 0, len(raw)), callee)
+            if len(sig) > 0 {
+                break
+            }
+        }
+    }
+    if len(sig) == 0 {
+        sig = builtin_signature(callee)
+    }
+    if len(sig) == 0 {
+        return "null"
+    }
+    pcnt_box = ints_new(1)
+    params_json = build_params_json(sig, pcnt_box)
+    pcnt = pcnt_box[0]
+    if pcnt <= 0 {
+        active_param = 0
+    } elif active_param >= pcnt {
+        active_param = pcnt - 1
+    }
+    return "\{\"signatures\":[\{" + lsp_json_kv_str("label", sig) + ",\"parameters\":" + params_json + "\}],\"activeSignature\":0," + json_kv_int("activeParameter", active_param) + "\}"
+}
+
+# Linear forward scan starting at byte offset `start_pos` and line `start_line`.
+# Populates out_end[0] = end_line, out_end[1] = utf16 end column of end_line.
+fn find_block_end_info(text: str, start_pos: int, start_line: int, out_end: [int]) {
+    n = len(text)
+    pos = start_pos
+    line_no = start_line
+    depth = 0
+    started = false
+    for pos < n {
+        nl = pos
+        for (nl < n) and (str_byte(text, nl) != 10) {
+            nl += 1
+        }
+        end_i = nl
+        if (end_i > pos) and (str_byte(text, end_i - 1) == 13) {
+            end_i -= 1
+        }
+        in_str = false
+        i = pos
+        for i < end_i {
+            c = str_byte(text, i)
+            if in_str {
+                if c == 92 {
+                    i += 2
+                    continue
+                }
+                if c == 34 {
+                    in_str = false
+                }
+                i += 1
+                continue
+            }
+            if c == 35 {
+                break
+            }
+            if c == 34 {
+                in_str = true
+            } elif c == 123 {
+                depth += 1
+                started = true
+            } elif c == 125 {
+                depth -= 1
+                if started and (depth <= 0) {
+                    end_line_str = str_slice(text, pos, end_i)
+                    ints_set(out_end, 0, line_no)
+                    ints_set(out_end, 1, byte_col_to_utf16(end_line_str, len(end_line_str)))
+                    return
+                }
+            }
+            i += 1
+        }
+        pos = nl + 1
+        line_no += 1
+    }
+    # Fallback: single line range
+    end0 = start_pos
+    for (end0 < n) and (str_byte(text, end0) != 10) {
+        end0 += 1
+    }
+    if (end0 > start_pos) and (str_byte(text, end0 - 1) == 13) {
+        end0 -= 1
+    }
+    sline = str_slice(text, start_pos, end0)
+    ints_set(out_end, 0, start_line)
+    ints_set(out_end, 1, byte_col_to_utf16(sline, len(sline)))
+}
+
+fn handle_document_symbol(docs: {str: str}, uri: str, path: str) str {
+    text = get_doc_text(docs, uri, path)
+    n = len(text)
+    pos = 0
+    line_no = 0
+    out_cap = 262144
+    out_buf = bytes_new(out_cap)
+    bytes_push(out_buf, 91)
+    count = 0
+    block_end = ints_new(2)
+    for pos < n {
+        nl = pos
+        for (nl < n) and (str_byte(text, nl) != 10) {
+            nl += 1
+        }
+        end_i = nl
+        if (end_i > pos) and (str_byte(text, end_i - 1) == 13) {
+            end_i -= 1
+        }
+        line = str_slice(text, pos, end_i)
+        ln_len = len(line)
+        sym_name = ""
+        sym_kind = 0
+        sel_c0 = 0
+        sel_c1 = 0
+        end_line = line_no
+        end_col = byte_col_to_utf16(line, ln_len)
+        if (ln_len > 0) and (str_byte(line, 0) > 32) {
+            if str_starts_with(line, "allow ") {
+                sym_name = str_trim(line)
+                sym_kind = 14
+                sel_c0 = 0
+                sel_c1 = byte_col_to_utf16(sym_name, len(sym_name))
+                end_line = line_no
+            } elif str_starts_with(line, "record ") {
+                sym_kind = 23
+                p = 7
+                for (p < ln_len) and (str_byte(line, p) == 32) {
+                    p += 1
+                }
+                e = p
+                for (e < ln_len) and is_ident_char(str_byte(line, e)) {
+                    e += 1
+                }
+                if e > p {
+                    sym_name = str_slice(line, p, e)
+                    sel_c0 = byte_col_to_utf16(line, p)
+                    sel_c1 = byte_col_to_utf16(line, e)
+                    find_block_end_info(text, pos, line_no, block_end)
+                    end_line = block_end[0]
+                    end_col = block_end[1]
+                }
+            } elif str_starts_with(line, "choice ") {
+                sym_kind = 10
+                p = 7
+                for (p < ln_len) and (str_byte(line, p) == 32) {
+                    p += 1
+                }
+                e = p
+                for (e < ln_len) and is_ident_char(str_byte(line, e)) {
+                    e += 1
+                }
+                if e > p {
+                    sym_name = str_slice(line, p, e)
+                    sel_c0 = byte_col_to_utf16(line, p)
+                    sel_c1 = byte_col_to_utf16(line, e)
+                    find_block_end_info(text, pos, line_no, block_end)
+                    end_line = block_end[0]
+                    end_col = block_end[1]
+                }
+            } elif str_starts_with(line, "trait ") {
+                sym_kind = 11
+                p = 6
+                for (p < ln_len) and (str_byte(line, p) == 32) {
+                    p += 1
+                }
+                e = p
+                for (e < ln_len) and is_ident_char(str_byte(line, e)) {
+                    e += 1
+                }
+                if e > p {
+                    sym_name = str_slice(line, p, e)
+                    sel_c0 = byte_col_to_utf16(line, p)
+                    sel_c1 = byte_col_to_utf16(line, e)
+                    find_block_end_info(text, pos, line_no, block_end)
+                    end_line = block_end[0]
+                    end_col = block_end[1]
+                }
+            } elif str_starts_with(line, "pure fn ") {
+                sym_kind = 12
+                p = 8
+                for (p < ln_len) and (str_byte(line, p) == 32) {
+                    p += 1
+                }
+                e = p
+                for (e < ln_len) and is_ident_char(str_byte(line, e)) {
+                    e += 1
+                }
+                if e > p {
+                    sym_name = str_slice(line, p, e)
+                    sel_c0 = byte_col_to_utf16(line, p)
+                    sel_c1 = byte_col_to_utf16(line, e)
+                    find_block_end_info(text, pos, line_no, block_end)
+                    end_line = block_end[0]
+                    end_col = block_end[1]
+                }
+            } elif str_starts_with(line, "fn ") {
+                sym_kind = 12
+                p = 3
+                for (p < ln_len) and (str_byte(line, p) == 32) {
+                    p += 1
+                }
+                e = p
+                for (e < ln_len) and is_ident_char(str_byte(line, e)) {
+                    e += 1
+                }
+                if e > p {
+                    sym_name = str_slice(line, p, e)
+                    sel_c0 = byte_col_to_utf16(line, p)
+                    sel_c1 = byte_col_to_utf16(line, e)
+                    find_block_end_info(text, pos, line_no, block_end)
+                    end_line = block_end[0]
+                    end_col = block_end[1]
+                }
+            } elif str_starts_with(line, "const ") {
+                sym_kind = 14
+                p = 6
+                for (p < ln_len) and (str_byte(line, p) == 32) {
+                    p += 1
+                }
+                e = p
+                for (e < ln_len) and is_ident_char(str_byte(line, e)) {
+                    e += 1
+                }
+                if e > p {
+                    sym_name = str_slice(line, p, e)
+                    sel_c0 = byte_col_to_utf16(line, p)
+                    sel_c1 = byte_col_to_utf16(line, e)
+                    end_line = line_no
+                }
+            } elif (line == "run \{") or str_starts_with(line, "run \{") {
+                sym_name = "run"
+                sym_kind = 12
+                sel_c0 = 0
+                sel_c1 = 3
+                find_block_end_info(text, pos, line_no, block_end)
+                end_line = block_end[0]
+                end_col = block_end[1]
+            }
+        }
+        if len(sym_name) > 0 {
+            entry = "\{" +
+                lsp_json_kv_str("name", sym_name) + "," +
+                json_kv_int("kind", sym_kind) + "," +
+                "\"range\":" + lsp_range_json(line_no, 0, end_line, end_col) + "," +
+                "\"selectionRange\":" + lsp_range_json(line_no, sel_c0, line_no, sel_c1) + "\}"
+            if ((len(out_buf) + len(entry)) + 4) < out_cap {
+                if count > 0 {
+                    bytes_push(out_buf, 44)
+                }
+                buf_push_str(out_buf, entry)
+                count += 1
+            }
+        }
+        pos = nl + 1
+        line_no += 1
+    }
+    bytes_push(out_buf, 93)
+    return str_slice(out_buf, 0, len(out_buf))
+}
+
+# -----------------------------------------------------------------------------
+# 6. Formatting (`textDocument/formatting`) & Quick-Fixes (`textDocument/codeAction`)
+# -----------------------------------------------------------------------------
+
+fn handle_formatting(docs: {str: str}, uri: str, path: str, state: [int]) str {
+    text = get_doc_text(docs, uri, path)
+    if len(text) == 0 {
+        return "[]"
+    }
+    tmp = next_tmp_path(state)
+    if fs_write_file(tmp, text) < 0 {
+        _u = sys_unlink(tmp)
+        return "[]"
+    }
+    argv = seq_new(8)
+    push(argv, "spar")
+    push(argv, "fmt")
+    push(argv, "--write")
+    push(argv, tmp)
+    rc_box = ints_new(1)
+    _out = run_spar_cmd(argv, rc_box) catch _e { "" }
+    raw = fs_read(tmp)
+    _u = sys_unlink(tmp)
+    if (rc_box[0] != 0) or (len(raw) <= 0) {
+        return "[]"
+    }
+    formatted = str_slice(raw, 0, len(raw))
+    if formatted == text {
+        return "[]"
+    }
+    el = doc_end_line(text)
+    ec = doc_end_char_utf16(text)
+    edit = "\{\"range\":" + lsp_range_json(0, 0, el, ec) + "," + lsp_json_kv_str("newText", formatted) + "\}"
+    return "[" + edit + "]"
+}
+
+fn code_action_should_run(params: str) bool {
+    ctx = json_get_raw(params, "context") catch _e { "" }
+    if len(ctx) == 0 {
+        return true
+    }
+    only_raw = json_get_raw(ctx, "only") catch _e { "" }
+    if (len(only_raw) > 0) and (str_byte(only_raw, 0) == 91) {
+        only_items = json_arr_items(only_raw)
+        if len(only_items) > 0 {
+            wants_qf = false
+            for i in 0..len(only_items) {
+                it = only_items[i]
+                if (len(it) >= 2) and (str_byte(it, 0) == 34) {
+                    val = lsp_json_unescape(str_slice(it, 1, len(it) - 1)) catch _e { "" }
+                    if ((val == "quickfix") or str_starts_with(val, "quickfix.")) or (len(val) == 0) {
+                        wants_qf = true
+                        break
+                    }
+                }
+            }
+            if not wants_qf {
+                return false
+            }
+        }
+    }
+    diags_raw = json_get_raw(ctx, "diagnostics") catch _e { "" }
+    if (len(diags_raw) > 0) and (str_byte(diags_raw, 0) == 91) {
+        diag_items = json_arr_items(diags_raw)
+        if len(diag_items) > 0 {
+            has_fixable = false
+            for j in 0..len(diag_items) {
+                code = lsp_json_get_str(diag_items[j], "code") catch _e { "" }
+                if (code == "W1001") or (code == "W1004") {
+                    has_fixable = true
+                    break
+                }
+            }
+            if not has_fixable {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn handle_code_action(docs: {str: str}, uri: str, path: str, params: str, state: [int]) str {
+    if not code_action_should_run(params) {
+        return "[]"
+    }
+    text = get_doc_text(docs, uri, path)
+    if len(text) == 0 {
+        return "[]"
+    }
+    tmp = next_tmp_path(state)
+    if fs_write_file(tmp, text) < 0 {
+        _u = sys_unlink(tmp)
+        return "[]"
+    }
+    argv = seq_new(8)
+    push(argv, "spar")
+    push(argv, "check")
+    push(argv, "--fix-safe")
+    push(argv, tmp)
+    rc_box = ints_new(1)
+    _out = run_spar_cmd(argv, rc_box) catch _e { "" }
+    fixed_raw = fs_read(tmp)
+    _u = sys_unlink(tmp)
+    if (rc_box[0] != 0) or (len(fixed_raw) <= 0) {
+        return "[]"
+    }
+    fixed = str_slice(fixed_raw, 0, len(fixed_raw))
+    if fixed == text {
+        return "[]"
+    }
+    el = doc_end_line(text)
+    ec = doc_end_char_utf16(text)
+    edit = "\{\"range\":" + lsp_range_json(0, 0, el, ec) + "," + lsp_json_kv_str("newText", fixed) + "\}"
+    action = "\{" +
+        lsp_json_kv_str("title", "SparLang: Apply safe compiler fixes (--fix-safe)") + "," +
+        lsp_json_kv_str("kind", "quickfix") + "," +
+        "\"edit\":\{\"changes\":\{" + lsp_json_str(uri) + ":[" + edit + "]\}\}\}"
+    return "[" + action + "]"
+}
+
+# -----------------------------------------------------------------------------
+# 7. LSP JSON-RPC 2.0 Dispatcher
+# -----------------------------------------------------------------------------
+
+pure fn initialize_result_json() str {
+    return "\{\"serverInfo\":\{\"name\":\"spar-lsp\",\"version\":\"0.9.2\"\},\"capabilities\":\{\"textDocumentSync\":\{\"openClose\":true,\"change\":1,\"save\":\{\"includeText\":true\}\},\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"completionProvider\":\{\"triggerCharacters\":[\".\",\"_\"]\},\"signatureHelpProvider\":\{\"triggerCharacters\":[\"(\",\",\"]\},\"codeActionProvider\":\{\"codeActionKinds\":[\"quickfix\"]\}\}\}"
+}
+
+fn dispatch_message(body: str, docs: {str: str}, dirty: {str: int}, state: [int], root_box: [str]) {
+    _v = json_validate_obj(body) catch _e {
+        lsp_send(rpc_err("null", -32700, "Parse error: invalid JSON object"))
+        return
+    }
+    method = lsp_json_get_str(body, "method") catch _e { "" }
+    id_raw = json_get_raw(body, "id") catch _e { "" }
+    is_notif = len(id_raw) == 0
+
+    if not is_notif {
+        if not is_valid_rpc_id(id_raw) {
+            lsp_send(rpc_err("null", -32600, "Invalid Request: id must be a string, integer, or null"))
+            return
+        }
+        if len(method) == 0 {
+            lsp_send(rpc_err(id_raw, -32600, "Invalid Request: missing method"))
+            return
+        }
+    }
+
+    # Lifecycle notifications & requests
+    if method == "exit" {
+        if state[1] == 1 {
+            exit(0)
+        }
+        exit(1)
+    }
+    if state[1] == 1 {
+        if not is_notif {
+            lsp_send(rpc_err(id_raw, -32600, "Invalid Request: server is shutting down"))
+        }
+        return
+    }
+    if method == "initialized" {
+        return
+    }
+    if method == "initialize" {
+        params = json_get_raw(body, "params") catch _e { "\{\}" }
+        ruri = lsp_json_get_str(params, "rootUri") catch _e { "" }
+        if len(ruri) > 0 {
+            rpath = uri_to_path(ruri) catch _e { "" }
+            if len(rpath) > 0 {
+                root_box[0] = rpath
+            }
+        } else {
+            rpath2 = lsp_json_get_str(params, "rootPath") catch _e { "" }
+            if is_safe_abs_path(rpath2) {
+                root_box[0] = rpath2
+            }
+        }
+        if not is_notif {
+            lsp_send(rpc_ok(id_raw, initialize_result_json()))
+        }
+        return
+    }
+    if method == "shutdown" {
+        ints_set(state, 1, 1)
+        if not is_notif {
+            lsp_send(rpc_ok(id_raw, "null"))
+        }
+        return
+    }
+
+    ws_root = ""
+    if len(root_box) > 0 and len(root_box[0]) > 0 {
+        ws_root = root_box[0]
+    }
+
+    # Document synchronization notifications
+    if method == "textDocument/didOpen" {
+        params = json_get_raw(body, "params") catch _e { "\{\}" }
+        td = json_get_raw(params, "textDocument") catch _e { "\{\}" }
+        uri = lsp_json_get_str(td, "uri") catch _e { "" }
+        text = lsp_json_get_str(td, "text") catch _e { "" }
+        path = uri_to_path(uri) catch _e {
+            return
+        }
+        docs[uri] = text
+        disk_raw = fs_read(path)
+        if (len(disk_raw) >= 0) and (str_slice(disk_raw, 0, len(disk_raw)) == text) {
+            dirty[uri] = 0
+        } else {
+            dirty[uri] = 1
+        }
+        publish_diagnostics(uri, path, text, dirty, state, ws_root)
+        return
+    }
+    if method == "textDocument/didChange" {
+        params = json_get_raw(body, "params") catch _e { "\{\}" }
+        td = json_get_raw(params, "textDocument") catch _e { "\{\}" }
+        uri = lsp_json_get_str(td, "uri") catch _e { "" }
+        path = uri_to_path(uri) catch _e {
+            return
+        }
+        changes_raw = json_get_raw(params, "contentChanges") catch _e { "[]" }
+        changes = json_arr_items(changes_raw)
+        if len(changes) > 0 {
+            last_ch = changes[len(changes) - 1]
+            if not json_has_str_key(last_ch, "text") {
+                return
+            }
+            new_text = lsp_json_get_str(last_ch, "text") catch _e {
+                return
+            }
+            docs[uri] = new_text
+            dirty[uri] = 1
+            publish_diagnostics(uri, path, new_text, dirty, state, ws_root)
+        }
+        return
+    }
+    if method == "textDocument/didSave" {
+        params = json_get_raw(body, "params") catch _e { "\{\}" }
+        td = json_get_raw(params, "textDocument") catch _e { "\{\}" }
+        uri = lsp_json_get_str(td, "uri") catch _e { "" }
+        path = uri_to_path(uri) catch _e {
+            return
+        }
+        if json_has_str_key(params, "text") {
+            saved_text = lsp_json_get_str(params, "text") catch _e { "" }
+            docs[uri] = saved_text
+            disk_raw = fs_read(path)
+            if (len(disk_raw) >= 0) and (str_slice(disk_raw, 0, len(disk_raw)) == saved_text) {
+                dirty[uri] = 0
+            } else {
+                dirty[uri] = 1
+            }
+        } else {
+            disk_raw = fs_read(path)
+            if len(disk_raw) >= 0 {
+                docs[uri] = str_slice(disk_raw, 0, len(disk_raw))
+                dirty[uri] = 0
+            }
+        }
+        cur_text = get_doc_text(docs, uri, path)
+        publish_diagnostics(uri, path, cur_text, dirty, state, ws_root)
+        return
+    }
+    if method == "textDocument/didClose" {
+        params = json_get_raw(body, "params") catch _e { "\{\}" }
+        td = json_get_raw(params, "textDocument") catch _e { "\{\}" }
+        uri = lsp_json_get_str(td, "uri") catch _e { "" }
+        _d = map_delete(docs, uri)
+        _d2 = map_delete(dirty, uri)
+        if len(uri) > 0 {
+            publish_clear_diagnostics(uri)
+        }
+        return
+    }
+
+    # Language intelligence requests
+    if method == "textDocument/hover" {
+        if is_notif {
+            return
+        }
+        params = json_get_raw(body, "params") catch _e { "\{\}" }
+        td = json_get_raw(params, "textDocument") catch _e { "\{\}" }
+        uri = lsp_json_get_str(td, "uri") catch _e { "" }
+        path = uri_to_path(uri) catch e {
+            lsp_send(rpc_err(id_raw, -32602, "Invalid params: " + err_root(e)))
+            return
+        }
+        pos = json_get_raw(params, "position") catch _e { "\{\}" }
+        line_no = json_get_int(pos, "line") catch _e { -1 }
+        ch = json_get_int(pos, "character") catch _e { -1 }
+        res = handle_hover(docs, dirty, uri, path, line_no, ch, state, ws_root)
+        lsp_send(rpc_ok(id_raw, res))
+        return
+    }
+    if method == "textDocument/definition" {
+        if is_notif {
+            return
+        }
+        params = json_get_raw(body, "params") catch _e { "\{\}" }
+        td = json_get_raw(params, "textDocument") catch _e { "\{\}" }
+        uri = lsp_json_get_str(td, "uri") catch _e { "" }
+        path = uri_to_path(uri) catch e {
+            lsp_send(rpc_err(id_raw, -32602, "Invalid params: " + err_root(e)))
+            return
+        }
+        pos = json_get_raw(params, "position") catch _e { "\{\}" }
+        line_no = json_get_int(pos, "line") catch _e { -1 }
+        ch = json_get_int(pos, "character") catch _e { -1 }
+        res = handle_definition(docs, uri, path, line_no, ch, ws_root)
+        lsp_send(rpc_ok(id_raw, res))
+        return
+    }
+    if method == "textDocument/documentSymbol" {
+        if is_notif {
+            return
+        }
+        params = json_get_raw(body, "params") catch _e { "\{\}" }
+        td = json_get_raw(params, "textDocument") catch _e { "\{\}" }
+        uri = lsp_json_get_str(td, "uri") catch _e { "" }
+        path = uri_to_path(uri) catch e {
+            lsp_send(rpc_err(id_raw, -32602, "Invalid params: " + err_root(e)))
+            return
+        }
+        res = handle_document_symbol(docs, uri, path)
+        lsp_send(rpc_ok(id_raw, res))
+        return
+    }
+    if method == "textDocument/formatting" {
+        if is_notif {
+            return
+        }
+        params = json_get_raw(body, "params") catch _e { "\{\}" }
+        td = json_get_raw(params, "textDocument") catch _e { "\{\}" }
+        uri = lsp_json_get_str(td, "uri") catch _e { "" }
+        path = uri_to_path(uri) catch e {
+            lsp_send(rpc_err(id_raw, -32602, "Invalid params: " + err_root(e)))
+            return
+        }
+        res = handle_formatting(docs, uri, path, state)
+        lsp_send(rpc_ok(id_raw, res))
+        return
+    }
+    if method == "textDocument/codeAction" {
+        if is_notif {
+            return
+        }
+        params = json_get_raw(body, "params") catch _e { "\{\}" }
+        td = json_get_raw(params, "textDocument") catch _e { "\{\}" }
+        uri = lsp_json_get_str(td, "uri") catch _e { "" }
+        path = uri_to_path(uri) catch e {
+            lsp_send(rpc_err(id_raw, -32602, "Invalid params: " + err_root(e)))
+            return
+        }
+        res = handle_code_action(docs, uri, path, params, state)
+        lsp_send(rpc_ok(id_raw, res))
+        return
+    }
+    if method == "textDocument/completion" {
+        if is_notif {
+            return
+        }
+        params = json_get_raw(body, "params") catch _e { "\{\}" }
+        td = json_get_raw(params, "textDocument") catch _e { "\{\}" }
+        uri = lsp_json_get_str(td, "uri") catch _e { "" }
+        path = uri_to_path(uri) catch e {
+            lsp_send(rpc_err(id_raw, -32602, "Invalid params: " + err_root(e)))
+            return
+        }
+        pos = json_get_raw(params, "position") catch _e { "\{\}" }
+        line_no = json_get_int(pos, "line") catch _e { -1 }
+        ch = json_get_int(pos, "character") catch _e { -1 }
+        res = handle_completion(docs, uri, path, line_no, ch)
+        lsp_send(rpc_ok(id_raw, res))
+        return
+    }
+    if method == "textDocument/signatureHelp" {
+        if is_notif {
+            return
+        }
+        params = json_get_raw(body, "params") catch _e { "\{\}" }
+        td = json_get_raw(params, "textDocument") catch _e { "\{\}" }
+        uri = lsp_json_get_str(td, "uri") catch _e { "" }
+        path = uri_to_path(uri) catch e {
+            lsp_send(rpc_err(id_raw, -32602, "Invalid params: " + err_root(e)))
+            return
+        }
+        pos = json_get_raw(params, "position") catch _e { "\{\}" }
+        line_no = json_get_int(pos, "line") catch _e { -1 }
+        ch = json_get_int(pos, "character") catch _e { -1 }
+        res = handle_signature_help(docs, uri, path, line_no, ch)
+        lsp_send(rpc_ok(id_raw, res))
+        return
+    }
+
+    # Unknown notification -> silent; unknown request -> -32601
+    if is_notif {
+        return
+    }
+    lsp_send(rpc_err(id_raw, -32601, "Method not found: " + method))
+}
+
+run {
+    docs: {str: str} = {}
+    dirty: {str: int} = {}
+    state = ints_new(2)
+    ints_set(state, 0, 0)
+    ints_set(state, 1, 0)
+    root_box = [""]
+    status_box = ints_new(1)
+    for true {
+        body = lsp_read_frame(status_box)
+        st = status_box[0]
+        if st == 0 {
+            break
+        }
+        if st < 0 {
+            lsp_send(rpc_err("null", -32600, "Invalid Request: missing or out-of-range Content-Length"))
+            exit(1)
+        }
+        dispatch_message(body, docs, dirty, state, root_box)
+    }
+    if state[1] == 1 {
+        exit(0)
+    }
+}

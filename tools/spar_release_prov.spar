@@ -1,0 +1,157 @@
+# tools/spar_release_prov.spar — Standalone Zero-C FIPS 204 ML-DSA-65 Release Provenance Tool
+# Signs and verifies SparLang release binaries with BLAKE3 digests + post-quantum
+# NIST FIPS 204 ML-DSA-65 signatures outside `bin/spar` (0 B compiler bloat).
+#
+# Usage:
+#   spar_release_prov sign <artifact_path> <subject_name> <out_prov_json> <out_pub_hex>
+#   spar_release_prov verify <prov_json> <pub_hex_file> [artifact_path]
+
+allow stdout
+allow env
+allow alloc
+allow fs.read
+allow fs.write
+
+use std/crypto allow alloc
+use std/json
+use std/provenance allow alloc, fs.read, fs.write
+
+pure fn has_nul_str(s: str) bool {
+    for i in 0..len(s) {
+        if str_byte(s, i) == 0 { return true }
+    }
+    return false
+}
+
+fn zero_bytes(b: bytes) {
+    for i in 0..len(b) {
+        bytes_set(b, i, 0)
+    }
+}
+
+fn read_text_strict(path: str) str ! str {
+    if (len(path) == 0) or has_nul_str(path) { fail "invalid input path" }
+    raw = fs_read(path)
+    n = len(raw)
+    if n < 0 { fail "cannot read file: " + path }
+    for i in 0..n {
+        if bytes_get(raw, i) == 0 { fail "file contains NUL byte: " + path }
+    }
+    return str_slice(raw, 0, n)
+}
+
+fn write_text_atomic(path: str, content: str) int ! str {
+    if (len(path) == 0) or has_nul_str(path) { fail "invalid output path" }
+    if (len(path) + 4) > 4095 { fail "output path exceeds 4091-byte atomic .tmp limit" }
+    buf = str_to_bytes(content)
+    tmp = path + ".tmp"
+    rc = fs_write_file_sync(tmp, buf)
+    if (rc < 0) or (rc != len(buf)) { fail "cannot write temporary file: " + tmp }
+    if fs_rename(tmp, path) < 0 { fail "cannot atomically rename file: " + path }
+    return rc
+}
+
+fn cmd_sign(artifact_path: str, subject_name: str, out_prov_json: str, out_pub_hex: str) str ! str {
+    if (len(subject_name) == 0) or has_nul_str(subject_name) {
+        fail "subject_name must be non-empty without NUL bytes"
+    }
+    if out_prov_json == out_pub_hex {
+        fail "out_prov_json and out_pub_hex must be distinct paths"
+    }
+    h_bin = try prov_hash_file(artifact_path) with "hashing release artifact"
+
+    seed_env = str_trim(env_get("SPAR_RELEASE_SIGN_SEED") or "")
+    final_subject = subject_name
+    xi = bytes_new(32)
+    rnd = bytes_new(32)
+    if len(seed_env) > 0 {
+        xi = blake3_bytes(str_to_bytes("sparlang.release.mldsa65.keygen.v1:" + seed_env))
+        lp_seed = (int_to_str(len(seed_env)) + ":") + seed_env
+        lp_subj = (int_to_str(len(final_subject)) + ":") + final_subject
+        rnd = blake3_bytes(str_to_bytes(((("sparlang.release.mldsa65.sign.v1:" + lp_seed) + ":") + lp_subj) + (":" + h_bin)))
+    } else {
+        final_subject = subject_name + " [dev-seed]"
+        lp_subj = (int_to_str(len(final_subject)) + ":") + final_subject
+        xi = blake3_bytes(str_to_bytes("sparlang.dev.mldsa65.keygen.v1:ci-ephemeral"))
+        rnd = blake3_bytes(str_to_bytes(("sparlang.dev.mldsa65.sign.v1:" + lp_subj) + (":" + h_bin)))
+    }
+
+    pk = bytes_new(1952)
+    sk = bytes_new(4032)
+    krc = ml_dsa_65_keygen(xi, pk, sk)
+    zero_bytes(xi)
+    if (krc != 0) or ((len(pk) != 1952) or (len(sk) != 4032)) {
+        zero_bytes(sk)
+        zero_bytes(rnd)
+        fail "ML-DSA-65 keygen failed"
+    }
+
+    base = ProvenanceManifest(
+        schema_version: "spar.provenance/v1",
+        subject: final_subject,
+        binary_blake3: h_bin
+    )
+    signed = try prov_sign_ml_dsa_65(base, sk, pk, rnd) with "signing ML-DSA-65 release provenance"
+    zero_bytes(sk)
+    zero_bytes(rnd)
+
+    _ok_json = try json_validate_obj(prov_to_json(signed)) with "validating signed provenance json"
+    _w_prov = try prov_write_file(out_prov_json, signed) with "writing provenance json"
+    _w_pub = try write_text_atomic(out_pub_hex, bytes_to_hex(pk) + "\n") with "writing ML-DSA-65 pubkey hex"
+    return (("SIGNED " + final_subject) + " alg=ml-dsa-65 blake3=") + h_bin
+}
+
+fn cmd_verify(prov_json: str, pub_hex_file: str, artifact_path: str) str ! str {
+    pub_raw = try read_text_strict(pub_hex_file) with "reading pubkey hex file"
+    pub_hex = str_trim(pub_raw)
+    if len(pub_hex) == 0 { fail "pubkey hex file is empty" }
+    m = try prov_verify_file(prov_json, pub_hex, true) with "verifying ML-DSA-65 provenance manifest"
+    if len(artifact_path) > 0 {
+        actual_h = try prov_hash_file(artifact_path) with "hashing artifact for digest check"
+        if not ct_eq_bytes(str_to_bytes(actual_h), str_to_bytes(m.binary_blake3)) {
+            fail ("artifact BLAKE3 mismatch: got " + actual_h) + (", expected " + m.binary_blake3)
+        }
+    }
+    return ((("VERIFIED " + m.subject) + " alg=") + m.sig_alg) + (" blake3=" + m.binary_blake3)
+}
+
+run {
+    ac = arg_count()
+    if ac < 2 {
+        print("Usage:")
+        print("  spar_release_prov sign <artifact_path> <subject_name> <out_prov_json> <out_pub_hex>")
+        print("  spar_release_prov verify <prov_json> <pub_hex_file> [artifact_path]")
+        exit(2)
+    }
+    cmd = arg_at(1)
+    if cmd == "sign" {
+        if ac != 6 {
+            print("ERROR: sign requires 4 arguments: <artifact_path> <subject_name> <out_prov_json> <out_pub_hex>")
+            exit(2)
+        }
+        msg = cmd_sign(arg_at(2), arg_at(3), arg_at(4), arg_at(5)) catch e {
+            print("ERROR: " + e)
+            exit(1)
+            ""
+        }
+        print(msg)
+        exit(0)
+    } elif cmd == "verify" {
+        if (ac != 4) and (ac != 5) {
+            print("ERROR: verify requires 2 or 3 arguments: <prov_json> <pub_hex_file> [artifact_path]")
+            exit(2)
+        }
+        art = ""
+        if ac == 5 { art = arg_at(4) }
+        msg = cmd_verify(arg_at(2), arg_at(3), art) catch e {
+            print("ERROR: " + e)
+            exit(1)
+            ""
+        }
+        print(msg)
+        exit(0)
+    } else {
+        print("ERROR: unknown command: " + cmd)
+        exit(2)
+    }
+}

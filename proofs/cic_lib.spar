@@ -1,0 +1,761 @@
+# proofs/cic_lib.spar — Pure-SparLang Zero-Axiom Lean 4 NDJSON 3.1.0 CIC Proof Builder
+# Zero C, Zero Python, Zero ambient authority (allow alloc ONLY).
+# Generates constructive, axiom-free (`axioms_used: []`) CIC inductive theories,
+# definitions, and universally quantified theorems checked by `spar-kernel --strict-axioms`.
+
+allow alloc
+
+record CICBuilder {
+    out: bytes
+    names: {str: int}
+    levels: {str: int}
+    exprs: {str: int}
+    st: [int]
+}
+
+fn _cic_push_json_escaped(out: bytes, s: str) {
+    n = len(s)
+    needs = false
+    for i in 0..n {
+        c = str_byte(s, i)
+        if c < 32 or c == 34 or c == 92 {
+            needs = true
+            break
+        }
+    }
+    if not needs {
+        bytes_push_str(out, s)
+        return
+    }
+    for i in 0..n {
+        c = str_byte(s, i)
+        if c == 34 { bytes_push_str(out, "\\\"") }
+        elif c == 92 { bytes_push_str(out, "\\\\") }
+        elif c == 8 { bytes_push_str(out, "\\b") }
+        elif c == 12 { bytes_push_str(out, "\\f") }
+        elif c == 10 { bytes_push_str(out, "\\n") }
+        elif c == 13 { bytes_push_str(out, "\\r") }
+        elif c == 9 { bytes_push_str(out, "\\t") }
+        elif c < 32 {
+            bytes_push_str(out, "\\u00")
+            hi = (c >> 4) & 15
+            lo = c & 15
+            if hi < 10 { bytes_push(out, 48 + hi) } else { bytes_push(out, 87 + hi) }
+            if lo < 10 { bytes_push(out, 48 + lo) } else { bytes_push(out, 87 + lo) }
+        } else {
+            bytes_push(out, c)
+        }
+    }
+}
+
+fn cic_new(exporter_name: str, version: str) CICBuilder {
+    st = ints_new(4)
+    ints_set(st, 0, 1)
+    ints_set(st, 1, 1)
+    ints_set(st, 2, 0)
+    ints_set(st, 3, 0)
+    nm: {str: int} = {}
+    lm: {str: int} = {}
+    em: {str: int} = {}
+    b = CICBuilder(out: bytes_new(524288), names: nm, levels: lm, exprs: em, st: st)
+    bytes_push_str(b.out, "\{\"meta\":\{\"exporter\":\{\"name\":\"")
+    _cic_push_json_escaped(b.out, exporter_name)
+    bytes_push_str(b.out, "\",\"version\":\"")
+    _cic_push_json_escaped(b.out, version)
+    bytes_push_str(b.out, "\"\},\"lean\":\{\"githash\":\"0000000000000000000000000000000000000000\",\"version\":\"4.35.0\"\},\"format\":\{\"version\":\"3.1.0\"\}\}\}\n")
+    ints_set(b.st, 3, 1)
+    return b
+}
+
+fn cic_lines(b: CICBuilder) int {
+    return b.st[3]
+}
+
+fn cic_name(b: CICBuilder, dotted: str) int {
+    n = len(dotted)
+    if n == 0 { return 0 }
+    nm = b.names
+    if has(nm, dotted) {
+        return nm[dotted] or 0
+    }
+    parent = 0
+    start = 0
+    for i in 0..(n + 1) {
+        at_dot = 0
+        if i == n { at_dot = 1 }
+        elif str_byte(dotted, i) == 46 { at_dot = 1 }
+        if at_dot == 1 {
+            if i == start {
+                start = i + 1
+                continue
+            }
+            acc = str_slice(dotted, 0, i)
+            part = str_slice(dotted, start, i)
+            if has(nm, acc) {
+                parent = nm[acc] or 0
+            } else {
+                nid = b.st[0]
+                ints_set(b.st, 0, nid + 1)
+                bytes_push_str(b.out, "\{\"in\":")
+                _ = bytes_push_int(b.out, nid)
+                bytes_push_str(b.out, ",\"str\":\{\"pre\":")
+                _ = bytes_push_int(b.out, parent)
+                bytes_push_str(b.out, ",\"str\":\"")
+                _cic_push_json_escaped(b.out, part)
+                bytes_push_str(b.out, "\"\}\}\n")
+                ints_set(b.st, 3, b.st[3] + 1)
+                nm[acc] = nid
+                parent = nid
+            }
+            start = i + 1
+        }
+    }
+    return parent
+}
+
+fn cic_lzero(b: CICBuilder) int {
+    return 0
+}
+
+fn cic_lsucc(b: CICBuilder, l: int) int {
+    given l >= 0
+    lm = b.levels
+    key = "s:" + int_to_str(l)
+    if has(lm, key) { return lm[key] or 0 }
+    lid = b.st[1]
+    ints_set(b.st, 1, lid + 1)
+    bytes_push_str(b.out, "\{\"il\":")
+    _ = bytes_push_int(b.out, lid)
+    bytes_push_str(b.out, ",\"succ\":")
+    _ = bytes_push_int(b.out, l)
+    bytes_push_str(b.out, "\}\n")
+    ints_set(b.st, 3, b.st[3] + 1)
+    lm[key] = lid
+    return lid
+}
+
+fn cic_lmax(b: CICBuilder, l1: int, l2: int) int {
+    given l1 >= 0
+    given l2 >= 0
+    lm = b.levels
+    key = "m:" + int_to_str(l1) + "," + int_to_str(l2)
+    if has(lm, key) { return lm[key] or 0 }
+    lid = b.st[1]
+    ints_set(b.st, 1, lid + 1)
+    bytes_push_str(b.out, "\{\"il\":")
+    _ = bytes_push_int(b.out, lid)
+    bytes_push_str(b.out, ",\"max\":[")
+    _ = bytes_push_int(b.out, l1)
+    bytes_push_str(b.out, ",")
+    _ = bytes_push_int(b.out, l2)
+    bytes_push_str(b.out, "]\}\n")
+    ints_set(b.st, 3, b.st[3] + 1)
+    lm[key] = lid
+    return lid
+}
+
+fn cic_lparam(b: CICBuilder, s: str) int {
+    nid = cic_name(b, s)
+    lm = b.levels
+    key = "p:" + int_to_str(nid)
+    if has(lm, key) { return lm[key] or 0 }
+    lid = b.st[1]
+    ints_set(b.st, 1, lid + 1)
+    bytes_push_str(b.out, "\{\"il\":")
+    _ = bytes_push_int(b.out, lid)
+    bytes_push_str(b.out, ",\"param\":")
+    _ = bytes_push_int(b.out, nid)
+    bytes_push_str(b.out, "\}\n")
+    ints_set(b.st, 3, b.st[3] + 1)
+    lm[key] = lid
+    return lid
+}
+
+fn cic_bvar(b: CICBuilder, k: int) int {
+    given k >= 0
+    em = b.exprs
+    key = "b:" + int_to_str(k)
+    if has(em, key) { return em[key] or 0 }
+    eid = b.st[2]
+    ints_set(b.st, 2, eid + 1)
+    bytes_push_str(b.out, "\{\"ie\":")
+    _ = bytes_push_int(b.out, eid)
+    bytes_push_str(b.out, ",\"bvar\":")
+    _ = bytes_push_int(b.out, k)
+    bytes_push_str(b.out, "\}\n")
+    ints_set(b.st, 3, b.st[3] + 1)
+    em[key] = eid
+    return eid
+}
+
+fn cic_sort(b: CICBuilder, lid: int) int {
+    em = b.exprs
+    key = "s:" + int_to_str(lid)
+    if has(em, key) { return em[key] or 0 }
+    eid = b.st[2]
+    ints_set(b.st, 2, eid + 1)
+    bytes_push_str(b.out, "\{\"ie\":")
+    _ = bytes_push_int(b.out, eid)
+    bytes_push_str(b.out, ",\"sort\":")
+    _ = bytes_push_int(b.out, lid)
+    bytes_push_str(b.out, "\}\n")
+    ints_set(b.st, 3, b.st[3] + 1)
+    em[key] = eid
+    return eid
+}
+
+fn cic_const_u(b: CICBuilder, name_str: str, us: [int]) int {
+    nid = cic_name(b, name_str)
+    nu = len(us)
+    key = ""
+    if nu == 0 {
+        key = "c:" + int_to_str(nid)
+    } else {
+        kb = bytes_new(32)
+        bytes_push_str(kb, "c:")
+        _ = bytes_push_int(kb, nid)
+        for i in 0..nu {
+            bytes_push_str(kb, ",")
+            _ = bytes_push_int(kb, us[i])
+        }
+        key = bytes_take_str(kb)
+    }
+    em = b.exprs
+    if has(em, key) { return em[key] or 0 }
+    eid = b.st[2]
+    ints_set(b.st, 2, eid + 1)
+    bytes_push_str(b.out, "\{\"ie\":")
+    _ = bytes_push_int(b.out, eid)
+    bytes_push_str(b.out, ",\"const\":\{\"name\":")
+    _ = bytes_push_int(b.out, nid)
+    bytes_push_str(b.out, ",\"us\":[")
+    for i in 0..nu {
+        if i > 0 { bytes_push_str(b.out, ",") }
+        _ = bytes_push_int(b.out, us[i])
+    }
+    bytes_push_str(b.out, "]\}\}\n")
+    ints_set(b.st, 3, b.st[3] + 1)
+    em[key] = eid
+    return eid
+}
+
+fn cic_const(b: CICBuilder, name_str: str) int {
+    return cic_const_u(b, name_str, [])
+}
+
+fn cic_const1(b: CICBuilder, name_str: str, u0: int) int {
+    return cic_const_u(b, name_str, [u0])
+}
+
+fn cic_app(b: CICBuilder, fn_e: int, arg_e: int) int {
+    em = b.exprs
+    key = "a:" + int_to_str(fn_e) + "," + int_to_str(arg_e)
+    if has(em, key) { return em[key] or 0 }
+    eid = b.st[2]
+    ints_set(b.st, 2, eid + 1)
+    bytes_push_str(b.out, "\{\"ie\":")
+    _ = bytes_push_int(b.out, eid)
+    bytes_push_str(b.out, ",\"app\":\{\"fn\":")
+    _ = bytes_push_int(b.out, fn_e)
+    bytes_push_str(b.out, ",\"arg\":")
+    _ = bytes_push_int(b.out, arg_e)
+    bytes_push_str(b.out, "\}\}\n")
+    ints_set(b.st, 3, b.st[3] + 1)
+    em[key] = eid
+    return eid
+}
+
+fn cic_app2(b: CICBuilder, f: int, a0: int, a1: int) int {
+    return cic_app(b, cic_app(b, f, a0), a1)
+}
+
+fn cic_app3(b: CICBuilder, f: int, a0: int, a1: int, a2: int) int {
+    return cic_app(b, cic_app2(b, f, a0, a1), a2)
+}
+
+fn cic_app4(b: CICBuilder, f: int, a0: int, a1: int, a2: int, a3: int) int {
+    return cic_app(b, cic_app3(b, f, a0, a1, a2), a3)
+}
+
+fn cic_apps(b: CICBuilder, fn_e: int, args: [int]) int {
+    cur = fn_e
+    for i in 0..len(args) {
+        cur = cic_app(b, cur, args[i])
+    }
+    return cur
+}
+
+fn cic_lam(b: CICBuilder, bn: str, dom: int, body: int) int {
+    nid = cic_name(b, bn)
+    em = b.exprs
+    key = "l:" + int_to_str(nid) + "," + int_to_str(dom) + "," + int_to_str(body)
+    if has(em, key) { return em[key] or 0 }
+    eid = b.st[2]
+    ints_set(b.st, 2, eid + 1)
+    bytes_push_str(b.out, "\{\"ie\":")
+    _ = bytes_push_int(b.out, eid)
+    bytes_push_str(b.out, ",\"lam\":\{\"name\":")
+    _ = bytes_push_int(b.out, nid)
+    bytes_push_str(b.out, ",\"type\":")
+    _ = bytes_push_int(b.out, dom)
+    bytes_push_str(b.out, ",\"body\":")
+    _ = bytes_push_int(b.out, body)
+    bytes_push_str(b.out, ",\"binderInfo\":\"default\"\}\}\n")
+    ints_set(b.st, 3, b.st[3] + 1)
+    em[key] = eid
+    return eid
+}
+
+fn cic_pi(b: CICBuilder, bn: str, dom: int, body: int) int {
+    nid = cic_name(b, bn)
+    em = b.exprs
+    key = "p:" + int_to_str(nid) + "," + int_to_str(dom) + "," + int_to_str(body)
+    if has(em, key) { return em[key] or 0 }
+    eid = b.st[2]
+    ints_set(b.st, 2, eid + 1)
+    bytes_push_str(b.out, "\{\"ie\":")
+    _ = bytes_push_int(b.out, eid)
+    bytes_push_str(b.out, ",\"forallE\":\{\"name\":")
+    _ = bytes_push_int(b.out, nid)
+    bytes_push_str(b.out, ",\"type\":")
+    _ = bytes_push_int(b.out, dom)
+    bytes_push_str(b.out, ",\"body\":")
+    _ = bytes_push_int(b.out, body)
+    bytes_push_str(b.out, ",\"binderInfo\":\"default\"\}\}\n")
+    ints_set(b.st, 3, b.st[3] + 1)
+    em[key] = eid
+    return eid
+}
+
+fn cic_nat(b: CICBuilder, val: int) int {
+    given val >= 0
+    em = b.exprs
+    s = int_to_str(val)
+    key = "n:" + s
+    if has(em, key) { return em[key] or 0 }
+    eid = b.st[2]
+    ints_set(b.st, 2, eid + 1)
+    bytes_push_str(b.out, "\{\"ie\":")
+    _ = bytes_push_int(b.out, eid)
+    bytes_push_str(b.out, ",\"natVal\":\"")
+    bytes_push_str(b.out, s)
+    bytes_push_str(b.out, "\"\}\n")
+    ints_set(b.st, 3, b.st[3] + 1)
+    em[key] = eid
+    return eid
+}
+
+fn cic_defn(b: CICBuilder, name_str: str, uparams: [str], typ: int, val: int) {
+    nid = cic_name(b, name_str)
+    nu = len(uparams)
+    ups = ints_new(nu)
+    for i in 0..nu { ints_set(ups, i, cic_name(b, uparams[i])) }
+    bytes_push_str(b.out, "\{\"def\":\{\"name\":")
+    _ = bytes_push_int(b.out, nid)
+    bytes_push_str(b.out, ",\"levelParams\":[")
+    for i in 0..nu {
+        if i > 0 { bytes_push_str(b.out, ",") }
+        _ = bytes_push_int(b.out, ups[i])
+    }
+    bytes_push_str(b.out, "],\"type\":")
+    _ = bytes_push_int(b.out, typ)
+    bytes_push_str(b.out, ",\"value\":")
+    _ = bytes_push_int(b.out, val)
+    bytes_push_str(b.out, ",\"hints\":\"abbrev\"\}\}\n")
+    ints_set(b.st, 3, b.st[3] + 1)
+}
+
+fn cic_thm(b: CICBuilder, name_str: str, uparams: [str], typ: int, val: int) {
+    nid = cic_name(b, name_str)
+    nu = len(uparams)
+    ups = ints_new(nu)
+    for i in 0..nu { ints_set(ups, i, cic_name(b, uparams[i])) }
+    bytes_push_str(b.out, "\{\"thm\":\{\"name\":")
+    _ = bytes_push_int(b.out, nid)
+    bytes_push_str(b.out, ",\"levelParams\":[")
+    for i in 0..nu {
+        if i > 0 { bytes_push_str(b.out, ",") }
+        _ = bytes_push_int(b.out, ups[i])
+    }
+    bytes_push_str(b.out, "],\"type\":")
+    _ = bytes_push_int(b.out, typ)
+    bytes_push_str(b.out, ",\"value\":")
+    _ = bytes_push_int(b.out, val)
+    bytes_push_str(b.out, "\}\}\n")
+    ints_set(b.st, 3, b.st[3] + 1)
+}
+
+# Emit a single-type inductive block with exact Lean 4 NDJSON 3.1.0 field order.
+# Note: caller resolves names/exprs in the exact Python dict-literal order!
+fn cic_emit_ind_single(
+    b: CICBuilder,
+    t_nid: int, t_lps: [int], num_params: int, t_ty: int,
+    c_nids: [int], c_inds: [int], c_tys: [int],
+    r_nid: int, r_lps: [int], r_ty: int,
+    rl_ctors: [int], rl_nfields: [int], rl_rhss: [int]
+) {
+    bytes_push_str(b.out, "\{\"inductive\":\{\"types\":[\{\"name\":")
+    _ = bytes_push_int(b.out, t_nid)
+    bytes_push_str(b.out, ",\"levelParams\":[")
+    for i in 0..len(t_lps) {
+        if i > 0 { bytes_push_str(b.out, ",") }
+        _ = bytes_push_int(b.out, t_lps[i])
+    }
+    bytes_push_str(b.out, "],\"numParams\":")
+    _ = bytes_push_int(b.out, num_params)
+    bytes_push_str(b.out, ",\"type\":")
+    _ = bytes_push_int(b.out, t_ty)
+    bytes_push_str(b.out, "\}],\"ctors\":[")
+    for i in 0..len(c_nids) {
+        if i > 0 { bytes_push_str(b.out, ",") }
+        bytes_push_str(b.out, "\{\"name\":")
+        _ = bytes_push_int(b.out, c_nids[i])
+        bytes_push_str(b.out, ",\"induct\":")
+        _ = bytes_push_int(b.out, c_inds[i])
+        bytes_push_str(b.out, ",\"type\":")
+        _ = bytes_push_int(b.out, c_tys[i])
+        bytes_push_str(b.out, "\}")
+    }
+    bytes_push_str(b.out, "],\"recs\":[\{\"name\":")
+    _ = bytes_push_int(b.out, r_nid)
+    bytes_push_str(b.out, ",\"levelParams\":[")
+    for i in 0..len(r_lps) {
+        if i > 0 { bytes_push_str(b.out, ",") }
+        _ = bytes_push_int(b.out, r_lps[i])
+    }
+    bytes_push_str(b.out, "],\"type\":")
+    _ = bytes_push_int(b.out, r_ty)
+    bytes_push_str(b.out, ",\"rules\":[")
+    for i in 0..len(rl_ctors) {
+        if i > 0 { bytes_push_str(b.out, ",") }
+        bytes_push_str(b.out, "\{\"ctor\":")
+        _ = bytes_push_int(b.out, rl_ctors[i])
+        bytes_push_str(b.out, ",\"nfields\":")
+        _ = bytes_push_int(b.out, rl_nfields[i])
+        bytes_push_str(b.out, ",\"rhs\":")
+        _ = bytes_push_int(b.out, rl_rhss[i])
+        bytes_push_str(b.out, "\}")
+    }
+    bytes_push_str(b.out, "]\}\]\}\}\n")
+    ints_set(b.st, 3, b.st[3] + 1)
+}
+
+fn cic_add_prelude(b: CICBuilder) {
+    l0 = cic_lzero(b)
+    l1 = cic_lsucc(b, l0)
+    prop = cic_sort(b, l0)
+    type0 = cic_sort(b, l1)
+    u = cic_lparam(b, "u")
+    lu = cic_sort(b, u)
+    m = cic_lparam(b, "m")
+    lm = cic_sort(b, m)
+
+    # 1. False
+    false_rec_ty = cic_pi(b, "motive", cic_pi(b, "_", cic_const(b, "False"), lm),
+                          cic_pi(b, "t", cic_const(b, "False"), cic_app(b, cic_bvar(b, 1), cic_bvar(b, 0))))
+    cic_emit_ind_single(
+        b,
+        cic_name(b, "False"), [], 0, prop,
+        [], [], [],
+        cic_name(b, "False.rec"), [cic_name(b, "m")], false_rec_ty,
+        [], [], []
+    )
+
+    # 2. Eq
+    eq_ty = cic_pi(b, "a", lu, cic_pi(b, "x", cic_bvar(b, 0), cic_pi(b, "y", cic_bvar(b, 1), prop)))
+    eq_refl_ty = cic_pi(b, "a", lu, cic_pi(b, "x", cic_bvar(b, 0), cic_app3(b, cic_const1(b, "Eq", u), cic_bvar(b, 1), cic_bvar(b, 0), cic_bvar(b, 0))))
+    motive_ty = cic_pi(b, "b", cic_bvar(b, 1), cic_pi(b, "h", cic_app3(b, cic_const1(b, "Eq", u), cic_bvar(b, 2), cic_bvar(b, 1), cic_bvar(b, 0)), lm))
+    refl_ty = cic_app2(b, cic_bvar(b, 0), cic_bvar(b, 1), cic_app2(b, cic_const1(b, "Eq.refl", u), cic_bvar(b, 2), cic_bvar(b, 1)))
+    eq_rec_ty = cic_pi(b, "a", lu,
+                  cic_pi(b, "x", cic_bvar(b, 0),
+                    cic_pi(b, "motive", motive_ty,
+                      cic_pi(b, "hr", refl_ty,
+                        cic_pi(b, "y", cic_bvar(b, 3),
+                          cic_pi(b, "h", cic_app3(b, cic_const1(b, "Eq", u), cic_bvar(b, 4), cic_bvar(b, 3), cic_bvar(b, 0)),
+                            cic_app2(b, cic_bvar(b, 3), cic_bvar(b, 1), cic_bvar(b, 0))))))))
+    eq_rec_rhs = cic_lam(b, "a", lu, cic_lam(b, "x", cic_bvar(b, 0), cic_lam(b, "motive", motive_ty, cic_lam(b, "hr", refl_ty, cic_bvar(b, 0)))))
+    cic_emit_ind_single(
+        b,
+        cic_name(b, "Eq"), [cic_name(b, "u")], 2, eq_ty,
+        [cic_name(b, "Eq.refl")], [cic_name(b, "Eq")], [eq_refl_ty],
+        cic_name(b, "Eq.rec"), [cic_name(b, "m"), cic_name(b, "u")], eq_rec_ty,
+        [cic_name(b, "Eq.refl")], [0], [eq_rec_rhs]
+    )
+
+    # 3. Bool
+    bool_c = cic_const(b, "Bool")
+    bool_motive = cic_pi(b, "t", bool_c, lm)
+    bool_rec_ty = cic_pi(b, "motive", bool_motive,
+                    cic_pi(b, "hf", cic_app(b, cic_bvar(b, 0), cic_const(b, "Bool.false")),
+                      cic_pi(b, "ht", cic_app(b, cic_bvar(b, 1), cic_const(b, "Bool.true")),
+                        cic_pi(b, "t", bool_c, cic_app(b, cic_bvar(b, 3), cic_bvar(b, 0))))))
+    bf_rhs = cic_lam(b, "motive", bool_motive, cic_lam(b, "hf", cic_app(b, cic_bvar(b, 0), cic_const(b, "Bool.false")), cic_lam(b, "ht", cic_app(b, cic_bvar(b, 1), cic_const(b, "Bool.true")), cic_bvar(b, 1))))
+    bt_rhs = cic_lam(b, "motive", bool_motive, cic_lam(b, "hf", cic_app(b, cic_bvar(b, 0), cic_const(b, "Bool.false")), cic_lam(b, "ht", cic_app(b, cic_bvar(b, 1), cic_const(b, "Bool.true")), cic_bvar(b, 0))))
+    cic_emit_ind_single(
+        b,
+        cic_name(b, "Bool"), [], 0, type0,
+        [cic_name(b, "Bool.false"), cic_name(b, "Bool.true")], [cic_name(b, "Bool"), cic_name(b, "Bool")], [bool_c, bool_c],
+        cic_name(b, "Bool.rec"), [cic_name(b, "m")], bool_rec_ty,
+        [cic_name(b, "Bool.false"), cic_name(b, "Bool.true")], [0, 0], [bf_rhs, bt_rhs]
+    )
+
+    # Bool helpers: not, and, or, imp, beq
+    brec1 = cic_const1(b, "Bool.rec", l1)
+    bmot = cic_lam(b, "_", bool_c, bool_c)
+    cic_defn(b, "Bool.not", [], cic_pi(b, "a", bool_c, bool_c),
+             cic_lam(b, "a", bool_c, cic_app4(b, brec1, bmot, cic_const(b, "Bool.true"), cic_const(b, "Bool.false"), cic_bvar(b, 0))))
+    cic_defn(b, "Bool.and", [], cic_pi(b, "a", bool_c, cic_pi(b, "b", bool_c, bool_c)),
+             cic_lam(b, "a", bool_c, cic_lam(b, "b", bool_c, cic_app4(b, brec1, bmot, cic_const(b, "Bool.false"), cic_bvar(b, 0), cic_bvar(b, 1)))))
+    cic_defn(b, "Bool.or", [], cic_pi(b, "a", bool_c, cic_pi(b, "b", bool_c, bool_c)),
+             cic_lam(b, "a", bool_c, cic_lam(b, "b", bool_c, cic_app4(b, brec1, bmot, cic_bvar(b, 0), cic_const(b, "Bool.true"), cic_bvar(b, 1)))))
+    cic_defn(b, "Bool.imp", [], cic_pi(b, "a", bool_c, cic_pi(b, "b", bool_c, bool_c)),
+             cic_lam(b, "a", bool_c, cic_lam(b, "b", bool_c, cic_app4(b, brec1, bmot, cic_const(b, "Bool.true"), cic_bvar(b, 0), cic_bvar(b, 1)))))
+    cic_defn(b, "Bool.beq", [], cic_pi(b, "a", bool_c, cic_pi(b, "b", bool_c, bool_c)),
+             cic_lam(b, "a", bool_c, cic_lam(b, "b", bool_c, cic_app4(b, brec1, bmot, cic_app(b, cic_const(b, "Bool.not"), cic_bvar(b, 0)), cic_bvar(b, 0), cic_bvar(b, 1)))))
+
+    # 4. Nat + arithmetic & comparison ops
+    nat_c = cic_const(b, "Nat")
+    nat_motive = cic_pi(b, "n", nat_c, lm)
+    nat_hz = cic_app(b, cic_bvar(b, 0), cic_const(b, "Nat.zero"))
+    nat_hs = cic_pi(b, "n", nat_c, cic_pi(b, "ih", cic_app(b, cic_bvar(b, 2), cic_bvar(b, 0)), cic_app(b, cic_bvar(b, 3), cic_app(b, cic_const(b, "Nat.succ"), cic_bvar(b, 1)))))
+    nat_rec_ty = cic_pi(b, "motive", nat_motive,
+                   cic_pi(b, "hz", nat_hz,
+                     cic_pi(b, "hs", nat_hs,
+                       cic_pi(b, "t", nat_c, cic_app(b, cic_bvar(b, 3), cic_bvar(b, 0))))))
+    nz_rhs = cic_lam(b, "motive", nat_motive, cic_lam(b, "hz", nat_hz, cic_lam(b, "hs", nat_hs, cic_bvar(b, 1))))
+    ns_rhs = cic_lam(b, "motive", nat_motive,
+               cic_lam(b, "hz", nat_hz,
+                 cic_lam(b, "hs", nat_hs,
+                   cic_lam(b, "n", nat_c,
+                     cic_app2(b, cic_bvar(b, 1), cic_bvar(b, 0),
+                       cic_app4(b, cic_const1(b, "Nat.rec", m), cic_bvar(b, 3), cic_bvar(b, 2), cic_bvar(b, 1), cic_bvar(b, 0)))))))
+    n_c1 = cic_name(b, "Nat.zero")
+    n_i1 = cic_name(b, "Nat")
+    n_c2 = cic_name(b, "Nat.succ")
+    n_i2 = cic_name(b, "Nat")
+    n_t2 = cic_pi(b, "n", nat_c, nat_c)
+    cic_emit_ind_single(
+        b,
+        cic_name(b, "Nat"), [], 0, type0,
+        [n_c1, n_c2], [n_i1, n_i2], [nat_c, n_t2],
+        cic_name(b, "Nat.rec"), [cic_name(b, "m")], nat_rec_ty,
+        [cic_name(b, "Nat.zero"), cic_name(b, "Nat.succ")], [0, 1], [nz_rhs, ns_rhs]
+    )
+
+    nn_ty = cic_pi(b, "a", nat_c, cic_pi(b, "b", nat_c, nat_c))
+    nb_ty = cic_pi(b, "a", nat_c, cic_pi(b, "b", nat_c, bool_c))
+    nrec1 = cic_const1(b, "Nat.rec", l1)
+    mot_nat = cic_lam(b, "_", nat_c, nat_c)
+    mot_b = cic_lam(b, "_", nat_c, bool_c)
+    mot_nb = cic_lam(b, "_", nat_c, cic_pi(b, "_", nat_c, bool_c))
+
+    cic_defn(b, "Nat.add", [], nn_ty,
+             cic_lam(b, "a", nat_c, cic_lam(b, "b", nat_c,
+               cic_app4(b, nrec1, mot_nat, cic_bvar(b, 1),
+                        cic_lam(b, "_", nat_c, cic_lam(b, "ih", nat_c, cic_app(b, cic_const(b, "Nat.succ"), cic_bvar(b, 0)))),
+                        cic_bvar(b, 0)))))
+    pred_ih = cic_app4(b, nrec1, mot_nat, cic_const(b, "Nat.zero"),
+                       cic_lam(b, "p", nat_c, cic_lam(b, "_", nat_c, cic_bvar(b, 1))), cic_bvar(b, 0))
+    cic_defn(b, "Nat.sub", [], nn_ty,
+             cic_lam(b, "a", nat_c, cic_lam(b, "b", nat_c,
+               cic_app4(b, nrec1, mot_nat, cic_bvar(b, 1),
+                        cic_lam(b, "_", nat_c, cic_lam(b, "ih", nat_c, pred_ih)), cic_bvar(b, 0)))))
+    cic_defn(b, "Nat.mul", [], nn_ty,
+             cic_lam(b, "a", nat_c, cic_lam(b, "b", nat_c,
+               cic_app4(b, nrec1, mot_nat, cic_const(b, "Nat.zero"),
+                        cic_lam(b, "_", nat_c, cic_lam(b, "ih", nat_c, cic_app2(b, cic_const(b, "Nat.add"), cic_bvar(b, 0), cic_bvar(b, 3)))),
+                        cic_bvar(b, 0)))))
+    beq_z = cic_lam(b, "b", nat_c,
+              cic_app4(b, nrec1, mot_b, cic_const(b, "Bool.true"),
+                       cic_lam(b, "_", nat_c, cic_lam(b, "_", bool_c, cic_const(b, "Bool.false"))), cic_bvar(b, 0)))
+    beq_s = cic_lam(b, "_", nat_c, cic_lam(b, "ih", cic_pi(b, "_", nat_c, bool_c),
+              cic_lam(b, "b", nat_c,
+                cic_app4(b, nrec1, mot_b, cic_const(b, "Bool.false"),
+                         cic_lam(b, "m", nat_c, cic_lam(b, "_", bool_c, cic_app(b, cic_bvar(b, 3), cic_bvar(b, 1)))), cic_bvar(b, 0)))))
+    cic_defn(b, "Nat.beq", [], nb_ty, cic_lam(b, "a", nat_c, cic_app4(b, nrec1, mot_nb, beq_z, beq_s, cic_bvar(b, 0))))
+    ble_z = cic_lam(b, "b", nat_c, cic_const(b, "Bool.true"))
+    cic_defn(b, "Nat.ble", [], nb_ty, cic_lam(b, "a", nat_c, cic_app4(b, nrec1, mot_nb, ble_z, beq_s, cic_bvar(b, 0))))
+    cic_defn(b, "Nat.blt", [], nb_ty,
+             cic_lam(b, "a", nat_c, cic_lam(b, "b", nat_c,
+               cic_app2(b, cic_const(b, "Bool.and"),
+                        cic_app2(b, cic_const(b, "Nat.ble"), cic_bvar(b, 1), cic_bvar(b, 0)),
+                        cic_app(b, cic_const(b, "Bool.not"), cic_app2(b, cic_const(b, "Nat.beq"), cic_bvar(b, 1), cic_bvar(b, 0)))))))
+    cic_defn(b, "iteNat", [], cic_pi(b, "c", bool_c, cic_pi(b, "t", nat_c, cic_pi(b, "f", nat_c, nat_c))),
+             cic_lam(b, "c", bool_c, cic_lam(b, "t", nat_c, cic_lam(b, "f", nat_c,
+               cic_app4(b, cic_const1(b, "Bool.rec", l1), cic_lam(b, "_", bool_c, nat_c), cic_bvar(b, 0), cic_bvar(b, 1), cic_bvar(b, 2))))))
+}
+
+fn cic_add_enum(b: CICBuilder, type_name: str, ctor_names: [str]) {
+    l1 = cic_lsucc(b, cic_lzero(b))
+    type0 = cic_sort(b, l1)
+    m = cic_lparam(b, "m")
+    lm = cic_sort(b, m)
+    tc = cic_const(b, type_name)
+    motive_ty = cic_pi(b, "t", tc, lm)
+    k = len(ctor_names)
+
+    cur = cic_app(b, cic_bvar(b, k + 1), cic_bvar(b, 0))
+    cur = cic_pi(b, "t", tc, cur)
+    i = k - 1
+    for i >= 0 {
+        cur = cic_pi(b, "h" + int_to_str(i), cic_app(b, cic_bvar(b, i), cic_const(b, type_name + "." + ctor_names[i])), cur)
+        i -= 1
+    }
+    rec_ty = cic_pi(b, "motive", motive_ty, cur)
+
+    rl_ctors = ints_new(k)
+    rl_nf = ints_new(k)
+    rl_rhss = ints_new(k)
+    for ii in 0..k {
+        rhs = cic_bvar(b, k - 1 - ii)
+        jj = k - 1
+        for jj >= 0 {
+            rhs = cic_lam(b, "h" + int_to_str(jj), cic_app(b, cic_bvar(b, jj), cic_const(b, type_name + "." + ctor_names[jj])), rhs)
+            jj -= 1
+        }
+        rhs = cic_lam(b, "motive", motive_ty, rhs)
+        ints_set(rl_ctors, ii, cic_name(b, type_name + "." + ctor_names[ii]))
+        ints_set(rl_nf, ii, 0)
+        ints_set(rl_rhss, ii, rhs)
+    }
+
+    t_nid = cic_name(b, type_name)
+    c_nids = ints_new(k)
+    c_inds = ints_new(k)
+    c_tys = ints_new(k)
+    for ii in 0..k {
+        ints_set(c_nids, ii, cic_name(b, type_name + "." + ctor_names[ii]))
+        ints_set(c_inds, ii, cic_name(b, type_name))
+        ints_set(c_tys, ii, tc)
+    }
+    r_nid = cic_name(b, type_name + ".rec")
+    r_m = cic_name(b, "m")
+    cic_emit_ind_single(
+        b,
+        t_nid, [], 0, type0,
+        c_nids, c_inds, c_tys,
+        r_nid, [r_m], rec_ty,
+        rl_ctors, rl_nf, rl_rhss
+    )
+}
+
+fn cic_eq_bool_true(b: CICBuilder, expr_e: int) int {
+    l1 = cic_lsucc(b, cic_lzero(b))
+    return cic_app3(b, cic_const1(b, "Eq", l1), cic_const(b, "Bool"), expr_e, cic_const(b, "Bool.true"))
+}
+
+fn cic_refl_bool_true(b: CICBuilder) int {
+    l1 = cic_lsucc(b, cic_lzero(b))
+    return cic_app2(b, cic_const1(b, "Eq.refl", l1), cic_const(b, "Bool"), cic_const(b, "Bool.true"))
+}
+
+# ---- Universal Enum Prover (modular recursive induction over finite enum domains) ----
+# Domains encoded as parallel arrays:
+#   dom_types: [str]      (length n)
+#   dom_ctor_off: [int]   (length n, start index in all_ctors)
+#   dom_ctor_cnt: [int]   (length n, number of ctors)
+#   all_ctors: [str]      (flattened ctor names)
+fn _cic_count_leaves(dom_ctor_cnt: [int], d: int) int {
+    prod = 1
+    for i in d..len(dom_ctor_cnt) {
+        prod = prod * dom_ctor_cnt[i]
+    }
+    return prod
+}
+
+fn _cic_make_type(b: CICBuilder, dom_types: [str], pred_fn: str, bound: [str], d: int) int {
+    n = len(dom_types)
+    rem = n - d
+    args = ints_new(n)
+    for i in 0..d {
+        ints_set(args, i, cic_const(b, bound[i]))
+    }
+    for j in 0..rem {
+        ints_set(args, d + j, cic_bvar(b, rem - 1 - j))
+    }
+    ty = cic_eq_bool_true(b, cic_apps(b, cic_const(b, pred_fn), args))
+    jj = n - 1
+    for jj >= d {
+        ty = cic_pi(b, "x" + int_to_str(jj), cic_const(b, dom_types[jj]), ty)
+        jj -= 1
+    }
+    return ty
+}
+
+fn _cic_make_motive(b: CICBuilder, dom_types: [str], pred_fn: str, bound: [str], d: int) int {
+    n = len(dom_types)
+    tname = dom_types[d]
+    rem = n - 1 - d
+    args = ints_new(n)
+    for i in 0..d {
+        ints_set(args, i, cic_const(b, bound[i]))
+    }
+    ints_set(args, d, cic_bvar(b, rem))
+    for j in 0..rem {
+        ints_set(args, d + 1 + j, cic_bvar(b, rem - 1 - j))
+    }
+    m_body = cic_eq_bool_true(b, cic_apps(b, cic_const(b, pred_fn), args))
+    jj = n - 1
+    for jj > d {
+        m_body = cic_pi(b, "x" + int_to_str(jj), cic_const(b, dom_types[jj]), m_body)
+        jj -= 1
+    }
+    return cic_lam(b, "v", cic_const(b, tname), m_body)
+}
+
+fn _cic_build_direct(b: CICBuilder, dom_types: [str], dom_off: [int], dom_cnt: [int], all_ctors: [str], pred_fn: str, d: int, bound: [str]) int {
+    n = len(dom_types)
+    if d == n { return cic_refl_bool_true(b) }
+    l0 = cic_lzero(b)
+    tname = dom_types[d]
+    off = dom_off[d]
+    cnt = dom_cnt[d]
+    motive = _cic_make_motive(b, dom_types, pred_fn, bound, d)
+    app_args = ints_new(cnt + 2)
+    ints_set(app_args, 0, motive)
+    for ci in 0..cnt {
+        nb: [str] = []
+        for bi in 0..len(bound) { push(nb, bound[bi]) }
+        push(nb, tname + "." + all_ctors[off + ci])
+        ints_set(app_args, 1 + ci, _cic_build_direct(b, dom_types, dom_off, dom_cnt, all_ctors, pred_fn, d + 1, nb))
+    }
+    ints_set(app_args, cnt + 1, cic_bvar(b, 0))
+    return cic_lam(b, "x" + int_to_str(d), cic_const(b, tname), cic_apps(b, cic_const1(b, tname + ".rec", l0), app_args))
+}
+
+fn _cic_emit_modular(b: CICBuilder, cur_name: str, dom_types: [str], dom_off: [int], dom_cnt: [int], all_ctors: [str], pred_fn: str, max_direct: int, d: int, bound: [str]) {
+    n = len(dom_types)
+    ty = _cic_make_type(b, dom_types, pred_fn, bound, d)
+    if _cic_count_leaves(dom_cnt, d) <= max_direct or d == n {
+        cic_thm(b, cur_name, [], ty, _cic_build_direct(b, dom_types, dom_off, dom_cnt, all_ctors, pred_fn, d, bound))
+        return
+    }
+    l0 = cic_lzero(b)
+    tname = dom_types[d]
+    off = dom_off[d]
+    cnt = dom_cnt[d]
+    sub_names: [str] = []
+    for ci in 0..cnt {
+        cn = all_ctors[off + ci]
+        sub = cur_name + "." + cn
+        nb: [str] = []
+        for bi in 0..len(bound) { push(nb, bound[bi]) }
+        push(nb, tname + "." + cn)
+        _cic_emit_modular(b, sub, dom_types, dom_off, dom_cnt, all_ctors, pred_fn, max_direct, d + 1, nb)
+        push(sub_names, sub)
+    }
+    motive = _cic_make_motive(b, dom_types, pred_fn, bound, d)
+    app_args = ints_new(cnt + 2)
+    ints_set(app_args, 0, motive)
+    for ci in 0..cnt {
+        ints_set(app_args, 1 + ci, cic_const(b, sub_names[ci]))
+    }
+    ints_set(app_args, cnt + 1, cic_bvar(b, 0))
+    val = cic_lam(b, "x" + int_to_str(d), cic_const(b, tname), cic_apps(b, cic_const1(b, tname + ".rec", l0), app_args))
+    cic_thm(b, cur_name, [], ty, val)
+}
+
+fn cic_prove_forall_enum(b: CICBuilder, thm_name: str, dom_types: [str], dom_off: [int], dom_cnt: [int], all_ctors: [str], pred_fn: str, max_direct: int) {
+    empty_b: [str] = []
+    _cic_emit_modular(b, thm_name, dom_types, dom_off, dom_cnt, all_ctors, pred_fn, max_direct, 0, empty_b)
+}

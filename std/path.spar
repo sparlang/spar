@@ -1,0 +1,131 @@
+# std/path.spar — Pure POSIX path utilities (Zero C, Zero ambient authority)
+# Import with: `use std/path` (requires ZERO `allow` capabilities)
+
+pure fn _path_trim_trailing_slashes(p: str) int {
+    end = len(p)
+    for end > 1 and (str_byte(p, end - 1) == 47) {
+        end -= 1
+    }
+    return end
+}
+
+pure fn path_join(a: str, b: str) str {
+    la = len(a)
+    lb = len(b)
+    if la == 0 { return b }
+    if lb == 0 { return a }
+    if str_byte(b, 0) == 47 { return b }
+    end = _path_trim_trailing_slashes(a)
+    if end == 1 and (str_byte(a, 0) == 47) {
+        return "/" + b
+    }
+    return str_slice(a, 0, end) + "/" + b
+}
+
+pure fn path_dirname(p: str) str {
+    n = len(p)
+    if n == 0 { return "." }
+    end = _path_trim_trailing_slashes(p)
+    if end == 1 and (str_byte(p, 0) == 47) {
+        return "/"
+    }
+    last = -1
+    for i in 0..end {
+        if str_byte(p, i) == 47 {
+            last = i
+        }
+    }
+    if last < 0 { return "." }
+    if last == 0 { return "/" }
+    cut = last
+    for cut > 1 and (str_byte(p, cut - 1) == 47) {
+        cut -= 1
+    }
+    return str_slice(p, 0, cut)
+}
+
+pure fn path_basename(p: str) str {
+    n = len(p)
+    if n == 0 { return "" }
+    end = _path_trim_trailing_slashes(p)
+    if end == 1 and (str_byte(p, 0) == 47) {
+        return "/"
+    }
+    last = -1
+    for i in 0..end {
+        if str_byte(p, i) == 47 {
+            last = i
+        }
+    }
+    if last < 0 { return str_slice(p, 0, end) }
+    return str_slice(p, last + 1, end)
+}
+
+pure fn path_ext(p: str) str {
+    base = path_basename(p)
+    nb = len(base)
+    if nb == 0 { return "" }
+    if (base == "/") or ((base == ".") or (base == "..")) {
+        return ""
+    }
+    last_dot = -1
+    for i in 0..nb {
+        if str_byte(base, i) == 46 {
+            last_dot = i
+        }
+    }
+    if last_dot <= 0 { return "" }
+    return str_slice(base, last_dot, nb)
+}
+
+pure fn path_is_safe_rel(p: str) bool {
+    n = len(p)
+    if n == 0 { return false }
+    if str_byte(p, 0) == 47 { return false }
+    if str_byte(p, n - 1) == 47 { return false }
+
+    seg_start = 0
+    seg_idx = 0
+    for i in 0..n {
+        c = str_byte(p, i)
+        if ((c < 32) or (c == 127)) or (c == 92) {
+            return false
+        }
+        if (seg_idx == 0) and (c == 58) {
+            return false
+        }
+        if c == 47 {
+            seg_len = i - seg_start
+            if seg_len == 0 {
+                return false
+            }
+            if seg_len == 1 {
+                if str_byte(p, seg_start) == 46 {
+                    return false
+                }
+            }
+            if seg_len == 2 {
+                if (str_byte(p, seg_start) == 46) and (str_byte(p, seg_start + 1) == 46) {
+                    return false
+                }
+            }
+            seg_start = i + 1
+            seg_idx += 1
+        }
+    }
+    tail_len = n - seg_start
+    if tail_len == 0 {
+        return false
+    }
+    if tail_len == 1 {
+        if str_byte(p, seg_start) == 46 {
+            return false
+        }
+    }
+    if tail_len == 2 {
+        if (str_byte(p, seg_start) == 46) and (str_byte(p, seg_start + 1) == 46) {
+            return false
+        }
+    }
+    return true
+}

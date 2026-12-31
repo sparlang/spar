@@ -1,0 +1,1228 @@
+# stage1/enc_a64.spar — Pure AArch64 instruction encoders & prologue/epilogue helpers (0 allow)
+# Copyright (c) 2026 Kirtan Desai (@kirtandesai) | SPDX-License-Identifier: Apache-2.0 OR MIT
+
+use common
+
+pure fn a64_movz(rd: int, imm: int, hw: int) int {
+    return 0xD2800000 | ((hw & 3) << 21) | ((imm & 0xFFFF) << 5) | (rd & 31)
+}
+
+pure fn a64_movk(rd: int, imm: int, hw: int) int {
+    return 0xF2800000 | ((hw & 3) << 21) | ((imm & 0xFFFF) << 5) | (rd & 31)
+}
+
+pure fn a64_movn(rd: int, imm: int, hw: int) int {
+    return 0x92800000 | ((hw & 3) << 21) | ((imm & 0xFFFF) << 5) | (rd & 31)
+}
+
+pure fn emit_mov_imm64(code: bytes, rd: int, val: int) {
+    if val >= 0 and val <= 65535 {
+        emit32(code, a64_movz(rd, val, 0))
+        return
+    }
+    if val < 0 and val >= -65536 {
+        emit32(code, a64_movn(rd, (~val) & 0xFFFF, 0))
+        return
+    }
+    emit32(code, a64_movz(rd, val & 0xFFFF, 0))
+    w1 = (val >> 16) & 0xFFFF
+    w2 = (val >> 32) & 0xFFFF
+    w3 = (val >> 48) & 0xFFFF
+    if w1 != 0 { emit32(code, a64_movk(rd, w1, 1)) }
+    if w2 != 0 { emit32(code, a64_movk(rd, w2, 2)) }
+    if w3 != 0 { emit32(code, a64_movk(rd, w3, 3)) }
+}
+
+pure fn emit_mov_imm64_fixed4(code: bytes, rd: int, val: int) {
+    emit32(code, a64_movz(rd, val & 0xFFFF, 0))
+    emit32(code, a64_movk(rd, (val >> 16) & 0xFFFF, 1))
+    emit32(code, a64_movk(rd, (val >> 32) & 0xFFFF, 2))
+    emit32(code, a64_movk(rd, (val >> 48) & 0xFFFF, 3))
+}
+
+pure fn patch_mov_imm64_fixed4(code: bytes, off: int, rd: int, val: int) {
+    patch32(code, off, a64_movz(rd, val & 0xFFFF, 0))
+    patch32(code, off + 4, a64_movk(rd, (val >> 16) & 0xFFFF, 1))
+    patch32(code, off + 8, a64_movk(rd, (val >> 32) & 0xFFFF, 2))
+    patch32(code, off + 12, a64_movk(rd, (val >> 48) & 0xFFFF, 3))
+}
+
+pure fn a64_mov(rd: int, rm: int) int { return 0xAA0003E0 | ((rm & 31) << 16) | (rd & 31) }
+pure fn a64_add_imm(rd: int, rn: int, imm: int) int { return 0x91000000 | ((imm & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31) }
+pure fn a64_adds_imm(rd: int, rn: int, imm: int) int { return 0xB1000000 | ((imm & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31) }
+pure fn a64_sub_imm(rd: int, rn: int, imm: int) int { return 0xD1000000 | ((imm & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31) }
+pure fn a64_subs_imm(rd: int, rn: int, imm: int) int { return 0xF1000000 | ((imm & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31) }
+pure fn a64_add(rd: int, rn: int, rm: int) int { return 0x8B000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31) }
+pure fn a64_add_lsr63(rd: int, rn: int, rm: int) int { return 0x8B40FC00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31) }
+pure fn a64_adds(rd: int, rn: int, rm: int) int { return 0xAB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31) }
+pure fn a64_sub(rd: int, rn: int, rm: int) int { return 0xCB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31) }
+pure fn a64_subs(rd: int, rn: int, rm: int) int { return 0xEB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31) }
+pure fn a64_cmp(rn: int, rm: int) int { return a64_subs(31, rn, rm) }
+pure fn a64_cmp_imm(rn: int, imm: int) int { return 0xF100001F | ((imm & 0xFFF) << 10) | ((rn & 31) << 5) }
+pure fn a64_cmp_imm_lsl12(rn: int, imm12: int) int { return 0xF140001F | (((imm12 & 4095) << 10) | ((rn & 31) << 5)) }
+pure fn a64_cmn_imm(rn: int, imm: int) int { return a64_adds_imm(31, rn, imm) }
+pure fn a64_cmp_asr63(rn: int, rm: int) int { return 0xEB80FC1F | (rm << 16) | (rn << 5) }
+pure fn a64_mul(rd: int, rn: int, rm: int) int { return 0x9B007C00 | (rm << 16) | (rn << 5) | rd }
+pure fn a64_smulh(rd: int, rn: int, rm: int) int { return 0x9B407C00 | (rm << 16) | (rn << 5) | rd }
+pure fn a64_sdiv(rd: int, rn: int, rm: int) int { return 0x9AC00C00 | (rm << 16) | (rn << 5) | rd }
+pure fn a64_udiv(rd: int, rn: int, rm: int) int { return 0x9AC00800 | (rm << 16) | (rn << 5) | rd }
+pure fn a64_msub(rd: int, rn: int, rm: int, ra: int) int { return 0x9B008000 | (rm << 16) | (ra << 10) | (rn << 5) | rd }
+pure fn a64_madd(rd: int, rn: int, rm: int, ra: int) int { return 0x9B000000 | (rm << 16) | (ra << 10) | (rn << 5) | rd }
+pure fn a64_and(rd: int, rn: int, rm: int) int { return 0x8A000000 | (rm << 16) | (rn << 5) | rd }
+pure fn a64_orr(rd: int, rn: int, rm: int) int { return 0xAA000000 | (rm << 16) | (rn << 5) | rd }
+pure fn a64_orr_lsl(rd: int, rn: int, rm: int, sh: int) int { return 0xAA000000 | ((rm & 31) << 16) | ((sh & 63) << 10) | ((rn & 31) << 5) | (rd & 31) }
+pure fn a64_eor(rd: int, rn: int, rm: int) int { return 0xCA000000 | (rm << 16) | (rn << 5) | rd }
+pure fn a64_eor_lsl(rd: int, rn: int, rm: int, sh: int) int { return 0xCA000000 | ((rm & 31) << 16) | ((sh & 63) << 10) | ((rn & 31) << 5) | (rd & 31) }
+pure fn a64_eor_lsr(rd: int, rn: int, rm: int, sh: int) int { return 0xCA400000 | ((rm & 31) << 16) | ((sh & 63) << 10) | ((rn & 31) << 5) | (rd & 31) }
+pure fn a64_mvn(rd: int, rm: int) int { return 0xAA2003E0 | (rm << 16) | rd }
+pure fn a64_lslv(rd: int, rn: int, rm: int) int { return 0x9AC02000 | (rm << 16) | (rn << 5) | rd }
+pure fn a64_asrv(rd: int, rn: int, rm: int) int { return 0x9AC02800 | (rm << 16) | (rn << 5) | rd }
+pure fn a64_asr_imm(rd: int, rn: int, shift: int) int { return 0x9340FC00 | ((shift & 63) << 16) | (rn << 5) | rd }
+pure fn a64_lsr_imm(rd: int, rn: int, shift: int) int { return 0xD340FC00 | ((shift & 63) << 16) | (rn << 5) | rd }
+pure fn a64_lsl_imm(rd: int, rn: int, shift: int) int { return 0xD3400000 | (((64 - shift) & 63) << 16) | (((63 - shift) & 63) << 10) | (rn << 5) | rd }
+pure fn a64_ror_imm(rd: int, rn: int, shift: int) int { return 0x93C00000 | ((rn & 31) << 16) | ((shift & 63) << 10) | ((rn & 31) << 5) | (rd & 31) }
+pure fn a64_and_mask_imm(rd: int, rn: int, bits: int) int { return 0x92400000 | (((bits - 1) & 63) << 10) | (rn << 5) | rd }
+pure fn a64_cset(rd: int, cond: int) int { return 0x9A9F07E0 | (((cond & 15) ^ 1) << 12) | (rd & 31) }
+pure fn a64_ldr64(rt: int, rn: int, off: int) int { return 0xF9400000 | (((off / 8) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31) }
+pure fn a64_str64(rt: int, rn: int, off: int) int { return 0xF9000000 | (((off / 8) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31) }
+pure fn a64_ldr32(rt: int, rn: int, off: int) int { return 0xB9400000 | (((off / 4) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31) }
+pure fn a64_str32(rt: int, rn: int, off: int) int { return 0xB9000000 | (((off / 4) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31) }
+pure fn a64_ldrb(rt: int, rn: int, off: int) int { return 0x39400000 | ((off & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31) }
+pure fn a64_ldrsb(rt: int, rn: int, off: int) int { return 0x39800000 | ((off & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31) }
+pure fn a64_strb(rt: int, rn: int, off: int) int { return 0x39000000 | ((off & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31) }
+pure fn a64_ldrh(rt: int, rn: int, off: int) int { return 0x79400000 | (((off / 2) & 0xFFF) << 10) | (rn << 5) | rt }
+pure fn a64_ldrsh(rt: int, rn: int, off: int) int { return 0x79800000 | (((off / 2) & 0xFFF) << 10) | (rn << 5) | rt }
+pure fn a64_strh(rt: int, rn: int, off: int) int { return 0x79000000 | (((off / 2) & 0xFFF) << 10) | (rn << 5) | rt }
+pure fn a64_ldrsw(rt: int, rn: int, off: int) int { return 0xB9800000 | (((off / 4) & 0xFFF) << 10) | (rn << 5) | rt }
+pure fn a64_fmov_dx(dd: int, xn: int) int { return 0x9E670000 | (xn << 5) | dd }
+pure fn a64_fmov_xd(xd: int, dn: int) int { return 0x9E660000 | (dn << 5) | xd }
+pure fn a64_fmov_dd(dd: int, dn: int) int { return 0x1E604000 | (dn << 5) | dd }
+pure fn a64_ldr_d(dt: int, rn: int, off: int) int { return 0xFD400000 | (((off / 8) & 0xFFF) << 10) | (rn << 5) | dt }
+pure fn a64_str_d(dt: int, rn: int, off: int) int { return 0xFD000000 | (((off / 8) & 0xFFF) << 10) | (rn << 5) | dt }
+pure fn a64_ldr_d_unscaled(dt: int, rn: int, simm9: int) int { return 0xFC400000 | ((simm9 & 0x1FF) << 12) | (rn << 5) | dt }
+pure fn a64_str_d_unscaled(dt: int, rn: int, simm9: int) int { return 0xFC000000 | ((simm9 & 0x1FF) << 12) | (rn << 5) | dt }
+pure fn a64_ldr_d_idx(dt: int, rn: int, rm: int) int { return 0xFC607800 | (rm << 16) | (rn << 5) | dt }
+pure fn a64_str_d_idx(dt: int, rn: int, rm: int) int { return 0xFC207800 | (rm << 16) | (rn << 5) | dt }
+pure fn a64_stp_d(dt1: int, dt2: int, rn: int, off: int) int { return 0x6D000000 | (((off / 8) & 0x7F) << 15) | (dt2 << 10) | (rn << 5) | dt1 }
+pure fn a64_ldp_d(dt1: int, dt2: int, rn: int, off: int) int { return 0x6D400000 | (((off / 8) & 0x7F) << 15) | (dt2 << 10) | (rn << 5) | dt1 }
+pure fn a64_fadd(dd: int, dn: int, dm: int) int { return 0x1E602800 | (dm << 16) | (dn << 5) | dd }
+pure fn a64_fsub(dd: int, dn: int, dm: int) int { return 0x1E603800 | (dm << 16) | (dn << 5) | dd }
+pure fn a64_fmul(dd: int, dn: int, dm: int) int { return 0x1E600800 | (dm << 16) | (dn << 5) | dd }
+pure fn a64_fdiv(dd: int, dn: int, dm: int) int { return 0x1E601800 | (dm << 16) | (dn << 5) | dd }
+pure fn a64_fneg(dd: int, dn: int) int { return 0x1E614000 | (dn << 5) | dd }
+pure fn a64_fabs(dd: int, dn: int) int { return 0x1E60C000 | (dn << 5) | dd }
+pure fn a64_fsqrt(dd: int, dn: int) int { return 0x1E61C000 | (dn << 5) | dd }
+pure fn a64_frintm(dd: int, dn: int) int { return 0x1E654000 | (dn << 5) | dd }
+pure fn a64_frintp(dd: int, dn: int) int { return 0x1E64C000 | (dn << 5) | dd }
+pure fn a64_frintz(dd: int, dn: int) int { return 0x1E65C000 | (dn << 5) | dd }
+pure fn a64_fmadd(dd: int, dn: int, dm: int, da: int) int {
+    return (((0x1F400000 | (dm << 16)) | (da << 10)) | (dn << 5)) | dd
+}
+pure fn a64_fmsub(dd: int, dn: int, dm: int, da: int) int {
+    return (((0x1F408000 | (dm << 16)) | (da << 10)) | (dn << 5)) | dd
+}
+pure fn a64_fcmp(dn: int, dm: int) int { return 0x1E602000 | (dm << 16) | (dn << 5) }
+pure fn a64_scvtf(dd: int, xn: int) int { return 0x9E620000 | (xn << 5) | dd }
+pure fn a64_fcvtzs(xd: int, dn: int) int { return 0x9E780000 | (dn << 5) | xd }
+pure fn a64_ldr64_idx(rt: int, rn: int, rm: int) int { return 0xF8607800 | (rm << 16) | (rn << 5) | rt }
+pure fn a64_ldr64_idx_b(rt: int, rn: int, rm: int) int { return 0xF8606800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31) }
+pure fn a64_ldr32_idx_b(rt: int, rn: int, rm: int) int { return 0xB8606800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31) }
+pure fn a64_str64_idx(rt: int, rn: int, rm: int) int { return 0xF8207800 | (rm << 16) | (rn << 5) | rt }
+pure fn a64_ldrb_idx(rt: int, rn: int, rm: int) int { return 0x38606800 | (rm << 16) | (rn << 5) | rt }
+pure fn a64_strb_idx(rt: int, rn: int, rm: int) int { return 0x38206800 | (rm << 16) | (rn << 5) | rt }
+pure fn a64_b(disp: int) int { return 0x14000000 | (disp & 0x03FFFFFF) }
+pure fn a64_bl(disp: int) int { return 0x94000000 | (disp & 0x03FFFFFF) }
+pure fn a64_bcond(cond: int, disp: int) int { return 0x54000000 | ((disp & 0x7FFFF) << 5) | (cond & 15) }
+pure fn a64_cbz(rt: int, disp: int) int { return 0xB4000000 | ((disp & 0x7FFFF) << 5) | (rt & 31) }
+pure fn a64_cbnz(rt: int, disp: int) int { return 0xB5000000 | ((disp & 0x7FFFF) << 5) | (rt & 31) }
+pure fn a64_stp(rt1: int, rt2: int, rn: int, off: int) int { return 0xA9000000 | (((off / 8) & 0x7F) << 15) | (rt2 << 10) | (rn << 5) | rt1 }
+pure fn a64_ldp(rt1: int, rt2: int, rn: int, off: int) int { return 0xA9400000 | (((off / 8) & 0x7F) << 15) | (rt2 << 10) | (rn << 5) | rt1 }
+pure fn a64_stp_sp(rt1: int, rt2: int, off: int) int { return 0xA90003E0 | (((off / 8) & 0x7F) << 15) | (rt2 << 10) | rt1 }
+pure fn a64_ldp_sp(rt1: int, rt2: int, off: int) int { return 0xA94003E0 | (((off / 8) & 0x7F) << 15) | (rt2 << 10) | rt1 }
+pure fn a64_stp_sp_pre(rt1: int, rt2: int, off: int) int { return 0xA98003E0 | (((off / 8) & 0x7F) << 15) | (rt2 << 10) | rt1 }
+pure fn a64_ldp_sp_post(rt1: int, rt2: int, off: int) int { return 0xA8C003E0 | (((off / 8) & 0x7F) << 15) | (rt2 << 10) | rt1 }
+pure fn a64_ldar_w(rt: int, rn: int) int { return 0x88DFFC00 | (rn << 5) | rt }
+pure fn a64_stlr_w(rt: int, rn: int) int { return 0x889FFC00 | (rn << 5) | rt }
+pure fn a64_ldar(rt: int, rn: int) int { return 0xC8DFFC00 | (rn << 5) | rt }
+pure fn a64_stlr(rt: int, rn: int) int { return 0xC89FFC00 | (rn << 5) | rt }
+pure fn a64_ldaxr_w(rt: int, rn: int) int { return 0x885FFC00 | (rn << 5) | rt }
+pure fn a64_stlxr_w(rs: int, rt: int, rn: int) int { return 0x8800FC00 | (rs << 16) | (rn << 5) | rt }
+pure fn a64_ldaxr(rt: int, rn: int) int { return 0xC85FFC00 | (rn << 5) | rt }
+pure fn a64_stlxr(rs: int, rt: int, rn: int) int { return 0xC800FC00 | (rs << 16) | (rn << 5) | rt }
+
+pure fn a64_adrp(rd: int, pc_vaddr: int, target_vaddr: int) int {
+    pdiff = (target_vaddr >> 12) - (pc_vaddr >> 12)
+    immlo = pdiff & 3
+    immhi = (pdiff >> 2) & 0x7FFFF
+    return (0x90000000 | (immlo << 29)) | ((immhi << 5) | (rd & 31))
+}
+
+pure fn a64_adr(rd: int, byte_diff: int) int {
+    immlo = byte_diff & 3
+    immhi = (byte_diff >> 2) & 0x7FFFF
+    return (0x10000000 | (immlo << 29)) | ((immhi << 5) | (rd & 31))
+}
+pure fn a64_sxtw(rd: int, rn: int) int { return (0x93407C00 | ((rn & 31) << 5)) | (rd & 31) }
+pure fn a64_br(rn: int) int { return 0xD61F0000 | ((rn & 31) << 5) }
+pure fn a64_mov32(rd: int, rm: int) int { return (0x2A0003E0 | ((rm & 31) << 16)) | (rd & 31) }
+pure fn a64_cbz_w(rt: int, disp: int) int { return (0x34000000 | ((disp & 0x7FFFF) << 5)) | (rt & 31) }
+pure fn a64_cbnz_w(rt: int, disp: int) int { return (0x35000000 | ((disp & 0x7FFFF) << 5)) | (rt & 31) }
+pure fn a64_cmp_w(rn: int, rm: int) int { return (0x6B00001F | ((rm & 31) << 16)) | ((rn & 31) << 5) }
+pure fn a64_add_imm_lsl12(rd: int, rn: int, imm12: int) int { return (0x91400000 | ((imm12 & 0xFFF) << 10)) | (((rn & 31) << 5) | (rd & 31)) }
+pure fn a64_sub_imm_lsl12(rd: int, rn: int, imm12: int) int { return (0xD1400000 | ((imm12 & 0xFFF) << 10)) | (((rn & 31) << 5) | (rd & 31)) }
+pure fn a64_rev16_w(rd: int, rn: int) int { return (0x5AC00400 | ((rn & 31) << 5)) | (rd & 31) }
+pure fn a64_ldr32_idx(rt: int, rn: int, rm: int) int { return (0xB8607800 | ((rm & 31) << 16)) | (((rn & 31) << 5) | (rt & 31)) }
+pure fn a64_add_lsl2(rd: int, rn: int, rm: int) int { return (0x8B000800 | ((rm & 31) << 16)) | (((rn & 31) << 5) | (rd & 31)) }
+pure fn a64_add_asr(rd: int, rn: int, rm: int, imm6: int) int { return ((0x8B800000 | ((rm & 31) << 16)) | ((imm6 & 63) << 10)) | (((rn & 31) << 5) | (rd & 31)) }
+pure fn a64_orr_imm_bit(rd: int, rn: int, bit_idx: int) int { return (0xB2400000 | (((64 - bit_idx) & 63) << 16)) | (((rn & 31) << 5) | (rd & 31)) }
+pure fn a64_str32_idx(rt: int, rn: int, rm: int) int { return (0xB8207800 | ((rm & 31) << 16)) | (((rn & 31) << 5) | (rt & 31)) }
+pure fn a64_csel(rd: int, rn: int, rm: int, cond: int) int { return ((0x9A800000 | ((rm & 31) << 16)) | ((cond & 15) << 12)) | (((rn & 31) << 5) | (rd & 31)) }
+pure fn a64_csneg(rd: int, rn: int, rm: int, cond: int) int { return ((0xDA800400 | ((rm & 31) << 16)) | ((cond & 15) << 12)) | (((rn & 31) << 5) | (rd & 31)) }
+pure fn a64_fcsel(dd: int, dn: int, dm: int, cond: int) int { return ((0x1E600C00 | ((dm & 31) << 16)) | ((cond & 15) << 12)) | (((dn & 31) << 5) | (dd & 31)) }
+
+pure fn emit_win_a64_call(st: [int], code: bytes, tbl: [int], sym_idx: int) {
+    if sym_idx < 64 {
+        ints_set(st, 454, st[454] | (1 << sym_idx))
+    } else {
+        ints_set(st, 470, st[470] | (1 << (sym_idx - 64)))
+    }
+    cnt = st[455]
+    if cnt < 24576 {
+        base = 969216 + (cnt * 2)
+        ints_set(tbl, base, len(code))
+        ints_set(tbl, base + 1, sym_idx)
+        ints_set(st, 455, cnt + 1)
+    } else {
+        ints_set(st, 457, 1)
+    }
+    emit32(code, 0xD503201F)
+    emit32(code, 0xD503201F)
+    emit32(code, 0xD63F0200)
+}
+
+pure fn emit_macos_call(st: [int], code: bytes, tbl: [int], sym_idx: int) {
+    if sym_idx < 64 {
+        ints_set(st, 374, st[374] | (1 << sym_idx))
+    } else {
+        ints_set(st, 488, st[488] | (1 << (sym_idx - 64)))
+    }
+    cnt = st[375]
+    if cnt < 32768 {
+        ints_set(tbl, 850000 + (cnt * 2), len(code))
+        ints_set(tbl, (850000 + (cnt * 2)) + 1, sym_idx)
+        ints_set(st, 375, cnt + 1)
+    } else {
+        ints_set(st, 415, 1)
+    }
+    emit32(code, 0)
+}
+
+pure fn emit_macos_call_errno(st: [int], code: bytes, tbl: [int], sym_idx: int) {
+    emit_macos_call(st, code, tbl, sym_idx)
+    emit32(code, a64_bl((st[449] - len(code)) / 4))
+}
+
+pure fn emit_macos_call_i32_errno(st: [int], code: bytes, tbl: [int], sym_idx: int) {
+    emit_macos_call(st, code, tbl, sym_idx)
+    emit32(code, a64_sxtw(0, 0))
+    emit32(code, a64_bl((st[449] - len(code)) / 4))
+}
+
+pure fn emit_rt_macos_errno(st: [int], code: bytes, tbl: [int]) {
+    # st[449]: _rt_macos_errno(x0) -> if x0 == -1, returns -errno via ___error()
+    # Maps Darwin errnos to Linux errnos: EAGAIN 35->11, EMSGSIZE 40->90, ETIMEDOUT 60->110,
+    # ECONNREFUSED 61->111, ECONNRESET 54->104, EADDRINUSE 48->98, EINPROGRESS 36->115,
+    # ELOOP 62->40, ENOTEMPTY 66->39, ENAMETOOLONG 63->36
+    ints_set(st, 449, len(code))
+    emit32(code, a64_adds_imm(31, 0, 1))
+    b_me_ok = len(code)
+    emit32(code, 0)
+    emit32(code, 0xA9BF7BFD)
+    emit_macos_call(st, code, tbl, 15)
+    emit32(code, a64_ldr32(0, 0, 0))
+    emit32(code, a64_cmp_imm(0, 35))
+    b_me_n35 = len(code)
+    emit32(code, 0)
+    emit_mov_imm64(code, 0, 11)
+    b_me_neg1 = len(code)
+    emit32(code, 0)
+    patch32(code, b_me_n35, a64_bcond(1, (len(code) - b_me_n35) / 4))
+    emit32(code, a64_cmp_imm(0, 40))
+    b_me_n40 = len(code)
+    emit32(code, 0)
+    emit_mov_imm64(code, 0, 90)
+    b_me_neg2 = len(code)
+    emit32(code, 0)
+    patch32(code, b_me_n40, a64_bcond(1, (len(code) - b_me_n40) / 4))
+    emit32(code, a64_cmp_imm(0, 60))
+    b_me_n60 = len(code)
+    emit32(code, 0)
+    emit_mov_imm64(code, 0, 110)
+    b_me_neg3 = len(code)
+    emit32(code, 0)
+    patch32(code, b_me_n60, a64_bcond(1, (len(code) - b_me_n60) / 4))
+    emit32(code, a64_cmp_imm(0, 61))
+    b_me_n61 = len(code)
+    emit32(code, 0)
+    emit_mov_imm64(code, 0, 111)
+    b_me_neg4 = len(code)
+    emit32(code, 0)
+    patch32(code, b_me_n61, a64_bcond(1, (len(code) - b_me_n61) / 4))
+    emit32(code, a64_cmp_imm(0, 54))
+    b_me_n54 = len(code)
+    emit32(code, 0)
+    emit_mov_imm64(code, 0, 104)
+    b_me_neg5 = len(code)
+    emit32(code, 0)
+    patch32(code, b_me_n54, a64_bcond(1, (len(code) - b_me_n54) / 4))
+    emit32(code, a64_cmp_imm(0, 48))
+    b_me_n48 = len(code)
+    emit32(code, 0)
+    emit_mov_imm64(code, 0, 98)
+    b_me_neg6 = len(code)
+    emit32(code, 0)
+    patch32(code, b_me_n48, a64_bcond(1, (len(code) - b_me_n48) / 4))
+    emit32(code, a64_cmp_imm(0, 36))
+    b_me_n36 = len(code)
+    emit32(code, 0)
+    emit_mov_imm64(code, 0, 115)
+    b_me_neg7 = len(code)
+    emit32(code, 0)
+    patch32(code, b_me_n36, a64_bcond(1, (len(code) - b_me_n36) / 4))
+    emit32(code, a64_cmp_imm(0, 62))
+    b_me_n62 = len(code)
+    emit32(code, 0)
+    emit_mov_imm64(code, 0, 40)
+    b_me_neg8 = len(code)
+    emit32(code, 0)
+    patch32(code, b_me_n62, a64_bcond(1, (len(code) - b_me_n62) / 4))
+    emit32(code, a64_cmp_imm(0, 66))
+    b_me_n66 = len(code)
+    emit32(code, 0)
+    emit_mov_imm64(code, 0, 39)
+    b_me_neg9 = len(code)
+    emit32(code, 0)
+    patch32(code, b_me_n66, a64_bcond(1, (len(code) - b_me_n66) / 4))
+    emit32(code, a64_cmp_imm(0, 63))
+    b_me_n63 = len(code)
+    emit32(code, 0)
+    emit_mov_imm64(code, 0, 36)
+    b_me_neg10 = len(code)
+    emit32(code, 0)
+    patch32(code, b_me_n63, a64_bcond(1, (len(code) - b_me_n63) / 4))
+    b_me_nz = len(code)
+    emit32(code, 0)
+    emit_mov_imm64(code, 0, 5)
+    l_me_neg = len(code)
+    patch32(code, b_me_neg1, a64_b((l_me_neg - b_me_neg1) / 4))
+    patch32(code, b_me_neg2, a64_b((l_me_neg - b_me_neg2) / 4))
+    patch32(code, b_me_neg3, a64_b((l_me_neg - b_me_neg3) / 4))
+    patch32(code, b_me_neg4, a64_b((l_me_neg - b_me_neg4) / 4))
+    patch32(code, b_me_neg5, a64_b((l_me_neg - b_me_neg5) / 4))
+    patch32(code, b_me_neg6, a64_b((l_me_neg - b_me_neg6) / 4))
+    patch32(code, b_me_neg7, a64_b((l_me_neg - b_me_neg7) / 4))
+    patch32(code, b_me_neg8, a64_b((l_me_neg - b_me_neg8) / 4))
+    patch32(code, b_me_neg9, a64_b((l_me_neg - b_me_neg9) / 4))
+    patch32(code, b_me_neg10, a64_b((l_me_neg - b_me_neg10) / 4))
+    patch32(code, b_me_nz, a64_cbnz(0, (l_me_neg - b_me_nz) / 4))
+    emit32(code, a64_sub(0, 31, 0))
+    emit32(code, 0xA8C17BFD)
+    l_me_ret = len(code)
+    patch32(code, b_me_ok, a64_bcond(1, (l_me_ret - b_me_ok) / 4))
+    emit32(code, 0xD65F03C0)
+}
+
+pure fn emit_bss_addr(st: [int], code: bytes, tbl: [int], rd: int, off_in_bss: int) {
+    if st[479] == 1 or (st[720] == 1 and st[373] == 0) {
+        wcnt = st[456]
+        if wcnt < 10069 {
+            wbase = 1018368 + (wcnt * 3)
+            ints_set(tbl, wbase, len(code))
+            ints_set(tbl, wbase + 1, rd)
+            ints_set(tbl, wbase + 2, off_in_bss)
+            ints_set(st, 456, wcnt + 1)
+        } else {
+            ints_set(st, 458, 1)
+        }
+        emit32(code, 0xD503201F)
+        emit32(code, 0xD503201F)
+        return
+    }
+    if st[373] == 0 {
+        emit_mov_imm64(code, rd, 0x4000000 + off_in_bss)
+        return
+    }
+    cnt = st[383]
+    if cnt < 16384 {
+        base = 920000 + (cnt * 3)
+        ints_set(tbl, base, len(code))
+        ints_set(tbl, base + 1, rd)
+        ints_set(tbl, base + 2, off_in_bss)
+        ints_set(st, 383, cnt + 1)
+    } else {
+        ints_set(st, 416, 1)
+    }
+    emit32(code, 0xD503201F)
+    emit32(code, 0xD503201F)
+}
+
+pure fn emit_raw_mmap_anon_call(st: [int], code: bytes, tbl: [int]) {
+    if st[479] == 1 {
+        emit32(code, a64_bl((st[461] - len(code)) / 4))
+        return
+    }
+    if st[373] == 1 {
+        emit_mov_imm64(code, 0, 0)
+        emit_mov_imm64(code, 2, 3)
+        emit_mov_imm64(code, 3, 0x1002)
+        emit_mov_imm64(code, 4, -1)
+        emit_mov_imm64(code, 5, 0)
+        emit_macos_call(st, code, tbl, 6)
+        return
+    }
+    emit_mov_imm64(code, 0, 0)
+    emit_mov_imm64(code, 2, 3)
+    emit_mov_imm64(code, 3, 34)
+    emit_mov_imm64(code, 4, -1)
+    emit_mov_imm64(code, 5, 0)
+    emit_mov_imm64(code, 8, 222)
+    emit32(code, 0xD4000001)
+}
+
+pure fn emit_mmap_anon_call(st: [int], code: bytes, tbl: [int]) {
+    if st[479] == 1 {
+        emit32(code, a64_bl((st[461] - len(code)) / 4))
+        return
+    }
+    if st[515] > 0 {
+        emit32(code, a64_bl((st[515] - len(code)) / 4))
+        return
+    }
+    emit_raw_mmap_anon_call(st, code, tbl)
+}
+
+pure fn emit_munmap_anon_call(st: [int], code: bytes, tbl: [int]) {
+    # Safely skip NULL or non-4KiB-aligned pointers (1 MiB bump-slab interior allocations from st[515])!
+    if st[479] == 1 {
+        emit32(code, a64_bl((st[462] - len(code)) / 4))
+        return
+    }
+    b_mz = len(code)
+    emit32(code, 0)
+    emit_mov_imm64(code, 9, 0xFFF)
+    emit32(code, a64_and(9, 0, 9))
+    b_msl = len(code)
+    emit32(code, 0)
+    if st[373] == 1 {
+        emit_macos_call(st, code, tbl, 7)
+    } else {
+        emit_mov_imm64(code, 8, 215)
+        emit32(code, 0xD4000001)
+    }
+    l_msk = len(code)
+    patch32(code, b_mz, a64_cbz(0, (l_msk - b_mz) / 4))
+    patch32(code, b_msl, a64_cbnz(9, (l_msk - b_msl) / 4))
+}
+
+pure fn emit_push(code: bytes, rt: int) {
+    emit32(code, 0xF81F0FE0 | rt)
+}
+
+pure fn emit_pop(code: bytes, rt: int) {
+    emit32(code, 0xF84107E0 | rt)
+}
+
+pure fn a64_fmov_imm8(bits: int) int {
+    if (bits & 0xFFFFFFFFFFFF) != 0 { return -1 }
+    exp = (bits >> 52) & 0x7FF
+    if exp < 1020 or exp > 1027 { return -1 }
+    a = (bits >> 63) & 1
+    b = ((exp >> 10) & 1) ^ 1
+    cd = exp & 3
+    efgh = (bits >> 48) & 0xF
+    return ((a << 7) | (b << 6)) | ((cd << 4) | efgh)
+}
+
+pure fn a64_fmov_imm(dd: int, imm8: int) int {
+    return (0x1E601000 | ((imm8 & 255) << 13)) | dd
+}
+
+pure fn fp_local_reg(st: [int], slot: int) int {
+    if st[170] == 9 and (slot >= 0 and slot < 255) {
+        fp_p = st[538]
+        for fk in 0..8 {
+            if ((fp_p >> (fk * 8)) & 255) == slot {
+                return 8 + fk
+            }
+        }
+        if st[639] == 1 {
+            fp_hi = st[637]
+            for fk2 in 0..8 {
+                if ((fp_hi >> (fk2 * 8)) & 255) == slot {
+                    return 16 + fk2
+                }
+            }
+        }
+    }
+    return -1
+}
+
+pure fn local_reg(st: [int], slot: int) int {
+    if st[170] == 7 {
+        # Only x13..x15 (3 caller-saved leaf locals); NEVER allocate x16/x17 (IP0/IP1 scratch!) — ISSUE-096
+        if slot >= 0 and slot < 3 { return 13 + slot }
+        return -1
+    }
+    if st[170] == 8 or st[170] == 9 {
+        if slot >= 0 and slot < 255 {
+            gp0 = st[539]
+            for gk in 0..8 {
+                if ((gp0 >> (gk * 8)) & 255) == slot {
+                    return 19 + gk
+                }
+            }
+            gp1 = st[540]
+            if (gp1 & 255) == slot { return 27 }
+            if (st[170] == 8 or st[170] == 9) and st[639] == 1 {
+                if ((gp1 >> 8) & 255) == slot { return 7 }
+                if ((gp1 >> 16) & 255) == slot { return 14 }
+                if ((gp1 >> 24) & 255) == slot { return 15 }
+                if ((gp1 >> 32) & 255) == slot { return 13 }
+                if ((gp1 >> 40) & 255) == slot { return 4 }
+                if ((gp1 >> 48) & 255) == slot { return 5 }
+                if ((gp1 >> 56) & 255) == slot { return 6 }
+                if (st[787] & 255) == slot { return 8 }
+            }
+        }
+        return -1
+    }
+    if st[170] == 0 {
+        if slot >= 0 and slot < 8 { return 19 + slot }
+        return -1
+    }
+    if slot >= 0 and slot < 6 { return 19 + slot }
+    return -1
+}
+
+pure fn emit_load_local(st: [int], code: bytes, rt: int, slot: int) {
+    freg = fp_local_reg(st, slot)
+    if freg >= 0 {
+        emit32(code, a64_fmov_xd(rt, freg))
+        return
+    }
+    reg = local_reg(st, slot)
+    if reg >= 0 {
+        if rt != reg {
+            emit32(code, a64_mov(rt, reg))
+        }
+        return
+    }
+    off = (slot - 7) * 8
+    if st[170] == 8 or st[170] == 9 {
+        ps = get_spill_slot(st, slot)
+        if ps < 255 { off = (ps + 1) * 8 } else { off = (slot + 1) * 8 }
+    }
+    if off <= 255 {
+        emit32(code, 0xF84003A0 | (((0 - off) & 0x1FF) << 12) | rt)
+    } else {
+        emit32(code, a64_sub_imm(16, 29, off))
+        emit32(code, a64_ldr64(rt, 16, 0))
+    }
+}
+
+pure fn emit_store_local(st: [int], code: bytes, rt: int, slot: int) {
+    freg = fp_local_reg(st, slot)
+    if freg >= 0 {
+        emit32(code, a64_fmov_dx(freg, rt))
+        return
+    }
+    reg = local_reg(st, slot)
+    if reg >= 0 {
+        if rt != reg {
+            emit32(code, a64_mov(reg, rt))
+        }
+        return
+    }
+    off = (slot - 7) * 8
+    if st[170] == 8 or st[170] == 9 {
+        ps = get_spill_slot(st, slot)
+        if ps < 255 { off = (ps + 1) * 8 } else { off = (slot + 1) * 8 }
+    }
+    if off <= 255 {
+        emit32(code, 0xF80003A0 | (((0 - off) & 0x1FF) << 12) | rt)
+    } else {
+        emit32(code, a64_sub_imm(16, 29, off))
+        emit32(code, a64_str64(rt, 16, 0))
+    }
+}
+
+pure fn emit_load_local_f64(st: [int], code: bytes, dt: int, slot: int) {
+    freg = fp_local_reg(st, slot)
+    if freg >= 0 {
+        if dt != freg {
+            emit32(code, a64_fmov_dd(dt, freg))
+        }
+        return
+    }
+    reg = local_reg(st, slot)
+    if reg >= 0 {
+        emit32(code, a64_fmov_dx(dt, reg))
+        return
+    }
+    off = (slot - 7) * 8
+    if st[170] == 8 or st[170] == 9 {
+        ps = get_spill_slot(st, slot)
+        if ps < 255 { off = (ps + 1) * 8 } else { off = (slot + 1) * 8 }
+    }
+    if off <= 255 {
+        emit32(code, a64_ldr_d_unscaled(dt, 29, 0 - off))
+    } else {
+        emit32(code, a64_sub_imm(16, 29, off))
+        emit32(code, a64_ldr_d(dt, 16, 0))
+    }
+}
+
+pure fn emit_store_local_f64(st: [int], code: bytes, dt: int, slot: int) {
+    freg = fp_local_reg(st, slot)
+    if freg >= 0 {
+        if dt != freg {
+            emit32(code, a64_fmov_dd(freg, dt))
+        }
+        return
+    }
+    reg = local_reg(st, slot)
+    if reg >= 0 {
+        emit32(code, a64_fmov_xd(reg, dt))
+        return
+    }
+    off = (slot - 7) * 8
+    if st[170] == 8 or st[170] == 9 {
+        ps = get_spill_slot(st, slot)
+        if ps < 255 { off = (ps + 1) * 8 } else { off = (slot + 1) * 8 }
+    }
+    if off <= 255 {
+        emit32(code, a64_str_d_unscaled(dt, 29, 0 - off))
+    } else {
+        emit32(code, a64_sub_imm(16, 29, off))
+        emit32(code, a64_str_d(dt, 16, 0))
+    }
+}
+
+pure fn emit_fn_prologue(code: bytes, mode: int) {
+    if mode == 7 { return }
+    if mode == 1 {
+        emit32(code, a64_stp_sp_pre(19, 20, -16))
+        return
+    }
+    if mode == 2 {
+        emit32(code, a64_stp_sp_pre(19, 20, -32))
+        emit32(code, a64_stp_sp(21, 22, 16))
+        return
+    }
+    if mode == 3 {
+        emit32(code, a64_stp_sp_pre(19, 20, -48))
+        emit32(code, a64_stp_sp(21, 22, 16))
+        emit32(code, a64_stp_sp(23, 24, 32))
+        return
+    }
+    if mode == 4 {
+        emit32(code, a64_stp_sp_pre(29, 30, -32))
+        emit32(code, a64_add_imm(29, 31, 0))
+        emit32(code, a64_stp(19, 20, 29, 16))
+        return
+    }
+    if mode == 5 {
+        emit32(code, a64_stp_sp_pre(29, 30, -48))
+        emit32(code, a64_add_imm(29, 31, 0))
+        emit32(code, a64_stp(19, 20, 29, 16))
+        emit32(code, a64_stp(21, 22, 29, 32))
+        return
+    }
+    if mode == 6 {
+        emit32(code, a64_stp_sp_pre(29, 30, -64))
+        emit32(code, a64_add_imm(29, 31, 0))
+        emit32(code, a64_stp(19, 20, 29, 16))
+        emit32(code, a64_stp(21, 22, 29, 32))
+        emit32(code, a64_stp(23, 24, 29, 48))
+        return
+    }
+    emit32(code, 0xA9BF7BFD)
+    emit32(code, a64_add_imm(29, 31, 0))
+    emit32(code, 0xD1400BFF)
+    emit32(code, 0xD14007B0)
+    emit32(code, a64_stp(19, 20, 16, 0))
+    emit32(code, a64_stp(21, 22, 16, 16))
+    emit32(code, a64_stp(23, 24, 16, 32))
+    emit32(code, a64_stp(25, 26, 16, 48))
+    if mode == 8 or mode == 9 {
+        emit32(code, a64_str64(27, 16, 64))
+    }
+    if mode == 9 {
+        emit32(code, a64_stp_d(8, 9, 16, 80))
+        emit32(code, a64_stp_d(10, 11, 16, 96))
+        emit32(code, a64_stp_d(12, 13, 16, 112))
+        emit32(code, a64_stp_d(14, 15, 16, 128))
+    }
+}
+
+pure fn emit_fn_epilogue(code: bytes, mode: int) {
+    if mode == 7 {
+        emit32(code, 0xD65F03C0)
+        return
+    }
+    if mode == 1 {
+        emit32(code, a64_ldp_sp_post(19, 20, 16))
+        emit32(code, 0xD65F03C0)
+        return
+    }
+    if mode == 2 {
+        emit32(code, a64_ldp_sp(21, 22, 16))
+        emit32(code, a64_ldp_sp_post(19, 20, 32))
+        emit32(code, 0xD65F03C0)
+        return
+    }
+    if mode == 3 {
+        emit32(code, a64_ldp_sp(23, 24, 32))
+        emit32(code, a64_ldp_sp(21, 22, 16))
+        emit32(code, a64_ldp_sp_post(19, 20, 48))
+        emit32(code, 0xD65F03C0)
+        return
+    }
+    if mode == 4 {
+        emit32(code, a64_add_imm(31, 29, 0))
+        emit32(code, a64_ldp(19, 20, 29, 16))
+        emit32(code, a64_ldp_sp_post(29, 30, 32))
+        emit32(code, 0xD65F03C0)
+        return
+    }
+    if mode == 5 {
+        emit32(code, a64_add_imm(31, 29, 0))
+        emit32(code, a64_ldp(21, 22, 29, 32))
+        emit32(code, a64_ldp(19, 20, 29, 16))
+        emit32(code, a64_ldp_sp_post(29, 30, 48))
+        emit32(code, 0xD65F03C0)
+        return
+    }
+    if mode == 6 {
+        emit32(code, a64_add_imm(31, 29, 0))
+        emit32(code, a64_ldp(23, 24, 29, 48))
+        emit32(code, a64_ldp(21, 22, 29, 32))
+        emit32(code, a64_ldp(19, 20, 29, 16))
+        emit32(code, a64_ldp_sp_post(29, 30, 64))
+        emit32(code, 0xD65F03C0)
+        return
+    }
+    emit32(code, 0xD14007B0)
+    if mode == 9 {
+        emit32(code, a64_ldp_d(14, 15, 16, 128))
+        emit32(code, a64_ldp_d(12, 13, 16, 112))
+        emit32(code, a64_ldp_d(10, 11, 16, 96))
+        emit32(code, a64_ldp_d(8, 9, 16, 80))
+    }
+    if mode == 8 or mode == 9 {
+        emit32(code, a64_ldr64(27, 16, 64))
+    }
+    emit32(code, a64_ldp(25, 26, 16, 48))
+    emit32(code, a64_ldp(23, 24, 16, 32))
+    emit32(code, a64_ldp(21, 22, 16, 16))
+    emit32(code, a64_ldp(19, 20, 16, 0))
+    emit32(code, a64_add_imm(31, 29, 0))
+    emit32(code, 0xA8C17BFD)
+    emit32(code, 0xD65F03C0)
+}
+
+pure fn a64_patch_fn_frame(st: [int], code: bytes, p_start: int, fmode: int) {
+    if (fmode != 0 and fmode != 8) and fmode != 9 { return }
+    need = 4096 + st[72]
+    if need <= 8192 { return }
+    pages = (need + 4095) / 4096
+    if pages > 16 { pages = 16 }
+    patch32(code, p_start + 8, 0xD14003FF | (pages << 10))
+}
+
+pure fn a64_emit_call_pop_args(code: bytes, argc: int) {
+    # AAPCS64 argument lowering: x0..x7 for first 8 args, 16B-aligned stack slots [sp + (pi-8)*16] for arg[8..].
+    # Never touches x18 (Darwin/Win64 ARM64 platform register) or x19..x30!
+    if argc <= 8 {
+        ai = argc - 1
+        for ai >= 0 {
+            emit_pop(code, ai)
+            ai -= 1
+        }
+        return
+    }
+    for pi in 0..8 {
+        off = ((argc - 1) - pi) * 16
+        emit32(code, a64_ldr64(pi, 31, off))
+    }
+    extra = argc - 8
+    half = extra / 2
+    for j in 0..half {
+        off_lo = j * 16
+        off_hi = ((extra - 1) - j) * 16
+        emit32(code, a64_ldr64(9, 31, off_lo))
+        emit32(code, a64_ldr64(10, 31, off_hi))
+        emit32(code, a64_str64(10, 31, off_lo))
+        emit32(code, a64_str64(9, 31, off_hi))
+    }
+}
+
+pure fn a64_emit_call_cleanup_args(code: bytes, argc: int) {
+    if argc > 8 {
+        rem = argc * 16
+        for rem > 4080 {
+            emit32(code, a64_add_imm(31, 31, 4080))
+            rem -= 4080
+        }
+        if rem > 0 {
+            emit32(code, a64_add_imm(31, 31, rem))
+        }
+    }
+}
+
+# -----------------------------------------------------------------------------
+# D. AArch64 Packed Field Load/Store & Range/Contract Trap Emitters
+# -----------------------------------------------------------------------------
+
+# Emit packed load: rt = *(rn + off) of width (1/2/4/8), sign-extending if is_signed==1
+pure fn emit_field_load(code: bytes, rt: int, rn: int, off: int, width: int, is_signed: int) {
+    if width == 1 {
+        if is_signed == 1 {
+            emit32(code, a64_ldrsb(rt, rn, off))
+        } else {
+            emit32(code, a64_ldrb(rt, rn, off))
+        }
+    } elif width == 2 {
+        if is_signed == 1 {
+            emit32(code, a64_ldrsh(rt, rn, off))
+        } else {
+            emit32(code, a64_ldrh(rt, rn, off))
+        }
+    } elif width == 4 {
+        if is_signed == 1 {
+            emit32(code, a64_ldrsw(rt, rn, off))
+        } else {
+            emit32(code, a64_ldr32(rt, rn, off))
+        }
+    } else {
+        emit32(code, a64_ldr64(rt, rn, off))
+    }
+}
+
+# Emit packed store: *(rn + off) = rt of width (1/2/4/8)
+pure fn emit_field_store(code: bytes, rt: int, rn: int, off: int, width: int) {
+    if width == 1 {
+        emit32(code, a64_strb(rt, rn, off))
+    } elif width == 2 {
+        emit32(code, a64_strh(rt, rn, off))
+    } elif width == 4 {
+        emit32(code, a64_str32(rt, rn, off))
+    } else {
+        emit32(code, a64_str64(rt, rn, off))
+    }
+}
+
+# Wave 13B (--debug-traps): Trap call helper (0 B change when st[799] == 0; passes 1-based line in x1 when on)
+pure fn emit_a64_trap_bl(st: [int], code: bytes, trap_code: int) {
+    emit_mov_imm64(code, 0, trap_code)
+    if st[799] == 1 and st[805] > 0 {
+        emit_mov_imm64(code, 1, st[800])
+        emit32(code, a64_bl((st[805] - len(code)) / 4))
+    } else {
+        emit32(code, a64_bl((st[16] - len(code)) / 4))
+    }
+}
+
+# Emit runtime range check: trap 105 if reg < lo or reg > hi (uses x11 scratch; preserves reg on ok path)
+pure fn emit_range_check_trap(st: [int], code: bytes, reg: int, lo: int, hi: int) {
+    ints_set(st, 771, st[771] + 1)
+    emit_mov_imm64(code, 11, lo)
+    emit32(code, a64_cmp(reg, 11))
+    b_lo = len(code)
+    emit32(code, 0)
+    emit_mov_imm64(code, 11, hi)
+    emit32(code, a64_cmp(reg, 11))
+    b_ok = len(code)
+    emit32(code, 0)
+    lbl_trap = len(code)
+    patch32(code, b_lo, a64_bcond(11, (lbl_trap - b_lo) / 4))
+    emit_a64_trap_bl(st, code, 105)
+    patch32(code, b_ok, a64_bcond(13, (len(code) - b_ok) / 4))
+}
+
+# Emit runtime trap if bool reg == 0 (trap 104 for given/ensure/check, trap 106 for example)
+pure fn emit_cond_trap(st: [int], code: bytes, reg: int, trap_code: int) {
+    b_ok = len(code)
+    emit32(code, 0)
+    emit_a64_trap_bl(st, code, trap_code)
+    patch32(code, b_ok, a64_cbnz(reg, (len(code) - b_ok) / 4))
+}
+
+# Emit range trap 105 for a ranged type code (`ty >= 1000`)
+pure fn emit_type_range_trap(st: [int], code: bytes, tbl: [int], ty: int, reg: int) {
+    if ty >= 1000 and ty < 2000 {
+        rbase = 88064 + ((ty - 1000) * 8)
+        emit_range_check_trap(st, code, reg, tbl[rbase], tbl[rbase + 1])
+    }
+}
+
+# Emit field load from record base register `rn` into `rt` using auto-packed table
+pure fn emit_load_record_field(code: bytes, tbl: [int], fi: int, rt: int, rn: int) {
+    fb = 1572864 + (fi * 16)
+    emit_field_load(code, rt, rn, tbl[fb + 9], tbl[fb + 6], tbl[fb + 8])
+}
+
+# Emit range trap 105 (if ranged) + packed field store `*(rn + phys_offset) = rt`
+pure fn emit_store_record_field(st: [int], code: bytes, tbl: [int], fi: int, rt: int, rn: int) {
+    fb = 1572864 + (fi * 16)
+    if tbl[fb + 3] == 1 {
+        emit_range_check_trap(st, code, rt, tbl[fb + 4], tbl[fb + 5])
+    }
+    emit_field_store(code, rt, rn, tbl[fb + 9], tbl[fb + 6])
+}
+
+# Stack-allocate a packed record below locals+callee-saves (`x29 - (4096 + cursor + sz8)` -> `x0`)
+pure fn emit_record_alloca(st: [int], code: bytes, tbl: [int], rid: int) {
+    rbase = 680000 + (rid * 16)
+    sz8 = align_up(tbl[rbase + 5], 8)
+    cur = st[72]
+    next_cur = cur + sz8
+    ints_set(st, 72, next_cur)
+    frame_off = 4096 + next_cur
+    if frame_off <= 4095 {
+        emit32(code, a64_sub_imm(0, 29, frame_off))
+    } else {
+        emit_mov_imm64(code, 9, frame_off)
+        emit32(code, a64_sub(0, 29, 9))
+    }
+}
+
+# Stack-allocate a choice box {tag, f0..f(nfields-1)} via st[72] (zero alloc effect!)
+pure fn emit_choice_alloca(st: [int], code: bytes, nfields: int) {
+    sz8 = (nfields + 1) * 8
+    cur = st[72]
+    next_cur = cur + sz8
+    ints_set(st, 72, next_cur)
+    frame_off = 4096 + next_cur
+    if frame_off <= 4095 {
+        emit32(code, a64_sub_imm(0, 29, frame_off))
+    } else {
+        emit_mov_imm64(code, 9, frame_off)
+        emit32(code, a64_sub(0, 29, 9))
+    }
+}
+
+# -----------------------------------------------------------------------------
+# 2. Zero-Libc AArch64 Error Inspection Runtime (`_rt_err_root`, `_rt_err_json`)
+# -----------------------------------------------------------------------------
+
+pure fn emit_put_byte(code: bytes, dst_r: int, b: int) {
+    emit_mov_imm64(code, 11, b)
+    emit32(code, a64_strb(11, dst_r, 0))
+    emit32(code, a64_add_imm(dst_r, dst_r, 1))
+}
+
+pure fn emit_put_lit_bytes(code: bytes, dst_r: int, s: str) {
+    n = len(s)
+    for i in 0..n {
+        emit_mov_imm64(code, 11, str_byte(s, i))
+        emit32(code, a64_strb(11, dst_r, i))
+    }
+    if n > 0 {
+        emit32(code, a64_add_imm(dst_r, dst_r, n))
+    }
+}
+
+# =============================================================================
+# Spar Stage-1 Milestone 4: `parallel { ... }` & `par_map(xs, fn)`
+# Self-hosted AArch64 runtime + compile-time race/purity checks (E0405, E0503)
+#
+# st[] slots used (all previously unused in stage1):
+#   st[82] = fn_addr_patch_cnt (patches stored at tbl[57344 + id*3]: [poff, reg, fid])
+#   st[83] = _rt_par_spawn code offset
+#   st[84] = _rt_par_join code offset
+#   st[85] = _rt_par_map code offset
+#   st[86] = in_parallel flag (1 while compiling inside `parallel { ... }`, else 0)
+#   st[87] = need_parallel_rt flag (set in prescan_fns on token 35 or "par_map")
+# =============================================================================
+
+pure fn a64_blr(rn: int) int {
+    return 0xD63F0000 | (rn << 5)
+}
+
+pure fn patch_fn_addrs(st: [int], code: bytes, tbl: [int]) {
+    if st[373] == 1 or st[479] == 1 {
+        base_vaddr = 0x100000000
+        text_off = 0x500
+        if st[479] == 1 {
+            base_vaddr = 0x140000000
+            text_off = 0x1000
+        }
+        cnt = st[82]
+        for i in 0..cnt {
+            pbase = 57344 + (i * 3)
+            poff = tbl[pbase]
+            reg = tbl[pbase + 1]
+            fid = tbl[pbase + 2]
+            target_off = tbl[(fid * 6) + 2]
+            pc_vaddr = (base_vaddr + text_off) + poff
+            fn_vaddr = (base_vaddr + text_off) + target_off
+            patch32(code, poff, a64_adrp(reg, pc_vaddr, fn_vaddr))
+            patch32(code, poff + 4, a64_add_imm(reg, reg, fn_vaddr & 0xFFF))
+            patch32(code, poff + 8, 0xD503201F)
+            patch32(code, poff + 12, 0xD503201F)
+        }
+        return
+    }
+    base_vaddr = 0x400000
+    text_off = 0x100
+    if st[226] > 0 { text_off = 0x200 }
+    cnt = st[82]
+    for i in 0..cnt {
+        pbase = 57344 + (i * 3)
+        poff = tbl[pbase]
+        reg = tbl[pbase + 1]
+        fid = tbl[pbase + 2]
+        target_off = tbl[(fid * 6) + 2]
+        fn_vaddr = (base_vaddr + text_off) + target_off
+        patch_mov_imm64_fixed4(code, poff, reg, fn_vaddr)
+    }
+}
+
+# ARMv8.0-Crypto (FEAT_SHA256) & NEON 128-bit vector encoders (100% pure, 0 allow)
+pure fn a64_sha256h(d: int, n: int, m: int) int { return 0x5E004000 | (m << 16) | (n << 5) | d }
+pure fn a64_sha256h2(d: int, n: int, m: int) int { return 0x5E005000 | (m << 16) | (n << 5) | d }
+pure fn a64_sha256su0(d: int, n: int) int { return 0x5E282800 | (n << 5) | d }
+pure fn a64_sha256su1(d: int, n: int, m: int) int { return 0x5E006000 | (m << 16) | (n << 5) | d }
+pure fn a64_rev32_16b(d: int, n: int) int { return 0x6E200800 | (n << 5) | d }
+pure fn a64_add_4s(d: int, n: int, m: int) int { return 0x4EA08400 | (m << 16) | (n << 5) | d }
+pure fn a64_orr_16b(d: int, n: int, m: int) int { return 0x4EA01C00 | (m << 16) | (n << 5) | d }
+pure fn a64_ldr_q(t: int, n: int, imm: int) int { return 0x3DC00000 | (((imm >> 4) & 0xFFF) << 10) | ((n & 31) << 5) | (t & 31) }
+pure fn a64_ins_s(d: int, idx: int, n: int) int { return 0x4E001C00 | ((((idx << 3) | 4) & 0x1F) << 16) | (n << 5) | d }
+pure fn a64_umov_w(d: int, n: int, idx: int) int { return 0x0E003C00 | ((((idx << 3) | 4) & 0x1F) << 16) | (n << 5) | d }
+pure fn a64_dup_16b(vd: int, rn: int) int { return 0x4E010C00 | ((rn & 31) << 5) | (vd & 31) }
+pure fn a64_cmeq_16b(vd: int, vn: int, vm: int) int { return 0x6E208C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31) }
+pure fn a64_cmhi_16b(vd: int, vn: int, vm: int) int { return 0x6E203400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31) }
+pure fn a64_shrn_8b_4(vd: int, vn: int) int { return 0x0F0C8400 | ((vn & 31) << 5) | (vd & 31) }
+pure fn a64_movi_16b(vd: int, imm8: int) int { return 0x4F00E400 | (((imm8 >> 5) & 7) << 16) | ((imm8 & 31) << 5) | (vd & 31) }
+pure fn a64_str_q(t: int, n: int, imm: int) int { return 0x3D800000 | (((imm >> 4) & 0xFFF) << 10) | ((n & 31) << 5) | (t & 31) }
+pure fn a64_cmlt_16b_zero(vd: int, vn: int) int { return 0x4E20A800 | ((vn & 31) << 5) | (vd & 31) }
+
+# Pure NEON 32/16/8/1-byte bulk memcpy emitter (clobbers ONLY x12..x15, q0, q1; x18 untouched)
+# Caller must pass dst_r, src_r, len_r outside {12, 13, 14, 15} (e.g. x10/x11/x21 or x23/x22/x11).
+pure fn emit_a64_simd_memcpy(code: bytes, dst_r: int, src_r: int, len_r: int) {
+    emit32(code, a64_mov(12, dst_r))
+    emit32(code, a64_mov(13, src_r))
+    emit32(code, a64_mov(14, len_r))
+    # 32-byte NEON loop
+    l_mc32 = len(code)
+    emit32(code, a64_cmp_imm(14, 32))
+    b_mc16 = len(code)
+    emit32(code, 0)
+    emit32(code, a64_ldr_q(0, 13, 0))
+    emit32(code, a64_ldr_q(1, 13, 16))
+    emit32(code, a64_str_q(0, 12, 0))
+    emit32(code, a64_str_q(1, 12, 16))
+    emit32(code, a64_add_imm(13, 13, 32))
+    emit32(code, a64_add_imm(12, 12, 32))
+    emit32(code, a64_sub_imm(14, 14, 32))
+    emit32(code, a64_b((l_mc32 - len(code)) / 4))
+    patch32(code, b_mc16, a64_bcond(11, (len(code) - b_mc16) / 4))
+    # 16-byte NEON tail
+    emit32(code, a64_cmp_imm(14, 16))
+    b_mc8 = len(code)
+    emit32(code, 0)
+    emit32(code, a64_ldr_q(0, 13, 0))
+    emit32(code, a64_str_q(0, 12, 0))
+    emit32(code, a64_add_imm(13, 13, 16))
+    emit32(code, a64_add_imm(12, 12, 16))
+    emit32(code, a64_sub_imm(14, 14, 16))
+    patch32(code, b_mc8, a64_bcond(11, (len(code) - b_mc8) / 4))
+    # 8-byte scalar tail
+    emit32(code, a64_cmp_imm(14, 8))
+    b_mc1 = len(code)
+    emit32(code, 0)
+    emit32(code, a64_ldr64(15, 13, 0))
+    emit32(code, a64_str64(15, 12, 0))
+    emit32(code, a64_add_imm(13, 13, 8))
+    emit32(code, a64_add_imm(12, 12, 8))
+    emit32(code, a64_sub_imm(14, 14, 8))
+    patch32(code, b_mc1, a64_bcond(11, (len(code) - b_mc1) / 4))
+    # 0..7-byte tail (cmp #0; b.le handles len <= 0 safely)
+    l_mct = len(code)
+    emit32(code, a64_cmp_imm(14, 0))
+    b_mcdone = len(code)
+    emit32(code, 0)
+    emit32(code, a64_ldrb(15, 13, 0))
+    emit32(code, a64_strb(15, 12, 0))
+    emit32(code, a64_add_imm(13, 13, 1))
+    emit32(code, a64_add_imm(12, 12, 1))
+    emit32(code, a64_sub_imm(14, 14, 1))
+    emit32(code, a64_b((l_mct - len(code)) / 4))
+    patch32(code, b_mcdone, a64_bcond(13, (len(code) - b_mcdone) / 4))
+}
+
+# ARMv8 IEEE 802.3 CRC-32 instructions (polynomial 0xEDB88320):
+#   crc32b wd, wn, wm: 0x1AC04000 | (m << 16) | (n << 5) | d
+#   crc32w wd, wn, wm: 0x1AC04800 | (m << 16) | (n << 5) | d
+#   crc32x wd, wn, xm: 0x9AC04C00 | (m << 16) | (n << 5) | d
+pure fn a64_crc32b(d: int, n: int, m: int) int {
+    return ((0x1AC04000 | ((m & 31) << 16)) | ((n & 31) << 5)) | (d & 31)
+}
+
+pure fn a64_crc32w(d: int, n: int, m: int) int {
+    return ((0x1AC04800 | ((m & 31) << 16)) | ((n & 31) << 5)) | (d & 31)
+}
+
+pure fn a64_crc32x(d: int, n: int, m: int) int {
+    return ((0x9AC04C00 | ((m & 31) << 16)) | ((n & 31) << 5)) | (d & 31)
+}
+
+# ARMv8 NEON widening signed i8 -> i16 -> i32 -> i64 dot-product encoders (100% pure, 0 allow):
+pure fn a64_smull_8h(d: int, n: int, m: int) int {
+    return ((0x0E20C000 | ((m & 31) << 16)) | ((n & 31) << 5)) | (d & 31)
+}
+
+pure fn a64_smull2_8h(d: int, n: int, m: int) int {
+    return ((0x4E20C000 | ((m & 31) << 16)) | ((n & 31) << 5)) | (d & 31)
+}
+
+pure fn a64_saddlp_4s(d: int, n: int) int {
+    return (0x4E602800 | ((n & 31) << 5)) | (d & 31)
+}
+
+pure fn a64_sadalp_4s(d: int, n: int) int {
+    return (0x4E606800 | ((n & 31) << 5)) | (d & 31)
+}
+
+pure fn a64_sadalp_2d(d: int, n: int) int {
+    return (0x4EA06800 | ((n & 31) << 5)) | (d & 31)
+}
+
+pure fn a64_addp_2d(d: int, n: int) int {
+    return (0x5EF1B800 | ((n & 31) << 5)) | (d & 31)
+}
+
+# ARMv8.2 FEAT_DotProd signed int8 dot-product: SDOT Vd.4S, Vn.16B, Vm.16B (100% pure, 0 allow)
+pure fn a64_sdot_4s(d: int, n: int, m: int) int {
+    return ((0x4E809400 | ((m & 31) << 16)) | ((n & 31) << 5)) | (d & 31)
+}
+
+# ARMv8 baseline NEON/FP Q4_K dot-product encoders (100% pure, ARMv8.0-A compatible):
+pure fn a64_fmov_sw(sd: int, wn: int) int {
+    return (0x1E270000 | ((wn & 31) << 5)) | (sd & 31)
+}
+
+pure fn a64_fcvt_dh(dd: int, hn: int) int {
+    return (0x1EE2C000 | ((hn & 31) << 5)) | (dd & 31)
+}
+
+pure fn a64_mov_vd1_x(vd: int, xn: int) int {
+    return (0x4E181C00 | ((xn & 31) << 5)) | (vd & 31)
+}
+
+pure fn a64_ucvtf_2d(vd: int, vn: int) int {
+    return (0x6E61D800 | ((vn & 31) << 5)) | (vd & 31)
+}
+
+pure fn a64_fmla_2d(vd: int, vn: int, vm: int) int {
+    return ((0x4E60CC00 | ((vm & 31) << 16)) | ((vn & 31) << 5)) | (vd & 31)
+}
+
+pure fn a64_fadd_2d(vd: int, vn: int, vm: int) int {
+    return ((0x4E60D400 | ((vm & 31) << 16)) | ((vn & 31) << 5)) | (vd & 31)
+}
+
+pure fn a64_faddp_2d(dd: int, vn: int) int {
+    return (0x7E70D800 | ((vn & 31) << 5)) | (dd & 31)
+}
+
+pure fn a64_movi_2d_zero(vd: int) int {
+    return 0x6F00E400 | (vd & 31)
+}
+
+# ARMv8.0-A NEON f32 SIMD & scalar FP encoders (100% pure, 0 allow; a64_ldr_q/a64_str_q defined above):
+pure fn a64_ldr_s(sd: int, rn: int, off: int) int {
+    return (0xBD400000 | (((off >> 2) & 4095) << 10)) | (((rn & 31) << 5) | (sd & 31))
+}
+
+pure fn a64_str_s(st_r: int, rn: int, off: int) int {
+    return (0xBD000000 | (((off >> 2) & 4095) << 10)) | (((rn & 31) << 5) | (st_r & 31))
+}
+
+pure fn a64_fmla_4s(vd: int, vn: int, vm: int) int {
+    return ((0x4E20CC00 | ((vm & 31) << 16)) | ((vn & 31) << 5)) | (vd & 31)
+}
+
+pure fn a64_fadd_4s(vd: int, vn: int, vm: int) int {
+    return ((0x4E20D400 | ((vm & 31) << 16)) | ((vn & 31) << 5)) | (vd & 31)
+}
+
+pure fn a64_faddp_4s(vd: int, vn: int, vm: int) int {
+    return ((0x6E20D400 | ((vm & 31) << 16)) | ((vn & 31) << 5)) | (vd & 31)
+}
+
+pure fn a64_faddp_2s(sd: int, vn: int) int {
+    return (0x7E30D800 | ((vn & 31) << 5)) | (sd & 31)
+}
+
+pure fn a64_dup_4s(vd: int, vn: int) int {
+    return (0x4E040400 | ((vn & 31) << 5)) | (vd & 31)
+}
+
+pure fn a64_fcvt_ds(dd: int, sn: int) int {
+    return (0x1E22C000 | ((sn & 31) << 5)) | (dd & 31)
+}
+
+pure fn a64_fcvt_sd(sd: int, dn: int) int {
+    return (0x1E624000 | ((dn & 31) << 5)) | (sd & 31)
+}
+
+pure fn a64_fmadd_s(sd: int, sn: int, sm: int, sa: int) int {
+    return (((0x1F000000 | ((sm & 31) << 16)) | ((sa & 31) << 10)) | ((sn & 31) << 5)) | (sd & 31)
+}
+
+pure fn a64_fadd_s(sd: int, sn: int, sm: int) int {
+    return ((0x1E202800 | ((sm & 31) << 16)) | ((sn & 31) << 5)) | (sd & 31)
+}
+
+pure fn a64_fmov_s_zero(sd: int) int {
+    return 0x1E2703E0 | (sd & 31)
+}
+
+pure fn a64_eor_16b(vd: int, vn: int, vm: int) int {
+    return ((0x6E201C00 | ((vm & 31) << 16)) | ((vn & 31) << 5)) | (vd & 31)
+}
+
+# v0.9.0 O4 Targeted NEON Loop Auto-Vectorization encoders (ARMv8.0-A, 100% pure, 0 allow):
+pure fn a64_fsub_2d(vd: int, vn: int, vm: int) int {
+    return ((0x4EE0D400 | ((vm & 31) << 16)) | ((vn & 31) << 5)) | (vd & 31)
+}
+
+pure fn a64_fmul_2d(vd: int, vn: int, vm: int) int {
+    return ((0x6E60DC00 | ((vm & 31) << 16)) | ((vn & 31) << 5)) | (vd & 31)
+}
+
+pure fn a64_add_2d(vd: int, vn: int, vm: int) int {
+    return ((0x4EE08400 | ((vm & 31) << 16)) | ((vn & 31) << 5)) | (vd & 31)
+}
+
+pure fn a64_sub_2d(vd: int, vn: int, vm: int) int {
+    return ((0x6EE08400 | ((vm & 31) << 16)) | ((vn & 31) << 5)) | (vd & 31)
+}
+
+pure fn a64_and_16b(vd: int, vn: int, vm: int) int {
+    return ((0x4E201C00 | ((vm & 31) << 16)) | ((vn & 31) << 5)) | (vd & 31)
+}
+
+pure fn a64_dup_2d(vd: int, rn: int) int {
+    return (0x4E080C00 | ((rn & 31) << 5)) | (vd & 31)
+}
+
+pure fn a64_dup_2d_elem0(vd: int, vn: int) int {
+    return (0x4E080400 | ((vn & 31) << 5)) | (vd & 31)
+}
+
+pure fn a64_umov_x(rd: int, vn: int, idx: int) int {
+    return (0x4E083C00 | ((idx & 1) << 20)) | (((vn & 31) << 5) | (rd & 31))
+}

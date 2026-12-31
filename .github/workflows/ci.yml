@@ -1,0 +1,432 @@
+name: Spar CI
+
+# Manual on-demand only — routine multi-platform CI runs on local fleet via tools/spar_ci.spar ($0 Actions burn).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spar-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-aarch64:
+    name: Linux ARM64 (Principles, 3-Stage Fixed Point, Comprehensive Suites, Seeds)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Ensure compiler is executable
+        run: chmod +x bin/spar
+
+      - name: Bootstrap stage1 compiler (3-stage fixed point)
+        run: make bootstrap
+
+      - name: Enforce engineering principles
+        run: make check-principles
+
+      - name: Verify 3-stage exact bootstrap fixed point
+        run: make verify-bootstrap
+
+      - name: Verify canonical formatting
+        run: make fmt-check
+
+      - name: Verify LLM context & Agent Skill zero-drift
+        run: make llm-context-check
+
+      - name: Run all comprehensive test suites
+        run: make test
+
+      - name: Verify single-pass diagnostics & imported source attribution (48 checks)
+        run: |
+          ./bin/spar check --strict --strict-taint --strict-safety tests/test_diag_source_spans.spar
+          ./bin/spar build tests/test_diag_source_spans.spar -o /tmp/test_diag_source_spans
+          /tmp/test_diag_source_spans "$(pwd)/bin/spar"
+          rm -f /tmp/test_diag_source_spans
+
+      - name: Verify Windows ARM64 (--target=windows-arm64) PE32+ & AArch64 disassembly
+        run: python3 tests/test_windows_arm64.py
+
+      - name: Verify Windows UTF-16LE wide paths & AppContainer PE32+ structural invariants
+        run: python3 tests/test_windows_wide_appcontainer.py --spar ./bin/spar --no-live
+
+      - name: Build cross-platform bootstrap seeds
+        run: make seeds
+
+      - name: Build and verify Windows PE32+ CI matrix
+        run: bash scripts/build_windows_ci_artifacts.sh win_ci_artifacts
+
+      - name: Upload x86_64 Linux bootstrap seed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: spar-x86_64
+          path: bin/spar-x86_64
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload Apple Silicon macOS bootstrap seed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: spar-macos-arm64
+          path: bin/spar-macos-arm64
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload Windows x86_64 PE32+ CI artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: spar-windows-x86_64
+          path: win_ci_artifacts
+          retention-days: 7
+          if-no-files-found: error
+
+  linux-x86_64:
+    name: Linux x86_64 (Native 3-Stage Fixed Point & Test Suite)
+    needs: linux-aarch64
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download x86_64 bootstrap seed
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: spar-x86_64
+          path: bin
+
+      - name: Mark x86_64 seed executable
+        run: chmod +x bin/spar-x86_64
+
+      - name: Install cross-disassembly, LLVM-18, and NumPy benchmark tooling
+        run: sudo apt-get update && sudo apt-get install -y binutils-aarch64-linux-gnu libllvm18 python3-numpy
+
+      - name: Native x86_64 3-stage bootstrap, 568 B hello, and full test suite
+        run: bash scripts/bootstrap_x86_64.sh bin/spar-x86_64
+
+      - name: Enforce engineering principles natively on x86_64
+        run: make check-principles
+
+      - name: Run Native Linux x86_64 Core, Stdlib & AI/ML Benchmarks (AVX2/FMA)
+        run: |
+          set -euo pipefail
+          lscpu | grep -E "Model name|CPU\(s\)|Flags" | head -n 5 || true
+          python3 benchmarks/site_bench/run_all.py --spar ./bin/spar --json-out x64_site_bench_results.json
+          python3 benchmarks/run_stdlib_bench.py --spar ./bin/spar --runs 3 --json-out x64_stdlib_bench_results.json
+          python3 benchmarks/run_ai_ml_bench.py --spar ./bin/spar --runs 3 --json-out x64_ai_ml_bench_results.json
+
+      - name: Upload Linux x86_64 benchmark results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux-x86_64-benchmarks
+          path: |
+            x64_site_bench_results.json
+            x64_stdlib_bench_results.json
+            x64_ai_ml_bench_results.json
+          retention-days: 7
+          if-no-files-found: error
+
+  macos-arm64:
+    name: Apple Silicon macOS (Zero-Xcode 3-Stage Fixed Point, Principles & 18 Parity Suites)
+    needs: linux-aarch64
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download Apple Silicon bootstrap seed
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: spar-macos-arm64
+          path: bin
+
+      - name: Mark macOS seed executable
+        run: chmod +x bin/spar-macos-arm64
+
+      - name: Zero-Xcode native Apple Silicon 3-stage bootstrap & Mach-O smokes
+        run: bash scripts/bootstrap_macos_arm64.sh bin/spar-macos-arm64
+
+      - name: Enforce engineering principles natively on Apple Silicon
+        run: make check-principles
+
+      - name: Run 18 native Apple Silicon parity suites (v0.5, v0.6, SIMD, ML, Security FS, Showcases, Tools & Stress)
+        run: |
+          set -euo pipefail
+          for suite in \
+            tests/test_core_v05.py \
+            tests/test_core_v06.py \
+            tests/test_simd_f64.py \
+            tests/test_std_ml.py \
+            tests/test_stdlib_math_stats_time.py \
+            tests/test_stdlib_regex_csv_router.py \
+            tests/test_spar_lsp.py \
+            tests/test_spar_pkg.py \
+            tests/test_spar_mcp_llm.py \
+            tests/test_showcases_v06.py \
+            tests/test_track4_macos_check_guide.py \
+            tests/test_stress_and_pressure.py \
+            tests/test_horizon_pqc_prover_sim.py \
+            tests/test_cross_platform_matrix.py \
+            tests/test_compiler_cli_x64.py \
+            tests/test_track3_arena_perf.py \
+            tests/test_v092_wave5_security_fs.py \
+            tests/test_v092_wave11c_issue117_118_secret_fs.py; do
+            echo "=== [macos-15] Running $suite ==="
+            python3 "$suite"
+          done
+          echo "=== [macos-15] Running tests/test_diag_source_spans.spar ==="
+          ./bin/spar check --strict --strict-taint --strict-safety tests/test_diag_source_spans.spar
+          ./bin/spar build tests/test_diag_source_spans.spar -o /tmp/test_diag_source_spans
+          /tmp/test_diag_source_spans "$(pwd)/bin/spar"
+          rm -f /tmp/test_diag_source_spans
+
+  windows-x86_64:
+    name: Windows x86_64 (Live PE32+ Execution, AVX2/FMA, ML-DSA-65 & Native Compiler)
+    needs: linux-aarch64
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download Windows x86_64 PE32+ artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: spar-windows-x86_64
+          path: win_ci_artifacts
+
+      - name: Verify PE32+ structural & security invariants (W^X, ASLR+DEP 0x8160, zero CRT DLLs)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Get-ChildItem win_ci_artifacts\*.exe | ForEach-Object {
+            Write-Host "[verify-pe] $($_.Name) ($($_.Length) B)"
+            python tests/test_windows_pe64.py --verify-pe $_.FullName
+            if ($LASTEXITCODE -ne 0) { throw "PE32+ verification failed for $($_.Name)" }
+          }
+
+      - name: Execute all Windows PE32+ binaries live on real Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          function Assert-Exe {
+            param([string]$Exe, [string]$Expected, [int]$ExpectedRc = 0)
+            $out = (& $Exe | Out-String).Trim()
+            $rc = $LASTEXITCODE
+            Write-Host "[live-win64] $Exe -> rc=$rc stdout='$out'"
+            if ($rc -ne $ExpectedRc) {
+              throw "$Exe exited with $rc (expected $ExpectedRc)"
+            }
+            if ($Expected -ne "" -and $out -ne $Expected) {
+              throw "$Exe output mismatch: got '$out', expected '$Expected'"
+            }
+          }
+
+          $helloSz = (Get-Item win_ci_artifacts\hello.exe).Length
+          if ($helloSz -ge 4096) { throw "hello.exe too large: $helloSz B" }
+          Assert-Exe ".\win_ci_artifacts\hello.exe" "hello"
+          Assert-Exe ".\win_ci_artifacts\compute_records.exe" "COMPUTE_OK 13 42 55 3.14"
+          Assert-Exe ".\win_ci_artifacts\arena_strings.exe" "ARENA_OK win64-spar"
+          Assert-Exe ".\win_ci_artifacts\fs_io.exe" "FS_IO_OK 23"
+          Assert-Exe ".\win_ci_artifacts\json_decode.exe" "JSON_OK windows-x86_64 8080 true"
+          Assert-Exe ".\win_ci_artifacts\crypto_mldsa65.exe" "CRYPTO_MLDSA65_OK 32 64 64 true"
+          Assert-Exe ".\win_ci_artifacts\tensor_avx2.exe" "TENSOR_AVX2_OK 384.0 96.0 112.0"
+          Assert-Exe ".\win_ci_artifacts\hello_sandbox.exe" "hello"
+          $sfOut = (& .\win_ci_artifacts\sandbox_scoped_fs.exe | Out-String).Trim()
+          Write-Host "[live-win64] sandbox_scoped_fs.exe -> rc=$LASTEXITCODE stdout='$sfOut'"
+          if ($LASTEXITCODE -ne 0 -or ($sfOut -notlike "WIN_SANDBOX_FS_OK * -1 -1")) {
+            throw "sandbox_scoped_fs.exe failed: rc=$LASTEXITCODE out='$sfOut'"
+          }
+          Assert-Exe ".\win_ci_artifacts\proc_exec_test.exe" "WIN_PROC_EXEC_OK 0 -13"
+          Assert-Exe ".\win_ci_artifacts\par_threads_test.exe" "WIN_PAR_THREADS_OK 1821 100732928"
+          Assert-Exe ".\win_ci_artifacts\async_reactor_test.exe" "WIN_ASYNC_OK 1 1 8 0"
+          $caOut = (& .\win_ci_artifacts\win_ca_dns_test.exe | Out-String).Trim()
+          Write-Host "[live-win64] win_ca_dns_test.exe -> rc=$LASTEXITCODE stdout='$caOut'"
+          if ($LASTEXITCODE -ne 0 -or ($caOut -notlike "WIN_CA_DNS_OK *")) {
+            throw "win_ca_dns_test.exe failed: rc=$LASTEXITCODE out='$caOut'"
+          }
+          Assert-Exe ".\win_ci_artifacts\argv_quote_test.exe" "WIN_ARGV_ROUNDTRIP_OK 0"
+
+          # Track 1 (v0.5): arena_reset, [float], anonymous fn(...) indirect calls, stdin_read_n, & 6 new pure stdlib modules
+          Assert-Exe ".\win_ci_artifacts\v05_core_combo.exe" "V05_CORE_OK 0 31054 15 223"
+          $snOut = (python -c 'import subprocess, sys; r = subprocess.run([r".\win_ci_artifacts\v05_stdin_read_n.exe"], input=b"hello-win64", capture_output=True); sys.stdout.write(r.stdout.decode().strip()); sys.exit(r.returncode)' | Out-String).Trim()
+          Write-Host "[live-win64] v05_stdin_read_n.exe -> rc=$LASTEXITCODE stdout='$snOut'"
+          if ($LASTEXITCODE -ne 0 -or $snOut -ne "STDIN_N_OK 0 5 6 0 hello-win64") {
+            throw "v05_stdin_read_n.exe failed: rc=$LASTEXITCODE out='$snOut'"
+          }
+          Assert-Exe ".\win_ci_artifacts\v05_stdlib_math_stats_time.exe" "STDLIB_MST_OK 5132495 126642 2024-03-01T00:00:00Z 61"
+          Assert-Exe ".\win_ci_artifacts\v05_stdlib_regex_csv_router.exe" "STDLIB_RCR_OK 3 2 42:99 js/app.js"
+
+          # Issue #10 (v0.6 + SIMD parity): B10 unring, arena {str: str}, stack-seq [-8], hw f64_*, AVX2/FMA SIMD f64_*, std/ml
+          Assert-Exe ".\win_ci_artifacts\v06_core_unring_maps_f64.exe" "V06_CORE_OK 10 20 0 60 37"
+          Assert-Exe ".\win_ci_artifacts\v06_simd_f64_ml.exe" "V06_SIMD_ML_OK 300 1260 326 90 141 18"
+          & .\win_ci_artifacts\v06_simd_trap.exe
+          $simdTrapRc = $LASTEXITCODE
+          Write-Host "[live-win64] v06_simd_trap.exe -> rc=$simdTrapRc"
+          if ($simdTrapRc -ne 103) {
+            throw "v06_simd_trap.exe exited with $simdTrapRc (expected 103)"
+          }
+
+          # Native runtime safety trap: INT64_MIN / -1 -> trap 101
+          & .\win_ci_artifacts\trap_overflow.exe
+          $trapRc = $LASTEXITCODE
+          Write-Host "[live-win64] trap_overflow.exe -> rc=$trapRc"
+          if ($trapRc -ne 101) {
+            throw "trap_overflow.exe exited with $trapRc (expected 101)"
+          }
+          exit 0
+
+      - name: Native Windows self-hosted compiler smoke (--version, fail-closed --sandbox, native build)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $ver = (& .\win_ci_artifacts\spar-windows-x86_64.exe --version | Out-String).Trim()
+          Write-Host "[win-compiler] --version -> $ver"
+          if ($LASTEXITCODE -ne 0 -or ($ver -notlike "*spar 0.5.0*")) {
+            throw "unexpected --version output: rc=$LASTEXITCODE out='$ver'"
+          }
+
+          # Native Windows --sandbox live smoke (Job Objects + Mitigations + Low IL) + E0410 invalid-path fail-closed
+          $sbOut = Join-Path $env:TEMP "win_sb_hello.exe"
+          if (Test-Path $sbOut) { Remove-Item $sbOut -Force }
+          & .\win_ci_artifacts\spar-windows-x86_64.exe build examples\hello.spar --target=windows-x86_64 --sandbox -o $sbOut
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $sbOut)) {
+            throw "Native Windows --sandbox build failed: rc=$LASTEXITCODE"
+          }
+          python tests/test_windows_pe64.py --verify-pe $sbOut
+          if ($LASTEXITCODE -ne 0) { throw "PE32+ verification failed on native sandboxed binary" }
+          $sbRun = (& $sbOut | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $sbRun -eq "") {
+            throw "Native Windows --sandbox execution failed: rc=$LASTEXITCODE out='$sbRun'"
+          }
+          Write-Host "[win-compiler] Native Windows --sandbox live OK (rc=0): $sbRun"
+
+          $badSrc = Join-Path $env:TEMP "win_bad_scope.spar"
+          $badExe = Join-Path $env:TEMP "win_bad_scope.exe"
+          if (Test-Path $badExe) { Remove-Item $badExe -Force }
+          Set-Content -Path $badSrc -Value "allow stdout`nallow fs.read(`"..\\escape`")`nrun { print(`"no`") }`n" -NoNewline
+          & .\win_ci_artifacts\spar-windows-x86_64.exe build $badSrc --target=windows-x86_64 --sandbox -o $badExe
+          if ($LASTEXITCODE -eq 0 -or (Test-Path $badExe)) {
+            throw "Invalid Windows scoped path MUST fail closed with E0410"
+          }
+          Write-Host "[win-compiler] E0410 invalid Windows scoped path fail-closed verified (rc=$LASTEXITCODE)"
+
+          # Native Windows `spar sim --runs=3 --seed=100` (proves proc_exec + _rt_win_sim_init end-to-end!)
+          $simSrc = Join-Path $env:TEMP "win_sim_test.spar"
+          Set-Content -Path $simSrc -Value "allow stdout`nallow clock`nrun { s = sim_seed(); r = sim_rand(); if s < 100 or r == 0 { exit(71) }; print(`"SIM_OK`", s) }`n" -NoNewline
+          $simOut = (& .\win_ci_artifacts\spar-windows-x86_64.exe sim --runs=3 --seed=100 $simSrc | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or ($simOut -notlike "*3/3 runs passed*")) {
+            throw "Native Windows `spar sim --runs=3` failed: rc=$LASTEXITCODE out='$simOut'"
+          }
+          Write-Host "[win-compiler] Native Windows `spar sim --runs=3` OK: $simOut"
+
+          # Native Windows compilation of minimal hello + examples\hello.spar
+          $minSrc = Join-Path $env:TEMP "win_min_hello.spar"
+          $minExe = Join-Path $env:TEMP "win_min_hello.exe"
+          Set-Content -Path $minSrc -Value "allow stdout`nrun { print(`"hello`") }`n" -NoNewline
+          & .\win_ci_artifacts\spar-windows-x86_64.exe build $minSrc -o $minExe
+          if ($LASTEXITCODE -ne 0) { throw "native Windows build of minimal hello failed" }
+          $minOut = (& $minExe | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $minOut -ne "hello") {
+            throw "native compiled win_min_hello.exe failed: rc=$LASTEXITCODE out='$minOut'"
+          }
+          python tests/test_windows_pe64.py --verify-pe $minExe
+          if ($LASTEXITCODE -ne 0) { throw "PE32+ verification failed on natively compiled win_min_hello.exe" }
+          Write-Host "[win-compiler] Native Windows minimal hello OK ($((Get-Item $minExe).Length) B, out='$minOut')"
+
+          $exExe = Join-Path $env:TEMP "win_examples_hello.exe"
+          & .\win_ci_artifacts\spar-windows-x86_64.exe build examples\hello.spar -o $exExe
+          if ($LASTEXITCODE -ne 0) { throw "native Windows build of examples\hello.spar failed" }
+          $exOut = (& $exExe | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "native compiled examples\hello.exe failed: rc=$LASTEXITCODE" }
+          Write-Host "[win-compiler] Native Windows examples\hello.exe OK (rc=0): $exOut"
+
+          # W2 live verification: `spar run` on Windows using %TEMP%\*.exe + bInheritHandles=1 stdout capture
+          $runOut = (& .\win_ci_artifacts\spar-windows-x86_64.exe run examples\hello.spar | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $runOut -eq "") {
+            throw "native Windows `spar run examples\hello.spar` failed: rc=$LASTEXITCODE out='$runOut'"
+          }
+          Write-Host "[win-compiler] Native Windows `spar run examples\hello.spar` OK (rc=0): $runOut"
+
+          # W1 + TRUE NATIVE WINDOWS SELF-HOSTING: multi-file compiler build using backslash path!
+          $s2Exe = Join-Path $env:TEMP "spar_win_s2.exe"
+          if (Test-Path $s2Exe) { Remove-Item $s2Exe -Force }
+          & .\win_ci_artifacts\spar-windows-x86_64.exe build stage1\spar1.spar -o $s2Exe
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $s2Exe)) {
+            throw "TRUE NATIVE WINDOWS SELF-HOSTING FAILED (stage1\spar1.spar -> spar_win_s2.exe): rc=$LASTEXITCODE"
+          }
+          python tests/test_windows_pe64.py --verify-pe $s2Exe
+          if ($LASTEXITCODE -ne 0) { throw "PE32+ verification failed on self-hosted spar_win_s2.exe" }
+          $s2Ver = (& $s2Exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or ($s2Ver -notlike "*spar 0.5.0*")) {
+            throw "self-hosted spar_win_s2.exe --version failed: rc=$LASTEXITCODE out='$s2Ver'"
+          }
+          # Stage 3 exact fixed point on native Windows!
+          $s3Exe = Join-Path $env:TEMP "spar_win_s3.exe"
+          if (Test-Path $s3Exe) { Remove-Item $s3Exe -Force }
+          & $s2Exe build stage1\spar1.spar -o $s3Exe
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $s3Exe)) {
+            throw "Stage 3 native Windows self-hosting failed: rc=$LASTEXITCODE"
+          }
+          $h1 = (Get-FileHash .\win_ci_artifacts\spar-windows-x86_64.exe -Algorithm SHA256).Hash
+          $h2 = (Get-FileHash $s2Exe -Algorithm SHA256).Hash
+          $h3 = (Get-FileHash $s3Exe -Algorithm SHA256).Hash
+          Write-Host "[win-compiler] Stage1 SHA256: $h1"
+          Write-Host "[win-compiler] Stage2 SHA256: $h2"
+          Write-Host "[win-compiler] Stage3 SHA256: $h3"
+          if ($h2 -ne $h3) {
+            throw "Native Windows 3-stage fixed point mismatch: s2=$h2 s3=$h3"
+          }
+          Write-Host "[win-compiler] TRUE NATIVE WINDOWS 3-STAGE FIXED POINT OK: spar_win_s3.exe ($((Get-Item $s3Exe).Length) B, sha256=$h3, ver='$s2Ver')"
+          exit 0
+
+      - name: Verify Windows UTF-16LE *W wide paths, \\?\ long paths & AppContainer SIDs live
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python tests/test_windows_wide_appcontainer.py --spar .\win_ci_artifacts\spar-windows-x86_64.exe --live
+          if ($LASTEXITCODE -ne 0) { throw "Windows wide-path & AppContainer suite failed" }
+
+      - name: Run Native Windows x86_64 6-Workload Benchmark Suite (SparLang vs Rust/Go/Node/Python)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python benchmarks/run_windows_bench.py --spar .\win_ci_artifacts\spar-windows-x86_64.exe --runs 3 --json-out win_bench_results.json
+          if ($LASTEXITCODE -ne 0) { throw "Windows benchmark suite failed" }
+
+      - name: Run Native Windows x86_64 Stdlib Benchmark Suite (std/math, stats, time, regex, csv, router)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python benchmarks/run_stdlib_bench.py --spar .\win_ci_artifacts\spar-windows-x86_64.exe --runs 3 --json-out win_stdlib_bench_results.json
+          if ($LASTEXITCODE -ne 0) { throw "Windows stdlib benchmark suite failed" }
+
+      - name: Run Native Windows x86_64 AI/ML Benchmark Suite (SparLang vs Rust/Go/C/NumPy/Python)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -c "import numpy" 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            python -m pip install --quiet numpy
+            if ($LASTEXITCODE -ne 0) { throw "pip install numpy failed" }
+          }
+          python benchmarks/run_ai_ml_bench.py --spar .\win_ci_artifacts\spar-windows-x86_64.exe --runs 3 --json-out win_ai_ml_bench_results.json
+          if ($LASTEXITCODE -ne 0) { throw "Windows AI/ML benchmark suite failed" }
+
+      - name: Upload Windows benchmark results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-x86_64-benchmarks
+          path: |
+            win_bench_results.json
+            win_stdlib_bench_results.json
+            win_ai_ml_bench_results.json
+          retention-days: 7
+          if-no-files-found: error

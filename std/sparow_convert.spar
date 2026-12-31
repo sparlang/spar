@@ -1,0 +1,1817 @@
+# std/sparow_convert.spar — Pure Zero-Python Safetensors, PEFT LoRA & GGUF v3 -> `.sparow` v2.0 Converter
+# Strictly isolated from `std/infer` (0 bytes in production inference apps unless imported).
+# Supports lossless passthrough for F32/F64/F16/BF16 (Safetensors/PEFT) and F32/F16/BF16/Q8_0/Q4_0/Q4_K (GGUF),
+# full-weight BLAKE3 `content_hash()` LoRA pinning, and FIPS 204 ML-DSA-65 signing (`--strict-pqc` clean).
+# Security posture: PyTorch `.pt` / `.pth` / `.bin` / `.pkl` (Pickle RCE) are permanently rejected.
+# Import with: `use std/sparow_convert allow fs.read, fs.write, alloc`
+
+allow fs.read
+allow fs.write
+allow alloc
+
+use std/crypto allow alloc
+use std/sparow allow fs.read, fs.write, alloc
+
+# -----------------------------------------------------------------------------
+# 1. Security Gate: Permanently Exclude Python Pickle Formats (.pt/.pth/.bin/.pkl)
+# -----------------------------------------------------------------------------
+
+pure fn _sc_ascii_lower(c: int) int {
+    if (c >= 65) and (c <= 90) { return c + 32 }
+    return c
+}
+
+pure fn _sc_trim_end(s: str) str {
+    n = len(s)
+    e = n
+    for e > 0 {
+        c = str_byte(s, e - 1)
+        if ((c == 32) or (c == 9)) or ((c == 10) or (c == 13)) {
+            e -= 1
+        } else {
+            break
+        }
+    }
+    if e == n { return s }
+    return str_slice(s, 0, e)
+}
+
+pure fn _sc_ends_with_ci(s: str, suf: str) bool {
+    ns = len(s)
+    nf = len(suf)
+    if nf > ns { return false }
+    base = ns - nf
+    for i in 0..nf {
+        if _sc_ascii_lower(str_byte(s, base + i)) != _sc_ascii_lower(str_byte(suf, i)) { return false }
+    }
+    return true
+}
+
+pure fn _sc_has_ci(s: str, needle: str) bool {
+    sn = len(s)
+    nn = len(needle)
+    if (nn <= 0) or (nn > sn) { return false }
+    lim = (sn - nn) + 1
+    for i in 0..lim {
+        ok = true
+        for k in 0..nn {
+            if _sc_ascii_lower(str_byte(s, i + k)) != _sc_ascii_lower(str_byte(needle, k)) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+pure fn _sc_has_path_traversal(path: str) bool {
+    pn = len(path)
+    if pn <= 0 { return true }
+    if path == ".." { return true }
+    i = 0
+    for i < pn {
+        # Check segment between '/' (47) or '\' (92)
+        seg_start = i
+        for (i < pn) and ((str_byte(path, i) != 47) and (str_byte(path, i) != 92)) {
+            i += 1
+        }
+        seg_len = i - seg_start
+        if (seg_len == 2) and ((str_byte(path, seg_start) == 46) and (str_byte(path, seg_start + 1) == 46)) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+pure fn _sc_tname_has_escape(tname: str) bool {
+    n = len(tname)
+    for i in 0..n {
+        b = str_byte(tname, i)
+        if ((b == 92) or (b < 32)) or (b == 127) { return true }
+    }
+    return false
+}
+
+fn _sc_check_safe_out_path(path: str) bool ! str {
+    pn = len(path)
+    if pn <= 0 { fail "rejected empty output path" }
+    for i in 0..pn {
+        if str_byte(path, i) == 0 {
+            fail "rejected output path containing embedded NUL byte"
+        }
+    }
+    if _sc_has_path_traversal(path) {
+        fail "rejected output path containing '..' traversal segment: " + path
+    }
+    if fs_is_symlink(path) {
+        fail "rejected symlink output path: " + path
+    }
+    return true
+}
+
+fn sparow_check_safe_source_path(path: str) bool ! str {
+    pn = len(path)
+    if pn <= 0 {
+        fail "rejected empty source path"
+    }
+    for i in 0..pn {
+        if str_byte(path, i) == 0 {
+            fail "rejected source path containing embedded NUL byte"
+        }
+    }
+    if _sc_has_path_traversal(path) {
+        fail "rejected source path containing '..' traversal segment: " + path
+    }
+    if fs_is_symlink(path) {
+        fail "rejected symlink source path (fail-closed): " + path
+    }
+    trimmed = _sc_trim_end(path)
+    if (_sc_ends_with_ci(trimmed, ".pt") or _sc_ends_with_ci(trimmed, ".pth")) or
+        (_sc_ends_with_ci(trimmed, ".bin") or _sc_ends_with_ci(trimmed, ".pkl")) {
+        fail "rejected unsafe pickle checkpoint format (RCE vector); convert to .safetensors or .gguf first: " + path
+    }
+    if (_sc_ends_with_ci(trimmed, ".pickle") or _sc_ends_with_ci(trimmed, ".ckpt")) or
+        (_sc_ends_with_ci(trimmed, ".joblib") or _sc_ends_with_ci(trimmed, ".zip")) {
+        fail "rejected unsafe pickle/archive checkpoint format (RCE vector); convert to .safetensors or .gguf first: " + path
+    }
+    return true
+}
+
+fn _sc_check_magic_safe(mm: bytes, path: str, is_safetensors: bool) bool ! str {
+    n = len(mm)
+    if n >= 4 {
+        b0 = bytes_get(mm, 0)
+        b1 = bytes_get(mm, 1)
+        b2 = bytes_get(mm, 2)
+        b3 = bytes_get(mm, 3)
+        # Reject ZIP archive magic: PK\x03\x04 (PyTorch ZIP-wrapped pickle)
+        if ((b0 == 80) and (b1 == 75)) and ((b2 == 3) and (b3 == 4)) {
+            fail "rejected ZIP/PyTorch archive magic bytes (PK\\x03\\x04): " + path
+        }
+    }
+    if n >= 2 {
+        b0 = bytes_get(mm, 0)
+        b1 = bytes_get(mm, 1)
+        # Reject Python pickle protocol 2..5 magic: \x80\x02 .. \x80\x05
+        if (b0 == 128) and ((b1 >= 2) and (b1 <= 5)) {
+            is_st_hdr = is_safetensors and ((n >= 9) and (bytes_get(mm, 8) == 123))
+            if not is_st_hdr {
+                fail "rejected Python pickle protocol magic bytes: " + path
+            }
+        }
+    }
+    return true
+}
+
+# -----------------------------------------------------------------------------
+# 2. String-to-Numeric Tensor Name Routing -> (layer_id, role_id, expert_id)
+# -----------------------------------------------------------------------------
+
+pure fn _sc_parse_int_after(s: str, prefix: str) int {
+    idx = str_index_of(s, prefix)
+    if idx < 0 { return -1 }
+    p = idx + len(prefix)
+    n = len(s)
+    val = 0
+    got = 0
+    for p < n {
+        c = str_byte(s, p)
+        if (c >= 48) and (c <= 57) {
+            if val > 100000000 { return -1 }
+            val = (val * 10) + (c - 48)
+            got = 1
+            p += 1
+        } else {
+            break
+        }
+    }
+    if got == 0 { return -1 }
+    return val
+}
+
+pure fn _sc_has(s: str, sub: str) bool {
+    return str_index_of(s, sub) >= 0
+}
+
+fn sparow_route_tensor_name(name: str, out_ids: [int]) bool {
+    # Writes [layer_id, role_id, expert_id] into out_ids[0..2].
+    # Supports HuggingFace Llama/Qwen/Gemma, MoE experts, GGUF `blk.N.*`, and PEFT LoRA.
+    if (_sc_has(name, "embed_tokens") or _sc_has(name, "token_embd")) or _sc_has(name, "tok_embeddings") {
+        ints_set(out_ids, 0, -1)
+        ints_set(out_ids, 1, SPAROW_ROLE_TOKEN_EMB())
+        ints_set(out_ids, 2, SPAROW_NO_EXPERT())
+        return true
+    }
+    if _sc_has(name, "lm_head") or (name == "output.weight") {
+        ints_set(out_ids, 0, -1)
+        ints_set(out_ids, 1, SPAROW_ROLE_LM_HEAD())
+        ints_set(out_ids, 2, SPAROW_NO_EXPERT())
+        return true
+    }
+    if ((name == "model.norm.weight") or (name == "output_norm.weight")) or (name == "norm.weight") {
+        ints_set(out_ids, 0, -1)
+        ints_set(out_ids, 1, SPAROW_ROLE_FINAL_NORM())
+        ints_set(out_ids, 2, SPAROW_NO_EXPERT())
+        return true
+    }
+
+    layer = _sc_parse_int_after(name, "layers.")
+    if layer < 0 { layer = _sc_parse_int_after(name, "blk.") }
+    if layer < 0 { layer = _sc_parse_int_after(name, "h.") }
+    if layer < 0 { return false }
+
+    # Detect target role
+    target_role = -1
+    if (_sc_has(name, "q_proj") or _sc_has(name, "attn_q")) or _sc_has(name, ".wq.") {
+        target_role = SPAROW_ROLE_ATTN_Q()
+    } elif (_sc_has(name, "k_proj") or _sc_has(name, "attn_k")) or _sc_has(name, ".wk.") {
+        target_role = SPAROW_ROLE_ATTN_K()
+    } elif (_sc_has(name, "v_proj") or _sc_has(name, "attn_v")) or _sc_has(name, ".wv.") {
+        target_role = SPAROW_ROLE_ATTN_V()
+    } elif (_sc_has(name, "o_proj") or _sc_has(name, "attn_output")) or _sc_has(name, ".wo.") {
+        target_role = SPAROW_ROLE_ATTN_O()
+    } elif _sc_has(name, "input_layernorm") or _sc_has(name, "attn_norm") {
+        target_role = SPAROW_ROLE_ATTN_NORM()
+    } elif _sc_has(name, "post_attention_layernorm") or _sc_has(name, "ffn_norm") {
+        target_role = SPAROW_ROLE_FFN_NORM()
+    } elif (_sc_has(name, "gate_proj") or _sc_has(name, "ffn_gate")) or _sc_has(name, ".w1.") {
+        target_role = SPAROW_ROLE_FFN_GATE()
+    } elif (_sc_has(name, "up_proj") or _sc_has(name, "ffn_up")) or _sc_has(name, ".w3.") {
+        target_role = SPAROW_ROLE_FFN_UP()
+    } elif (_sc_has(name, "down_proj") or _sc_has(name, "ffn_down")) or _sc_has(name, ".w2.") {
+        target_role = SPAROW_ROLE_FFN_DOWN()
+    } elif _sc_has(name, "router") or _sc_has(name, "ffn_gate_inp") {
+        target_role = SPAROW_ROLE_MOE_ROUTER()
+    }
+    if target_role < 0 { return false }
+
+    # PEFT LoRA adapters encode (layer, LORA_A/LORA_B, target_role)
+    if _sc_has(name, "lora_A") or _sc_has(name, "lora_a") {
+        ints_set(out_ids, 0, layer)
+        ints_set(out_ids, 1, SPAROW_ROLE_LORA_A())
+        ints_set(out_ids, 2, target_role)
+        return true
+    }
+    if _sc_has(name, "lora_B") or _sc_has(name, "lora_b") {
+        ints_set(out_ids, 0, layer)
+        ints_set(out_ids, 1, SPAROW_ROLE_LORA_B())
+        ints_set(out_ids, 2, target_role)
+        return true
+    }
+
+    # MoE expert index (0xFFFF for dense tensors)
+    expert = _sc_parse_int_after(name, "experts.")
+    if expert < 0 { expert = SPAROW_NO_EXPERT() }
+    ints_set(out_ids, 0, layer)
+    ints_set(out_ids, 1, target_role)
+    ints_set(out_ids, 2, expert)
+    return true
+}
+
+# -----------------------------------------------------------------------------
+# 3. Minimal Safetensors JSON Header Parser (Zero External Dependencies)
+# -----------------------------------------------------------------------------
+
+pure fn _sc_le_u64(b: bytes, off: int) int {
+    lo = (bytes_get(b, off) | (bytes_get(b, off + 1) << 8)) | ((bytes_get(b, off + 2) << 16) | (bytes_get(b, off + 3) << 24))
+    hi = (bytes_get(b, off + 4) | (bytes_get(b, off + 5) << 8)) | ((bytes_get(b, off + 6) << 16) | (bytes_get(b, off + 7) << 24))
+    return lo | (hi << 32)
+}
+
+pure fn _sc_le_u32(b: bytes, off: int) int {
+    return (bytes_get(b, off) | (bytes_get(b, off + 1) << 8)) | ((bytes_get(b, off + 2) << 16) | (bytes_get(b, off + 3) << 24))
+}
+
+pure fn _sc_le_u16(b: bytes, off: int) int {
+    return bytes_get(b, off) | (bytes_get(b, off + 1) << 8)
+}
+
+pure fn _sc_skip_ws(s: str, p_in: int) int {
+    n = len(s)
+    p = p_in
+    for p < n {
+        c = str_byte(s, p)
+        if ((c == 32) or (c == 9)) or ((c == 10) or (c == 13)) { p += 1 }
+        else { break }
+    }
+    return p
+}
+
+pure fn _sc_read_jstr_end(s: str, p_in: int) int {
+    n = len(s)
+    if (p_in >= n) or (str_byte(s, p_in) != 34) { return -1 }
+    p = p_in + 1
+    for p < n {
+        c = str_byte(s, p)
+        if c == 92 { p += 2 }
+        elif c == 34 { return p + 1 }
+        else { p += 1 }
+    }
+    return -1
+}
+
+pure fn _sc_skip_jval(s: str, p_in: int) int {
+    n = len(s)
+    p = _sc_skip_ws(s, p_in)
+    if p >= n { return n }
+    c = str_byte(s, p)
+    if c == 34 { return _sc_read_jstr_end(s, p) }
+    if (c == 123) or (c == 91) {
+        oc = c
+        cc = 125
+        if c == 91 { cc = 93 }
+        d = 1
+        p += 1
+        for (p < n) and (d > 0) {
+            ch = str_byte(s, p)
+            if ch == 34 {
+                nxt = _sc_read_jstr_end(s, p)
+                if nxt < 0 { return -1 }
+                p = nxt
+            } else {
+                if ch == oc { d += 1 }
+                elif ch == cc { d -= 1 }
+                p += 1
+            }
+        }
+        if d != 0 { return -1 }
+        return p
+    }
+    for p < n {
+        ch = str_byte(s, p)
+        if ((ch == 44) or (ch == 125)) or ((ch == 93) or ((ch == 32) or (ch == 10))) { break }
+        p += 1
+    }
+    return p
+}
+
+fn _sc_parse_int_arr(s: str, p_in: int, out_arr: [int]) int {
+    p = _sc_skip_ws(s, p_in)
+    n = len(s)
+    if (p >= n) or (str_byte(s, p) != 91) { return -1 }
+    p += 1
+    cnt = 0
+    lim_div = 922337203685477580
+    p = _sc_skip_ws(s, p)
+    if (p < n) and (str_byte(s, p) == 93) { return 0 }
+    for p < n {
+        p = _sc_skip_ws(s, p)
+        if p >= n { return -1 }
+        c0 = str_byte(s, p)
+        if (c0 < 48) or (c0 > 57) { return -1 }
+        v = 0
+        for p < n {
+            c = str_byte(s, p)
+            if (c >= 48) and (c <= 57) {
+                d = c - 48
+                if (v > lim_div) or ((v == lim_div) and (d > 7)) { return -1 }
+                v = (v * 10) + d
+                p += 1
+            } else { break }
+        }
+        if cnt >= len(out_arr) { return -1 }
+        ints_set(out_arr, cnt, v)
+        cnt += 1
+        p = _sc_skip_ws(s, p)
+        if p >= n { return -1 }
+        sep = str_byte(s, p)
+        if sep == 93 { return cnt }
+        if sep == 44 {
+            p += 1
+            continue
+        }
+        return -1
+    }
+    return -1
+}
+
+fn _sc_parse_st_entry(obj: str, out_meta: [int]) bool {
+    # Parses {"dtype":"F32"|"F64"|"F16"|"BF16", "shape":[r,c], "data_offsets":[lo,hi]}
+    # out_meta: [0]=dtype (0=F32, 1=F16, 2=BF16, 8=F64), [1]=rows, [2]=cols, [3]=off_lo, [4]=off_hi
+    ints_set(out_meta, 0, -1)
+    ints_set(out_meta, 1, 0)
+    ints_set(out_meta, 2, 0)
+    ints_set(out_meta, 3, -1)
+    ints_set(out_meta, 4, -1)
+    n = len(obj)
+    p = _sc_skip_ws(obj, 0)
+    if (p >= n) or (str_byte(obj, p) != 123) { return false }
+    p += 1
+    tmp = ints_new(8)
+    has_shape = false
+    has_offs = false
+    for p < n {
+        p = _sc_skip_ws(obj, p)
+        if (p >= n) or (str_byte(obj, p) == 125) { break }
+        ke = _sc_read_jstr_end(obj, p)
+        if ke < 0 { return false }
+        kname = str_slice(obj, p + 1, ke - 1)
+        p = _sc_skip_ws(obj, ke)
+        if (p >= n) or (str_byte(obj, p) != 58) { return false }
+        p += 1
+        p = _sc_skip_ws(obj, p)
+        ve = _sc_skip_jval(obj, p)
+        if (ve < 0) or (ve <= p) { return false }
+        if kname == "dtype" {
+            if ((ve - p) < 2) or (str_byte(obj, p) != 34) { return false }
+            dstr = str_slice(obj, p + 1, ve - 1)
+            if dstr == "F32" { ints_set(out_meta, 0, SPAROW_DTYPE_F32()) }
+            elif dstr == "F64" { ints_set(out_meta, 0, SPAROW_DTYPE_F64()) }
+            elif dstr == "F16" { ints_set(out_meta, 0, SPAROW_DTYPE_F16()) }
+            elif dstr == "BF16" { ints_set(out_meta, 0, SPAROW_DTYPE_BF16()) }
+        } elif kname == "shape" {
+            sc = _sc_parse_int_arr(obj, p, tmp)
+            if (sc < 1) or (sc > 2) { return false }
+            if sc == 1 {
+                ints_set(out_meta, 1, 1)
+                ints_set(out_meta, 2, tmp[0])
+            } else {
+                ints_set(out_meta, 1, tmp[0])
+                ints_set(out_meta, 2, tmp[1])
+            }
+            has_shape = true
+        } elif kname == "data_offsets" {
+            oc = _sc_parse_int_arr(obj, p, tmp)
+            if oc != 2 { return false }
+            ints_set(out_meta, 3, tmp[0])
+            ints_set(out_meta, 4, tmp[1])
+            has_offs = true
+        }
+        p = _sc_skip_ws(obj, ve)
+        if (p < n) and (str_byte(obj, p) == 44) { p += 1 }
+    }
+    return (out_meta[0] >= 0) and (has_shape and has_offs)
+}
+
+pure fn _sc_validate_st_bounds(meta: [int], data_rem: int) bool {
+    src_dt = meta[0]
+    rows = meta[1]
+    cols = meta[2]
+    off_lo = meta[3]
+    off_hi = meta[4]
+    if (rows <= 0) or (cols <= 0) { return false }
+    if (off_lo < 0) or (off_hi < off_lo) { return false }
+    if off_hi > data_rem { return false }
+    expected = sparow_tensor_expected_bytes(src_dt, rows, cols)
+    if expected <= 0 { return false }
+    return (off_hi - off_lo) == expected
+}
+
+# -----------------------------------------------------------------------------
+# 4. Safetensors & PEFT LoRA -> ML-DSA-65 Signed 16KB-Aligned `.sparow` v2.0
+# -----------------------------------------------------------------------------
+
+fn _sc_load_tensor_from_mmap(mm: bytes, base_off: int, src_dt: int, rows: int, cols: int) Tensor {
+    t = tensor_zeros(rows, cols)
+    step = 4
+    if src_dt == SPAROW_DTYPE_F64() { step = 8 }
+    elif (src_dt == SPAROW_DTYPE_F16()) or (src_dt == SPAROW_DTYPE_BF16()) { step = 2 }
+    pos = base_off
+    for r in 0..rows {
+        for c in 0..cols {
+            val = 0.0
+            if src_dt == SPAROW_DTYPE_F64() {
+                val = bytes_f64_at(mm, pos)
+            } elif src_dt == SPAROW_DTYPE_F16() {
+                val = sparow_bits_to_f16(_sc_le_u16(mm, pos))
+            } elif src_dt == SPAROW_DTYPE_BF16() {
+                val = sparow_bits_to_bf16(_sc_le_u16(mm, pos))
+            } else {
+                val = bytes_f32_at(mm, pos)
+            }
+            tensor_set(t, r, c, val)
+            pos += step
+        }
+    }
+    return t
+}
+
+fn _sc_pack_signed_or_unsigned(w: SparowWriter, sign_sk: bytes, sign_pk: bytes, rnd32: bytes) bytes ! str {
+    if (len(sign_sk) == 0) and ((len(sign_pk) == 0) and (len(rnd32) == 0)) {
+        return try sparow_pack_unsigned(w) with "packing unsigned .sparow v2.0"
+    }
+    return try sparow_sign_mldsa65(w, sign_sk, sign_pk, rnd32) with "ML-DSA-65 signing .sparow v2.0"
+}
+
+fn sparow_convert_safetensors(st_path: str, out_path: str, target_dtype: int, sign_sk: bytes, sign_pk: bytes, rnd32: bytes) int ! str {
+    # target_dtype: -1 = lossless passthrough of source dtype, or SPAROW_DTYPE_F32/F16/BF16/F64/Q8_0/Q4_0/Q4_K
+    if target_dtype >= 0 {
+        if sparow_tensor_expected_bytes(target_dtype, 1, 1) <= 0 {
+            fail "unsupported target_dtype for safetensors conversion"
+        }
+        is_q_target = ((target_dtype == SPAROW_DTYPE_Q8_0()) or (target_dtype == SPAROW_DTYPE_Q4_0())) or ((target_dtype == SPAROW_DTYPE_Q4_K()) or (target_dtype == SPAROW_DTYPE_TQ1_58()))
+        if is_q_target and _sc_ends_with_ci(_sc_trim_end(st_path), ".dequantized.safetensors") {
+            fail "refused double-quantization of pre-dequantized checkpoint: " + st_path
+        }
+    }
+    _safe = try sparow_check_safe_source_path(st_path) with "validating safetensors source"
+    mm_raw = mmap_readonly(st_path)
+    defer { _u = munmap_bytes(mm_raw) }
+    if len(mm_raw) < 2 {
+        fail "failed to mmap safetensors file (missing or truncated): " + st_path
+    }
+    mm = sanitize(mm_raw)
+    _mag = try _sc_check_magic_safe(mm, st_path, true) with "validating safetensors magic bytes"
+    if len(mm) < 16 {
+        fail "failed to mmap safetensors file (missing or truncated): " + st_path
+    }
+
+    hdr_len = _sc_le_u64(mm, 0)
+    if ((hdr_len <= 2) or (hdr_len > 104857600)) or ((len(mm) - 8) < hdr_len) {
+        fail "invalid safetensors JSON header length"
+    }
+    hdr_json = str_slice(mm, 8, 8 + hdr_len)
+    if target_dtype >= 0 {
+        is_qt2 = ((target_dtype == SPAROW_DTYPE_Q8_0()) or (target_dtype == SPAROW_DTYPE_Q4_0())) or ((target_dtype == SPAROW_DTYPE_Q4_K()) or (target_dtype == SPAROW_DTYPE_TQ1_58()))
+        if is_qt2 and (_sc_has_ci(hdr_json, "\"dequantized\"") or _sc_has_ci(hdr_json, "\\u0064equantized")) {
+            fail "refused double-quantization of checkpoint marked dequantized in __metadata__: " + st_path
+        }
+    }
+    _so = try _sc_check_safe_out_path(out_path) with "validating safetensors output path"
+    if out_path == st_path {
+        fail "refused in-place overwrite where out_path equals source path: " + out_path
+    }
+    data_base = 8 + hdr_len
+    data_rem = len(mm) - data_base
+
+    w = sparow_writer_new(SPAROW_KIND_BASE(), SPAROW_ARCH_DENSE(), 16384)
+
+    n = len(hdr_json)
+    p = _sc_skip_ws(hdr_json, 0)
+    if (p >= n) or (str_byte(hdr_json, p) != 123) {
+        fail "safetensors header is not a JSON object"
+    }
+    p += 1
+    ids = ints_new(3)
+    meta = ints_new(5)
+    meta_nd = ints_new(8)
+    max_layer = -1
+    converted = 0
+    for p < n {
+        p = _sc_skip_ws(hdr_json, p)
+        if (p >= n) or (str_byte(hdr_json, p) == 125) { break }
+        ke = _sc_read_jstr_end(hdr_json, p)
+        if ke < 0 { fail "malformed safetensors header key" }
+        tname = str_slice(hdr_json, p + 1, ke - 1)
+        if _sc_tname_has_escape(tname) {
+            fail "rejected escaped or control-char safetensors header key: " + tname
+        }
+        p = _sc_skip_ws(hdr_json, ke)
+        if (p >= n) or (str_byte(hdr_json, p) != 58) { fail "malformed safetensors header colon" }
+        p += 1
+        p = _sc_skip_ws(hdr_json, p)
+        ve = _sc_skip_jval(hdr_json, p)
+        if (ve < 0) or (ve <= p) { fail "malformed safetensors header value" }
+        if tname != "__metadata__" {
+            entry_s = str_slice(hdr_json, p, ve)
+            if not _sc_parse_st_entry(entry_s, meta) {
+                # Try 1D..4D parser for novel Conv/SSM/DiT tensors routed into v2.1 "SNAM"
+                if not _sc_parse_st_entry_nd(entry_s, meta_nd) {
+                    fail "malformed safetensors tensor metadata: " + tname
+                }
+                if not _sc_validate_st_bounds_nd(meta_nd, data_rem) {
+                    fail "invalid safetensors tensor shape or data_offsets: " + tname
+                }
+                src_dt_nd = meta_nd[0]
+                if (target_dtype >= 0) and (target_dtype != src_dt_nd) {
+                    fail "3D/4D custom tensor re-quantization unsupported (use target_dtype=-1 passthrough): " + tname
+                }
+                raw_nd = bytes_slice(mm, data_base + meta_nd[6], data_base + meta_nd[7])
+                ai_nd = w.add_custom_tensor_nd_raw(tname, src_dt_nd, meta_nd[1], meta_nd[2], meta_nd[3], meta_nd[4], meta_nd[5], raw_nd)
+                if ai_nd < 0 { fail "failed to append custom N-D safetensors payload: " + tname }
+                converted += 1
+            } else {
+                if not _sc_validate_st_bounds(meta, data_rem) {
+                    fail "invalid safetensors tensor shape or data_offsets: " + tname
+                }
+                src_dt = meta[0]
+                rows = meta[1]
+                cols = meta[2]
+                off_lo = meta[3]
+                off_hi = meta[4]
+                out_dt = src_dt
+                if target_dtype >= 0 { out_dt = target_dtype }
+                if sparow_route_tensor_name(tname, ids) {
+                    if ids[0] > max_layer { max_layer = ids[0] }
+                    if out_dt == src_dt {
+                        raw_t = bytes_slice(mm, data_base + off_lo, data_base + off_hi)
+                        ai = w.add_tensor_raw(ids[0], ids[1], ids[2], src_dt, rows, cols, raw_t)
+                        if ai < 0 { fail "failed to append raw safetensors payload: " + tname }
+                    } else {
+                        t = _sc_load_tensor_from_mmap(mm, data_base + off_lo, src_dt, rows, cols)
+                        ai = w.add_tensor(ids[0], ids[1], ids[2], out_dt, t)
+                        tensor_free(t)
+                        if ai < 0 { fail "failed to encode safetensors payload: " + tname }
+                    }
+                    converted += 1
+                } else {
+                    # Novel-architecture fallback: preserve losslessly in v2.1 "SNAM" custom tensor table
+                    if out_dt == src_dt {
+                        raw_t = bytes_slice(mm, data_base + off_lo, data_base + off_hi)
+                        ai = w.add_custom_tensor_raw(tname, src_dt, rows, cols, raw_t)
+                        if ai < 0 { fail "failed to append custom safetensors payload: " + tname }
+                    } else {
+                        t = _sc_load_tensor_from_mmap(mm, data_base + off_lo, src_dt, rows, cols)
+                        ai = w.add_custom_tensor(tname, out_dt, t)
+                        tensor_free(t)
+                        if ai < 0 { fail "failed to encode custom safetensors payload: " + tname }
+                    }
+                    converted += 1
+                }
+            }
+        }
+        p = _sc_skip_ws(hdr_json, ve)
+        if (p < n) and (str_byte(hdr_json, p) == 44) { p += 1 }
+    }
+    if converted == 0 {
+        fail "no routable tensors found in safetensors file"
+    }
+    if max_layer >= 0 {
+        w.set_layers(max_layer + 1, 1, 1, 1)
+    }
+    packed = try _sc_pack_signed_or_unsigned(w, sign_sk, sign_pk, rnd32) with "packing converted safetensors .sparow v2.0"
+    _wp = try sparow_pack_file(out_path, packed) with "writing converted .sparow v2.0 file"
+    return converted
+}
+
+fn sparow_convert_peft_lora(adapter_st_path: str, base_sparow_path: str, out_path: str, lora_rank: int, lora_alpha: float, sign_sk: bytes, sign_pk: bytes, rnd32: bytes) int ! str {
+    _safe = try sparow_check_safe_source_path(adapter_st_path) with "validating PEFT adapter source"
+    base_mm_raw = mmap_readonly(base_sparow_path)
+    defer { _u0 = munmap_bytes(base_mm_raw) }
+    if len(base_mm_raw) < 256 {
+        fail "failed to mmap base .sparow v2.0 model for LoRA pinning: " + base_sparow_path
+    }
+    if ((bytes_get(base_mm_raw, 0) != 83) or (bytes_get(base_mm_raw, 1) != 80)) or ((bytes_get(base_mm_raw, 2) != 82) or (bytes_get(base_mm_raw, 3) != 87)) {
+        fail "invalid base .sparow v2.0 magic header: " + base_sparow_path
+    }
+    base_mm = sanitize(base_mm_raw)
+
+    bf = sparow_open_bytes(base_mm)
+    if not bf.valid {
+        fail "invalid base .sparow v2.0 file: " + base_sparow_path
+    }
+    # Cryptographically verify full base file integrity (header + all tensors) BEFORE trusting content_hash()
+    got_hdr_b3 = blake3_bytes(bytes_slice(base_mm, 0, bf.data_offset))
+    if not ct_eq_bytes(got_hdr_b3, bf.header_meta_hash()) {
+        fail "base .sparow v2.0 header_meta_blake3 integrity check failed: " + base_sparow_path
+    }
+    if not bf.verify_all_tensors() {
+        fail "base .sparow v2.0 tensor BLAKE3 verification failed: " + base_sparow_path
+    }
+    # Pin to verified full-weight BLAKE3 commitment over header_meta_blake3 || tensor_digests
+    pin_hash = bf.content_hash()
+    if len(pin_hash) != 32 {
+        fail "failed to compute base .sparow content_hash()"
+    }
+
+    mm_raw = mmap_readonly(adapter_st_path)
+    defer { _u1 = munmap_bytes(mm_raw) }
+    if len(mm_raw) < 2 {
+        fail "failed to mmap PEFT adapter safetensors: " + adapter_st_path
+    }
+    mm = sanitize(mm_raw)
+    _mag = try _sc_check_magic_safe(mm, adapter_st_path, true) with "validating PEFT adapter magic bytes"
+    if len(mm) < 16 {
+        fail "failed to mmap PEFT adapter safetensors: " + adapter_st_path
+    }
+    hdr_len = _sc_le_u64(mm, 0)
+    if ((hdr_len <= 2) or (hdr_len > 104857600)) or ((len(mm) - 8) < hdr_len) {
+        fail "invalid PEFT safetensors header"
+    }
+    hdr_json = str_slice(mm, 8, 8 + hdr_len)
+    data_base = 8 + hdr_len
+    data_rem = len(mm) - data_base
+
+    w = sparow_writer_new(SPAROW_KIND_LORA(), SPAROW_ARCH_DENSE(), 16384)
+    w.set_lora(lora_rank, lora_alpha, pin_hash)
+
+    n = len(hdr_json)
+    p = _sc_skip_ws(hdr_json, 0)
+    if (p >= n) or (str_byte(hdr_json, p) != 123) {
+        fail "PEFT safetensors header is not a JSON object"
+    }
+    p += 1
+    ids = ints_new(3)
+    meta = ints_new(5)
+    converted = 0
+    for p < n {
+        p = _sc_skip_ws(hdr_json, p)
+        if (p >= n) or (str_byte(hdr_json, p) == 125) { break }
+        ke = _sc_read_jstr_end(hdr_json, p)
+        if ke < 0 { fail "malformed PEFT safetensors header key" }
+        tname = str_slice(hdr_json, p + 1, ke - 1)
+        p = _sc_skip_ws(hdr_json, ke)
+        if (p >= n) or (str_byte(hdr_json, p) != 58) { fail "malformed PEFT safetensors header colon" }
+        p += 1
+        p = _sc_skip_ws(hdr_json, p)
+        ve = _sc_skip_jval(hdr_json, p)
+        if (ve < 0) or (ve <= p) { fail "malformed PEFT safetensors header value" }
+        if tname != "__metadata__" {
+            entry_s = str_slice(hdr_json, p, ve)
+            if not _sc_parse_st_entry(entry_s, meta) {
+                fail "malformed PEFT safetensors tensor metadata: " + tname
+            }
+            if not _sc_validate_st_bounds(meta, data_rem) {
+                fail "invalid PEFT safetensors tensor shape or data_offsets: " + tname
+            }
+            if sparow_route_tensor_name(tname, ids) {
+                raw_t = bytes_slice(mm, data_base + meta[3], data_base + meta[4])
+                ai = w.add_tensor_raw(ids[0], ids[1], ids[2], meta[0], meta[1], meta[2], raw_t)
+                if ai < 0 { fail "failed to append raw PEFT LoRA tensor: " + tname }
+                converted += 1
+            }
+        }
+        p = _sc_skip_ws(hdr_json, ve)
+        if (p < n) and (str_byte(hdr_json, p) == 44) { p += 1 }
+    }
+    if converted == 0 {
+        fail "no LoRA tensors found in PEFT adapter"
+    }
+    packed = try _sc_pack_signed_or_unsigned(w, sign_sk, sign_pk, rnd32) with "packing pinned LoRA .sparow v2.0"
+    _wp = try sparow_pack_file(out_path, packed) with "writing pinned LoRA .sparow v2.0"
+    return converted
+}
+
+# -----------------------------------------------------------------------------
+# 5. GGUF v2/v3 -> Lossless ML-DSA-65 Signed 16KB-Aligned `.sparow` v2.0 Repacker
+# -----------------------------------------------------------------------------
+
+pure fn _sc_ggml_to_sparow_dtype(gtype: int) int {
+    if gtype == 0 { return SPAROW_DTYPE_F32() }
+    if gtype == 1 { return SPAROW_DTYPE_F16() }
+    if gtype == 2 { return SPAROW_DTYPE_Q4_0() }
+    if gtype == 8 { return SPAROW_DTYPE_Q8_0() }
+    if gtype == 12 { return SPAROW_DTYPE_Q4_K() }
+    if gtype == 30 { return SPAROW_DTYPE_BF16() }
+    return -1
+}
+
+fn _sc_gguf_skip_val(mm: bytes, pos_in: int, vtype: int, depth: int) int {
+    if depth > 16 { return -1 }
+    n = len(mm)
+    p = pos_in
+    if (p < 0) or (p > n) { return -1 }
+    rem = n - p
+    if (vtype == 0) or ((vtype == 1) or (vtype == 7)) {
+        if rem < 1 { return -1 }
+        return p + 1
+    }
+    if (vtype == 2) or (vtype == 3) {
+        if rem < 2 { return -1 }
+        return p + 2
+    }
+    if (vtype == 4) or ((vtype == 5) or (vtype == 6)) {
+        if rem < 4 { return -1 }
+        return p + 4
+    }
+    if (vtype == 10) or ((vtype == 11) or (vtype == 12)) {
+        if rem < 8 { return -1 }
+        return p + 8
+    }
+    if vtype == 8 {
+        if rem < 8 { return -1 }
+        slen = _sc_le_u64(mm, p)
+        if (slen < 0) or (slen > (rem - 8)) { return -1 }
+        return (p + 8) + slen
+    }
+    if vtype == 9 {
+        if rem < 12 { return -1 }
+        et = _sc_le_u32(mm, p)
+        ec = _sc_le_u64(mm, p + 4)
+        if (ec < 0) or (ec > 1048576) { return -1 }
+        q = p + 12
+        for i in 0..ec {
+            q = _sc_gguf_skip_val(mm, q, et, depth + 1)
+            if q < 0 { return -1 }
+        }
+        return q
+    }
+    return -1
+}
+
+fn sparow_convert_gguf(gguf_path: str, out_path: str, sign_sk: bytes, sign_pk: bytes, rnd32: bytes) int ! str {
+    _safe = try sparow_check_safe_source_path(gguf_path) with "validating GGUF source"
+    mm_raw = mmap_readonly(gguf_path)
+    defer { _u = munmap_bytes(mm_raw) }
+    mm_len = len(mm_raw)
+    if mm_len < 2 {
+        fail "failed to mmap GGUF file: " + gguf_path
+    }
+    mm = sanitize(mm_raw)
+    _mag = try _sc_check_magic_safe(mm, gguf_path, false) with "validating GGUF magic bytes"
+    if mm_len < 24 {
+        fail "failed to mmap GGUF file (truncated header): " + gguf_path
+    }
+    if ((bytes_get(mm, 0) != 71) or (bytes_get(mm, 1) != 71)) or ((bytes_get(mm, 2) != 85) or (bytes_get(mm, 3) != 70)) {
+        fail "invalid GGUF magic bytes"
+    }
+    ver = _sc_le_u32(mm, 4)
+    if (ver < 2) or (ver > 3) {
+        fail "unsupported GGUF version"
+    }
+    tcnt = _sc_le_u64(mm, 8)
+    kvcnt = _sc_le_u64(mm, 16)
+    if (tcnt < 0) or (tcnt > 1048576) {
+        fail "invalid GGUF tensor count"
+    }
+    if (kvcnt < 0) or (kvcnt > 1048576) {
+        fail "invalid GGUF metadata KV count"
+    }
+    if (kvcnt * 12) > (mm_len - 24) {
+        fail "truncated GGUF metadata section"
+    }
+    if (tcnt * 24) > (mm_len - 24) {
+        fail "truncated GGUF tensor info table"
+    }
+    pos = 24
+    gguf_align = 32
+    # Scan KV metadata pairs (honoring `general.alignment` if present)
+    for i in 0..kvcnt {
+        if (mm_len - pos) < 8 { fail "truncated GGUF KV key length" }
+        klen = _sc_le_u64(mm, pos)
+        if (klen < 0) or (klen > ((mm_len - pos) - 8)) { fail "invalid GGUF KV key length" }
+        kname = ""
+        if klen == 17 {
+            kname = str_slice(mm, pos + 8, (pos + 8) + klen)
+        }
+        pos = (pos + 8) + klen
+        if (mm_len - pos) < 4 { fail "truncated GGUF KV value type" }
+        vtype = _sc_le_u32(mm, pos)
+        pos += 4
+        if kname == "general.alignment" {
+            al = 0
+            if vtype == 4 {
+                if (mm_len - pos) < 4 { fail "truncated GGUF general.alignment u32" }
+                al = _sc_le_u32(mm, pos)
+            } elif vtype == 10 {
+                if (mm_len - pos) < 8 { fail "truncated GGUF general.alignment u64" }
+                al = _sc_le_u64(mm, pos)
+            } else {
+                fail "invalid GGUF general.alignment value type"
+            }
+            if ((al < 1) or (al > 65536)) or ((al & (al - 1)) != 0) {
+                fail "invalid GGUF general.alignment value (must be power of 2 in 1..65536)"
+            }
+            gguf_align = al
+        }
+        pos = _sc_gguf_skip_val(mm, pos, vtype, 0)
+        if pos < 0 { fail "invalid or truncated GGUF KV value" }
+    }
+
+    if (tcnt * 24) > (mm_len - pos) {
+        fail "truncated GGUF tensor info section"
+    }
+    # Parse GGUF tensor infos
+    t_names = seq_new(tcnt + 4)
+    t_rows = ints_new(tcnt + 4)
+    t_cols = ints_new(tcnt + 4)
+    t_ggml = ints_new(tcnt + 4)
+    t_offs = ints_new(tcnt + 4)
+    for i in 0..tcnt {
+        if (mm_len - pos) < 8 { fail "truncated GGUF tensor name length" }
+        nlen = _sc_le_u64(mm, pos)
+        if (nlen < 0) or (nlen > ((mm_len - pos) - 8)) { fail "invalid GGUF tensor name length" }
+        tname = str_slice(mm, pos + 8, (pos + 8) + nlen)
+        pos = (pos + 8) + nlen
+        if (mm_len - pos) < 4 { fail "truncated GGUF tensor ndim" }
+        ndim = _sc_le_u32(mm, pos)
+        if (ndim < 1) or (ndim > 2) { fail "unsupported GGUF tensor ndim (only 1D and 2D tensors supported)" }
+        pos += 4
+        if (mm_len - pos) < (ndim * 8) { fail "truncated GGUF tensor dimensions" }
+        d0 = 1
+        d1 = 1
+        for di in 0..ndim {
+            dv = _sc_le_u64(mm, pos)
+            if dv <= 0 { fail "invalid GGUF tensor dimension" }
+            if di == 0 { d0 = dv }
+            elif di == 1 { d1 = dv }
+            pos += 8
+        }
+        if (mm_len - pos) < 12 { fail "truncated GGUF tensor type/offset" }
+        gtype = _sc_le_u32(mm, pos)
+        toff = _sc_le_u64(mm, pos + 4)
+        if toff < 0 { fail "invalid GGUF tensor offset" }
+        pos += 12
+        push(t_names, tname)
+        if ndim == 1 {
+            ints_set(t_rows, i, 1)
+            ints_set(t_cols, i, d0)
+        } else {
+            ints_set(t_rows, i, d1)
+            ints_set(t_cols, i, d0)
+        }
+        ints_set(t_ggml, i, gtype)
+        ints_set(t_offs, i, toff)
+    }
+    # GGUF tensor data region is aligned to `general.alignment` (default 32 bytes)
+    data_base = _sw_align_up(pos, gguf_align)
+    if (data_base < pos) or (data_base > mm_len) {
+        fail "truncated GGUF tensor data region"
+    }
+    data_rem = mm_len - data_base
+
+    w = sparow_writer_new(SPAROW_KIND_BASE(), SPAROW_ARCH_DENSE(), 16384)
+
+    ids = ints_new(3)
+    max_layer = -1
+    converted = 0
+    for i in 0..tcnt {
+        sdt = _sc_ggml_to_sparow_dtype(t_ggml[i])
+        if sdt < 0 {
+            fail "unsupported GGUF tensor dtype (fail-closed): " + t_names[i]
+        }
+        toff = t_offs[i]
+        rows = t_rows[i]
+        cols = t_cols[i]
+        if ((sdt == SPAROW_DTYPE_Q8_0()) or (sdt == SPAROW_DTYPE_Q4_0())) and ((cols & 31) != 0) {
+            fail "GGUF Q8_0/Q4_0 tensor cols must be a multiple of 32: " + t_names[i]
+        }
+        if (sdt == SPAROW_DTYPE_Q4_K()) and ((cols & 255) != 0) {
+            fail "GGUF Q4_K tensor cols must be a multiple of 256: " + t_names[i]
+        }
+        if (toff < 0) or (toff > data_rem) {
+            fail "GGUF tensor offset out of bounds"
+        }
+        avail = data_rem - toff
+        exp_bytes = sparow_tensor_expected_bytes(sdt, rows, cols)
+        if (exp_bytes <= 0) or (exp_bytes > avail) {
+            fail "GGUF tensor data exceeds file bounds"
+        }
+        raw_t = bytes_slice(mm, data_base + toff, (data_base + toff) + exp_bytes)
+        if sparow_route_tensor_name(t_names[i], ids) {
+            if ids[0] > max_layer { max_layer = ids[0] }
+            ai = w.add_tensor_raw(ids[0], ids[1], ids[2], sdt, rows, cols, raw_t)
+            if ai < 0 { fail "failed to repack GGUF tensor payload: " + t_names[i] }
+        } else {
+            ai = w.add_custom_tensor_raw(t_names[i], sdt, rows, cols, raw_t)
+            if ai < 0 { fail "failed to repack custom GGUF tensor payload: " + t_names[i] }
+        }
+        converted += 1
+    }
+    if converted == 0 {
+        fail "no supported routable tensors found in GGUF file"
+    }
+    if max_layer >= 0 {
+        w.set_layers(max_layer + 1, 1, 1, 1)
+    }
+    packed = try _sc_pack_signed_or_unsigned(w, sign_sk, sign_pk, rnd32) with "packing GGUF-repacked .sparow v2.0"
+    _wp = try sparow_pack_file(out_path, packed) with "writing GGUF-repacked .sparow v2.0"
+    return converted
+}
+
+# -----------------------------------------------------------------------------
+# 6. TinyASR (Apache-2.0 TelegramMessenger/TinyASR Zipformer RNN-T) -> `.sparow` v2.0
+#    - Supports 0D/1D/2D/3D/4D conv/attention/joiner tensors losslessly
+#    - Strips training-only `simple_am_proj` / `simple_lm_proj` (~4.24M params)
+#    - Splits Base Encoder (`SPAROW_KIND_ASR_BASE`) & BLAKE3-pinned Language Sidecar
+#      (`SPAROW_KIND_ASR_LANG_PACK`) with UTF-8 SentencePiece vocab & ML-DSA-65 signing
+# -----------------------------------------------------------------------------
+
+fn _sc_parse_st_entry_nd(obj: str, out_meta: [int]) bool {
+    # out_meta[0..7]: [dtype, ndim, s0, s1, s2, s3, off_lo, off_hi]
+    ints_set(out_meta, 0, -1)
+    ints_set(out_meta, 1, 0)
+    ints_set(out_meta, 2, 1)
+    ints_set(out_meta, 3, 1)
+    ints_set(out_meta, 4, 1)
+    ints_set(out_meta, 5, 1)
+    ints_set(out_meta, 6, -1)
+    ints_set(out_meta, 7, -1)
+    n = len(obj)
+    p = _sc_skip_ws(obj, 0)
+    if (p >= n) or (str_byte(obj, p) != 123) { return false }
+    p += 1
+    tmp = ints_new(8)
+    has_shape = false
+    has_offs = false
+    for p < n {
+        p = _sc_skip_ws(obj, p)
+        if (p >= n) or (str_byte(obj, p) == 125) { break }
+        ke = _sc_read_jstr_end(obj, p)
+        if ke < 0 { return false }
+        kname = str_slice(obj, p + 1, ke - 1)
+        p = _sc_skip_ws(obj, ke)
+        if (p >= n) or (str_byte(obj, p) != 58) { return false }
+        p += 1
+        p = _sc_skip_ws(obj, p)
+        ve = _sc_skip_jval(obj, p)
+        if (ve < 0) or (ve <= p) { return false }
+        if kname == "dtype" {
+            if ((ve - p) < 2) or (str_byte(obj, p) != 34) { return false }
+            dstr = str_slice(obj, p + 1, ve - 1)
+            if dstr == "F32" { ints_set(out_meta, 0, SPAROW_DTYPE_F32()) }
+            elif dstr == "F64" { ints_set(out_meta, 0, SPAROW_DTYPE_F64()) }
+            elif dstr == "F16" { ints_set(out_meta, 0, SPAROW_DTYPE_F16()) }
+            elif dstr == "BF16" { ints_set(out_meta, 0, SPAROW_DTYPE_BF16()) }
+        } elif kname == "shape" {
+            sc = _sc_parse_int_arr(obj, p, tmp)
+            if (sc < 0) or (sc > 4) { return false }
+            if sc == 0 {
+                # 0D scalar (e.g. BiasNorm log_scale) -> 1D [1]
+                ints_set(out_meta, 1, 1)
+                ints_set(out_meta, 2, 1)
+            } else {
+                ints_set(out_meta, 1, sc)
+                ints_set(out_meta, 2, tmp[0])
+                if sc >= 2 { ints_set(out_meta, 3, tmp[1]) }
+                if sc >= 3 { ints_set(out_meta, 4, tmp[2]) }
+                if sc >= 4 { ints_set(out_meta, 5, tmp[3]) }
+            }
+            has_shape = true
+        } elif kname == "data_offsets" {
+            oc = _sc_parse_int_arr(obj, p, tmp)
+            if oc != 2 { return false }
+            ints_set(out_meta, 6, tmp[0])
+            ints_set(out_meta, 7, tmp[1])
+            has_offs = true
+        }
+        p = _sc_skip_ws(obj, ve)
+        if (p < n) and (str_byte(obj, p) == 44) { p += 1 }
+    }
+    return (out_meta[0] >= 0) and (has_shape and has_offs)
+}
+
+pure fn _sc_validate_st_bounds_nd(meta: [int], data_rem: int) bool {
+    src_dt = meta[0]
+    ndim = meta[1]
+    s0 = meta[2]
+    s1 = meta[3]
+    s2 = meta[4]
+    s3 = meta[5]
+    off_lo = meta[6]
+    off_hi = meta[7]
+    if ((ndim < 1) or (ndim > 4)) or (s0 <= 0) { return false }
+    if (off_lo < 0) or ((off_hi < off_lo) or (off_hi > data_rem)) { return false }
+    max_i64 = 9223372036854775807
+    rows = 1
+    cols = s0
+    if ndim == 2 {
+        if s1 <= 0 { return false }
+        rows = s0
+        cols = s1
+    } elif ndim == 3 {
+        if (s1 <= 0) or (s2 <= 0) { return false }
+        if s0 > (max_i64 / s1) { return false }
+        rows = s0 * s1
+        cols = s2
+    } elif ndim == 4 {
+        if ((s1 <= 0) or (s2 <= 0)) or (s3 <= 0) { return false }
+        if s0 > (max_i64 / s1) { return false }
+        r01 = s0 * s1
+        if r01 > (max_i64 / s2) { return false }
+        rows = r01 * s2
+        cols = s3
+    }
+    expected = sparow_tensor_expected_bytes(src_dt, rows, cols)
+    if expected <= 0 { return false }
+    return (off_hi - off_lo) == expected
+}
+
+# Strict anchored suffix helper + lang_tag validator (`[A-Za-z0-9_-]{1,32}`, prevents SCNT injection)
+pure fn _sc_ends_with(s: str, suf: str) bool {
+    ns = len(s)
+    nf = len(suf)
+    if nf > ns { return false }
+    base = ns - nf
+    for i in 0..nf {
+        if str_byte(s, base + i) != str_byte(suf, i) { return false }
+    }
+    return true
+}
+
+pure fn _sc_valid_lang_tag(s: str) bool {
+    n = len(s)
+    if (n < 1) or (n > 32) { return false }
+    for i in 0..n {
+        c = str_byte(s, i)
+        ok = (((c >= 65) and (c <= 90)) or ((c >= 97) and (c <= 122))) or (((c >= 48) and (c <= 57)) or ((c == 45) or (c == 95)))
+        if not ok { return false }
+    }
+    return true
+}
+
+# Bijective TinyASR Zipformer/Zapformer tensor router (ZERO collisions across all 786 inference tensors!):
+#   Returns  0 = intentionally skipped training-only tensor (simple_am_proj/simple_lm_proj/num_batches_tracked)
+#   Returns  1 = Base Encoder tensor (`SPAROW_KIND_ASR_BASE`)
+#   Returns  2 = Language Sidecar tensor (`SPAROW_KIND_ASR_LANG_PACK`)
+#   Returns -1 = unrecognized tensor name (fail-closed!)
+fn sparow_route_tinyasr_tensor(name: str, out_ids: [int]) int {
+    # Strip training-only heads (~4.24M params)
+    if (_sc_has(name, "simple_am_proj.") or _sc_has(name, "simple_lm_proj.")) or _sc_ends_with(name, ".num_batches_tracked") {
+        return 0
+    }
+    # Language Sidecar tensors (layer_id = -3)
+    if name == "lang_embed.weight" {
+        ints_set(out_ids, 0, -3); ints_set(out_ids, 1, SPAROW_ROLE_ASR_LANG_EMB()); ints_set(out_ids, 2, 0); return 2
+    }
+    if name == "decoder.embedding.weight" {
+        ints_set(out_ids, 0, -3); ints_set(out_ids, 1, SPAROW_ROLE_ASR_DEC_EMB()); ints_set(out_ids, 2, 0); return 2
+    }
+    if name == "decoder.conv.weight" {
+        ints_set(out_ids, 0, -3); ints_set(out_ids, 1, SPAROW_ROLE_ASR_DEC_CONV()); ints_set(out_ids, 2, 0); return 2
+    }
+    if name == "joiner.encoder_proj.weight" {
+        ints_set(out_ids, 0, -3); ints_set(out_ids, 1, SPAROW_ROLE_ASR_JOINER_ENC()); ints_set(out_ids, 2, 0); return 2
+    }
+    if name == "joiner.encoder_proj.bias" {
+        ints_set(out_ids, 0, -3); ints_set(out_ids, 1, SPAROW_ROLE_ASR_JOINER_ENC()); ints_set(out_ids, 2, 1); return 2
+    }
+    if name == "joiner.decoder_proj.weight" {
+        ints_set(out_ids, 0, -3); ints_set(out_ids, 1, SPAROW_ROLE_ASR_JOINER_DEC()); ints_set(out_ids, 2, 0); return 2
+    }
+    if name == "joiner.decoder_proj.bias" {
+        ints_set(out_ids, 0, -3); ints_set(out_ids, 1, SPAROW_ROLE_ASR_JOINER_DEC()); ints_set(out_ids, 2, 1); return 2
+    }
+    if name == "joiner.output_linear.weight" {
+        ints_set(out_ids, 0, -3); ints_set(out_ids, 1, SPAROW_ROLE_ASR_JOINER_OUT()); ints_set(out_ids, 2, 0); return 2
+    }
+    if name == "joiner.output_linear.bias" {
+        ints_set(out_ids, 0, -3); ints_set(out_ids, 1, SPAROW_ROLE_ASR_JOINER_OUT()); ints_set(out_ids, 2, 1); return 2
+    }
+
+    # Base Encoder frontend (`encoder_embed.*`, layer_id = -1)
+    if _sc_has(name, "encoder_embed.") {
+        sub = -1
+        if name == "encoder_embed.conv.0.weight" { sub = 0 }
+        elif name == "encoder_embed.conv.0.bias" { sub = 1 }
+        elif name == "encoder_embed.conv.4.weight" { sub = 2 }
+        elif name == "encoder_embed.conv.4.bias" { sub = 3 }
+        elif name == "encoder_embed.conv.7.weight" { sub = 4 }
+        elif name == "encoder_embed.conv.7.bias" { sub = 5 }
+        elif name == "encoder_embed.convnext.depthwise_conv.weight" { sub = 6 }
+        elif name == "encoder_embed.convnext.depthwise_conv.bias" { sub = 7 }
+        elif name == "encoder_embed.convnext.pointwise_conv1.weight" { sub = 8 }
+        elif name == "encoder_embed.convnext.pointwise_conv1.bias" { sub = 9 }
+        elif name == "encoder_embed.convnext.pointwise_conv2.weight" { sub = 10 }
+        elif name == "encoder_embed.convnext.pointwise_conv2.bias" { sub = 11 }
+        elif name == "encoder_embed.out.weight" { sub = 12 }
+        elif name == "encoder_embed.out.bias" { sub = 13 }
+        elif name == "encoder_embed.out_norm.bias" { sub = 14 }
+        elif name == "encoder_embed.out_norm.log_scale" { sub = 15 }
+        if sub >= 0 {
+            ints_set(out_ids, 0, -1)
+            ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_EMBED())
+            ints_set(out_ids, 2, sub)
+            return 1
+        }
+        return -1
+    }
+
+    if name == "encoder.downsample_output.bias" {
+        ints_set(out_ids, 0, -2)
+        ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_NORM())
+        ints_set(out_ids, 2, 7)
+        return 1
+    }
+
+    # Base Encoder Zipformer stacks (`encoder.encoders.{stack}.*`)
+    stack = _sc_parse_int_after(name, "encoder.encoders.")
+    if stack < 0 or stack > 64 { return -1 }
+    if _sc_ends_with(name, ".downsample.bias") {
+        ints_set(out_ids, 0, (stack * 16) + 15)
+        ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_NORM())
+        ints_set(out_ids, 2, 5)
+        return 1
+    }
+    if _sc_ends_with(name, ".out_combiner.bypass_scale") {
+        ints_set(out_ids, 0, (stack * 16) + 15)
+        ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_NORM())
+        ints_set(out_ids, 2, 6)
+        return 1
+    }
+    lay = _sc_parse_int_after(name, ".layers.")
+    if lay < 0 or lay > 14 { return -1 }
+    lid = (stack * 16) + lay
+
+    # Anchored suffix routing for Attention submodules (0..14)
+    if _sc_ends_with(name, ".self_attn_weights.in_proj.weight") { ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_ATTN()); ints_set(out_ids, 2, 0); return 1 }
+    if _sc_ends_with(name, ".self_attn_weights.in_proj.bias") { ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_ATTN()); ints_set(out_ids, 2, 1); return 1 }
+    if _sc_ends_with(name, ".self_attn_weights.linear_pos.weight") { ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_ATTN()); ints_set(out_ids, 2, 2); return 1 }
+    if _sc_ends_with(name, ".self_attn1.in_proj.weight") { ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_ATTN()); ints_set(out_ids, 2, 3); return 1 }
+    if _sc_ends_with(name, ".self_attn1.in_proj.bias") { ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_ATTN()); ints_set(out_ids, 2, 4); return 1 }
+    if _sc_ends_with(name, ".self_attn1.out_proj.weight") { ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_ATTN()); ints_set(out_ids, 2, 5); return 1 }
+    if _sc_ends_with(name, ".self_attn1.out_proj.bias") { ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_ATTN()); ints_set(out_ids, 2, 6); return 1 }
+    if _sc_ends_with(name, ".self_attn2.in_proj.weight") { ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_ATTN()); ints_set(out_ids, 2, 7); return 1 }
+    if _sc_ends_with(name, ".self_attn2.in_proj.bias") { ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_ATTN()); ints_set(out_ids, 2, 8); return 1 }
+    if _sc_ends_with(name, ".self_attn2.out_proj.weight") { ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_ATTN()); ints_set(out_ids, 2, 9); return 1 }
+    if _sc_ends_with(name, ".self_attn2.out_proj.bias") { ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_ATTN()); ints_set(out_ids, 2, 10); return 1 }
+    if _sc_ends_with(name, ".nonlin_attention.in_proj.weight") { ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_ATTN()); ints_set(out_ids, 2, 11); return 1 }
+    if _sc_ends_with(name, ".nonlin_attention.in_proj.bias") { ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_ATTN()); ints_set(out_ids, 2, 12); return 1 }
+    if _sc_ends_with(name, ".nonlin_attention.out_proj.weight") { ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_ATTN()); ints_set(out_ids, 2, 13); return 1 }
+    if _sc_ends_with(name, ".nonlin_attention.out_proj.bias") { ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_ATTN()); ints_set(out_ids, 2, 14); return 1 }
+
+    # Anchored suffix routing for Causal/Chunkwise Conv modules (0..17)
+    if _sc_has(name, ".conv_module1.") or _sc_has(name, ".conv_module2.") {
+        base_s = 0
+        if _sc_has(name, ".conv_module2.") { base_s = 9 }
+        sub = -1
+        if _sc_ends_with(name, ".in_proj.weight") { sub = base_s + 0 }
+        elif _sc_ends_with(name, ".in_proj.bias") { sub = base_s + 1 }
+        elif _sc_ends_with(name, ".out_proj.weight") { sub = base_s + 2 }
+        elif _sc_ends_with(name, ".out_proj.bias") { sub = base_s + 3 }
+        elif _sc_ends_with(name, ".depthwise_conv.causal_conv.weight") { sub = base_s + 4 }
+        elif _sc_ends_with(name, ".depthwise_conv.causal_conv.bias") { sub = base_s + 5 }
+        elif _sc_ends_with(name, ".depthwise_conv.chunkwise_conv.weight") { sub = base_s + 6 }
+        elif _sc_ends_with(name, ".depthwise_conv.chunkwise_conv.bias") { sub = base_s + 7 }
+        elif _sc_ends_with(name, ".depthwise_conv.chunkwise_conv_scale") { sub = base_s + 8 }
+        if sub >= 0 { ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_CONV()); ints_set(out_ids, 2, sub); return 1 }
+    }
+
+    # Anchored suffix routing for FeedForward modules 1..3 (0..11)
+    if (_sc_has(name, ".feed_forward1.") or _sc_has(name, ".feed_forward2.")) or _sc_has(name, ".feed_forward3.") {
+        base_f = 0
+        if _sc_has(name, ".feed_forward2.") { base_f = 4 }
+        elif _sc_has(name, ".feed_forward3.") { base_f = 8 }
+        sub = -1
+        if _sc_ends_with(name, ".in_proj.weight") { sub = base_f + 0 }
+        elif _sc_ends_with(name, ".in_proj.bias") { sub = base_f + 1 }
+        elif _sc_ends_with(name, ".out_proj.weight") { sub = base_f + 2 }
+        elif _sc_ends_with(name, ".out_proj.bias") { sub = base_f + 3 }
+        if sub >= 0 { ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_FFN()); ints_set(out_ids, 2, sub); return 1 }
+    }
+
+    # Anchored BiasNorm & Bypass scales (0..4)
+    if _sc_ends_with(name, ".norm.bias") {
+        ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_NORM()); ints_set(out_ids, 2, 0); return 1
+    }
+    if _sc_ends_with(name, ".norm.log_scale") {
+        ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_NORM()); ints_set(out_ids, 2, 1); return 1
+    }
+    if _sc_ends_with(name, ".bypass.bypass_scale") {
+        ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_NORM()); ints_set(out_ids, 2, 3); return 1
+    }
+    if _sc_ends_with(name, ".bypass_mid.bypass_scale") {
+        ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_NORM()); ints_set(out_ids, 2, 4); return 1
+    }
+    if _sc_ends_with(name, ".bypass_scale") {
+        ints_set(out_ids, 0, lid); ints_set(out_ids, 1, SPAROW_ROLE_ASR_ENC_NORM()); ints_set(out_ids, 2, 2); return 1
+    }
+    return -1
+}
+
+# Converts an Apache-2.0 TinyASR SafeTensors checkpoint into a 16KB-aligned ML-DSA-65 signed
+# Base Encoder `.sparow` v2.0 cartridge (`SPAROW_KIND_ASR_BASE`, `SPAROW_ARCH_ZIPFORMER_ASR`).
+fn sparow_convert_tinyasr_base(
+    st_path: str,
+    out_path: str,
+    policy_epoch: int,
+    max_arena_bytes: int,
+    sign_sk: bytes,
+    sign_pk: bytes,
+    rnd32: bytes
+) int ! str {
+    _safe = try sparow_check_safe_source_path(st_path) with "validating TinyASR safetensors source"
+    mm_raw = mmap_readonly(st_path)
+    defer { _u = munmap_bytes(mm_raw) }
+    if len(mm_raw) < 2 {
+        fail "failed to mmap TinyASR safetensors file: " + st_path
+    }
+    mm = sanitize(mm_raw)
+    _mag = try _sc_check_magic_safe(mm, st_path, true) with "validating TinyASR magic bytes"
+    if len(mm) < 16 { fail "truncated TinyASR safetensors file: " + st_path }
+    hdr_len = _sc_le_u64(mm, 0)
+    if ((hdr_len <= 2) or (hdr_len > 104857600)) or ((len(mm) - 8) < hdr_len) {
+        fail "invalid TinyASR safetensors header length"
+    }
+    hdr_json = str_slice(mm, 8, 8 + hdr_len)
+    data_base = 8 + hdr_len
+    data_rem = len(mm) - data_base
+
+    w = sparow_writer_new(SPAROW_KIND_ASR_BASE(), SPAROW_ARCH_ZIPFORMER_ASR(), 16384)
+    w.set_domain(SPAROW_DOMAIN_AUDIO_ASR(), SPAROW_DFLAG_FAIL_CLOSED() | SPAROW_DFLAG_HAS_CONTRACT())
+    w.set_dims(0, 512, 1536, 128)
+    w.set_layers(15, 8, 8, 48)
+    cpay = str_to_bytes("tinyasr.zipformer.base.v1|sample_rate=16000|mel=80|chunk=16|left_context=128")
+    cblk = try sparow_build_contract(SPAROW_DOMAIN_AUDIO_ASR(), policy_epoch, max_arena_bytes, cpay) with "building TinyASR base SCNT contract"
+    w.set_contract(cblk)
+
+    n = len(hdr_json)
+    p = _sc_skip_ws(hdr_json, 0)
+    if (p >= n) or (str_byte(hdr_json, p) != 123) { fail "TinyASR safetensors header is not a JSON object" }
+    p += 1
+    ids = ints_new(3)
+    meta = ints_new(8)
+    converted = 0
+    for p < n {
+        p = _sc_skip_ws(hdr_json, p)
+        if (p >= n) or (str_byte(hdr_json, p) == 125) { break }
+        ke = _sc_read_jstr_end(hdr_json, p)
+        if ke < 0 { fail "malformed TinyASR safetensors key" }
+        tname = str_slice(hdr_json, p + 1, ke - 1)
+        p = _sc_skip_ws(hdr_json, ke)
+        if (p >= n) or (str_byte(hdr_json, p) != 58) { fail "malformed TinyASR safetensors colon" }
+        p += 1
+        p = _sc_skip_ws(hdr_json, p)
+        ve = _sc_skip_jval(hdr_json, p)
+        if (ve < 0) or (ve <= p) { fail "malformed TinyASR safetensors value" }
+        if tname != "__metadata__" {
+            entry_s = str_slice(hdr_json, p, ve)
+            if not _sc_parse_st_entry_nd(entry_s, meta) {
+                fail "malformed TinyASR tensor metadata: " + tname
+            }
+            if not _sc_validate_st_bounds_nd(meta, data_rem) {
+                fail "invalid TinyASR tensor bounds: " + tname
+            }
+            kind_r = sparow_route_tinyasr_tensor(tname, ids)
+            if kind_r < 0 {
+                fail "unrecognized non-training TinyASR tensor name (fail-closed): " + tname
+            }
+            if kind_r == 1 {
+                raw_t = bytes_slice(mm, data_base + meta[6], data_base + meta[7])
+                ai = w.add_tensor_nd_raw(ids[0], ids[1], ids[2], meta[0], meta[1], meta[2], meta[3], meta[4], meta[5], raw_t)
+                if ai < 0 { fail "failed to pack TinyASR base tensor: " + tname }
+                converted += 1
+            }
+        }
+        p = _sc_skip_ws(hdr_json, ve)
+        if (p < n) and (str_byte(hdr_json, p) == 44) { p += 1 }
+    }
+    if converted == 0 {
+        fail "no TinyASR base encoder tensors found in safetensors file"
+    }
+    packed = try _sc_pack_signed_or_unsigned(w, sign_sk, sign_pk, rnd32) with "packing TinyASR base .sparow v2.0"
+    _wp = try sparow_pack_file(out_path, packed) with "writing TinyASR base .sparow v2.0"
+    return converted
+}
+
+# Converts an Apache-2.0 TinyASR SafeTensors checkpoint + UTF-8 SentencePiece vocab into a
+# hot-swappable BLAKE3-pinned & ML-DSA-65 signed Language Sidecar `.sparow` v2.0 cartridge
+# (`SPAROW_KIND_ASR_LANG_PACK`) cryptographically bound to `base_sparow_path`!
+fn sparow_convert_tinyasr_lang_pack(
+    st_path: str,
+    base_sparow_path: str,
+    out_path: str,
+    lang_tag: str,
+    vocab_tokens: [str],
+    policy_epoch: int,
+    max_arena_bytes: int,
+    sign_sk: bytes,
+    sign_pk: bytes,
+    rnd32: bytes
+) int ! str {
+    _safe = try sparow_check_safe_source_path(st_path) with "validating TinyASR lang pack source"
+    _safe_b = try sparow_check_safe_source_path(base_sparow_path) with "validating TinyASR base cartridge path"
+    if not _sc_valid_lang_tag(lang_tag) {
+        fail "invalid TinyASR lang_tag (must match [A-Za-z0-9_-] (1..32 chars)): " + lang_tag
+    }
+    base_mm_raw = mmap_readonly(base_sparow_path)
+    defer { _u0 = munmap_bytes(base_mm_raw) }
+    if len(base_mm_raw) < 256 {
+        fail "failed to mmap TinyASR base .sparow for pinning: " + base_sparow_path
+    }
+    base_mm = sanitize(base_mm_raw)
+    bf = sparow_open_bytes(base_mm)
+    if (not bf.valid) or (bf.file_kind != SPAROW_KIND_ASR_BASE()) {
+        fail "invalid TinyASR base .sparow cartridge: " + base_sparow_path
+    }
+    if len(sign_pk) != 1952 {
+        fail "TinyASR lang pack pinning requires valid 1952-byte ML-DSA-65 public key to authenticate base cartridge"
+    }
+    if not bf.verify_mldsa65(sign_pk) {
+        fail "TinyASR base .sparow ML-DSA-65 signature verification failed (refusing to pin tampered/untrusted base!)"
+    }
+    got_hdr_b3 = blake3_bytes(bytes_slice(base_mm, 0, bf.data_offset))
+    if not ct_eq_bytes(got_hdr_b3, bf.header_meta_hash()) {
+        fail "TinyASR base .sparow header_meta_blake3 check failed"
+    }
+    if not bf.verify_all_tensors() {
+        fail "TinyASR base .sparow tensor BLAKE3 verification failed"
+    }
+    pin_hash = bf.content_hash()
+    if len(pin_hash) != 32 { fail "failed to compute TinyASR base content_hash()" }
+
+    mm_raw = mmap_readonly(st_path)
+    defer { _u1 = munmap_bytes(mm_raw) }
+    if len(mm_raw) < 2 { fail "failed to mmap TinyASR safetensors: " + st_path }
+    mm = sanitize(mm_raw)
+    _mag = try _sc_check_magic_safe(mm, st_path, true) with "validating TinyASR magic bytes"
+    if len(mm) < 16 { fail "truncated TinyASR safetensors: " + st_path }
+    hdr_len = _sc_le_u64(mm, 0)
+    if ((hdr_len <= 2) or (hdr_len > 104857600)) or ((len(mm) - 8) < hdr_len) {
+        fail "invalid TinyASR safetensors header length"
+    }
+    hdr_json = str_slice(mm, 8, 8 + hdr_len)
+    data_base = 8 + hdr_len
+    data_rem = len(mm) - data_base
+
+    w = sparow_writer_new(SPAROW_KIND_ASR_LANG_PACK(), SPAROW_ARCH_ZIPFORMER_ASR(), 16384)
+    if not w.set_base_pin(pin_hash) { fail "failed to pin base_model_blake3 hash" }
+    w.set_domain(SPAROW_DOMAIN_AUDIO_ASR(), SPAROW_DFLAG_FAIL_CLOSED() | SPAROW_DFLAG_HAS_CONTRACT())
+    w.set_dims(len(vocab_tokens), 512, 512, 2)
+    if len(vocab_tokens) > 0 {
+        w.set_tokenizer(2, vocab_tokens, 0, 0)
+    }
+    cpay = str_to_bytes("tinyasr.lang_pack.v1|lang=" + lang_tag + "|blank=0|context=2")
+    cblk = try sparow_build_contract(SPAROW_DOMAIN_AUDIO_ASR(), policy_epoch, max_arena_bytes, cpay) with "building TinyASR lang SCNT contract"
+    w.set_contract(cblk)
+
+    n = len(hdr_json)
+    p = _sc_skip_ws(hdr_json, 0)
+    if (p >= n) or (str_byte(hdr_json, p) != 123) { fail "TinyASR safetensors header is not a JSON object" }
+    p += 1
+    ids = ints_new(3)
+    meta = ints_new(8)
+    converted = 0
+    for p < n {
+        p = _sc_skip_ws(hdr_json, p)
+        if (p >= n) or (str_byte(hdr_json, p) == 125) { break }
+        ke = _sc_read_jstr_end(hdr_json, p)
+        if ke < 0 { fail "malformed TinyASR safetensors key" }
+        tname = str_slice(hdr_json, p + 1, ke - 1)
+        p = _sc_skip_ws(hdr_json, ke)
+        if (p >= n) or (str_byte(hdr_json, p) != 58) { fail "malformed TinyASR safetensors colon" }
+        p += 1
+        p = _sc_skip_ws(hdr_json, p)
+        ve = _sc_skip_jval(hdr_json, p)
+        if (ve < 0) or (ve <= p) { fail "malformed TinyASR safetensors value" }
+        if tname != "__metadata__" {
+            entry_s = str_slice(hdr_json, p, ve)
+            if not _sc_parse_st_entry_nd(entry_s, meta) {
+                fail "malformed TinyASR tensor metadata: " + tname
+            }
+            if not _sc_validate_st_bounds_nd(meta, data_rem) {
+                fail "invalid TinyASR tensor bounds: " + tname
+            }
+            kind_r = sparow_route_tinyasr_tensor(tname, ids)
+            if kind_r < 0 {
+                fail "unrecognized non-training TinyASR tensor name (fail-closed): " + tname
+            }
+            if kind_r == 2 {
+                raw_t = bytes_slice(mm, data_base + meta[6], data_base + meta[7])
+                ai = w.add_tensor_nd_raw(ids[0], ids[1], ids[2], meta[0], meta[1], meta[2], meta[3], meta[4], meta[5], raw_t)
+                if ai < 0 { fail "failed to pack TinyASR lang tensor: " + tname }
+                converted += 1
+            }
+        }
+        p = _sc_skip_ws(hdr_json, ve)
+        if (p < n) and (str_byte(hdr_json, p) == 44) { p += 1 }
+    }
+    if converted == 0 {
+        fail "no TinyASR language pack tensors found in safetensors file"
+    }
+    packed = try _sc_pack_signed_or_unsigned(w, sign_sk, sign_pk, rnd32) with "packing TinyASR lang pack .sparow v2.0"
+    _wp = try sparow_pack_file(out_path, packed) with "writing TinyASR lang pack .sparow v2.0"
+    return converted
+}
+
+# -----------------------------------------------------------------------------
+# 7. Multi-Shard SafeTensors -> `.sparow` v2.1 Streaming Shard Ingester
+#    Maps ONE shard at a time (immediate munmap per shard), rejects duplicate
+#    tensor names across shards, and routes both standard and custom N-D tensors.
+# -----------------------------------------------------------------------------
+
+record _ScShardCtx {
+    wr: SparowWriter
+    seen_buf: bytes
+    seen_off: [int]
+    seen_len: [int]
+    seen_ht: [int]
+    seen_ht_cap: int
+    seen_cnt: int
+    role_keys: [int]
+    role_ht: [int]
+    role_ht_cap: int
+    role_cnt: int
+    max_layer: int
+    added: int
+}
+
+fn _sc_hash_str31(s: str) int {
+    dig = blake3_bytes(str_to_bytes(s))
+    return _sw_load_u32(dig, 0) & 0x7FFFFFFF
+}
+
+fn _sc_hash_buf31(buf: bytes, off: int, nl: int) int {
+    dig = blake3_bytes(bytes_view(buf, off, off + nl))
+    return _sw_load_u32(dig, 0) & 0x7FFFFFFF
+}
+
+pure fn _sc_pack_role_key(lid: int, rid: int, eid: int) int {
+    return (((lid & 0xFFFF) << 32) | ((rid & 0xFFFF) << 16)) | (eid & 0xFFFF)
+}
+
+fn _sc_hash_role31(key: int) int {
+    kb = bytes_new(6)
+    bytes_push(kb, key & 255)
+    bytes_push(kb, (key >> 8) & 255)
+    bytes_push(kb, (key >> 16) & 255)
+    bytes_push(kb, (key >> 24) & 255)
+    bytes_push(kb, (key >> 32) & 255)
+    bytes_push(kb, (key >> 40) & 255)
+    dig = blake3_bytes(kb)
+    return _sw_load_u32(dig, 0) & 0x7FFFFFFF
+}
+
+fn _sc_seen_has_ht(buf: bytes, offs: [int], lens: [int], ht: [int], cap: int, name: str) bool {
+    nl = len(name)
+    mask = cap - 1
+    slot = _sc_hash_str31(name) & mask
+    for _step in 0..cap {
+        cur = ht[slot]
+        if cur < 0 { return false }
+        if lens[cur] == nl {
+            bo = offs[cur]
+            same = true
+            for k in 0..nl {
+                if bytes_get(buf, bo + k) != str_byte(name, k) {
+                    same = false
+                    break
+                }
+            }
+            if same { return true }
+        }
+        slot = (slot + 1) & mask
+    }
+    return false
+}
+
+fn _sc_role_has_ht(rkeys: [int], rht: [int], cap: int, key: int) bool {
+    mask = cap - 1
+    slot = _sc_hash_role31(key) & mask
+    for _step in 0..cap {
+        cur = rht[slot]
+        if cur < 0 { return false }
+        if rkeys[cur] == key { return true }
+        slot = (slot + 1) & mask
+    }
+    return false
+}
+
+fn _sc_rehash_seen(sbuf: bytes, soff: [int], slen: [int], scnt: int, ncap: int)[int] {
+    nht = ints_new(ncap)
+    for hi in 0..ncap { ints_set(nht, hi, -1) }
+    nmask = ncap - 1
+    for ei in 0..scnt {
+        es = _sc_hash_buf31(sbuf, soff[ei], slen[ei]) & nmask
+        for _st in 0..ncap {
+            if nht[es] < 0 {
+                ints_set(nht, es, ei)
+                break
+            }
+            es = (es + 1) & nmask
+        }
+    }
+    return nht
+}
+
+fn _sc_rehash_roles(rkeys: [int], rcnt: int, nrcap: int)[int] {
+    nrht = ints_new(nrcap)
+    for hi in 0..nrcap { ints_set(nrht, hi, -1) }
+    nrmask = nrcap - 1
+    for ri in 0..rcnt {
+        rk = rkeys[ri]
+        rs = _sc_hash_role31(rk) & nrmask
+        for _st in 0..nrcap {
+            if nrht[rs] < 0 {
+                ints_set(nrht, rs, ri)
+                break
+            }
+            rs = (rs + 1) & nrmask
+        }
+    }
+    return nrht
+}
+
+fn _sc_ingest_st_shard(st_path: str, target_dtype: int, ctx_in: _ScShardCtx) _ScShardCtx ! str {
+    ctx = ctx_in
+    wr = ctx.wr
+    sbuf = ctx.seen_buf
+    soff = ctx.seen_off
+    slen = ctx.seen_len
+    sht = ctx.seen_ht
+    scap = ctx.seen_ht_cap
+    scnt = ctx.seen_cnt
+    rkeys = ctx.role_keys
+    rht = ctx.role_ht
+    rcap = ctx.role_ht_cap
+    rcnt = ctx.role_cnt
+    mlay = ctx.max_layer
+    if target_dtype >= 0 {
+        is_q_target = ((target_dtype == SPAROW_DTYPE_Q8_0()) or (target_dtype == SPAROW_DTYPE_Q4_0())) or ((target_dtype == SPAROW_DTYPE_Q4_K()) or (target_dtype == SPAROW_DTYPE_TQ1_58()))
+        if is_q_target and _sc_ends_with_ci(_sc_trim_end(st_path), ".dequantized.safetensors") {
+            fail "refused double-quantization of pre-dequantized shard: " + st_path
+        }
+    }
+    _safe = try sparow_check_safe_source_path(st_path) with "validating safetensors shard source"
+    mm_raw = mmap_readonly(st_path)
+    defer { _u = munmap_bytes(mm_raw) }
+    if len(mm_raw) < 2 {
+        fail "failed to mmap safetensors shard (missing or truncated): " + st_path
+    }
+    mm = sanitize(mm_raw)
+    _mag = try _sc_check_magic_safe(mm, st_path, true) with "validating safetensors shard magic bytes"
+    if len(mm) < 16 {
+        fail "failed to mmap safetensors shard (truncated header): " + st_path
+    }
+    hdr_len = _sc_le_u64(mm, 0)
+    if ((hdr_len <= 2) or (hdr_len > 104857600)) or ((len(mm) - 8) < hdr_len) {
+        fail "invalid safetensors shard JSON header length: " + st_path
+    }
+    hdr_json = str_slice(mm, 8, 8 + hdr_len)
+    if target_dtype >= 0 {
+        is_qt2 = ((target_dtype == SPAROW_DTYPE_Q8_0()) or (target_dtype == SPAROW_DTYPE_Q4_0())) or ((target_dtype == SPAROW_DTYPE_Q4_K()) or (target_dtype == SPAROW_DTYPE_TQ1_58()))
+        if is_qt2 and (_sc_has_ci(hdr_json, "\"dequantized\"") or _sc_has_ci(hdr_json, "\\u0064equantized")) {
+            fail "refused double-quantization of shard marked dequantized in __metadata__: " + st_path
+        }
+    }
+    data_base = 8 + hdr_len
+    data_rem = len(mm) - data_base
+
+    n = len(hdr_json)
+    p = _sc_skip_ws(hdr_json, 0)
+    if (p >= n) or (str_byte(hdr_json, p) != 123) {
+        fail "safetensors shard header is not a JSON object: " + st_path
+    }
+    p += 1
+    ids = ints_new(3)
+    meta = ints_new(5)
+    meta_nd = ints_new(8)
+    added = 0
+    for p < n {
+        p = _sc_skip_ws(hdr_json, p)
+        if (p >= n) or (str_byte(hdr_json, p) == 125) { break }
+        ke = _sc_read_jstr_end(hdr_json, p)
+        if ke < 0 { fail "malformed safetensors shard header key" }
+        tname = str_slice(hdr_json, p + 1, ke - 1)
+        if _sc_tname_has_escape(tname) {
+            fail "rejected escaped or control-char safetensors shard key: " + tname
+        }
+        p = _sc_skip_ws(hdr_json, ke)
+        if (p >= n) or (str_byte(hdr_json, p) != 58) { fail "malformed safetensors shard header colon" }
+        p += 1
+        p = _sc_skip_ws(hdr_json, p)
+        ve = _sc_skip_jval(hdr_json, p)
+        if (ve < 0) or (ve <= p) { fail "malformed safetensors shard header value" }
+        if tname != "__metadata__" {
+            if _sc_seen_has_ht(sbuf, soff, slen, sht, scap, tname) {
+                fail "duplicate tensor name across safetensors shards: " + tname
+            }
+            cur_bo = len(sbuf)
+            bytes_push_str(sbuf, tname)
+            push(soff, cur_bo)
+            push(slen, len(tname))
+            if ((scnt + 1) * 2) >= scap {
+                ncap = scap * 2
+                sht = _sc_rehash_seen(sbuf, soff, slen, scnt, ncap)
+                scap = ncap
+            }
+            smask = scap - 1
+            ins_s = _sc_hash_str31(tname) & smask
+            for _st in 0..scap {
+                if sht[ins_s] < 0 {
+                    ints_set(sht, ins_s, scnt)
+                    break
+                }
+                ins_s = (ins_s + 1) & smask
+            }
+            scnt += 1
+            entry_s = str_slice(hdr_json, p, ve)
+            if not _sc_parse_st_entry(entry_s, meta) {
+                if not _sc_parse_st_entry_nd(entry_s, meta_nd) {
+                    fail "malformed safetensors shard tensor metadata: " + tname
+                }
+                if not _sc_validate_st_bounds_nd(meta_nd, data_rem) {
+                    fail "invalid safetensors shard tensor bounds: " + tname
+                }
+                src_dt_nd = meta_nd[0]
+                if (target_dtype >= 0) and (target_dtype != src_dt_nd) {
+                    fail "3D/4D custom shard tensor re-quantization unsupported: " + tname
+                }
+                raw_nd = bytes_slice(mm, data_base + meta_nd[6], data_base + meta_nd[7])
+                ai_nd = wr.add_custom_tensor_nd_raw(tname, src_dt_nd, meta_nd[1], meta_nd[2], meta_nd[3], meta_nd[4], meta_nd[5], raw_nd)
+                if ai_nd < 0 { fail "failed to append custom N-D shard payload: " + tname }
+                added += 1
+            } else {
+                if not _sc_validate_st_bounds(meta, data_rem) {
+                    fail "invalid safetensors shard tensor shape or data_offsets: " + tname
+                }
+                src_dt = meta[0]
+                rows = meta[1]
+                cols = meta[2]
+                off_lo = meta[3]
+                off_hi = meta[4]
+                out_dt = src_dt
+                if target_dtype >= 0 { out_dt = target_dtype }
+                if sparow_route_tensor_name(tname, ids) {
+                    rkey = _sc_pack_role_key(ids[0], ids[1], ids[2])
+                    if _sc_role_has_ht(rkeys, rht, rcap, rkey) {
+                        fail "duplicate standard tensor role across safetensors shards: " + tname
+                    }
+                    push(rkeys, rkey)
+                    if ((rcnt + 1) * 2) >= rcap {
+                        nrcap = rcap * 2
+                        rht = _sc_rehash_roles(rkeys, rcnt, nrcap)
+                        rcap = nrcap
+                    }
+                    rmask = rcap - 1
+                    rins = _sc_hash_role31(rkey) & rmask
+                    for _st in 0..rcap {
+                        if rht[rins] < 0 {
+                            ints_set(rht, rins, rcnt)
+                            break
+                        }
+                        rins = (rins + 1) & rmask
+                    }
+                    rcnt += 1
+                    if ids[0] > mlay { mlay = ids[0] }
+                    if out_dt == src_dt {
+                        raw_t = bytes_slice(mm, data_base + off_lo, data_base + off_hi)
+                        ai = wr.add_tensor_raw(ids[0], ids[1], ids[2], src_dt, rows, cols, raw_t)
+                        if ai < 0 { fail "failed to append raw shard payload: " + tname }
+                    } else {
+                        t = _sc_load_tensor_from_mmap(mm, data_base + off_lo, src_dt, rows, cols)
+                        ai = wr.add_tensor(ids[0], ids[1], ids[2], out_dt, t)
+                        tensor_free(t)
+                        if ai < 0 { fail "failed to encode shard payload: " + tname }
+                    }
+                    added += 1
+                } else {
+                    if out_dt == src_dt {
+                        raw_t = bytes_slice(mm, data_base + off_lo, data_base + off_hi)
+                        ai = wr.add_custom_tensor_raw(tname, src_dt, rows, cols, raw_t)
+                        if ai < 0 { fail "failed to append custom shard payload: " + tname }
+                    } else {
+                        t = _sc_load_tensor_from_mmap(mm, data_base + off_lo, src_dt, rows, cols)
+                        ai = wr.add_custom_tensor(tname, out_dt, t)
+                        tensor_free(t)
+                        if ai < 0 { fail "failed to encode custom shard payload: " + tname }
+                    }
+                    added += 1
+                }
+            }
+        }
+        p = _sc_skip_ws(hdr_json, ve)
+        if (p < n) and (str_byte(hdr_json, p) == 44) { p += 1 }
+    }
+    return _ScShardCtx(
+        wr: wr,
+        seen_buf: sbuf,
+        seen_off: soff,
+        seen_len: slen,
+        seen_ht: sht,
+        seen_ht_cap: scap,
+        seen_cnt: scnt,
+        role_keys: rkeys,
+        role_ht: rht,
+        role_ht_cap: rcap,
+        role_cnt: rcnt,
+        max_layer: mlay,
+        added: added
+    )
+}
+
+fn sparow_convert_safetensors_sharded(st_paths: [str], out_path: str, target_dtype: int, sign_sk: bytes, sign_pk: bytes, rnd32: bytes) int ! str {
+    nshards = len(st_paths)
+    if (nshards <= 0) or (nshards > 256) {
+        fail "sparow_convert_safetensors_sharded: expected 1..256 shard paths"
+    }
+    _so = try _sc_check_safe_out_path(out_path) with "validating sharded output path"
+    for si in 0..nshards {
+        if st_paths[si] == out_path {
+            fail "refused in-place overwrite where out_path matches shard path: " + out_path
+        }
+    }
+    if target_dtype >= 0 {
+        if sparow_tensor_expected_bytes(target_dtype, 1, 1) <= 0 {
+            fail "unsupported target_dtype for sharded safetensors conversion"
+        }
+    }
+    init_sht = ints_new(128)
+    init_rht = ints_new(128)
+    for hi in 0..128 {
+        ints_set(init_sht, hi, -1)
+        ints_set(init_rht, hi, -1)
+    }
+    ctx = _ScShardCtx(
+        wr: sparow_writer_new(SPAROW_KIND_BASE(), SPAROW_ARCH_DENSE(), 16384),
+        seen_buf: bytes_new(1024),
+        seen_off: seq_new(64),
+        seen_len: seq_new(64),
+        seen_ht: init_sht,
+        seen_ht_cap: 128,
+        seen_cnt: 0,
+        role_keys: seq_new(64),
+        role_ht: init_rht,
+        role_ht_cap: 128,
+        role_cnt: 0,
+        max_layer: -1,
+        added: 0
+    )
+    total_conv = 0
+    for si in 0..nshards {
+        ctx = try _sc_ingest_st_shard(st_paths[si], target_dtype, ctx) with "ingesting safetensors shard"
+        total_conv += ctx.added
+    }
+    if total_conv == 0 {
+        fail "no tensors found across safetensors shards"
+    }
+    w = ctx.wr
+    if ctx.max_layer >= 0 {
+        w.set_layers(ctx.max_layer + 1, 1, 1, 1)
+    }
+    packed = try _sc_pack_signed_or_unsigned(w, sign_sk, sign_pk, rnd32) with "packing sharded safetensors .sparow v2.1"
+    _wp = try sparow_pack_file(out_path, packed) with "writing sharded safetensors .sparow v2.1"
+    return total_conv
+}

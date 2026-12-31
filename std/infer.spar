@@ -1,0 +1,3070 @@
+# std/infer.spar — Unified Local Transformer Inference, `.sparow` v2.1 Lazy Runner & SDFA/Sampling Facade
+# Architecture (2 clean layers, zero duplication):
+#   - Low-level compute engine: `std/infer_kernels` (`f32` NEON/AVX2 SIMD activations, tiled prefill GEMM,
+#     Q8_0/Q4_K/TQ1.58 multi-core matvec, GQA/sliding-window FlashAttention, paged Q8 KV, BPE, sampler).
+#   - High-level runtime facade (this module): `LayerWeightsF32` / `InferKvCacheF32` (backed by
+#     `SparowLazyVerifier` sub-ms cold-start `.sparow` v2.1), `infer_transformer_prefill_f32` (batched
+#     GEMM), `infer_transformer_block_f32`, BPE encode/decode, SDFA-constrained sampling, plus
+#     legacy `Tensor` (`f64`) compatibility wrappers.
+#   - Accelerator boundary: Core stdlib is 100% Zero-C / `--sandbox` CPU-first (NEON/SDOT/AVX2/FMA).
+#     GPU/NPU backends (Metal/CUDA/Vulkan) are strictly opt-in outside `std/infer` (`0 B` core bloat).
+#
+# Import with: `use std/infer allow alloc`
+
+allow alloc
+
+use std/math
+use std/sparow_ro allow alloc
+use std/infer_kernels as ik allow alloc
+
+# -----------------------------------------------------------------------------
+# 1. Pure Zero-C Elementary Math Facade (delegates directly to `std/math`)
+# -----------------------------------------------------------------------------
+
+pure fn infer_sqrt(x: float) float {
+    if x != x { return math_nan() }
+    if x <= 0.0 { return 0.0 }
+    if (x - x) != 0.0 { return x }
+    return math_sqrt(x)
+}
+
+pure fn infer_exp(x: float) float {
+    if x != x { return math_nan() }
+    if x > 700.0 { return 1000000000.0 * 1000000000.0 }
+    if x < -700.0 { return 0.0 }
+    return math_exp(x)
+}
+
+pure fn infer_ln(x: float) float {
+    if x != x { return math_nan() }
+    if x <= 0.0 { return -1000000000.0 }
+    if (x - x) != 0.0 { return x }
+    return math_ln(x)
+}
+
+pure fn infer_pow(base: float, exponent: float) float {
+    if exponent == 0.0 { return 1.0 }
+    if base <= 0.0 { return 0.0 }
+    return math_exp(exponent * math_ln(base))
+}
+
+pure fn infer_sin(x: float) float {
+    return math_sin(x)
+}
+
+pure fn infer_cos(x: float) float {
+    return math_cos(x)
+}
+
+# -----------------------------------------------------------------------------
+# 2. Universal Minimalist Transformer Ops (`Tensor`-Backed)
+# -----------------------------------------------------------------------------
+
+fn infer_rmsnorm(x: Tensor, w: Tensor, eps: float) Tensor {
+    rows = tensor_rows(x)
+    cols = tensor_cols(x)
+    out = tensor_zeros(rows, cols)
+    if cols <= 0 { return out }
+    fcols = cols as float
+    inv_cols = 1.0 / fcols
+    eps_bad = (eps != eps) or ((eps - eps) != 0.0)
+    sqrt_eps = 0.0
+    if (not eps_bad) and (eps > 0.0) { sqrt_eps = f64_sqrt(eps) }
+    for r in 0..rows {
+        if (not eps_bad) and (eps >= 0.0) {
+            ss0 = tensor_dot_row(x, r, x, r)
+            if ((ss0 - ss0) == 0.0) and (ss0 > 0.000000000000001) {
+                ms = (ss0 * inv_cols) + eps
+                if (ms > 0.0) and ((ms - ms) == 0.0) {
+                    inv_rms = 1.0 / f64_sqrt(ms)
+                    if (inv_rms > 0.0) and ((inv_rms - inv_rms) == 0.0) {
+                        for c in 0..cols {
+                            tensor_set(out, r, c, (tensor_get(x, r, c) * inv_rms) * tensor_get(w, 0, c))
+                        }
+                        continue
+                    }
+                }
+            }
+        }
+        max_abs = 0.0
+        bad = eps_bad
+        if not bad {
+            for c in 0..cols {
+                v = tensor_get(x, r, c)
+                if (v != v) or ((v - v) != 0.0) {
+                    bad = true
+                    break
+                }
+                av = f64_abs(v)
+                if av > max_abs { max_abs = av }
+            }
+        }
+        if bad {
+            z = 0.0
+            nan_v = z / z
+            for c in 0..cols {
+                tensor_set(out, r, c, nan_v)
+            }
+            continue
+        }
+        if max_abs == 0.0 { continue }
+        m = max_abs
+        if sqrt_eps > m { m = sqrt_eps }
+        ss = 0.0
+        for c in 0..cols {
+            sv = tensor_get(x, r, c) / m
+            ss = ss + (sv * sv)
+        }
+        es = sqrt_eps / m
+        denom = f64_sqrt((ss * inv_cols) + (es * es))
+        if (denom <= 0.0) or (denom != denom) {
+            z = 0.0
+            nan_v = z / z
+            for c in 0..cols {
+                tensor_set(out, r, c, nan_v)
+            }
+            continue
+        }
+        for c in 0..cols {
+            normed = (tensor_get(x, r, c) / m) / denom
+            tensor_set(out, r, c, normed * tensor_get(w, 0, c))
+        }
+    }
+    return out
+}
+
+fn infer_silu(x: Tensor) Tensor {
+    rows = tensor_rows(x)
+    cols = tensor_cols(x)
+    out = tensor_zeros(rows, cols)
+    for r in 0..rows {
+        for c in 0..cols {
+            tensor_set(out, r, c, ik.infer_silu(tensor_get(x, r, c)))
+        }
+    }
+    return out
+}
+
+fn infer_softmax(x: Tensor) Tensor {
+    rows = tensor_rows(x)
+    cols = tensor_cols(x)
+    out = tensor_zeros(rows, cols)
+    for r in 0..rows {
+        max_v = tensor_get(x, r, 0)
+        for c in 1..cols {
+            v = tensor_get(x, r, c)
+            if v > max_v { max_v = v }
+        }
+        sum_e = 0.0
+        for c in 0..cols {
+            ev = infer_exp(tensor_get(x, r, c) - max_v)
+            tensor_set(out, r, c, ev)
+            sum_e = sum_e + ev
+        }
+        inv_sum = 1.0
+        if sum_e > 0.0 { inv_sum = 1.0 / sum_e }
+        for c in 0..cols {
+            tensor_set(out, r, c, tensor_get(out, r, c) * inv_sum)
+        }
+    }
+    return out
+}
+
+fn infer_rope_apply(q: Tensor, pos: int, head_dim: int, theta: float) {
+    if head_dim < 2 { return }
+    rows = tensor_rows(q)
+    cols = tensor_cols(q)
+    half = head_dim / 2
+    fpos = pos as float
+    fhd = head_dim as float
+    # Precompute cos/sin table for each pair i in 0..half
+    cos_t: [float] = seq_new(half)
+    sin_t: [float] = seq_new(half)
+    for i in 0..half {
+        exp_arg = ((2 * i) as float) / fhd
+        freq = 1.0 / infer_pow(theta, exp_arg)
+        ang = fpos * freq
+        push(cos_t, infer_cos(ang))
+        push(sin_t, infer_sin(ang))
+    }
+    nheads = cols / head_dim
+    for r in 0..rows {
+        for h in 0..nheads {
+            base = h * head_dim
+            for i in 0..half {
+                i0 = base + (2 * i)
+                i1 = i0 + 1
+                x0 = tensor_get(q, r, i0)
+                x1 = tensor_get(q, r, i1)
+                cv = cos_t[i]
+                sv = sin_t[i]
+                tensor_set(q, r, i0, (x0 * cv) - (x1 * sv))
+                tensor_set(q, r, i1, (x0 * sv) + (x1 * cv))
+            }
+        }
+    }
+}
+
+# Row-major linear projection: x is (B, in_dim), w is (out_dim, in_dim) -> (B, out_dim)
+fn infer_linear(x: Tensor, w: Tensor) Tensor {
+    rows = tensor_rows(x)
+    in_dim = tensor_cols(x)
+    out_dim = tensor_rows(w)
+    out = tensor_zeros(rows, out_dim)
+    if tensor_cols(w) == in_dim {
+        for r in 0..rows {
+            for o in 0..out_dim {
+                tensor_set(out, r, o, tensor_dot_row(x, r, w, o))
+            }
+        }
+        return out
+    }
+    for r in 0..rows {
+        for o in 0..out_dim {
+            acc = 0.0
+            for k in 0..in_dim {
+                acc = acc + (tensor_get(x, r, k) * tensor_get(w, o, k))
+            }
+            tensor_set(out, r, o, acc)
+        }
+    }
+    return out
+}
+
+fn infer_argmax(logits: Tensor) int {
+    cols = tensor_cols(logits)
+    if cols <= 0 { return -1 }
+    best_i = 0
+    best_v = tensor_get(logits, 0, 0)
+    if best_v != best_v { return -1 }
+    for c in 1..cols {
+        v = tensor_get(logits, 0, c)
+        if v != v { return -1 }
+        if v > best_v {
+            best_v = v
+            best_i = c
+        }
+    }
+    return best_i
+}
+
+# Fail-closed DFA-constrained argmax: skips disallowed tokens without sentinel logits,
+# rejects NaN with -1, and returns -1 if zero tokens are permitted by `sf` at `state`.
+fn infer_argmax_dfa(logits: Tensor, sf: SparowFile, state: int) int {
+    cols = tensor_cols(logits)
+    if (cols <= 0) or ((not sf.valid) or (not sf.has_dfa())) { return -1 }
+    best_i = -1
+    best_v = 0.0
+    for tid in 0..cols {
+        if not sf.dfa_allows(state, tid) { continue }
+        v = tensor_get(logits, 0, tid)
+        if v != v { return -1 }
+        if (best_i < 0) or (v > best_v) {
+            best_i = tid
+            best_v = v
+        }
+    }
+    return best_i
+}
+
+# -----------------------------------------------------------------------------
+# 3. Quantized Block Kernels: Q8_0 and Q4_0 Quantize & Fused Matvec
+# -----------------------------------------------------------------------------
+
+pure fn _inf_round_clamp(v: float, lo: int, hi: int) int {
+    r = 0
+    if v >= 0.0 {
+        r = (v + 0.5) as int
+    } else {
+        r = (v - 0.5) as int
+    }
+    if r < lo { return lo }
+    if r > hi { return hi }
+    return r
+}
+
+fn _inf_write_byte(buf: bytes, idx: int, v: int) {
+    if idx < len(buf) {
+        bytes_set(buf, idx, v & 255)
+    } else {
+        for len(buf) < idx { bytes_push(buf, 0) }
+        bytes_push(buf, v & 255)
+    }
+}
+
+fn _inf_scale_set(scales: Tensor, r: int, b: int, bpr: int, v: float) {
+    if tensor_rows(scales) > 1 {
+        tensor_set(scales, r, b, v)
+    } else {
+        tensor_set(scales, 0, (r * bpr) + b, v)
+    }
+}
+
+fn _inf_scale_get(scales: Tensor, r: int, b: int, bpr: int) float {
+    if tensor_rows(scales) > 1 {
+        return tensor_get(scales, r, b)
+    }
+    return tensor_get(scales, 0, (r * bpr) + b)
+}
+
+fn q8_0_quantize(src: Tensor, out_q: bytes, out_scales: Tensor) {
+    rows = tensor_rows(src)
+    cols = tensor_cols(src)
+    bpr = (cols + 31) / 32
+    for r in 0..rows {
+        for b in 0..bpr {
+            amax = 0.0
+            for j in 0..32 {
+                c = (b * 32) + j
+                if c >= cols { break }
+                av = abs(tensor_get(src, r, c))
+                if av > amax { amax = av }
+            }
+            scale = amax / 127.0
+            inv_s = 0.0
+            if amax > 0.0 { inv_s = 127.0 / amax }
+            _inf_scale_set(out_scales, r, b, bpr, scale)
+            qbase = ((r * bpr) + b) * 32
+            for j in 0..32 {
+                c = (b * 32) + j
+                qb = 0
+                if c < cols {
+                    qb = _inf_round_clamp(tensor_get(src, r, c) * inv_s, -127, 127) & 255
+                }
+                _inf_write_byte(out_q, qbase + j, qb)
+            }
+        }
+    }
+}
+
+fn q8_0_matvec(w_q: bytes, w_scales: Tensor, x: Tensor, rows: int, cols: int) Tensor {
+    out = tensor_zeros(1, rows)
+    bpr = (cols + 31) / 32
+    for r in 0..rows {
+        acc = 0.0
+        for b in 0..bpr {
+            scale = _inf_scale_get(w_scales, r, b, bpr)
+            blk_acc = 0.0
+            qbase = ((r * bpr) + b) * 32
+            for j in 0..32 {
+                c = (b * 32) + j
+                if c >= cols { break }
+                qb = bytes_get(w_q, qbase + j)
+                q = qb
+                if q >= 128 { q = q - 256 }
+                blk_acc = blk_acc + ((q as float) * tensor_get(x, 0, c))
+            }
+            acc = acc + (blk_acc * scale)
+        }
+        tensor_set(out, 0, r, acc)
+    }
+    return out
+}
+
+fn q4_0_quantize(src: Tensor, out_q: bytes, out_scales: Tensor) {
+    rows = tensor_rows(src)
+    cols = tensor_cols(src)
+    bpr = (cols + 31) / 32
+    for r in 0..rows {
+        for b in 0..bpr {
+            amax = 0.0
+            for j in 0..32 {
+                c = (b * 32) + j
+                if c >= cols { break }
+                av = abs(tensor_get(src, r, c))
+                if av > amax { amax = av }
+            }
+            scale = amax / 7.0
+            inv_s = 0.0
+            if amax > 0.0 { inv_s = 7.0 / amax }
+            _inf_scale_set(out_scales, r, b, bpr, scale)
+            qbase = ((r * bpr) + b) * 16
+            for p in 0..16 {
+                c0 = (b * 32) + p
+                c1 = c0 + 16
+                q0 = 0
+                q1 = 0
+                if c0 < cols {
+                    q0 = _inf_round_clamp(tensor_get(src, r, c0) * inv_s, -8, 7)
+                }
+                if c1 < cols {
+                    q1 = _inf_round_clamp(tensor_get(src, r, c1) * inv_s, -8, 7)
+                }
+                u0 = (q0 + 8) & 15
+                u1 = (q1 + 8) & 15
+                _inf_write_byte(out_q, qbase + p, u0 | (u1 << 4))
+            }
+        }
+    }
+}
+
+fn q4_0_matvec(w_q: bytes, w_scales: Tensor, x: Tensor, rows: int, cols: int) Tensor {
+    out = tensor_zeros(1, rows)
+    bpr = (cols + 31) / 32
+    for r in 0..rows {
+        acc = 0.0
+        for b in 0..bpr {
+            scale = _inf_scale_get(w_scales, r, b, bpr)
+            blk_acc = 0.0
+            qbase = ((r * bpr) + b) * 16
+            for p in 0..16 {
+                c0 = (b * 32) + p
+                if c0 >= cols { break }
+                packed = bytes_get(w_q, qbase + p)
+                q0 = (packed & 15) - 8
+                blk_acc = blk_acc + ((q0 as float) * tensor_get(x, 0, c0))
+                c1 = c0 + 16
+                if c1 < cols {
+                    q1 = ((packed >> 4) & 15) - 8
+                    blk_acc = blk_acc + ((q1 as float) * tensor_get(x, 0, c1))
+                }
+            }
+            acc = acc + (blk_acc * scale)
+        }
+        tensor_set(out, 0, r, acc)
+    }
+    return out
+}
+
+# -----------------------------------------------------------------------------
+# 4. LoRA Adapter Fusion: y += scale * (x @ A) @ B
+# -----------------------------------------------------------------------------
+
+fn infer_lora_add(base_out: Tensor, x: Tensor, lora_a: Tensor, lora_b: Tensor, scale: float) {
+    # Supports x: (B, in_dim), lora_a: (in_dim, r), lora_b: (r, out_dim)
+    # Also gracefully handles transposed lora_a: (r, in_dim) / lora_b: (out_dim, r)
+    batch = tensor_rows(x)
+    in_dim = tensor_cols(x)
+    out_dim = tensor_cols(base_out)
+
+    h = tensor_zeros(1, 1)
+    if tensor_rows(lora_a) == in_dim {
+        tensor_free(h)
+        h = x @lora_a
+    } else {
+        tensor_free(h)
+        h = infer_linear(x, lora_a)
+    }
+    rdim = tensor_cols(h)
+    delta = tensor_zeros(1, 1)
+    if tensor_rows(lora_b) == rdim {
+        tensor_free(delta)
+        delta = h @lora_b
+    } else {
+        tensor_free(delta)
+        delta = infer_linear(h, lora_b)
+    }
+    for b in 0..batch {
+        for j in 0..out_dim {
+            cur = tensor_get(base_out, b, j)
+            tensor_set(base_out, b, j, cur + (scale * tensor_get(delta, b, j)))
+        }
+    }
+    tensor_free(h)
+    tensor_free(delta)
+}
+
+# -----------------------------------------------------------------------------
+# 5. Causal KV-Cache Attention & End-to-End Transformer Block
+# -----------------------------------------------------------------------------
+
+fn infer_attention_step(q: Tensor, k_cache: Tensor, v_cache: Tensor, seq_len: int, head_dim: int) Tensor {
+    q_dim = tensor_cols(q)
+    kv_dim = tensor_cols(k_cache)
+    out = tensor_zeros(1, q_dim)
+    if (seq_len <= 0) or (head_dim <= 0) { return out }
+    num_heads = q_dim / head_dim
+    num_kv_heads = kv_dim / head_dim
+    if num_kv_heads <= 0 { num_kv_heads = 1 }
+    heads_per_kv = num_heads / num_kv_heads
+    if heads_per_kv <= 0 { heads_per_kv = 1 }
+    inv_sqrt_d = 1.0 / f64_sqrt(head_dim as float)
+    scores: [float] = seq_new(seq_len)
+    for t in 0..seq_len {
+        push(scores, 0.0)
+    }
+
+    for h in 0..num_heads {
+        kv_h = h / heads_per_kv
+        q_off = h * head_dim
+        kv_off = kv_h * head_dim
+
+        max_v = 0.0
+        for t in 0..seq_len {
+            dot = 0.0
+            for d in 0..head_dim {
+                dot = dot + (tensor_get(q, 0, q_off + d) * tensor_get(k_cache, t, kv_off + d))
+            }
+            sc = dot * inv_sqrt_d
+            scores[t] = sc
+            if (t == 0) or (sc > max_v) { max_v = sc }
+        }
+        sum_e = 0.0
+        for t in 0..seq_len {
+            ev = infer_exp(scores[t] - max_v)
+            scores[t] = ev
+            sum_e = sum_e + ev
+        }
+        inv_sum = 1.0
+        if sum_e > 0.0 { inv_sum = 1.0 / sum_e }
+        for t in 0..seq_len {
+            scores[t] = scores[t] * inv_sum
+        }
+        for d in 0..head_dim {
+            acc = 0.0
+            for t in 0..seq_len {
+                acc = acc + (scores[t] * tensor_get(v_cache, t, kv_off + d))
+            }
+            tensor_set(out, 0, q_off + d, acc)
+        }
+    }
+    return out
+}
+
+record InferKvCache {
+    k_cache: Tensor
+    v_cache: Tensor
+    max_seq: int
+    kv_dim: int
+    seq_len: int
+
+    fn init(ms: int, kvd: int) {
+        max_seq = ms
+        kv_dim = kvd
+        seq_len = 0
+        k_cache = tensor_zeros(ms, kvd)
+        v_cache = tensor_zeros(ms, kvd)
+    }
+
+    fn append(k: Tensor, v: Tensor) int {
+        if seq_len >= max_seq { return seq_len }
+        pos = seq_len
+        for d in 0..kv_dim {
+            tensor_set(k_cache, pos, d, tensor_get(k, 0, d))
+            tensor_set(v_cache, pos, d, tensor_get(v, 0, d))
+        }
+        seq_len += 1
+        return seq_len
+    }
+
+    fn reset() {
+        seq_len = 0
+    }
+
+    fn destroy() {
+        tensor_free(k_cache)
+        tensor_free(v_cache)
+    }
+}
+
+record LayerWeights {
+    attn_norm: Tensor
+    wq: Tensor
+    wk: Tensor
+    wv: Tensor
+    wo: Tensor
+    ffn_norm: Tensor
+    w_gate: Tensor
+    w_up: Tensor
+    w_down: Tensor
+
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    rope_theta: float
+    norm_eps: float
+
+    has_lora_q: bool
+    lora_q_a: Tensor
+    lora_q_b: Tensor
+    lora_scale: float
+
+    fn init_empty() {
+        attn_norm = tensor_zeros(1, 1)
+        wq = tensor_zeros(1, 1)
+        wk = tensor_zeros(1, 1)
+        wv = tensor_zeros(1, 1)
+        wo = tensor_zeros(1, 1)
+        ffn_norm = tensor_zeros(1, 1)
+        w_gate = tensor_zeros(1, 1)
+        w_up = tensor_zeros(1, 1)
+        w_down = tensor_zeros(1, 1)
+        num_heads = 1
+        num_kv_heads = 1
+        head_dim = 1
+        rope_theta = 10000.0
+        norm_eps = 0.00001
+        has_lora_q = false
+        lora_q_a = tensor_zeros(1, 1)
+        lora_q_b = tensor_zeros(1, 1)
+        lora_scale = 0.0
+    }
+
+    fn set_cfg(nh: int, nkvh: int, hdim: int, theta: float, eps: float) {
+        num_heads = nh
+        num_kv_heads = nkvh
+        head_dim = hdim
+        rope_theta = theta
+        norm_eps = eps
+    }
+
+    fn set_attn(an: Tensor, qm: Tensor, km: Tensor, vm: Tensor, om: Tensor) {
+        tensor_free(attn_norm)
+        tensor_free(wq)
+        tensor_free(wk)
+        tensor_free(wv)
+        tensor_free(wo)
+        attn_norm = an
+        wq = qm
+        wk = km
+        wv = vm
+        wo = om
+    }
+
+    fn set_ffn(fnorm: Tensor, gate: Tensor, up: Tensor, down: Tensor) {
+        tensor_free(ffn_norm)
+        tensor_free(w_gate)
+        tensor_free(w_up)
+        tensor_free(w_down)
+        ffn_norm = fnorm
+        w_gate = gate
+        w_up = up
+        w_down = down
+    }
+
+    fn set_lora_q(la: Tensor, lb: Tensor, sc: float) {
+        tensor_free(lora_q_a)
+        tensor_free(lora_q_b)
+        lora_q_a = la
+        lora_q_b = lb
+        lora_scale = sc
+        has_lora_q = true
+    }
+
+    fn load_from_sparow(sf: SparowFile, layer_id: int) bool {
+        if not sf.valid { return false }
+        no_exp = SPAROW_NO_EXPERT()
+        i_an = sf.find_tensor(layer_id, SPAROW_ROLE_ATTN_NORM(), no_exp)
+        i_q = sf.find_tensor(layer_id, SPAROW_ROLE_ATTN_Q(), no_exp)
+        i_k = sf.find_tensor(layer_id, SPAROW_ROLE_ATTN_K(), no_exp)
+        i_v = sf.find_tensor(layer_id, SPAROW_ROLE_ATTN_V(), no_exp)
+        i_o = sf.find_tensor(layer_id, SPAROW_ROLE_ATTN_O(), no_exp)
+        i_fn = sf.find_tensor(layer_id, SPAROW_ROLE_FFN_NORM(), no_exp)
+        i_g = sf.find_tensor(layer_id, SPAROW_ROLE_FFN_GATE(), no_exp)
+        i_u = sf.find_tensor(layer_id, SPAROW_ROLE_FFN_UP(), no_exp)
+        i_d = sf.find_tensor(layer_id, SPAROW_ROLE_FFN_DOWN(), no_exp)
+        if ((i_an < 0) or (i_q < 0)) or ((i_k < 0) or (i_v < 0)) { return false }
+        if ((i_o < 0) or (i_fn < 0)) or ((i_g < 0) or ((i_u < 0) or (i_d < 0))) { return false }
+
+        set_cfg(sf.num_heads, sf.num_kv_heads, sf.head_dim, sf.rope_theta, sf.norm_eps)
+        set_attn(
+            sf.read_tensor_f64(i_an),
+            sf.read_tensor_f64(i_q),
+            sf.read_tensor_f64(i_k),
+            sf.read_tensor_f64(i_v),
+            sf.read_tensor_f64(i_o)
+        )
+        set_ffn(
+            sf.read_tensor_f64(i_fn),
+            sf.read_tensor_f64(i_g),
+            sf.read_tensor_f64(i_u),
+            sf.read_tensor_f64(i_d)
+        )
+        return true
+    }
+
+    fn attach_lora_q(adapter: SparowFile, layer_id: int) bool {
+        if (not adapter.valid) or (adapter.file_kind != SPAROW_KIND_LORA()) { return false }
+        target = SPAROW_ROLE_ATTN_Q()
+        ia = adapter.find_tensor(layer_id, SPAROW_ROLE_LORA_A(), target)
+        ib = adapter.find_tensor(layer_id, SPAROW_ROLE_LORA_B(), target)
+        if (ia < 0) or (ib < 0) { return false }
+        sc = adapter.lora_alpha
+        if adapter.lora_rank > 0 {
+            sc = adapter.lora_alpha / (adapter.lora_rank as float)
+        }
+        set_lora_q(adapter.read_tensor_f64(ia), adapter.read_tensor_f64(ib), sc)
+        return true
+    }
+
+    # Fail-closed pinned LoRA attachment: verifies base_model_blake3 matches `base_hash` before attaching.
+    fn attach_lora_q_pinned(adapter: SparowFile, layer_id: int, base_hash: bytes) bool {
+        if not adapter.verify_lora_pin(base_hash) { return false }
+        return attach_lora_q(adapter, layer_id)
+    }
+
+    fn destroy() {
+        tensor_free(attn_norm)
+        tensor_free(wq)
+        tensor_free(wk)
+        tensor_free(wv)
+        tensor_free(wo)
+        tensor_free(ffn_norm)
+        tensor_free(w_gate)
+        tensor_free(w_up)
+        tensor_free(w_down)
+        tensor_free(lora_q_a)
+        tensor_free(lora_q_b)
+    }
+}
+
+# Full Transformer Block: RMSNorm -> QKV (+optional LoRA) -> RoPE -> KV-Cache Attention -> Residual -> RMSNorm -> SwiGLU FFN -> Residual
+fn infer_transformer_block(x: Tensor, lw: LayerWeights, kv: InferKvCache, pos: int) Tensor {
+    # 1. Pre-attention RMSNorm
+    h_norm = infer_rmsnorm(x, lw.attn_norm, lw.norm_eps)
+
+    # 2. QKV projections (+ optional fused LoRA on Q)
+    q = infer_linear(h_norm, lw.wq)
+    if lw.has_lora_q {
+        infer_lora_add(q, h_norm, lw.lora_q_a, lw.lora_q_b, lw.lora_scale)
+    }
+    k = infer_linear(h_norm, lw.wk)
+    v = infer_linear(h_norm, lw.wv)
+
+    # 3. In-place RoPE on Q and K
+    infer_rope_apply(q, pos, lw.head_dim, lw.rope_theta)
+    infer_rope_apply(k, pos, lw.head_dim, lw.rope_theta)
+
+    # 4. Store K/V into KV cache at row `pos` and run Causal Attention over [0..pos+1)
+    if (pos >= 0) and (pos < kv.max_seq) {
+        for d in 0..kv.kv_dim {
+            tensor_set(kv.k_cache, pos, d, tensor_get(k, 0, d))
+            tensor_set(kv.v_cache, pos, d, tensor_get(v, 0, d))
+        }
+    }
+    cur_len = pos + 1
+    if cur_len > kv.max_seq { cur_len = kv.max_seq }
+    attn_out = infer_attention_step(q, kv.k_cache, kv.v_cache, cur_len, lw.head_dim)
+
+    # 5. Output projection + Residual
+    o_proj = infer_linear(attn_out, lw.wo)
+    h1 = tensor_add(x, o_proj)
+
+    # 6. Pre-FFN RMSNorm + SwiGLU FFN: down(silu(gate(h)) * up(h))
+    f_norm = infer_rmsnorm(h1, lw.ffn_norm, lw.norm_eps)
+    gate_pre = infer_linear(f_norm, lw.w_gate)
+    gate = infer_silu(gate_pre)
+    up = infer_linear(f_norm, lw.w_up)
+    swiglu = tensor_mul(gate, up)
+    down = infer_linear(swiglu, lw.w_down)
+
+    # 7. Final Residual
+    out = tensor_add(h1, down)
+
+    # Free intermediates
+    tensor_free(h_norm)
+    tensor_free(q)
+    tensor_free(k)
+    tensor_free(v)
+    tensor_free(attn_out)
+    tensor_free(o_proj)
+    tensor_free(h1)
+    tensor_free(f_norm)
+    tensor_free(gate_pre)
+    tensor_free(gate)
+    tensor_free(up)
+    tensor_free(swiglu)
+    tensor_free(down)
+    return out
+}
+
+fn infer_lm_head(h: Tensor, final_norm_w: Tensor, lm_head_w: Tensor, eps: float) Tensor {
+    normed = infer_rmsnorm(h, final_norm_w, eps)
+    logits = infer_linear(normed, lm_head_w)
+    tensor_free(normed)
+    return logits
+}
+
+# -----------------------------------------------------------------------------
+# 6. Constrained Decoding `@schema` Token Masking (`infer_mask_json_logits`)
+# -----------------------------------------------------------------------------
+
+pure fn _inf_is_ws(c: int) bool {
+    return ((c == 32) or (c == 9)) or ((c == 10) or (c == 13))
+}
+
+pure fn _inf_is_digit(c: int) bool {
+    return (c >= 48) and (c <= 57)
+}
+
+pure fn _inf_is_hex(c: int) bool {
+    return ((c >= 48) and (c <= 57)) or (((c >= 65) and (c <= 70)) or ((c >= 97) and (c <= 102)))
+}
+
+pure fn _inf_is_valid_esc(c: int) bool {
+    if ((c == 34) or (c == 92)) or (c == 47) { return true }
+    if ((c == 98) or (c == 102)) or ((c == 110) or ((c == 114) or (c == 116))) { return true }
+    return false
+}
+
+pure fn _inf_is_delim(c: int) bool {
+    return (_inf_is_ws(c) or (c == 44)) or ((c == 125) or (c == 93))
+}
+
+pure fn _inf_skip_ws(s: str, pos: int) int {
+    n = len(s)
+    p = pos
+    for (p < n) and _inf_is_ws(str_byte(s, p)) {
+        p += 1
+    }
+    return p
+}
+
+# Strict RFC 8259 JSON string prefix scanner.
+# Returns: -1 = invalid, (n + 1) = valid incomplete prefix, <= n = index after closing '"'.
+pure fn _inf_scan_json_str_prefix(s: str, pos: int, n: int) int {
+    if (pos >= n) or (str_byte(s, pos) != 34) { return -1 }
+    p = pos + 1
+    for p < n {
+        c = str_byte(s, p)
+        if c == 92 {
+            p += 1
+            if p >= n { return n + 1 }
+            ec = str_byte(s, p)
+            if ec == 117 {
+                p += 1
+                for hi in 0..4 {
+                    if p >= n { return n + 1 }
+                    if not _inf_is_hex(str_byte(s, p)) { return -1 }
+                    p += 1
+                }
+                continue
+            }
+            if not _inf_is_valid_esc(ec) { return -1 }
+            p += 1
+            continue
+        }
+        if c == 34 { return p + 1 }
+        if c < 32 { return -1 }
+        p += 1
+    }
+    return n + 1
+}
+
+# Strict RFC 8259 §6 JSON number prefix scanner (no leading zeros, supports frac + e/E exp).
+# Returns: -1 = invalid, (n + 1) = valid incomplete prefix, <= n = delimiter index.
+pure fn _inf_scan_json_num_prefix(s: str, pos: int, n: int) int {
+    p = pos
+    if p >= n { return n + 1 }
+    if str_byte(s, p) == 45 {
+        p += 1
+        if p >= n { return n + 1 }
+    }
+    c0 = str_byte(s, p)
+    if not _inf_is_digit(c0) { return -1 }
+    if c0 == 48 {
+        p += 1
+        if (p < n) and _inf_is_digit(str_byte(s, p)) { return -1 }
+    } else {
+        p += 1
+        for (p < n) and _inf_is_digit(str_byte(s, p)) {
+            p += 1
+        }
+    }
+    if p >= n { return n + 1 }
+    if str_byte(s, p) == 46 {
+        p += 1
+        if p >= n { return n + 1 }
+        if not _inf_is_digit(str_byte(s, p)) { return -1 }
+        for (p < n) and _inf_is_digit(str_byte(s, p)) {
+            p += 1
+        }
+        if p >= n { return n + 1 }
+    }
+    ec = str_byte(s, p)
+    if (ec == 101) or (ec == 69) {
+        p += 1
+        if p >= n { return n + 1 }
+        sc = str_byte(s, p)
+        if (sc == 43) or (sc == 45) {
+            p += 1
+            if p >= n { return n + 1 }
+        }
+        if not _inf_is_digit(str_byte(s, p)) { return -1 }
+        for (p < n) and _inf_is_digit(str_byte(s, p)) {
+            p += 1
+        }
+        if p >= n { return n + 1 }
+    }
+    if not _inf_is_delim(str_byte(s, p)) { return -1 }
+    return p
+}
+
+# Strict recursive-descent RFC 8259 JSON value prefix validator (depth capped at <= 16).
+# Returns: -1 = invalid, (n + 1) = valid incomplete prefix, <= n = index after complete value.
+pure fn _inf_valid_json_value_prefix(s: str, pos: int, n: int, depth: int) int {
+    if depth > 16 { return -1 }
+    p = _inf_skip_ws(s, pos)
+    if p >= n { return n + 1 }
+    c = str_byte(s, p)
+    if c == 34 {
+        return _inf_scan_json_str_prefix(s, p, n)
+    }
+    if (c == 45) or _inf_is_digit(c) {
+        return _inf_scan_json_num_prefix(s, p, n)
+    }
+    if ((c == 116) or (c == 102)) or (c == 110) {
+        t0 = p
+        for (p < n) and (not _inf_is_delim(str_byte(s, p))) {
+            p += 1
+        }
+        tok = str_slice(s, t0, p)
+        if p >= n {
+            if (str_starts_with("true", tok) or str_starts_with("false", tok)) or str_starts_with("null", tok) {
+                return n + 1
+            }
+            return -1
+        }
+        if ((tok == "true") or (tok == "false")) or (tok == "null") {
+            return p
+        }
+        return -1
+    }
+    if c == 91 {
+        if depth >= 16 { return -1 }
+        p = _inf_skip_ws(s, p + 1)
+        if p >= n { return n + 1 }
+        if str_byte(s, p) == 93 { return p + 1 }
+        for p < n {
+            nxt = _inf_valid_json_value_prefix(s, p, n, depth + 1)
+            if nxt < 0 { return -1 }
+            if nxt > n { return n + 1 }
+            p = _inf_skip_ws(s, nxt)
+            if p >= n { return n + 1 }
+            sep = str_byte(s, p)
+            if sep == 93 { return p + 1 }
+            if sep == 44 {
+                p = _inf_skip_ws(s, p + 1)
+                if p >= n { return n + 1 }
+                continue
+            }
+            return -1
+        }
+        return n + 1
+    }
+    if c == 123 {
+        if depth >= 16 { return -1 }
+        p = _inf_skip_ws(s, p + 1)
+        if p >= n { return n + 1 }
+        if str_byte(s, p) == 125 { return p + 1 }
+        for p < n {
+            ke = _inf_scan_json_str_prefix(s, p, n)
+            if ke < 0 { return -1 }
+            if ke > n { return n + 1 }
+            p = _inf_skip_ws(s, ke)
+            if p >= n { return n + 1 }
+            if str_byte(s, p) != 58 { return -1 }
+            p = _inf_skip_ws(s, p + 1)
+            if p >= n { return n + 1 }
+            ve = _inf_valid_json_value_prefix(s, p, n, depth + 1)
+            if ve < 0 { return -1 }
+            if ve > n { return n + 1 }
+            p = _inf_skip_ws(s, ve)
+            if p >= n { return n + 1 }
+            sep = str_byte(s, p)
+            if sep == 125 { return p + 1 }
+            if sep == 44 {
+                p = _inf_skip_ws(s, p + 1)
+                if p >= n { return n + 1 }
+                continue
+            }
+            return -1
+        }
+        return n + 1
+    }
+    return -1
+}
+
+pure fn _inf_skip_json_str(s: str, pos: int) int {
+    n = len(s)
+    if (pos >= n) or (str_byte(s, pos) != 34) { return -1 }
+    p = pos + 1
+    for p < n {
+        c = str_byte(s, p)
+        if c == 92 {
+            p += 2
+            continue
+        }
+        if c == 34 { return p + 1 }
+        p += 1
+    }
+    return -1
+}
+
+pure fn _inf_skip_json_val(s: str, pos: int) int {
+    n = len(s)
+    p = _inf_skip_ws(s, pos)
+    if p >= n { return -1 }
+    c = str_byte(s, p)
+    if c == 34 { return _inf_skip_json_str(s, p) }
+    if (c == 123) or (c == 91) {
+        depth = 0
+        for p < n {
+            ch = str_byte(s, p)
+            if ch == 34 {
+                nxt = _inf_skip_json_str(s, p)
+                if nxt < 0 { return -1 }
+                p = nxt
+                continue
+            }
+            if (ch == 123) or (ch == 91) {
+                depth += 1
+            } elif (ch == 125) or (ch == 93) {
+                depth -= 1
+                if depth == 0 { return p + 1 }
+            }
+            p += 1
+        }
+        return -1
+    }
+    for (p < n) and (not _inf_is_delim(str_byte(s, p))) {
+        p += 1
+    }
+    return p
+}
+
+# Find value start index for `key` inside JSON object starting at `obj_start` (`{`)
+pure fn _inf_obj_find_key(s: str, obj_start: int, key: str) int {
+    n = len(s)
+    p = _inf_skip_ws(s, obj_start)
+    if (p >= n) or (str_byte(s, p) != 123) { return -1 }
+    p = _inf_skip_ws(s, p + 1)
+    for (p < n) and (str_byte(s, p) != 125) {
+        if str_byte(s, p) != 34 { return -1 }
+        ke = _inf_skip_json_str(s, p)
+        if ke < 0 { return -1 }
+        kstr = str_slice(s, p + 1, ke - 1)
+        p = _inf_skip_ws(s, ke)
+        if (p >= n) or (str_byte(s, p) != 58) { return -1 }
+        vp = _inf_skip_ws(s, p + 1)
+        if kstr == key { return vp }
+        ve = _inf_skip_json_val(s, vp)
+        if ve < 0 { return -1 }
+        p = _inf_skip_ws(s, ve)
+        if (p < n) and (str_byte(s, p) == 44) {
+            p = _inf_skip_ws(s, p + 1)
+        }
+    }
+    return -1
+}
+
+fn _inf_parse_str_array(s: str, arr_start: int)[str] {
+    out: [str] = seq_new(8)
+    n = len(s)
+    p = _inf_skip_ws(s, arr_start)
+    if (p >= n) or (str_byte(s, p) != 91) { return out }
+    p = _inf_skip_ws(s, p + 1)
+    for (p < n) and (str_byte(s, p) != 93) {
+        if str_byte(s, p) != 34 { break }
+        se = _inf_skip_json_str(s, p)
+        if se < 0 { break }
+        push(out, str_slice(s, p + 1, se - 1))
+        p = _inf_skip_ws(s, se)
+        if (p < n) and (str_byte(s, p) == 44) {
+            p = _inf_skip_ws(s, p + 1)
+        }
+    }
+    return out
+}
+
+pure fn _inf_parse_int64(s: str, out_val: [int]) bool {
+    n = len(s)
+    if (n == 0) or (len(out_val) < 1) { return false }
+    p = 0
+    neg = false
+    if str_byte(s, 0) == 45 {
+        neg = true
+        p = 1
+    }
+    if p >= n { return false }
+    c0 = str_byte(s, p)
+    if (c0 < 48) or (c0 > 57) { return false }
+    if (c0 == 48) and ((p + 1) < n) { return false }
+    lim_div = 922337203685477580
+    acc = 0
+    hit_min = false
+    for p < n {
+        c = str_byte(s, p)
+        if (c < 48) or (c > 57) { return false }
+        d = c - 48
+        if hit_min { return false }
+        if acc > lim_div { return false }
+        if acc == lim_div {
+            if neg {
+                if d > 8 { return false }
+                if d == 8 {
+                    hit_min = true
+                    p += 1
+                    continue
+                }
+            } else {
+                if d > 7 { return false }
+            }
+        }
+        acc = (acc * 10) + d
+        p += 1
+    }
+    if hit_min {
+        ints_set(out_val, 0, (-9223372036854775807) - 1)
+        return true
+    }
+    if neg {
+        ints_set(out_val, 0, 0 - acc)
+    } else {
+        ints_set(out_val, 0, acc)
+    }
+    return true
+}
+
+record SchemaConstraint {
+    is_top_enum: bool
+    field_names: [str]
+    field_types: [int]
+    field_req: [int]
+    field_has_min: [int]
+    field_min: [int]
+    field_has_max: [int]
+    field_max: [int]
+    enum_field: [int]
+    enum_vals: [str]
+
+    fn parse(schema_str: str) {
+        is_top_enum = false
+        field_names = seq_new(16)
+        field_types = seq_new(16)
+        field_req = seq_new(16)
+        field_has_min = seq_new(16)
+        field_min = seq_new(16)
+        field_has_max = seq_new(16)
+        field_max = seq_new(16)
+        enum_field = seq_new(16)
+        enum_vals = seq_new(16)
+
+        n = len(schema_str)
+        if n < 2 { return }
+        props_pos = _inf_obj_find_key(schema_str, 0, "properties")
+        if props_pos >= 0 {
+            parsed_b = ints_new(1)
+            p = _inf_skip_ws(schema_str, props_pos)
+            if (p < n) and (str_byte(schema_str, p) == 123) {
+                p = _inf_skip_ws(schema_str, p + 1)
+                for (p < n) and (str_byte(schema_str, p) != 125) {
+                    if str_byte(schema_str, p) != 34 { break }
+                    ke = _inf_skip_json_str(schema_str, p)
+                    if ke < 0 { break }
+                    fname = str_slice(schema_str, p + 1, ke - 1)
+                    p = _inf_skip_ws(schema_str, ke)
+                    if (p >= n) or (str_byte(schema_str, p) != 58) { break }
+                    vp = _inf_skip_ws(schema_str, p + 1)
+                    ve = _inf_skip_json_val(schema_str, vp)
+                    if ve < 0 { break }
+
+                    fi = len(field_names)
+                    ftype = 0
+                    hmin = 0
+                    vmin = 0
+                    hmax = 0
+                    vmax = 0
+                    ep = _inf_obj_find_key(schema_str, vp, "enum")
+                    if ep >= 0 {
+                        ftype = 4
+                        evals = _inf_parse_str_array(schema_str, ep)
+                        for ei in 0..len(evals) {
+                            push(enum_vals, evals[ei])
+                            push(enum_field, fi)
+                        }
+                    } else {
+                        tp = _inf_obj_find_key(schema_str, vp, "type")
+                        if (tp >= 0) and (str_byte(schema_str, tp) == 34) {
+                            te = _inf_skip_json_str(schema_str, tp)
+                            if te > (tp + 1) {
+                                ts = str_slice(schema_str, tp + 1, te - 1)
+                                if ts == "string" { ftype = 0 }
+                                elif ts == "integer" { ftype = 1 }
+                                elif ts == "number" { ftype = 2 }
+                                elif ts == "boolean" { ftype = 3 }
+                                elif ts == "array" { ftype = 5 }
+                                elif ts == "object" { ftype = 6 }
+                            }
+                        }
+                        if ftype == 1 {
+                            mp = _inf_obj_find_key(schema_str, vp, "minimum")
+                            if mp >= 0 {
+                                me = _inf_skip_json_val(schema_str, mp)
+                                if me > mp {
+                                    if _inf_parse_int64(str_slice(schema_str, mp, me), parsed_b) {
+                                        hmin = 1
+                                        vmin = parsed_b[0]
+                                    }
+                                }
+                            }
+                            xp = _inf_obj_find_key(schema_str, vp, "maximum")
+                            if xp >= 0 {
+                                xe = _inf_skip_json_val(schema_str, xp)
+                                if xe > xp {
+                                    if _inf_parse_int64(str_slice(schema_str, xp, xe), parsed_b) {
+                                        hmax = 1
+                                        vmax = parsed_b[0]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    push(field_names, fname)
+                    push(field_types, ftype)
+                    push(field_req, 0)
+                    push(field_has_min, hmin)
+                    push(field_min, vmin)
+                    push(field_has_max, hmax)
+                    push(field_max, vmax)
+
+                    p = _inf_skip_ws(schema_str, ve)
+                    if (p < n) and (str_byte(schema_str, p) == 44) {
+                        p = _inf_skip_ws(schema_str, p + 1)
+                    }
+                }
+            }
+
+            req_pos = _inf_obj_find_key(schema_str, 0, "required")
+            if req_pos >= 0 {
+                rnames = _inf_parse_str_array(schema_str, req_pos)
+                rn = len(rnames)
+                fn_cnt = len(field_names)
+                for ri in 0..rn {
+                    for fi in 0..fn_cnt {
+                        if field_names[fi] == rnames[ri] {
+                            ints_set(field_req, fi, 1)
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        top_enum = _inf_obj_find_key(schema_str, 0, "enum")
+        if top_enum >= 0 {
+            is_top_enum = true
+            tevals = _inf_parse_str_array(schema_str, top_enum)
+            for ei in 0..len(tevals) {
+                push(enum_vals, tevals[ei])
+                push(enum_field, -1)
+            }
+        }
+    }
+
+    fn _has_enum_prefix(owner_id: int, pfx: str, exact: bool) bool {
+        en = len(enum_vals)
+        for i in 0..en {
+            if enum_field[i] != owner_id { continue }
+            ev = enum_vals[i]
+            if exact {
+                if ev == pfx { return true }
+            } else {
+                if str_starts_with(ev, pfx) { return true }
+            }
+        }
+        return false
+    }
+
+    fn _find_unused_field(kstr: str, used: [int]) int {
+        fn_cnt = len(field_names)
+        for i in 0..fn_cnt {
+            if (used[i] == 0) and (field_names[i] == kstr) { return i }
+        }
+        return -1
+    }
+
+    fn _has_unused_field_prefix(pfx: str, used: [int]) bool {
+        fn_cnt = len(field_names)
+        for i in 0..fn_cnt {
+            if (used[i] == 0) and str_starts_with(field_names[i], pfx) { return true }
+        }
+        return false
+    }
+
+    fn _all_required_used(used: [int]) bool {
+        fn_cnt = len(field_names)
+        for i in 0..fn_cnt {
+            if (field_req[i] == 1) and (used[i] == 0) { return false }
+        }
+        return true
+    }
+
+    fn _any_unused(used: [int]) bool {
+        fn_cnt = len(field_names)
+        for i in 0..fn_cnt {
+            if used[i] == 0 { return true }
+        }
+        return false
+    }
+
+    # Returns true iff `cand` is a valid prefix of a JSON value matching this `@schema`
+    fn is_valid_prefix(cand: str) bool {
+        n = len(cand)
+        p = _inf_skip_ws(cand, 0)
+        if p >= n { return true }
+
+        # Case A: Top-level `@schema choice` enum string
+        if is_top_enum {
+            if str_byte(cand, p) != 34 { return false }
+            p += 1
+            s0 = p
+            for p < n {
+                c = str_byte(cand, p)
+                if c == 34 {
+                    val = str_slice(cand, s0, p)
+                    if not _has_enum_prefix(-1, val, true) { return false }
+                    tail = _inf_skip_ws(cand, p + 1)
+                    return tail == n
+                }
+                if c < 32 { return false }
+                p += 1
+            }
+            return _has_enum_prefix(-1, str_slice(cand, s0, n), false)
+        }
+
+        # Case B: `@schema record` JSON object
+        if str_byte(cand, p) != 123 { return false }
+        p += 1
+        fn_cnt = len(field_names)
+        used = ints_new(fn_cnt + 1)
+        for i in 0..(fn_cnt + 1) { ints_set(used, i, 0) }
+
+        # State loop: 1=KEY_OR_CLOSE, 6=KEY_AFTER_COMMA
+        state = 1
+        for p <= n {
+            p = _inf_skip_ws(cand, p)
+            if p >= n { return true }
+
+            if state == 1 {
+                if str_byte(cand, p) == 125 {
+                    if not _all_required_used(used) { return false }
+                    tail = _inf_skip_ws(cand, p + 1)
+                    return tail == n
+                }
+            }
+
+            # Expect quoted key
+            if str_byte(cand, p) != 34 { return false }
+            p += 1
+            k0 = p
+            k_closed = false
+            for p < n {
+                c = str_byte(cand, p)
+                if c == 34 {
+                    k_closed = true
+                    break
+                }
+                if (c < 32) or (c == 92) { return false }
+                p += 1
+            }
+            kstr = str_slice(cand, k0, p)
+            if not k_closed {
+                return _has_unused_field_prefix(kstr, used)
+            }
+            fidx = _find_unused_field(kstr, used)
+            if fidx < 0 { return false }
+            ints_set(used, fidx, 1)
+            p += 1
+
+            # Expect colon
+            p = _inf_skip_ws(cand, p)
+            if p >= n { return true }
+            if str_byte(cand, p) != 58 { return false }
+            p += 1
+
+            # Expect typed value for field `fidx`
+            p = _inf_skip_ws(cand, p)
+            if p >= n { return true }
+            ft = field_types[fidx]
+
+            if ft == 4 {
+                # Enum string value
+                if str_byte(cand, p) != 34 { return false }
+                p += 1
+                v0 = p
+                v_closed = false
+                for p < n {
+                    c = str_byte(cand, p)
+                    if c == 34 {
+                        v_closed = true
+                        break
+                    }
+                    if c < 32 { return false }
+                    p += 1
+                }
+                vstr = str_slice(cand, v0, p)
+                if not v_closed {
+                    return _has_enum_prefix(fidx, vstr, false)
+                }
+                if not _has_enum_prefix(fidx, vstr, true) { return false }
+                p += 1
+            } elif ft == 3 {
+                # Boolean: true | false
+                b0 = p
+                for (p < n) and (not _inf_is_delim(str_byte(cand, p))) {
+                    p += 1
+                }
+                bstr = str_slice(cand, b0, p)
+                if p >= n {
+                    return str_starts_with("true", bstr) or str_starts_with("false", bstr)
+                }
+                if (bstr != "true") and (bstr != "false") { return false }
+            } elif ft == 1 {
+                # Strict RFC 8259 integer with leading-zero rejection, overflow tracking & @schema range bounds
+                is_neg = false
+                if str_byte(cand, p) == 45 {
+                    is_neg = true
+                    if (field_has_min[fidx] == 1) and (field_min[fidx] >= 0) {
+                        return false
+                    }
+                    p += 1
+                }
+                if p >= n { return true }
+                c0 = str_byte(cand, p)
+                if not _inf_is_digit(c0) { return false }
+                if c0 == 48 {
+                    if ((p + 1) < n) and _inf_is_digit(str_byte(cand, p + 1)) {
+                        return false
+                    }
+                }
+                acc_i = 0
+                overflow = false
+                hit_min = false
+                lim_div = 922337203685477580
+                for (p < n) and _inf_is_digit(str_byte(cand, p)) {
+                    d = str_byte(cand, p) - 48
+                    if hit_min {
+                        overflow = true
+                    } elif acc_i > lim_div {
+                        overflow = true
+                    } elif acc_i == lim_div {
+                        if is_neg {
+                            if d > 8 { overflow = true }
+                            elif d == 8 { hit_min = true }
+                            else { acc_i = (acc_i * 10) + d }
+                        } else {
+                            if d > 7 { overflow = true }
+                            else { acc_i = (acc_i * 10) + d }
+                        }
+                    } else {
+                        acc_i = (acc_i * 10) + d
+                    }
+                    p += 1
+                }
+                if overflow { return false }
+                signed_i = acc_i
+                if hit_min {
+                    signed_i = (-9223372036854775807) - 1
+                } elif is_neg {
+                    signed_i = 0 - acc_i
+                }
+                if p >= n {
+                    if c0 == 48 {
+                        if (field_has_min[fidx] == 1) and (signed_i < field_min[fidx]) { return false }
+                        if (field_has_max[fidx] == 1) and (signed_i > field_max[fidx]) { return false }
+                        return true
+                    }
+                    if not is_neg {
+                        if (field_has_max[fidx] == 1) and (field_max[fidx] < 0) { return false }
+                        if (field_has_max[fidx] == 1) and (signed_i > field_max[fidx]) { return false }
+                    } else {
+                        if (field_has_min[fidx] == 1) and (signed_i < field_min[fidx]) { return false }
+                    }
+                    return true
+                }
+                if not _inf_is_delim(str_byte(cand, p)) { return false }
+                if (field_has_min[fidx] == 1) and (signed_i < field_min[fidx]) { return false }
+                if (field_has_max[fidx] == 1) and (signed_i > field_max[fidx]) { return false }
+            } elif ft == 2 {
+                # Strict RFC 8259 number (no leading zeros, supports frac + e/E scientific notation)
+                nxt = _inf_scan_json_num_prefix(cand, p, n)
+                if nxt < 0 { return false }
+                if nxt > n { return true }
+                p = nxt
+            } elif ft == 0 {
+                # Strict RFC 8259 string (validates escape sequences and rejects raw control chars)
+                nxt = _inf_scan_json_str_prefix(cand, p, n)
+                if nxt < 0 { return false }
+                if nxt > n { return true }
+                p = nxt
+            } else {
+                # Strict recursive-descent nested Array (5) or Object (6)
+                open_ch = 91
+                if ft == 6 { open_ch = 123 }
+                if str_byte(cand, p) != open_ch { return false }
+                nxt = _inf_valid_json_value_prefix(cand, p, n, 0)
+                if nxt < 0 { return false }
+                if nxt > n { return true }
+                p = nxt
+            }
+
+            # Expect comma or closing brace
+            p = _inf_skip_ws(cand, p)
+            if p >= n { return true }
+            sep = str_byte(cand, p)
+            if sep == 44 {
+                if not _any_unused(used) { return false }
+                p += 1
+                state = 6
+            } elif sep == 125 {
+                if not _all_required_used(used) { return false }
+                tail = _inf_skip_ws(cand, p + 1)
+                return tail == n
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+# Masks every token in `vocab` that would violate the `@schema` JSON grammar
+# to `-1000000000.0` in `logits` (shape 1 x vocab_size). Returns count of allowed tokens.
+fn infer_mask_json_logits(logits: Tensor, vocab: [str], prefix: str, schema_str: str) int {
+    sc = SchemaConstraint()
+    sc.parse(schema_str)
+    vc = len(vocab)
+    lcols = tensor_cols(logits)
+    lim = vc
+    if lcols < lim { lim = lcols }
+    allowed = 0
+    for tid in 0..lim {
+        tok = vocab[tid]
+        ok = false
+        if len(tok) > 0 {
+            cand = prefix + tok
+            ok = sc.is_valid_prefix(cand)
+        }
+        if ok {
+            allowed += 1
+        } else {
+            tensor_set(logits, 0, tid, -1000000000.0)
+        }
+    }
+    return allowed
+}
+
+# Masks every token disallowed by the embedded `.sparow` v2.0 SDFA table at `state`
+# to `-1000000000.0` in `logits` (shape 1 x vocab_size). O(V) zero-allocation;
+# returns count of allowed tokens (fail-closed: masks all columns if DFA absent/invalid).
+fn infer_mask_dfa_logits(logits: Tensor, sf: SparowFile, state: int) int {
+    lcols = tensor_cols(logits)
+    if lcols <= 0 { return 0 }
+    allowed = 0
+    for tid in 0..lcols {
+        if sf.dfa_allows(state, tid) {
+            allowed += 1
+        } else {
+            tensor_set(logits, 0, tid, -1000000000.0)
+        }
+    }
+    return allowed
+}
+
+# -----------------------------------------------------------------------------
+# 7. Production Native `f32` Transformer Runtime (`std/infer_kernels`-Backed)
+#    Sub-ms Lazy `.sparow` v2.1 loading + Batched Prefill GEMM + GQA FlashAttention
+#    + BPE Encode/Decode + SDFA-Constrained Top-K/Top-P/Min-P Sampling.
+# -----------------------------------------------------------------------------
+
+record InferKvCacheF32 {
+    k_cache: bytes
+    v_cache: bytes
+    max_seq: int
+    kv_dim: int
+    seq_len_box: [int]
+
+    fn init(ms: int, kvd: int) {
+        max_seq = 0
+        kv_dim = 0
+        seq_len_box = ints_new(1)
+        ints_set(seq_len_box, 0, 0)
+        k_cache = bytes_new(0)
+        v_cache = bytes_new(0)
+        if (ms <= 0) or (kvd <= 0) { return }
+        if ms > (268435456 / kvd) { return }
+        k_cache = ik.infer_f32_zeros(ms * kvd)
+        v_cache = ik.infer_f32_zeros(ms * kvd)
+        if (len(k_cache) == ((ms * kvd) << 2)) and (len(v_cache) == ((ms * kvd) << 2)) {
+            max_seq = ms
+            kv_dim = kvd
+        }
+    }
+
+    fn seq_len() int {
+        if len(seq_len_box) < 1 { return 0 }
+        return seq_len_box[0]
+    }
+
+    fn write_pos(pos: int, k_f32: bytes, v_f32: bytes) bool {
+        return _inf_kv_f32_store(k_cache, v_cache, max_seq, kv_dim, seq_len_box, pos, k_f32, v_f32)
+    }
+
+    fn reset() {
+        if len(seq_len_box) >= 1 { ints_set(seq_len_box, 0, 0) }
+    }
+}
+
+record LayerWeightsF32 {
+    attn_norm: bytes
+    wq: bytes
+    wk: bytes
+    wv: bytes
+    wo: bytes
+    ffn_norm: bytes
+    w_gate: bytes
+    w_up: bytes
+    w_down: bytes
+
+    hidden_dim: int
+    ffn_dim: int
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    rot_dim: int
+    window_size: int
+    rope_theta: float
+    rope_scale: float
+    norm_eps: float
+    neox_rope: bool
+
+    fn load_lazy(lv_in: SparowLazyVerifier, layer_id: int) SparowLazyVerifier ! str {
+        lv = lv_in
+        no_exp = SPAROW_NO_EXPERT()
+        sf = lv.sf
+        if not lv.header_verified { fail "LayerWeightsF32.load_lazy: header not cryptographically verified" }
+        i_an = sf.find_tensor(layer_id, SPAROW_ROLE_ATTN_NORM(), no_exp)
+        i_q = sf.find_tensor(layer_id, SPAROW_ROLE_ATTN_Q(), no_exp)
+        i_k = sf.find_tensor(layer_id, SPAROW_ROLE_ATTN_K(), no_exp)
+        i_v = sf.find_tensor(layer_id, SPAROW_ROLE_ATTN_V(), no_exp)
+        i_o = sf.find_tensor(layer_id, SPAROW_ROLE_ATTN_O(), no_exp)
+        i_fn = sf.find_tensor(layer_id, SPAROW_ROLE_FFN_NORM(), no_exp)
+        i_g = sf.find_tensor(layer_id, SPAROW_ROLE_FFN_GATE(), no_exp)
+        i_u = sf.find_tensor(layer_id, SPAROW_ROLE_FFN_UP(), no_exp)
+        i_d = sf.find_tensor(layer_id, SPAROW_ROLE_FFN_DOWN(), no_exp)
+        if ((i_an < 0) or (i_q < 0)) or ((i_k < 0) or (i_v < 0)) {
+            fail "LayerWeightsF32.load_lazy: missing attention tensor in .sparow"
+        }
+        if ((i_o < 0) or (i_fn < 0)) or ((i_g < 0) or ((i_u < 0) or (i_d < 0))) {
+            fail "LayerWeightsF32.load_lazy: missing FFN tensor in .sparow"
+        }
+        # Load & validate into locals FIRST; commit to `self` atomically only after all checks pass!
+        l_an = try lv.read_tensor_f32_verified(i_an) with "verifying attn_norm"
+        l_q = try lv.read_tensor_f32_verified(i_q) with "verifying wq"
+        l_k = try lv.read_tensor_f32_verified(i_k) with "verifying wk"
+        l_v = try lv.read_tensor_f32_verified(i_v) with "verifying wv"
+        l_o = try lv.read_tensor_f32_verified(i_o) with "verifying wo"
+        l_fn = try lv.read_tensor_f32_verified(i_fn) with "verifying ffn_norm"
+        l_g = try lv.read_tensor_f32_verified(i_g) with "verifying w_gate"
+        l_u = try lv.read_tensor_f32_verified(i_u) with "verifying w_up"
+        l_d = try lv.read_tensor_f32_verified(i_d) with "verifying w_down"
+
+        l_hdim = sf.hidden_dim
+        if l_hdim <= 0 { l_hdim = sf.tensor_cols(i_an) }
+        l_fdim = sf.ffn_dim
+        if l_fdim <= 0 { l_fdim = sf.tensor_rows(i_g) }
+        l_nh = sf.num_heads
+        l_nkvh = sf.num_kv_heads
+        l_hd = sf.head_dim
+        if ((l_hdim <= 0) or (l_fdim <= 0)) or (((l_nh <= 0) or (l_nkvh <= 0)) or (l_hd < 2)) {
+            fail "LayerWeightsF32.load_lazy: invalid layer hyperparameters in .sparow"
+        }
+        if ((l_nh % l_nkvh) != 0) or ((l_hd & 1) != 0) {
+            fail "LayerWeightsF32.load_lazy: invalid GQA head_count or odd head_dim"
+        }
+        max_i64 = 9223372036854775807
+        if (l_nh > (max_i64 / l_hd)) or (l_nkvh > (max_i64 / l_hd)) {
+            fail "LayerWeightsF32.load_lazy: head dimension overflow"
+        }
+        q_dim = l_nh * l_hd
+        kv_dim = l_nkvh * l_hd
+        if ((q_dim > (max_i64 / l_hdim)) or (kv_dim > (max_i64 / l_hdim))) or (l_fdim > (max_i64 / l_hdim)) {
+            fail "LayerWeightsF32.load_lazy: weight matrix size overflow"
+        }
+        # Validate BOTH exact 2D (rows, cols) shapes AND decoded f32 byte lengths (rejects transposed weights!)
+        if ((sf.tensor_cols(i_an) != l_hdim) or (sf.tensor_cols(i_fn) != l_hdim)) or (((len(l_an) >> 2) != l_hdim) or ((len(l_fn) >> 2) != l_hdim)) {
+            fail "LayerWeightsF32.load_lazy: norm weight shape/size mismatch"
+        }
+        if (((sf.tensor_rows(i_q) != q_dim) or (sf.tensor_cols(i_q) != l_hdim)) or ((sf.tensor_rows(i_k) != kv_dim) or (sf.tensor_cols(i_k) != l_hdim))) or (((sf.tensor_rows(i_v) != kv_dim) or (sf.tensor_cols(i_v) != l_hdim)) or ((sf.tensor_rows(i_o) != l_hdim) or (sf.tensor_cols(i_o) != q_dim))) {
+            fail "LayerWeightsF32.load_lazy: attention weight 2D shape mismatch"
+        }
+        if (((sf.tensor_rows(i_g) != l_fdim) or (sf.tensor_cols(i_g) != l_hdim)) or ((sf.tensor_rows(i_u) != l_fdim) or (sf.tensor_cols(i_u) != l_hdim))) or ((sf.tensor_rows(i_d) != l_hdim) or (sf.tensor_cols(i_d) != l_fdim)) {
+            fail "LayerWeightsF32.load_lazy: FFN weight 2D shape mismatch"
+        }
+        if (((len(l_q) >> 2) != (q_dim * l_hdim)) or ((len(l_k) >> 2) != (kv_dim * l_hdim))) or (((len(l_v) >> 2) != (kv_dim * l_hdim)) or ((len(l_o) >> 2) != (l_hdim * q_dim))) {
+            fail "LayerWeightsF32.load_lazy: attention weight size mismatch"
+        }
+        if (((len(l_g) >> 2) != (l_fdim * l_hdim)) or ((len(l_u) >> 2) != (l_fdim * l_hdim))) or ((len(l_d) >> 2) != (l_hdim * l_fdim)) {
+            fail "LayerWeightsF32.load_lazy: FFN weight size mismatch"
+        }
+        l_theta = sf.rope_theta
+        if (not math_is_finite(l_theta)) or (l_theta <= 0.0) {
+            fail "LayerWeightsF32.load_lazy: invalid rope_theta"
+        }
+        l_scale = sf.rope_scale
+        if (not math_is_finite(l_scale)) or (l_scale <= 0.0) { l_scale = 1.0 }
+        l_eps = sf.norm_eps
+        if (not math_is_finite(l_eps)) or (l_eps < 0.0) {
+            fail "LayerWeightsF32.load_lazy: invalid norm_eps"
+        }
+        # Atomic commit to `self`
+        attn_norm = l_an
+        wq = l_q
+        wk = l_k
+        wv = l_v
+        wo = l_o
+        ffn_norm = l_fn
+        w_gate = l_g
+        w_up = l_u
+        w_down = l_d
+        hidden_dim = l_hdim
+        ffn_dim = l_fdim
+        num_heads = l_nh
+        num_kv_heads = l_nkvh
+        head_dim = l_hd
+        rot_dim = l_hd
+        window_size = 0
+        rope_theta = l_theta
+        rope_scale = l_scale
+        norm_eps = l_eps
+        neox_rope = (sf.act_norm_flags & 1) != 0
+        return lv
+    }
+}
+
+fn infer_layer_weights_f32_new() LayerWeightsF32 {
+    return LayerWeightsF32(
+        attn_norm: bytes_new(0),
+        wq: bytes_new(0),
+        wk: bytes_new(0),
+        wv: bytes_new(0),
+        wo: bytes_new(0),
+        ffn_norm: bytes_new(0),
+        w_gate: bytes_new(0),
+        w_up: bytes_new(0),
+        w_down: bytes_new(0),
+        hidden_dim: 0,
+        ffn_dim: 0,
+        num_heads: 1,
+        num_kv_heads: 1,
+        head_dim: 1,
+        rot_dim: 1,
+        window_size: 0,
+        rope_theta: 10000.0,
+        rope_scale: 1.0,
+        norm_eps: 0.00001,
+        neox_rope: true
+    )
+}
+
+fn infer_kv_cache_f32_new(max_seq: int, kv_dim: int) InferKvCacheF32 {
+    kv = InferKvCacheF32(
+        k_cache: bytes_new(0),
+        v_cache: bytes_new(0),
+        max_seq: 0,
+        kv_dim: 0,
+        seq_len_box: ints_new(1)
+    )
+    kv.init(max_seq, kv_dim)
+    return kv
+}
+
+pure fn _inf_kv_f32_store(
+    k_cache: bytes,
+    v_cache: bytes,
+    max_seq: int,
+    kv_dim: int,
+    seq_len_box: [int],
+    pos: int,
+    k_f32: bytes,
+    v_f32: bytes
+) bool {
+    if ((pos < 0) or (pos >= max_seq)) or (kv_dim <= 0) { return false }
+    if (kv_dim > (len(k_f32) >> 2)) or (kv_dim > (len(v_f32) >> 2)) { return false }
+    max_i64 = 9223372036854775807
+    if kv_dim > (max_i64 >> 2) { return false }
+    row_b = kv_dim << 2
+    if (pos > 0) and (pos > (max_i64 / row_b)) { return false }
+    dst = pos * row_b
+    if (dst > (len(k_cache) - row_b)) or (dst > (len(v_cache) - row_b)) { return false }
+    for b in 0..row_b {
+        bytes_set(k_cache, dst + b, bytes_get(k_f32, b))
+        bytes_set(v_cache, dst + b, bytes_get(v_f32, b))
+    }
+    if (len(seq_len_box) >= 1) and ((pos + 1) > seq_len_box[0]) {
+        ints_set(seq_len_box, 0, pos + 1)
+    }
+    return true
+}
+
+# Single-token native `f32` SIMD Transformer Block (RMSNorm -> QKV -> RoPE -> GQA FlashAttention -> SwiGLU FFN).
+fn infer_transformer_block_f32(x_f32: bytes, lw: LayerWeightsF32, kv: InferKvCacheF32, pos: int) bytes ! str {
+    hdim = lw.hidden_dim
+    fdim = lw.ffn_dim
+    if ((hdim <= 0) or (fdim <= 0)) or (((lw.num_heads <= 0) or (lw.num_kv_heads <= 0)) or (lw.head_dim < 2)) {
+        fail "infer_transformer_block_f32: invalid layer dimensions"
+    }
+    max_i64 = 9223372036854775807
+    if (lw.num_heads > (max_i64 / lw.head_dim)) or (lw.num_kv_heads > (max_i64 / lw.head_dim)) {
+        fail "infer_transformer_block_f32: head dimension overflow"
+    }
+    q_dim = lw.num_heads * lw.head_dim
+    kv_dim = lw.num_kv_heads * lw.head_dim
+    if ((lw.num_heads % lw.num_kv_heads) != 0) or ((lw.window_size < 0) or (((lw.rot_dim < 2) or (lw.rot_dim > lw.head_dim)) or ((lw.rot_dim & 1) != 0))) {
+        fail "infer_transformer_block_f32: invalid GQA/window/rot_dim config"
+    }
+    if ((q_dim > (max_i64 / hdim)) or (kv_dim > (max_i64 / hdim))) or (fdim > (max_i64 / hdim)) {
+        fail "infer_transformer_block_f32: weight dimension overflow"
+    }
+    if (((len(lw.wo) >> 2) < (hdim * q_dim)) or ((len(lw.ffn_norm) >> 2) < hdim)) or ((((len(lw.w_gate) >> 2) < (fdim * hdim)) or ((len(lw.w_up) >> 2) < (fdim * hdim))) or ((len(lw.w_down) >> 2) < (hdim * fdim))) {
+        fail "infer_transformer_block_f32: downstream weight buffer too small"
+    }
+    if (kv.kv_dim != kv_dim) or ((kv.max_seq <= 0) or ((pos < 0) or (pos >= kv.max_seq))) {
+        fail "infer_transformer_block_f32: KV cache dimension or position mismatch"
+    }
+    if hdim > (len(x_f32) >> 2) {
+        fail "infer_transformer_block_f32: input activation buffer too small"
+    }
+    h_norm = ik.infer_f32_zeros(hdim)
+    if ik.infer_rmsnorm_f32_into(x_f32, lw.attn_norm, hdim, lw.norm_eps, h_norm) != 0 {
+        fail "infer_transformer_block_f32: attn rmsnorm failed"
+    }
+    q = ik.infer_f32_zeros(q_dim)
+    k = ik.infer_f32_zeros(kv_dim)
+    v = ik.infer_f32_zeros(kv_dim)
+    if ik.infer_matvec_f32_par(lw.wq, 0, h_norm, q_dim, hdim, q) != 0 { fail "wq matvec failed" }
+    if ik.infer_matvec_f32_par(lw.wk, 0, h_norm, kv_dim, hdim, k) != 0 { fail "wk matvec failed" }
+    if ik.infer_matvec_f32_par(lw.wv, 0, h_norm, kv_dim, hdim, v) != 0 { fail "wv matvec failed" }
+    if ik.infer_rope_f32_into(q, pos, lw.num_heads, lw.head_dim, lw.rot_dim, lw.rope_theta, lw.rope_scale, lw.neox_rope) != 0 {
+        fail "RoPE on Q failed"
+    }
+    if ik.infer_rope_f32_into(k, pos, lw.num_kv_heads, lw.head_dim, lw.rot_dim, lw.rope_theta, lw.rope_scale, lw.neox_rope) != 0 {
+        fail "RoPE on K failed"
+    }
+    if not _inf_kv_f32_store(kv.k_cache, kv.v_cache, kv.max_seq, kv.kv_dim, kv.seq_len_box, pos, k, v) { fail "KV cache write out of bounds" }
+    attn_out = ik.infer_f32_zeros(q_dim)
+    if ik.infer_flash_attention_f32_into(q, kv.k_cache, kv.v_cache, pos + 1, lw.num_heads, lw.num_kv_heads, lw.head_dim, lw.window_size, attn_out) != 0 {
+        fail "f32 FlashAttention failed"
+    }
+    o_proj = ik.infer_f32_zeros(hdim)
+    if ik.infer_matvec_f32_par(lw.wo, 0, attn_out, hdim, q_dim, o_proj) != 0 { fail "wo matvec failed" }
+    # Residual 1: h1 = x + o_proj (via hardware SIMD bytes_axpy_f32 + overflow check)
+    h1 = bytes_slice(x_f32, 0, hdim << 2)
+    _ = bytes_axpy_f32(h1, 0, o_proj, 0, 1.0, hdim)
+    for i in 0..hdim {
+        if not math_is_finite(bytes_f32_at(h1, i << 2)) { fail "residual 1 overflow/NaN" }
+    }
+
+    f_norm = ik.infer_f32_zeros(hdim)
+    if ik.infer_rmsnorm_f32_into(h1, lw.ffn_norm, hdim, lw.norm_eps, f_norm) != 0 {
+        fail "ffn rmsnorm failed"
+    }
+    gate = ik.infer_f32_zeros(fdim)
+    up = ik.infer_f32_zeros(fdim)
+    swiglu = ik.infer_f32_zeros(fdim)
+    down = ik.infer_f32_zeros(hdim)
+    if ik.infer_matvec_f32_par(lw.w_gate, 0, f_norm, fdim, hdim, gate) != 0 { fail "w_gate matvec failed" }
+    if ik.infer_matvec_f32_par(lw.w_up, 0, f_norm, fdim, hdim, up) != 0 { fail "w_up matvec failed" }
+    if ik.infer_swiglu_f32_into(gate, up, fdim, swiglu) != 0 { fail "swiglu failed" }
+    if ik.infer_matvec_f32_par(lw.w_down, 0, swiglu, hdim, fdim, down) != 0 { fail "w_down matvec failed" }
+    # Residual 2: out = h1 + down (with finite post-check!)
+    _ = bytes_axpy_f32(h1, 0, down, 0, 1.0, hdim)
+    for i in 0..hdim {
+        if not math_is_finite(bytes_f32_at(h1, i << 2)) { fail "residual 2 overflow/NaN" }
+    }
+    return h1
+}
+
+# Batched multi-token `f32` Prefill Transformer Block using hardware NEON/AVX2 `bytes_gemm_f32` for
+# all 7 linear projections (Q, K, V, O, Gate, Up, Down) + causal batched GQA FlashAttention!
+fn infer_transformer_prefill_f32(
+    x_seq_f32: bytes,
+    seq_len: int,
+    lw: LayerWeightsF32,
+    kv: InferKvCacheF32,
+    start_pos: int
+) bytes ! str {
+    hdim = lw.hidden_dim
+    fdim = lw.ffn_dim
+    if ((hdim <= 0) or (fdim <= 0)) or (((lw.num_heads <= 0) or (lw.num_kv_heads <= 0)) or (lw.head_dim < 2)) {
+        fail "infer_transformer_prefill_f32: invalid layer dimensions"
+    }
+    max_i64 = 9223372036854775807
+    if (lw.num_heads > (max_i64 / lw.head_dim)) or (lw.num_kv_heads > (max_i64 / lw.head_dim)) {
+        fail "infer_transformer_prefill_f32: head dimension overflow"
+    }
+    q_dim = lw.num_heads * lw.head_dim
+    kv_dim = lw.num_kv_heads * lw.head_dim
+    if ((lw.num_heads % lw.num_kv_heads) != 0) or ((lw.window_size < 0) or (((lw.rot_dim < 2) or (lw.rot_dim > lw.head_dim)) or ((lw.rot_dim & 1) != 0))) {
+        fail "infer_transformer_prefill_f32: invalid GQA/window/rot_dim config"
+    }
+    if ((q_dim > (max_i64 / hdim)) or (kv_dim > (max_i64 / hdim))) or (fdim > (max_i64 / hdim)) {
+        fail "infer_transformer_prefill_f32: weight dimension overflow"
+    }
+    if (((len(lw.wo) >> 2) < (hdim * q_dim)) or ((len(lw.ffn_norm) >> 2) < hdim)) or ((((len(lw.w_gate) >> 2) < (fdim * hdim)) or ((len(lw.w_up) >> 2) < (fdim * hdim))) or ((len(lw.w_down) >> 2) < (hdim * fdim))) {
+        fail "infer_transformer_prefill_f32: downstream weight buffer too small"
+    }
+    if ((seq_len <= 0) or (kv.max_seq <= 0)) or ((seq_len > kv.max_seq) or ((start_pos < 0) or ((start_pos > (kv.max_seq - seq_len)) or (kv.kv_dim != kv_dim)))) {
+        fail "infer_transformer_prefill_f32: invalid seq_len, KV dim, or KV capacity"
+    }
+    max_elems = 268435456
+    if ((seq_len > (max_elems / hdim)) or (seq_len > (max_elems / q_dim))) or ((seq_len > (max_elems / kv_dim)) or (seq_len > (max_elems / fdim))) {
+        fail "infer_transformer_prefill_f32: batched activation buffer exceeds 256M elements"
+    }
+    if (seq_len * hdim) > (len(x_seq_f32) >> 2) {
+        fail "infer_transformer_prefill_f32: input activation sequence buffer too small"
+    }
+    h_row_b = hdim << 2
+    q_row_b = q_dim << 2
+    kv_row_b = kv_dim << 2
+
+    # 1. Pre-attention RMSNorm per token
+    h_norm_seq = ik.infer_f32_zeros(seq_len * hdim)
+    row_tmp = ik.infer_f32_zeros(hdim)
+    for t in 0..seq_len {
+        xr = bytes_view(x_seq_f32, t * h_row_b, (t + 1) * h_row_b)
+        if ik.infer_rmsnorm_f32_into(xr, lw.attn_norm, hdim, lw.norm_eps, row_tmp) != 0 {
+            fail "prefill attn rmsnorm failed"
+        }
+        dst = t * h_row_b
+        for b in 0..h_row_b { bytes_set(h_norm_seq, dst + b, bytes_get(row_tmp, b)) }
+    }
+
+    # 2. Batched GEMM Q, K, V projections: [seq_len, hdim] @ W^T (finiteness verified inside infer_prefill_gemm_f32_into)
+    q_seq = ik.infer_f32_zeros(seq_len * q_dim)
+    k_seq = ik.infer_f32_zeros(seq_len * kv_dim)
+    v_seq = ik.infer_f32_zeros(seq_len * kv_dim)
+    if ik.infer_prefill_gemm_f32_into(h_norm_seq, lw.wq, q_seq, seq_len, hdim, q_dim, 1, 0) != 0 { fail "prefill Q GEMM failed" }
+    if ik.infer_prefill_gemm_f32_into(h_norm_seq, lw.wk, k_seq, seq_len, hdim, kv_dim, 1, 0) != 0 { fail "prefill K GEMM failed" }
+    if ik.infer_prefill_gemm_f32_into(h_norm_seq, lw.wv, v_seq, seq_len, hdim, kv_dim, 1, 0) != 0 { fail "prefill V GEMM failed" }
+
+    # 3. Apply RoPE across ALL tokens first (atomic!), then commit K/V to KV cache only if every token succeeds!
+    q_row_buf = ik.infer_f32_zeros(q_dim)
+    k_row_buf = ik.infer_f32_zeros(kv_dim)
+    v_row_buf = ik.infer_f32_zeros(kv_dim)
+    for t in 0..seq_len {
+        q_off = t * q_row_b
+        kv_off = t * kv_row_b
+        for b in 0..q_row_b { bytes_set(q_row_buf, b, bytes_get(q_seq, q_off + b)) }
+        for b in 0..kv_row_b { bytes_set(k_row_buf, b, bytes_get(k_seq, kv_off + b)) }
+        pos = start_pos + t
+        if ik.infer_rope_f32_into(q_row_buf, pos, lw.num_heads, lw.head_dim, lw.rot_dim, lw.rope_theta, lw.rope_scale, lw.neox_rope) != 0 {
+            fail "prefill Q RoPE failed"
+        }
+        if ik.infer_rope_f32_into(k_row_buf, pos, lw.num_kv_heads, lw.head_dim, lw.rot_dim, lw.rope_theta, lw.rope_scale, lw.neox_rope) != 0 {
+            fail "prefill K RoPE failed"
+        }
+        for b in 0..q_row_b { bytes_set(q_seq, q_off + b, bytes_get(q_row_buf, b)) }
+        for b in 0..kv_row_b { bytes_set(k_seq, kv_off + b, bytes_get(k_row_buf, b)) }
+    }
+    for t in 0..seq_len {
+        kv_off = t * kv_row_b
+        for b in 0..kv_row_b {
+            bytes_set(k_row_buf, b, bytes_get(k_seq, kv_off + b))
+            bytes_set(v_row_buf, b, bytes_get(v_seq, kv_off + b))
+        }
+        if not _inf_kv_f32_store(kv.k_cache, kv.v_cache, kv.max_seq, kv.kv_dim, kv.seq_len_box, start_pos + t, k_row_buf, v_row_buf) {
+            fail "prefill KV write failed"
+        }
+    }
+
+    # 4. Causal batched GQA FlashAttention + Batched O-projection GEMM + Residual 1
+    attn_seq = ik.infer_f32_zeros(seq_len * q_dim)
+    if ik.infer_prefill_causal_attn_f32_into(q_seq, kv.k_cache, kv.v_cache, start_pos, seq_len, lw.num_heads, lw.num_kv_heads, lw.head_dim, lw.window_size, attn_seq) != 0 {
+        fail "prefill causal FlashAttention failed"
+    }
+    h1_seq = bytes_slice(x_seq_f32, 0, seq_len * h_row_b)
+    if ik.infer_prefill_gemm_f32_into(attn_seq, lw.wo, h1_seq, seq_len, q_dim, hdim, 1, 1) != 0 {
+        fail "prefill O GEMM failed"
+    }
+
+    # 5. Pre-FFN RMSNorm + Batched SwiGLU GEMMs + Residual 2
+    f_norm_seq = ik.infer_f32_zeros(seq_len * hdim)
+    for t in 0..seq_len {
+        hr = bytes_view(h1_seq, t * h_row_b, (t + 1) * h_row_b)
+        if ik.infer_rmsnorm_f32_into(hr, lw.ffn_norm, hdim, lw.norm_eps, row_tmp) != 0 {
+            fail "prefill ffn rmsnorm failed"
+        }
+        dst = t * h_row_b
+        for b in 0..h_row_b { bytes_set(f_norm_seq, dst + b, bytes_get(row_tmp, b)) }
+    }
+    gate_seq = ik.infer_f32_zeros(seq_len * fdim)
+    up_seq = ik.infer_f32_zeros(seq_len * fdim)
+    swiglu_seq = ik.infer_f32_zeros(seq_len * fdim)
+    if ik.infer_prefill_gemm_f32_into(f_norm_seq, lw.w_gate, gate_seq, seq_len, hdim, fdim, 1, 0) != 0 { fail "prefill gate GEMM failed" }
+    if ik.infer_prefill_gemm_f32_into(f_norm_seq, lw.w_up, up_seq, seq_len, hdim, fdim, 1, 0) != 0 { fail "prefill up GEMM failed" }
+    if ik.infer_swiglu_f32_into(gate_seq, up_seq, seq_len * fdim, swiglu_seq) != 0 { fail "prefill swiglu failed" }
+    if ik.infer_prefill_gemm_f32_into(swiglu_seq, lw.w_down, h1_seq, seq_len, fdim, hdim, 1, 1) != 0 { fail "prefill down GEMM failed" }
+    return h1_seq
+}
+
+# Mask disallowed SDFA tokens in `f32` logits to `-Inf` (0xFF800000) so `infer_sample_f32` assigns exact 0 probability.
+# Returns count of allowed tokens (fail-closed: masks all tokens if DFA invalid/absent).
+fn infer_mask_dfa_logits_f32(logits_f32: bytes, vocab_size: int, sf: SparowFile, state: int) int {
+    if (vocab_size <= 0) or (vocab_size > (len(logits_f32) >> 2)) { return 0 }
+    allowed = 0
+    for tid in 0..vocab_size {
+        if sf.dfa_allows(state, tid) {
+            allowed += 1
+        } else {
+            boff = tid << 2
+            bytes_set(logits_f32, boff, 0x00)
+            bytes_set(logits_f32, boff + 1, 0x00)
+            bytes_set(logits_f32, boff + 2, 0x80)
+            bytes_set(logits_f32, boff + 3, 0xFF)
+        }
+    }
+    return allowed
+}
+
+# Composes O(1) `.sparow` SDFA grammar masking with full Temperature/Top-K/Top-P/Min-P sampling in `f32`.
+# Does NOT mutate caller's `logits_f32`; returns fail-closed `-1` if 0 tokens allowed or NaN detected.
+fn infer_sample_dfa_f32(
+    logits_f32: bytes,
+    vocab_size: int,
+    sf: SparowFile,
+    state: int,
+    temp: float,
+    top_k: int,
+    top_p: float,
+    min_p: float,
+    u_unit: float
+) int {
+    if (vocab_size <= 0) or (vocab_size > (len(logits_f32) >> 2)) { return -1 }
+    if (not sf.valid) or (not sf.has_dfa()) { return -1 }
+    masked = bytes_slice(logits_f32, 0, vocab_size << 2)
+    allowed = infer_mask_dfa_logits_f32(masked, vocab_size, sf, state)
+    if allowed <= 0 { return -1 }
+    return ik.infer_sample_f32(masked, vocab_size, temp, top_k, top_p, min_p, u_unit)
+}
+
+# -----------------------------------------------------------------------------
+# 8. Reusable Cached `SparowTokenizer` (O(1) BLAKE3-Keyed Vocab Hash Table)
+# -----------------------------------------------------------------------------
+
+pure fn _inf_hex_val(c: int) int {
+    if (c >= 48) and (c <= 57) { return c - 48 }
+    if (c >= 65) and (c <= 70) { return (c - 65) + 10 }
+    if (c >= 97) and (c <= 102) { return (c - 97) + 10 }
+    return -1
+}
+
+fn _inf_push_tok_decoded(dst: bytes, tok: str) {
+    tl = len(tok)
+    if tl <= 0 { return }
+    if (tl == 6) and (((str_byte(tok, 0) == 60) and (str_byte(tok, 1) == 48)) and ((str_byte(tok, 2) == 120) and (str_byte(tok, 5) == 62))) {
+        hi = _inf_hex_val(str_byte(tok, 3))
+        lo = _inf_hex_val(str_byte(tok, 4))
+        if (hi >= 0) and (lo >= 0) {
+            bytes_push(dst, (hi << 4) | lo)
+            return
+        }
+    }
+    bytes_push_str(dst, tok)
+}
+
+record SparowTokenizer {
+    vocab: [str]
+    scores: [float]
+    has_scores: bool
+    ht_keys: [int]
+    ht_vals: [int]
+    ht_mask: int
+    max_tlen: int
+
+    fn vocab_size() int {
+        return len(vocab)
+    }
+
+    # Encodes UTF-8 text into BPE token IDs reusing the pre-built BLAKE3 hash table (0 table rebuilds!).
+    fn encode(text: str, unk_id: int)[int] {
+        return ik.infer_bpe_encode_cached(vocab, scores, has_scores, ht_keys, ht_vals, ht_mask, text, unk_id)
+    }
+
+    # Decodes token IDs back into UTF-8 text (expanding `<0xHH>` byte-fallback tokens cleanly).
+    fn decode(ids: [int]) str {
+        vn = len(vocab)
+        n = len(ids)
+        if (vn <= 0) or (n <= 0) { return "" }
+        out = bytes_new((n * 6) + 16)
+        for i in 0..n {
+            tid = ids[i]
+            if (tid < 0) or (tid >= vn) { continue }
+            _inf_push_tok_decoded(out, vocab[tid])
+        }
+        return str_slice(out, 0, len(out))
+    }
+}
+
+fn infer_tokenizer_empty() SparowTokenizer {
+    return SparowTokenizer(
+        vocab: seq_new(1),
+        scores: seq_new(1),
+        has_scores: false,
+        ht_keys: ints_new(1),
+        ht_vals: ints_new(1),
+        ht_mask: 0,
+        max_tlen: 0
+    )
+}
+
+# Builds a reusable O(1) BLAKE3-keyed `SparowTokenizer` ONCE from vocab & optional merge scores.
+# Fail-closed on empty/oversized vocab, mismatched score lengths, or NaN/Inf scores.
+fn infer_tokenizer_from_lists(vocab: [str], scores: [float]) SparowTokenizer ! str {
+    vn = len(vocab)
+    if (vn <= 0) or (vn > 1048576) {
+        fail "infer_tokenizer_from_lists: invalid vocab size"
+    }
+    sn = len(scores)
+    if (sn != 0) and (sn != vn) {
+        fail "infer_tokenizer_from_lists: scores length must be 0 or match vocab size"
+    }
+    has_sc = false
+    for i in 0..sn {
+        sv = scores[i]
+        if not math_is_finite(sv) {
+            fail "infer_tokenizer_from_lists: non-finite token score"
+        }
+        if sv != 0.0 { has_sc = true }
+    }
+    cap = ik.infer_vocab_ht_cap(vn)
+    if cap <= 0 {
+        fail "infer_tokenizer_from_lists: failed to size vocab hash table"
+    }
+    ht_keys = ints_new(cap + 3)
+    ht_vals = ints_new(cap)
+    max_tl = ik.infer_vocab_ht_build_b3(vocab, ht_keys, ht_vals)
+    if max_tl <= 0 {
+        fail "infer_tokenizer_from_lists: failed to build BLAKE3 vocab hash table"
+    }
+    return SparowTokenizer(
+        vocab: vocab,
+        scores: scores,
+        has_scores: has_sc,
+        ht_keys: ht_keys,
+        ht_vals: ht_vals,
+        ht_mask: cap - 1,
+        max_tlen: max_tl
+    )
+}
+
+# Loads & caches a `.sparow` file's embedded Tokenizer Slab into a reusable `SparowTokenizer`.
+fn infer_tokenizer_new(sf: SparowFile) SparowTokenizer ! str {
+    if (not sf.valid) or (sf.tokenizer_offset <= 0) {
+        fail "infer_tokenizer_new: invalid .sparow file or missing tokenizer slab"
+    }
+    vocab = sf.vocab_list()
+    if len(vocab) <= 0 {
+        fail "infer_tokenizer_new: empty or unreadable tokenizer slab"
+    }
+    raw_sc = sf.vocab_scores()
+    return try infer_tokenizer_from_lists(vocab, raw_sc) with "building cached SparowTokenizer"
+}
+
+# Encode UTF-8 text using a `.sparow` file's embedded Tokenizer Slab (reads real slab f32 merge scores when present).
+fn infer_encode_sparow(sf: SparowFile, text: str, unk_id: int)[int] {
+    tok = infer_tokenizer_new(sf) catch _e {
+        return seq_new(1)
+        infer_tokenizer_empty()
+    }
+    return tok.encode(text, unk_id)
+}
+
+# Decode token IDs back into UTF-8 text using O(1) `.sparow` Tokenizer Slab lookups (expands `<0xHH>` fallback tokens).
+fn infer_decode_sparow(sf: SparowFile, token_ids: [int]) str {
+    if (not sf.valid) or (sf.tokenizer_offset <= 0) { return "" }
+    n = len(token_ids)
+    out = bytes_new((n * 6) + 16)
+    for i in 0..n {
+        tok = sf.tok_str(token_ids[i])
+        if len(tok) > 0 { _inf_push_tok_decoded(out, tok) }
+    }
+    return str_slice(out, 0, len(out))
+}
+
+# -----------------------------------------------------------------------------
+# 9. Production Multi-Layer `InferModelF32` Runner (Dense `SparFormer` + Recursive `SparLoop-k`)
+#    Backed by `.sparow` v2.1 `SparowLazyVerifier` with fail-closed validation,
+#    weight-tied `lm_head` support, batched GEMM prefill, and SDFA generation.
+# -----------------------------------------------------------------------------
+
+record InferModelKvF32 {
+    k_caches: [bytes]
+    v_caches: [bytes]
+    seq_lens: [int]
+    num_slots: int
+    max_seq: int
+    kv_dim: int
+
+    fn slot_count() int {
+        return num_slots
+    }
+
+    fn slot_seq_len(slot_idx: int) int {
+        if (slot_idx < 0) or (slot_idx >= len(seq_lens)) { return 0 }
+        return seq_lens[slot_idx]
+    }
+
+    fn reset() {
+        for i in 0..len(seq_lens) { ints_set(seq_lens, i, 0) }
+    }
+}
+
+fn infer_model_kv_f32_empty() InferModelKvF32 {
+    return InferModelKvF32(
+        k_caches: seq_new(1),
+        v_caches: seq_new(1),
+        seq_lens: ints_new(1),
+        num_slots: 0,
+        max_seq: 0,
+        kv_dim: 0
+    )
+}
+
+fn _inf_kv_slot_view(kvs: InferModelKvF32, slot_idx: int) InferKvCacheF32 {
+    box = ints_new(1)
+    ints_set(box, 0, kvs.seq_lens[slot_idx])
+    return InferKvCacheF32(
+        k_cache: kvs.k_caches[slot_idx],
+        v_cache: kvs.v_caches[slot_idx],
+        max_seq: kvs.max_seq,
+        kv_dim: kvs.kv_dim,
+        seq_len_box: box
+    )
+}
+
+fn _inf_kv_slot_sync(kvs: InferModelKvF32, slot_idx: int, kv_view: InferKvCacheF32) {
+    if (slot_idx >= 0) and (slot_idx < len(kvs.seq_lens)) {
+        ints_set(kvs.seq_lens, slot_idx, kv_view.seq_len())
+    }
+}
+
+record InferModelF32 {
+    lv: SparowLazyVerifier
+    tok_embed: bytes
+    layer_attn_norm: [bytes]
+    layer_wq: [bytes]
+    layer_wk: [bytes]
+    layer_wv: [bytes]
+    layer_wo: [bytes]
+    layer_ffn_norm: [bytes]
+    layer_w_gate: [bytes]
+    layer_w_up: [bytes]
+    layer_w_down: [bytes]
+    final_norm: bytes
+    lm_head: bytes
+    tied_lm_head: bool
+
+    vocab_size: int
+    hidden_dim: int
+    ffn_dim: int
+    num_layers: int
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    rot_dim: int
+    window_size: int
+    norm_eps: float
+    rope_theta: float
+    rope_scale: float
+    neox_rope: bool
+
+    # First-class SparLoop-k recursive execution parameters (default: 0, 0, 1, 0.0 -> standard dense)
+    loop_start: int
+    loop_end: int
+    loop_k: int
+    loop_alpha: float
+
+    # Zero-copy LayerWeightsF32 view for layer index `li`
+    fn layer(li: int) LayerWeightsF32 {
+        if (li < 0) or (li >= num_layers) { return infer_layer_weights_f32_new() }
+        return LayerWeightsF32(
+            attn_norm: layer_attn_norm[li],
+            wq: layer_wq[li],
+            wk: layer_wk[li],
+            wv: layer_wv[li],
+            wo: layer_wo[li],
+            ffn_norm: layer_ffn_norm[li],
+            w_gate: layer_w_gate[li],
+            w_up: layer_w_up[li],
+            w_down: layer_w_down[li],
+            hidden_dim: hidden_dim,
+            ffn_dim: ffn_dim,
+            num_heads: num_heads,
+            num_kv_heads: num_kv_heads,
+            head_dim: head_dim,
+            rot_dim: rot_dim,
+            window_size: window_size,
+            rope_theta: rope_theta,
+            rope_scale: rope_scale,
+            norm_eps: norm_eps,
+            neox_rope: neox_rope
+        )
+    }
+}
+
+fn infer_model_f32_empty() InferModelF32 {
+    return InferModelF32(
+        lv: sparow_lazy_empty(),
+        tok_embed: bytes_new(0),
+        layer_attn_norm: seq_new(1),
+        layer_wq: seq_new(1),
+        layer_wk: seq_new(1),
+        layer_wv: seq_new(1),
+        layer_wo: seq_new(1),
+        layer_ffn_norm: seq_new(1),
+        layer_w_gate: seq_new(1),
+        layer_w_up: seq_new(1),
+        layer_w_down: seq_new(1),
+        final_norm: bytes_new(0),
+        lm_head: bytes_new(0),
+        tied_lm_head: false,
+        vocab_size: 0,
+        hidden_dim: 0,
+        ffn_dim: 0,
+        num_layers: 0,
+        num_heads: 0,
+        num_kv_heads: 0,
+        head_dim: 0,
+        rot_dim: 0,
+        window_size: 0,
+        norm_eps: 0.00001,
+        rope_theta: 10000.0,
+        rope_scale: 1.0,
+        neox_rope: true,
+        loop_start: 0,
+        loop_end: 0,
+        loop_k: 1,
+        loop_alpha: 0.0
+    )
+}
+
+# Pure helper: returns exact KV cache slot count for `m` (`num_layers` for dense, or
+# `num_layers + (loop_k - 1) * (loop_end - loop_start)` for `SparLoop-k`), or -1 if invalid.
+pure fn infer_model_f32_kv_slot_count(m: InferModelF32) int {
+    if ((m.num_layers <= 0) or (m.num_layers > 4096)) or ((m.loop_k < 1) or (m.loop_k > 64)) { return -1 }
+    if m.loop_k == 1 {
+        if ((m.loop_start < 0) or (m.loop_end < m.loop_start)) or (m.loop_end > m.num_layers) { return -1 }
+        return m.num_layers
+    }
+    if ((m.loop_start < 0) or (m.loop_end <= m.loop_start)) or (m.loop_end > m.num_layers) { return -1 }
+    loop_len = m.loop_end - m.loop_start
+    return m.num_layers + ((m.loop_k - 1) * loop_len)
+}
+
+pure fn _inf_layer_weights_finite(lw: LayerWeightsF32) bool {
+    hdim = lw.hidden_dim
+    fdim = lw.ffn_dim
+    q_dim = lw.num_heads * lw.head_dim
+    kv_dim = lw.num_kv_heads * lw.head_dim
+    if (not ik.infer_all_f32_finite(lw.attn_norm, hdim)) or (not ik.infer_all_f32_finite(lw.ffn_norm, hdim)) {
+        return false
+    }
+    if (not ik.infer_all_f32_finite(lw.wq, q_dim * hdim)) or (not ik.infer_all_f32_finite(lw.wk, kv_dim * hdim)) {
+        return false
+    }
+    if (not ik.infer_all_f32_finite(lw.wv, kv_dim * hdim)) or (not ik.infer_all_f32_finite(lw.wo, hdim * q_dim)) {
+        return false
+    }
+    if (not ik.infer_all_f32_finite(lw.w_gate, fdim * hdim)) or (not ik.infer_all_f32_finite(lw.w_up, fdim * hdim)) {
+        return false
+    }
+    return ik.infer_all_f32_finite(lw.w_down, hdim * fdim)
+}
+
+# Loads & cryptographically BLAKE3-verifies a full multi-layer `InferModelF32` from a
+# header/ML-DSA-65-verified `SparowLazyVerifier`. Supports tied `lm_head` -> `tok_embed`
+# when `SPAROW_ROLE_LM_HEAD` is absent. Atomic & fail-closed on any shape/NaN/digest error.
+fn infer_model_f32_load_lazy(lv: SparowLazyVerifier) InferModelF32 ! str {
+    if (not lv.header_verified) or (not lv.sf.valid) {
+        fail "infer_model_f32_load_lazy: SparowLazyVerifier header not verified"
+    }
+    sf = lv.sf
+    no_exp = SPAROW_NO_EXPERT()
+    i_emb = sf.find_tensor(-1, SPAROW_ROLE_TOKEN_EMB(), no_exp)
+    i_fn = sf.find_tensor(-1, SPAROW_ROLE_FINAL_NORM(), no_exp)
+    i_lm = sf.find_tensor(-1, SPAROW_ROLE_LM_HEAD(), no_exp)
+    if i_emb < 0 {
+        fail "infer_model_f32_load_lazy: missing token embedding tensor"
+    }
+    if i_fn < 0 {
+        fail "infer_model_f32_load_lazy: missing final norm tensor"
+    }
+
+    nl = sf.num_layers
+    if (nl <= 0) or (nl > 4096) {
+        fail "infer_model_f32_load_lazy: invalid num_layers"
+    }
+    vs = sf.vocab_size
+    if vs <= 0 { vs = sf.tensor_rows(i_emb) }
+    hdim = sf.hidden_dim
+    if hdim <= 0 { hdim = sf.tensor_cols(i_emb) }
+    fdim = sf.ffn_dim
+    nh = sf.num_heads
+    nkvh = sf.num_kv_heads
+    hd = sf.head_dim
+    if ((vs <= 0) or (hdim <= 0)) or (((nh <= 0) or (nkvh <= 0)) or (hd < 2)) {
+        fail "infer_model_f32_load_lazy: invalid model hyperparameters"
+    }
+    if ((nh % nkvh) != 0) or ((hd & 1) != 0) {
+        fail "infer_model_f32_load_lazy: invalid GQA ratio or odd head_dim"
+    }
+    max_i64 = 9223372036854775807
+    if ((vs > (max_i64 / hdim)) or (nh > (max_i64 / hd))) or (nkvh > (max_i64 / hd)) {
+        fail "infer_model_f32_load_lazy: dimension multiplication overflow"
+    }
+    emb_elems = vs * hdim
+    if emb_elems > (max_i64 >> 2) {
+        fail "infer_model_f32_load_lazy: embedding byte size overflow"
+    }
+    if (sf.tensor_rows(i_emb) != vs) or (sf.tensor_cols(i_emb) != hdim) {
+        fail "infer_model_f32_load_lazy: tok_embed 2D shape mismatch"
+    }
+    if (sf.tensor_rows(i_fn) != 1) or (sf.tensor_cols(i_fn) != hdim) {
+        fail "infer_model_f32_load_lazy: final_norm shape mismatch"
+    }
+    if i_lm >= 0 {
+        if (sf.tensor_rows(i_lm) != vs) or (sf.tensor_cols(i_lm) != hdim) {
+            fail "infer_model_f32_load_lazy: lm_head 2D shape mismatch"
+        }
+    }
+    l_theta = sf.rope_theta
+    if (not math_is_finite(l_theta)) or (l_theta <= 0.0) {
+        fail "infer_model_f32_load_lazy: invalid rope_theta"
+    }
+    l_scale = sf.rope_scale
+    if (not math_is_finite(l_scale)) or (l_scale < 0.0) {
+        fail "infer_model_f32_load_lazy: invalid rope_scale"
+    }
+    if l_scale == 0.0 { l_scale = 1.0 }
+    l_eps = sf.norm_eps
+    if (not math_is_finite(l_eps)) or (l_eps < 0.0) {
+        fail "infer_model_f32_load_lazy: invalid norm_eps"
+    }
+
+    cur_lv = lv
+    l_emb = try cur_lv.read_tensor_f32_verified(i_emb) with "verifying tok_embed"
+    if ((len(l_emb) >> 2) != emb_elems) or (not ik.infer_all_f32_finite(l_emb, emb_elems)) {
+        fail "infer_model_f32_load_lazy: tok_embed size mismatch or non-finite values"
+    }
+    l_fn = try cur_lv.read_tensor_f32_verified(i_fn) with "verifying final_norm"
+    if ((len(l_fn) >> 2) != hdim) or (not ik.infer_all_f32_finite(l_fn, hdim)) {
+        fail "infer_model_f32_load_lazy: final_norm size mismatch or non-finite values"
+    }
+    l_lm = l_emb
+    tied = true
+    if i_lm >= 0 {
+        l_lm = try cur_lv.read_tensor_f32_verified(i_lm) with "verifying lm_head"
+        if ((len(l_lm) >> 2) != emb_elems) or (not ik.infer_all_f32_finite(l_lm, emb_elems)) {
+            fail "infer_model_f32_load_lazy: lm_head size mismatch or non-finite values"
+        }
+        tied = false
+    }
+
+    lan: [bytes] = seq_new(nl)
+    lwq: [bytes] = seq_new(nl)
+    lwk: [bytes] = seq_new(nl)
+    lwv: [bytes] = seq_new(nl)
+    lwo: [bytes] = seq_new(nl)
+    lfn: [bytes] = seq_new(nl)
+    lwg: [bytes] = seq_new(nl)
+    lwu: [bytes] = seq_new(nl)
+    lwd: [bytes] = seq_new(nl)
+    neox_r = (sf.act_norm_flags & 1) != 0
+    for li in 0..nl {
+        lw = infer_layer_weights_f32_new()
+        cur_lv = try lw.load_lazy(cur_lv, li) with "loading transformer layer"
+        if ((lw.hidden_dim != hdim) or (lw.num_heads != nh)) or ((lw.num_kv_heads != nkvh) or (lw.head_dim != hd)) {
+            fail "infer_model_f32_load_lazy: inconsistent layer geometry"
+        }
+        if fdim <= 0 {
+            fdim = lw.ffn_dim
+        } elif lw.ffn_dim != fdim {
+            fail "infer_model_f32_load_lazy: inconsistent layer ffn_dim"
+        }
+        if not _inf_layer_weights_finite(lw) {
+            fail "infer_model_f32_load_lazy: non-finite weights detected in layer"
+        }
+        push(lan, lw.attn_norm)
+        push(lwq, lw.wq)
+        push(lwk, lw.wk)
+        push(lwv, lw.wv)
+        push(lwo, lw.wo)
+        push(lfn, lw.ffn_norm)
+        push(lwg, lw.w_gate)
+        push(lwu, lw.w_up)
+        push(lwd, lw.w_down)
+    }
+
+    return InferModelF32(
+        lv: cur_lv,
+        tok_embed: l_emb,
+        layer_attn_norm: lan,
+        layer_wq: lwq,
+        layer_wk: lwk,
+        layer_wv: lwv,
+        layer_wo: lwo,
+        layer_ffn_norm: lfn,
+        layer_w_gate: lwg,
+        layer_w_up: lwu,
+        layer_w_down: lwd,
+        final_norm: l_fn,
+        lm_head: l_lm,
+        tied_lm_head: tied,
+        vocab_size: vs,
+        hidden_dim: hdim,
+        ffn_dim: fdim,
+        num_layers: nl,
+        num_heads: nh,
+        num_kv_heads: nkvh,
+        head_dim: hd,
+        rot_dim: hd,
+        window_size: 0,
+        norm_eps: l_eps,
+        rope_theta: l_theta,
+        rope_scale: l_scale,
+        neox_rope: neox_r,
+        loop_start: 0,
+        loop_end: 0,
+        loop_k: 1,
+        loop_alpha: 0.0
+    )
+}
+
+# Configures first-class `SparLoop-k` weight-tied recursive execution over layers `[loop_start..loop_end)`
+# for `loop_k` passes with residual input anchoring `u^(s) = h^(s-1) + loop_alpha * h^(0)` (for `s > 0`).
+fn infer_model_f32_configure_loop(
+    m: InferModelF32,
+    loop_start: int,
+    loop_end: int,
+    loop_k: int,
+    loop_alpha: float
+) InferModelF32 ! str {
+    if (m.num_layers <= 0) or (len(m.layer_wq) != m.num_layers) {
+        fail "infer_model_f32_configure_loop: uninitialized model"
+    }
+    if (loop_k < 1) or (loop_k > 64) {
+        fail "infer_model_f32_configure_loop: loop_k must be in 1..64"
+    }
+    if not math_is_finite(loop_alpha) {
+        fail "infer_model_f32_configure_loop: loop_alpha must be finite"
+    }
+    al_abs = loop_alpha
+    if al_abs < 0.0 { al_abs = -al_abs }
+    if al_abs >= 3.4028234663852886e38 {
+        fail "infer_model_f32_configure_loop: loop_alpha exceeds f32 range"
+    }
+    if loop_k == 1 {
+        if ((loop_start < 0) or (loop_end < loop_start)) or (loop_end > m.num_layers) {
+            fail "infer_model_f32_configure_loop: invalid layer range"
+        }
+    } else {
+        if ((loop_start < 0) or (loop_end <= loop_start)) or (loop_end > m.num_layers) {
+            fail "infer_model_f32_configure_loop: loop_k > 1 requires 0 <= loop_start < loop_end <= num_layers"
+        }
+    }
+    return InferModelF32(
+        lv: m.lv,
+        tok_embed: m.tok_embed,
+        layer_attn_norm: m.layer_attn_norm,
+        layer_wq: m.layer_wq,
+        layer_wk: m.layer_wk,
+        layer_wv: m.layer_wv,
+        layer_wo: m.layer_wo,
+        layer_ffn_norm: m.layer_ffn_norm,
+        layer_w_gate: m.layer_w_gate,
+        layer_w_up: m.layer_w_up,
+        layer_w_down: m.layer_w_down,
+        final_norm: m.final_norm,
+        lm_head: m.lm_head,
+        tied_lm_head: m.tied_lm_head,
+        vocab_size: m.vocab_size,
+        hidden_dim: m.hidden_dim,
+        ffn_dim: m.ffn_dim,
+        num_layers: m.num_layers,
+        num_heads: m.num_heads,
+        num_kv_heads: m.num_kv_heads,
+        head_dim: m.head_dim,
+        rot_dim: m.rot_dim,
+        window_size: m.window_size,
+        norm_eps: m.norm_eps,
+        rope_theta: m.rope_theta,
+        rope_scale: m.rope_scale,
+        neox_rope: m.neox_rope,
+        loop_start: loop_start,
+        loop_end: loop_end,
+        loop_k: loop_k,
+        loop_alpha: loop_alpha
+    )
+}
+
+# Allocates the exact multi-layer KV cache bank for `m`: `num_layers` slots for dense, or
+# `num_layers + (loop_k - 1) * (loop_end - loop_start)` slots for `SparLoop-k`.
+fn infer_model_f32_alloc_kv(m: InferModelF32, max_seq: int) InferModelKvF32 ! str {
+    if ((m.num_layers <= 0) or (m.num_kv_heads <= 0)) or ((m.head_dim < 2) or (max_seq <= 0)) {
+        fail "infer_model_f32_alloc_kv: invalid model or max_seq"
+    }
+    slots = infer_model_f32_kv_slot_count(m)
+    if slots <= 0 {
+        fail "infer_model_f32_alloc_kv: invalid model loop configuration"
+    }
+    max_i64 = 9223372036854775807
+    if m.num_kv_heads > (max_i64 / m.head_dim) {
+        fail "infer_model_f32_alloc_kv: kv_dim overflow"
+    }
+    kv_dim = m.num_kv_heads * m.head_dim
+    if max_seq > (268435456 / kv_dim) {
+        fail "infer_model_f32_alloc_kv: KV cache exceeds 256M elements per slot"
+    }
+    slot_elems = max_seq * kv_dim
+    ks: [bytes] = seq_new(slots)
+    vs: [bytes] = seq_new(slots)
+    slens = ints_new(slots)
+    for si in 0..slots {
+        kb = ik.infer_f32_zeros(slot_elems)
+        vb = ik.infer_f32_zeros(slot_elems)
+        if ((len(kb) >> 2) != slot_elems) or ((len(vb) >> 2) != slot_elems) {
+            fail "infer_model_f32_alloc_kv: failed to allocate KV cache slot"
+        }
+        push(ks, kb)
+        push(vs, vb)
+        ints_set(slens, si, 0)
+    }
+    return InferModelKvF32(
+        k_caches: ks,
+        v_caches: vs,
+        seq_lens: slens,
+        num_slots: slots,
+        max_seq: max_seq,
+        kv_dim: kv_dim
+    )
+}
+
+pure fn _inf_model_f32_check_base(m: InferModelF32) bool {
+    if ((m.vocab_size <= 0) or (m.hidden_dim <= 0)) or ((m.ffn_dim <= 0) or ((m.num_layers <= 0) or (m.num_layers > 4096))) {
+        return false
+    }
+    if ((len(m.layer_attn_norm) != m.num_layers) or (len(m.layer_wq) != m.num_layers)) or ((len(m.layer_wk) != m.num_layers) or (len(m.layer_wv) != m.num_layers)) {
+        return false
+    }
+    if ((len(m.layer_wo) != m.num_layers) or (len(m.layer_ffn_norm) != m.num_layers)) or (((len(m.layer_w_gate) != m.num_layers) or (len(m.layer_w_up) != m.num_layers)) or (len(m.layer_w_down) != m.num_layers)) {
+        return false
+    }
+    if ((m.num_heads <= 0) or (m.num_kv_heads <= 0)) or ((m.head_dim < 2) or ((m.num_heads % m.num_kv_heads) != 0)) {
+        return false
+    }
+    if ((m.head_dim & 1) != 0) or ((m.window_size < 0) or (((m.rot_dim < 2) or (m.rot_dim > m.head_dim)) or ((m.rot_dim & 1) != 0))) {
+        return false
+    }
+    if ((not math_is_finite(m.norm_eps)) or (m.norm_eps < 0.0)) or (((not math_is_finite(m.rope_theta)) or (m.rope_theta <= 0.0)) or ((not math_is_finite(m.rope_scale)) or (m.rope_scale <= 0.0))) {
+        return false
+    }
+    if not math_is_finite(m.loop_alpha) { return false }
+    al_abs = m.loop_alpha
+    if al_abs < 0.0 { al_abs = -al_abs }
+    if al_abs >= 3.4028234663852886e38 { return false }
+    max_i64 = 9223372036854775807
+    if ((m.vocab_size > (max_i64 / m.hidden_dim)) or (m.num_heads > (max_i64 / m.head_dim))) or (m.num_kv_heads > (max_i64 / m.head_dim)) {
+        return false
+    }
+    q_dim = m.num_heads * m.head_dim
+    kv_dim = m.num_kv_heads * m.head_dim
+    if ((q_dim > (max_i64 / m.hidden_dim)) or (kv_dim > (max_i64 / m.hidden_dim))) or (m.ffn_dim > (max_i64 / m.hidden_dim)) {
+        return false
+    }
+    emb_elems = m.vocab_size * m.hidden_dim
+    if (emb_elems > (len(m.tok_embed) >> 2)) or (emb_elems > (len(m.lm_head) >> 2)) {
+        return false
+    }
+    if m.hidden_dim > (len(m.final_norm) >> 2) { return false }
+    qh_elems = q_dim * m.hidden_dim
+    kvh_elems = kv_dim * m.hidden_dim
+    fh_elems = m.ffn_dim * m.hidden_dim
+    for li in 0..m.num_layers {
+        if ((len(m.layer_attn_norm[li]) >> 2) < m.hidden_dim) or ((len(m.layer_ffn_norm[li]) >> 2) < m.hidden_dim) {
+            return false
+        }
+        if (((len(m.layer_wq[li]) >> 2) < qh_elems) or ((len(m.layer_wk[li]) >> 2) < kvh_elems)) or (((len(m.layer_wv[li]) >> 2) < kvh_elems) or ((len(m.layer_wo[li]) >> 2) < qh_elems)) {
+            return false
+        }
+        if (((len(m.layer_w_gate[li]) >> 2) < fh_elems) or ((len(m.layer_w_up[li]) >> 2) < fh_elems)) or ((len(m.layer_w_down[li]) >> 2) < fh_elems) {
+            return false
+        }
+    }
+    return infer_model_f32_kv_slot_count(m) > 0
+}
+
+pure fn _inf_model_kv_check(kvs: InferModelKvF32, slots: int, kv_dim: int, start_pos: int, seq_len: int) bool {
+    if ((slots <= 0) or (kvs.num_slots < slots)) or ((len(kvs.k_caches) < slots) or ((len(kvs.v_caches) < slots) or (len(kvs.seq_lens) < slots))) {
+        return false
+    }
+    if ((kv_dim <= 0) or (kvs.kv_dim != kv_dim)) or ((kvs.max_seq <= 0) or ((seq_len <= 0) or ((seq_len > kvs.max_seq) or ((start_pos < 0) or (start_pos > (kvs.max_seq - seq_len)))))) {
+        return false
+    }
+    if kvs.max_seq > (268435456 / kv_dim) { return false }
+    cap_elems = kvs.max_seq * kv_dim
+    for si in 0..slots {
+        if (cap_elems > (len(kvs.k_caches[si]) >> 2)) or (cap_elems > (len(kvs.v_caches[si]) >> 2)) {
+            return false
+        }
+    }
+    return true
+}
+
+fn _inf_kv_copy_range(src: bytes, boff: int, blen: int) bytes {
+    return bytes_slice(src, boff, boff + blen)
+}
+
+fn _inf_kv_restore_range(kvs: InferModelKvF32, slots: int, boff: int, blen: int, old_lens: [int], snap_k: [bytes], snap_v: [bytes]) {
+    for si in 0..slots {
+        ints_set(kvs.seq_lens, si, old_lens[si])
+        dst_k = kvs.k_caches[si]
+        dst_v = kvs.v_caches[si]
+        sk = snap_k[si]
+        sv = snap_v[si]
+        for b in 0..blen {
+            bytes_set(dst_k, boff + b, bytes_get(sk, b))
+            bytes_set(dst_v, boff + b, bytes_get(sv, b))
+        }
+    }
+}
+
+fn _inf_model_step_layer(m: InferModelF32, kvs: InferModelKvF32, h: bytes, layer_idx: int, kv_idx: int, pos: int) bytes ! str {
+    lw = m.layer(layer_idx)
+    kv_v = _inf_kv_slot_view(kvs, kv_idx)
+    h_out = try infer_transformer_block_f32(h, lw, kv_v, pos) with "transformer layer forward"
+    _inf_kv_slot_sync(kvs, kv_idx, kv_v)
+    return h_out
+}
+
+fn _inf_model_prefill_layer(m: InferModelF32, kvs: InferModelKvF32, h_seq: bytes, seq_len: int, layer_idx: int, kv_idx: int, start_pos: int) bytes ! str {
+    lw = m.layer(layer_idx)
+    kv_v = _inf_kv_slot_view(kvs, kv_idx)
+    h_out = try infer_transformer_prefill_f32(h_seq, seq_len, lw, kv_v, start_pos) with "transformer layer prefill"
+    _inf_kv_slot_sync(kvs, kv_idx, kv_v)
+    return h_out
+}
+
+fn _inf_model_f32_forward_token_inner(m: InferModelF32, kvs: InferModelKvF32, h_in: bytes, pos: int) bytes ! str {
+    hdim = m.hidden_dim
+    h = h_in
+    if m.loop_k == 1 {
+        for li in 0..m.num_layers {
+            h = try _inf_model_step_layer(m, kvs, h, li, li, pos) with "dense layer forward"
+        }
+    } else {
+        loop_len = m.loop_end - m.loop_start
+        for li in 0..m.loop_start {
+            h = try _inf_model_step_layer(m, kvs, h, li, li, pos) with "prelude layer forward"
+        }
+        h0 = bytes_slice(h, 0, hdim << 2)
+        for s in 0..m.loop_k {
+            if (s > 0) and (m.loop_alpha != 0.0) {
+                _ = bytes_axpy_f32(h, 0, h0, 0, m.loop_alpha, hdim)
+                if not ik.infer_all_f32_finite(h, hdim) {
+                    fail "infer_model_f32_forward_token: SparLoop-k anchor overflow/NaN"
+                }
+            }
+            for li in m.loop_start..m.loop_end {
+                kv_idx = (m.loop_start + (s * loop_len)) + (li - m.loop_start)
+                h = try _inf_model_step_layer(m, kvs, h, li, kv_idx, pos) with "SparLoop-k core forward"
+            }
+        }
+        coda_kv_base = m.loop_start + (m.loop_k * loop_len)
+        for li in m.loop_end..m.num_layers {
+            kv_idx = coda_kv_base + (li - m.loop_end)
+            h = try _inf_model_step_layer(m, kvs, h, li, kv_idx, pos) with "coda layer forward"
+        }
+    }
+    normed = ik.infer_f32_zeros(hdim)
+    if ik.infer_rmsnorm_f32_into(h, m.final_norm, hdim, m.norm_eps, normed) != 0 {
+        fail "infer_model_f32_forward_token: final rmsnorm failed"
+    }
+    logits = ik.infer_f32_zeros(m.vocab_size)
+    if ik.infer_matvec_f32_par(m.lm_head, 0, normed, m.vocab_size, hdim, logits) != 0 {
+        fail "infer_model_f32_forward_token: lm_head matvec failed"
+    }
+    return logits
+}
+
+# Single-token end-to-end forward pass through `InferModelF32` (Dense or `SparLoop-k`):
+#   Embedding -> Prelude -> Recursive Core (k passes + input anchor) -> Coda -> Final RMSNorm -> lm_head.
+# Atomic KV rollback: any mid-pass error restores all KV slots and `seq_lens` cleanly before failing.
+fn infer_model_f32_forward_token(
+    m: InferModelF32,
+    kvs: InferModelKvF32,
+    token_id: int,
+    pos: int
+) bytes ! str {
+    if not _inf_model_f32_check_base(m) {
+        fail "infer_model_f32_forward_token: invalid or uninitialized model"
+    }
+    if (token_id < 0) or (token_id >= m.vocab_size) {
+        fail "infer_model_f32_forward_token: token_id out of vocab range"
+    }
+    slots = infer_model_f32_kv_slot_count(m)
+    kv_dim = m.num_kv_heads * m.head_dim
+    if not _inf_model_kv_check(kvs, slots, kv_dim, pos, 1) {
+        fail "infer_model_f32_forward_token: KV cache slots, dim, or pos out of bounds"
+    }
+
+    hdim = m.hidden_dim
+    emb_off = (token_id * hdim) << 2
+    h = bytes_slice(m.tok_embed, emb_off, emb_off + (hdim << 2))
+    if not ik.infer_all_f32_finite(h, hdim) {
+        fail "infer_model_f32_forward_token: non-finite token embedding"
+    }
+
+    # Atomic KV snapshot for affected byte range [pos * row_b .. (pos + 1) * row_b) across all slots
+    kv_row_b = kv_dim << 2
+    kv_boff = pos * kv_row_b
+    old_lens = ints_new(slots)
+    snap_k: [bytes] = seq_new(slots)
+    snap_v: [bytes] = seq_new(slots)
+    for si in 0..slots {
+        ints_set(old_lens, si, kvs.seq_lens[si])
+        push(snap_k, _inf_kv_copy_range(kvs.k_caches[si], kv_boff, kv_row_b))
+        push(snap_v, _inf_kv_copy_range(kvs.v_caches[si], kv_boff, kv_row_b))
+    }
+
+    failed = false
+    err_msg = ""
+    logits = _inf_model_f32_forward_token_inner(m, kvs, h, pos) catch e {
+        failed = true
+        err_msg = e
+        bytes_new(0)
+    }
+    if failed {
+        _inf_kv_restore_range(kvs, slots, kv_boff, kv_row_b, old_lens, snap_k, snap_v)
+        fail err_msg
+    }
+    return logits
+}
+
+fn _inf_model_f32_prefill_inner(m: InferModelF32, kvs: InferModelKvF32, h_seq_in: bytes, seq_len: int, start_pos: int) bytes ! str {
+    hdim = m.hidden_dim
+    total_elems = seq_len * hdim
+    row_b = hdim << 2
+    h_seq = h_seq_in
+    if m.loop_k == 1 {
+        for li in 0..m.num_layers {
+            h_seq = try _inf_model_prefill_layer(m, kvs, h_seq, seq_len, li, li, start_pos) with "dense layer prefill"
+        }
+    } else {
+        loop_len = m.loop_end - m.loop_start
+        for li in 0..m.loop_start {
+            h_seq = try _inf_model_prefill_layer(m, kvs, h_seq, seq_len, li, li, start_pos) with "prelude layer prefill"
+        }
+        h0_seq = bytes_slice(h_seq, 0, total_elems << 2)
+        for s in 0..m.loop_k {
+            if (s > 0) and (m.loop_alpha != 0.0) {
+                _ = bytes_axpy_f32(h_seq, 0, h0_seq, 0, m.loop_alpha, total_elems)
+                if not ik.infer_all_f32_finite(h_seq, total_elems) {
+                    fail "infer_model_f32_prefill: SparLoop-k anchor overflow/NaN"
+                }
+            }
+            for li in m.loop_start..m.loop_end {
+                kv_idx = (m.loop_start + (s * loop_len)) + (li - m.loop_start)
+                h_seq = try _inf_model_prefill_layer(m, kvs, h_seq, seq_len, li, kv_idx, start_pos) with "SparLoop-k core prefill"
+            }
+        }
+        coda_kv_base = m.loop_start + (m.loop_k * loop_len)
+        for li in m.loop_end..m.num_layers {
+            kv_idx = coda_kv_base + (li - m.loop_end)
+            h_seq = try _inf_model_prefill_layer(m, kvs, h_seq, seq_len, li, kv_idx, start_pos) with "coda layer prefill"
+        }
+    }
+    last_off = (seq_len - 1) * row_b
+    last_h = bytes_view(h_seq, last_off, last_off + row_b)
+    normed = ik.infer_f32_zeros(hdim)
+    if ik.infer_rmsnorm_f32_into(last_h, m.final_norm, hdim, m.norm_eps, normed) != 0 {
+        fail "infer_model_f32_prefill: final rmsnorm failed"
+    }
+    logits = ik.infer_f32_zeros(m.vocab_size)
+    if ik.infer_matvec_f32_par(m.lm_head, 0, normed, m.vocab_size, hdim, logits) != 0 {
+        fail "infer_model_f32_prefill: lm_head matvec failed"
+    }
+    return logits
+}
+
+# Batched multi-token prompt prefill through `InferModelF32` (Dense or `SparLoop-k`) using
+# hardware SIMD `infer_transformer_prefill_f32`. Atomic KV rollback on any mid-pass error.
+fn infer_model_f32_prefill(
+    m: InferModelF32,
+    kvs: InferModelKvF32,
+    token_ids: [int],
+    start_pos: int
+) bytes ! str {
+    if not _inf_model_f32_check_base(m) {
+        fail "infer_model_f32_prefill: invalid or uninitialized model"
+    }
+    seq_len = len(token_ids)
+    if seq_len <= 0 {
+        fail "infer_model_f32_prefill: token_ids must be non-empty"
+    }
+    hdim = m.hidden_dim
+    if seq_len > (268435456 / hdim) {
+        fail "infer_model_f32_prefill: batched embedding buffer exceeds 256M elements"
+    }
+    for t in 0..seq_len {
+        tid = token_ids[t]
+        if (tid < 0) or (tid >= m.vocab_size) {
+            fail "infer_model_f32_prefill: token_id out of vocab range"
+        }
+    }
+    slots = infer_model_f32_kv_slot_count(m)
+    kv_dim = m.num_kv_heads * m.head_dim
+    if not _inf_model_kv_check(kvs, slots, kv_dim, start_pos, seq_len) {
+        fail "infer_model_f32_prefill: KV cache slots, dim, or capacity exceeded"
+    }
+
+    total_elems = seq_len * hdim
+    row_b = hdim << 2
+    h_seq = ik.infer_f32_zeros(total_elems)
+    for t in 0..seq_len {
+        src_off = (token_ids[t] * hdim) << 2
+        dst_off = t * row_b
+        for b in 0..row_b {
+            bytes_set(h_seq, dst_off + b, bytes_get(m.tok_embed, src_off + b))
+        }
+    }
+    if not ik.infer_all_f32_finite(h_seq, total_elems) {
+        fail "infer_model_f32_prefill: non-finite token embeddings"
+    }
+
+    # Atomic KV snapshot for affected byte range [start_pos * kv_row_b .. (start_pos + seq_len) * kv_row_b)
+    kv_row_b = kv_dim << 2
+    kv_boff = start_pos * kv_row_b
+    kv_blen = seq_len * kv_row_b
+    old_lens = ints_new(slots)
+    snap_k: [bytes] = seq_new(slots)
+    snap_v: [bytes] = seq_new(slots)
+    for si in 0..slots {
+        ints_set(old_lens, si, kvs.seq_lens[si])
+        push(snap_k, _inf_kv_copy_range(kvs.k_caches[si], kv_boff, kv_blen))
+        push(snap_v, _inf_kv_copy_range(kvs.v_caches[si], kv_boff, kv_blen))
+    }
+
+    failed = false
+    err_msg = ""
+    logits = _inf_model_f32_prefill_inner(m, kvs, h_seq, seq_len, start_pos) catch e {
+        failed = true
+        err_msg = e
+        bytes_new(0)
+    }
+    if failed {
+        _inf_kv_restore_range(kvs, slots, kv_boff, kv_blen, old_lens, snap_k, snap_v)
+        fail err_msg
+    }
+    return logits
+}
+
+# End-to-end autoregressive generation loop over `InferModelF32` (Dense or `SparLoop-k`):
+#   1. Batched prompt prefill at `start_pos = 0`
+#   2. Autoregressive decode with repetition penalty, optional `.sparow` SDFA grammar masking,
+#      Temperature / Top-K / Top-P / Min-P sampling (deterministic Xorshift64 PRNG `seed`),
+#      and immediate EOS stopping (inclusive; set `eos_id = -1` to disable).
+fn infer_model_f32_generate(
+    m: InferModelF32,
+    kvs: InferModelKvF32,
+    prompt_ids: [int],
+    max_new_tokens: int,
+    eos_id: int,
+    temp: float,
+    top_k: int,
+    top_p: float,
+    min_p: float,
+    rep_penalty: float,
+    seed: int,
+    use_dfa: bool
+)[int] ! str {
+    if not _inf_model_f32_check_base(m) {
+        fail "infer_model_f32_generate: invalid or uninitialized model"
+    }
+    plen = len(prompt_ids)
+    if (plen <= 0) or (max_new_tokens < 0) {
+        fail "infer_model_f32_generate: prompt_ids must be non-empty and max_new_tokens >= 0"
+    }
+    if plen > (268435456 / m.hidden_dim) {
+        fail "infer_model_f32_generate: prompt exceeds batched embedding buffer limit"
+    }
+    for i in 0..plen {
+        tid = prompt_ids[i]
+        if (tid < 0) or (tid >= m.vocab_size) {
+            fail "infer_model_f32_generate: prompt token_id out of vocab range"
+        }
+    }
+    if ((not math_is_finite(temp)) or (not math_is_finite(top_p))) or ((not math_is_finite(min_p)) or (not math_is_finite(rep_penalty))) {
+        fail "infer_model_f32_generate: non-finite sampling or penalty parameter"
+    }
+    if ((top_k < 0) or ((top_p <= 0.0) or (top_p > 1.0))) or (((min_p < 0.0) or (min_p > 1.0)) or (rep_penalty <= 0.0)) {
+        fail "infer_model_f32_generate: sampling or rep_penalty parameter out of range"
+    }
+    dfa_state = 0
+    if use_dfa {
+        if ((not m.lv.header_verified) or (not m.lv.sf.valid)) or (not m.lv.sf.has_dfa()) {
+            fail "infer_model_f32_generate: use_dfa requested but .sparow header unverified or lacks valid SDFA"
+        }
+        dfa_state = m.lv.sf.dfa_start_state
+    }
+    slots = infer_model_f32_kv_slot_count(m)
+    kv_dim = m.num_kv_heads * m.head_dim
+    if not _inf_model_kv_check(kvs, slots, kv_dim, 0, plen) {
+        fail "infer_model_f32_generate: KV cache slots, dim, or capacity exceeded"
+    }
+    # Clamp allocation & loop budget to KV capacity before allocating (prevents INT64_MAX overflow / OOM DoS!)
+    max_seq = kvs.max_seq
+    max_possible = (max_seq - plen) + 1
+    eff_new = max_new_tokens
+    if eff_new > max_possible { eff_new = max_possible }
+
+    logits = try infer_model_f32_prefill(m, kvs, prompt_ids, 0) with "prefill in generate"
+    for si in 0..len(kvs.seq_lens) {
+        if si < slots { ints_set(kvs.seq_lens, si, plen) }
+        else { ints_set(kvs.seq_lens, si, 0) }
+    }
+    generated: [int] = seq_new(eff_new + 1)
+    if eff_new == 0 { return generated }
+
+    hist: [int] = seq_new((plen + eff_new) + 1)
+    for i in 0..plen { push(hist, prompt_ids[i]) }
+    rng = ints_new(1)
+    ints_set(rng, 0, seed)
+    cur_pos = plen
+
+    for step in 0..eff_new {
+        if rep_penalty != 1.0 {
+            if ik.infer_apply_rep_penalty_f32(logits, m.vocab_size, hist, rep_penalty) != 0 {
+                fail "infer_model_f32_generate: repetition penalty failed"
+            }
+        }
+        u = ik.infer_prng_next_f64(rng)
+        next_tok = -1
+        if use_dfa {
+            next_tok = infer_sample_dfa_f32(logits, m.vocab_size, m.lv.sf, dfa_state, temp, top_k, top_p, min_p, u)
+            if next_tok < 0 {
+                fail "infer_model_f32_generate: SDFA-constrained sampling failed (0 allowed tokens or NaN)"
+            }
+            next_st = m.lv.sf.dfa_next(dfa_state, next_tok)
+            if next_st < 0 {
+                fail "infer_model_f32_generate: SDFA transition entered invalid state"
+            }
+            dfa_state = next_st
+        } else {
+            next_tok = ik.infer_sample_f32(logits, m.vocab_size, temp, top_k, top_p, min_p, u)
+            if next_tok < 0 {
+                fail "infer_model_f32_generate: token sampling failed"
+            }
+        }
+        push(generated, next_tok)
+        push(hist, next_tok)
+        if (eos_id >= 0) and (next_tok == eos_id) { break }
+        if (step + 1) < eff_new {
+            if cur_pos >= max_seq { break }
+            logits = try infer_model_f32_forward_token(m, kvs, next_tok, cur_pos) with "decode step in generate"
+            cur_pos += 1
+        }
+    }
+    return generated
+}

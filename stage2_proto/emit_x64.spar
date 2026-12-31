@@ -1,0 +1,2327 @@
+# stage2_proto/emit_x64.spar — Self-Contained x86_64 SysV AMD64 + SSE2 Backend & Minimal ELF64 Emitter
+# 100% PURE (0 allow): imports `stage2_proto/ir`, `stage2_proto/opt`, `stage2_proto/regalloc`, `stage2_proto/emit_a64`.
+#
+# Lowers the EXACT SAME flat-arena SCIR-SSA IR as `emit_a64.spar` to standalone,
+# zero-C, zero-LLVM, strict-W^X x86_64 Linux ELF64 executables (`167 B` minimal hello!).
+#
+# Register conventions (SysV AMD64, arch=1 in regalloc.spar):
+#   Allocatable GPRs (11): caller-saved r8, r9, rdi, rsi, rdx, rcx; callee-saved rbx, r12..r15
+#   Reserved scratch GPRs (3): rax(0), r10(10), r11(11)
+#   Stack/frame: rsp(4), rbp(5)
+#   Allocatable XMMs (13): xmm0..xmm12 (all caller-saved)
+#   Reserved scratch XMMs (3): xmm13(13), xmm14(14), xmm15(15)
+
+use stage2_proto/ir
+use stage2_proto/opt
+use stage2_proto/regalloc
+use stage2_proto/emit_a64
+
+# ---- Low-Level x86_64 Byte & Instruction Encoders ----
+pure fn x_b1(c: bytes, b0: int) { bytes_push(c, b0 & 255) }
+pure fn x_b2(c: bytes, b0: int, b1: int) { bytes_push(c, b0 & 255); bytes_push(c, b1 & 255) }
+pure fn x_b3(c: bytes, b0: int, b1: int, b2: int) {
+    bytes_push(c, b0 & 255); bytes_push(c, b1 & 255); bytes_push(c, b2 & 255)
+}
+pure fn x_b4(c: bytes, b0: int, b1: int, b2: int, b3: int) {
+    bytes_push(c, b0 & 255); bytes_push(c, b1 & 255); bytes_push(c, b2 & 255); bytes_push(c, b3 & 255)
+}
+pure fn x_u32(c: bytes, v: int) { e_u32(c, v) }
+pure fn x_u64(c: bytes, v: int) { e_u64(c, v) }
+pure fn x_p32(c: bytes, off: int, v: int) { p_u32(c, off, v) }
+
+pure fn x_rex(w: int, r: int, x: int, b: int) int {
+    return 0x40 | ((w & 1) << 3) | (((r >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1)
+}
+
+pure fn x_mov_rr(c: bytes, dst: int, src: int) {
+    if dst == src { return }
+    x_b3(c, x_rex(1, src, 0, dst), 0x89, 0xC0 | ((src & 7) << 3) | (dst & 7))
+}
+
+pure fn x_mov_imm64(c: bytes, dst: int, val: int) {
+    if val == 0 {
+        # xor r32, r32 (zero-extends to 64-bit, 2-3 B!)
+        if dst >= 8 { x_b1(c, x_rex(0, dst, 0, dst)) }
+        x_b2(c, 0x31, 0xC0 | ((dst & 7) << 3) | (dst & 7))
+        return
+    }
+    if val > 0 and val <= 0x7FFFFFFF {
+        # mov r32, imm32 (zero-extends to 64-bit, 5-6 B!)
+        if dst >= 8 { x_b1(c, x_rex(0, 0, 0, dst)) }
+        x_b1(c, 0xB8 + (dst & 7))
+        x_u32(c, val)
+        return
+    }
+    if val >= -2147483648 and val < 0 {
+        # mov r64, sign-extended imm32 (7 B!)
+        x_b3(c, x_rex(1, 0, 0, dst), 0xC7, 0xC0 | (dst & 7))
+        x_u32(c, val)
+        return
+    }
+    # movabs r64, imm64 (10 B)
+    x_b2(c, x_rex(1, 0, 0, dst), 0xB8 + (dst & 7))
+    x_u64(c, val)
+}
+
+pure fn x_push(c: bytes, r: int) {
+    if r >= 8 { x_b1(c, 0x41) }
+    x_b1(c, 0x50 + (r & 7))
+}
+
+pure fn x_pop(c: bytes, r: int) {
+    if r >= 8 { x_b1(c, 0x41) }
+    x_b1(c, 0x58 + (r & 7))
+}
+
+pure fn x_ldr64_off(c: bytes, dst: int, base: int, off: int) {
+    x_b2(c, x_rex(1, dst, 0, base), 0x8B)
+    if off >= -128 and off <= 127 {
+        x_b1(c, 0x40 | ((dst & 7) << 3) | (base & 7))
+        if (base & 7) == 4 { x_b1(c, 0x24) }
+        x_b1(c, off & 255)
+    } else {
+        x_b1(c, 0x80 | ((dst & 7) << 3) | (base & 7))
+        if (base & 7) == 4 { x_b1(c, 0x24) }
+        x_u32(c, off)
+    }
+}
+
+pure fn x_str64_off(c: bytes, src: int, base: int, off: int) {
+    x_b2(c, x_rex(1, src, 0, base), 0x89)
+    if off >= -128 and off <= 127 {
+        x_b1(c, 0x40 | ((src & 7) << 3) | (base & 7))
+        if (base & 7) == 4 { x_b1(c, 0x24) }
+        x_b1(c, off & 255)
+    } else {
+        x_b1(c, 0x80 | ((src & 7) << 3) | (base & 7))
+        if (base & 7) == 4 { x_b1(c, 0x24) }
+        x_u32(c, off)
+    }
+}
+
+pure fn x_ldrb_off(c: bytes, dst: int, base: int, off: int) {
+    # movzx r64, byte [base + disp]
+    x_b3(c, x_rex(1, dst, 0, base), 0x0F, 0xB6)
+    if off >= -128 and off <= 127 {
+        x_b1(c, 0x40 | ((dst & 7) << 3) | (base & 7))
+        if (base & 7) == 4 { x_b1(c, 0x24) }
+        x_b1(c, off & 255)
+    } else {
+        x_b1(c, 0x80 | ((dst & 7) << 3) | (base & 7))
+        if (base & 7) == 4 { x_b1(c, 0x24) }
+        x_u32(c, off)
+    }
+}
+
+pure fn x_strb_off(c: bytes, src: int, base: int, off: int) {
+    # mov byte [base + disp], src_lo8 (always emit REX for sil/dil/spl/bpl/r8b..r15b safety!)
+    x_b2(c, x_rex(0, src, 0, base), 0x88)
+    if off >= -128 and off <= 127 {
+        x_b1(c, 0x40 | ((src & 7) << 3) | (base & 7))
+        if (base & 7) == 4 { x_b1(c, 0x24) }
+        x_b1(c, off & 255)
+    } else {
+        x_b1(c, 0x80 | ((src & 7) << 3) | (base & 7))
+        if (base & 7) == 4 { x_b1(c, 0x24) }
+        x_u32(c, off)
+    }
+}
+
+pure fn x_alu_rr(c: bytes, op: int, dst: int, src: int) {
+    x_b3(c, x_rex(1, src, 0, dst), op, 0xC0 | ((src & 7) << 3) | (dst & 7))
+}
+pure fn x_add_rr(c: bytes, dst: int, src: int) { x_alu_rr(c, 0x01, dst, src) }
+pure fn x_sub_rr(c: bytes, dst: int, src: int) { x_alu_rr(c, 0x29, dst, src) }
+pure fn x_and_rr(c: bytes, dst: int, src: int) { x_alu_rr(c, 0x21, dst, src) }
+pure fn x_or_rr(c: bytes, dst: int, src: int) { x_alu_rr(c, 0x09, dst, src) }
+pure fn x_xor_rr(c: bytes, dst: int, src: int) { x_alu_rr(c, 0x31, dst, src) }
+pure fn x_cmp_rr(c: bytes, lhs: int, rhs: int) { x_alu_rr(c, 0x39, lhs, rhs) }
+pure fn x_test_rr(c: bytes, r: int) { x_alu_rr(c, 0x85, r, r) }
+
+pure fn x_imul_rr(c: bytes, dst: int, src: int) {
+    x_b4(c, x_rex(1, dst, 0, src), 0x0F, 0xAF, 0xC0 | ((dst & 7) << 3) | (src & 7))
+}
+
+pure fn x_neg(c: bytes, r: int) {
+    x_b3(c, x_rex(1, 0, 0, r), 0xF7, 0xD8 | (r & 7))
+}
+
+pure fn x_not(c: bytes, r: int) {
+    x_b3(c, x_rex(1, 0, 0, r), 0xF7, 0xD0 | (r & 7))
+}
+
+pure fn x_sqrtsd(c: bytes, dst: int, src: int) {
+    x_b1(c, 0xF2)
+    if dst >= 8 or src >= 8 { x_b1(c, x_rex(0, dst, 0, src)) }
+    x_b3(c, 0x0F, 0x51, 0xC0 | ((dst & 7) << 3) | (src & 7))
+}
+
+pure fn x_add_ri(c: bytes, dst: int, imm: int) {
+    if imm == 0 { return }
+    if imm >= -128 and imm <= 127 {
+        x_b4(c, x_rex(1, 0, 0, dst), 0x83, 0xC0 | (dst & 7), imm & 255)
+    } else {
+        x_b3(c, x_rex(1, 0, 0, dst), 0x81, 0xC0 | (dst & 7))
+        x_u32(c, imm)
+    }
+}
+
+pure fn x_sub_ri(c: bytes, dst: int, imm: int) {
+    if imm == 0 { return }
+    if imm >= -128 and imm <= 127 {
+        x_b4(c, x_rex(1, 0, 0, dst), 0x83, 0xE8 | (dst & 7), imm & 255)
+    } else {
+        x_b3(c, x_rex(1, 0, 0, dst), 0x81, 0xE8 | (dst & 7))
+        x_u32(c, imm)
+    }
+}
+
+pure fn x_sh_imm(c: bytes, ext: int, dst: int, sh: int) {
+    # ext: 4=SHL, 5=SHR(LSR), 7=SAR(ASR)
+    x_b4(c, x_rex(1, 0, 0, dst), 0xC1, 0xC0 | (ext << 3) | (dst & 7), sh & 63)
+}
+
+pure fn x_sh_cl(c: bytes, ext: int, dst: int) {
+    x_b3(c, x_rex(1, 0, 0, dst), 0xD3, 0xC0 | (ext << 3) | (dst & 7))
+}
+
+pure fn x_setcc(c: bytes, cc: int, dst: int) {
+    # setcc dst_lo8; movzx dst, dst_lo8
+    x_b4(c, x_rex(0, 0, 0, dst), 0x0F, cc, 0xC0 | (dst & 7))
+    x_b4(c, x_rex(1, dst, 0, dst), 0x0F, 0xB6, 0xC0 | ((dst & 7) << 3) | (dst & 7))
+}
+
+pure fn x_jmp_rel(c: bytes, tgt: int) {
+    x_b1(c, 0xE9)
+    x_u32(c, tgt - (len(c) + 4))
+}
+
+pure fn x_call_rel(c: bytes, tgt: int) {
+    x_b1(c, 0xE8)
+    x_u32(c, tgt - (len(c) + 4))
+}
+
+pure fn x_jcc(c: bytes, cc: int) int {
+    x_b2(c, 0x0F, cc)
+    off = len(c)
+    x_u32(c, 0)
+    return off
+}
+
+pure fn x_jcc_rel(c: bytes, cc: int, tgt: int) {
+    x_b2(c, 0x0F, cc)
+    x_u32(c, tgt - (len(c) + 4))
+}
+
+pure fn x_patch_rel(c: bytes, off: int, tgt: int) {
+    x_p32(c, off, tgt - (off + 4))
+}
+
+# ---- SSE2 Floating-Point Encoders (xmm0..xmm15) ----
+pure fn x_movsd_rr(c: bytes, dst: int, src: int) {
+    if dst == src { return }
+    x_b1(c, 0xF2)
+    if dst >= 8 or src >= 8 { x_b1(c, x_rex(0, dst, 0, src)) }
+    x_b3(c, 0x0F, 0x10, 0xC0 | ((dst & 7) << 3) | (src & 7))
+}
+
+pure fn x_movsd_ld(c: bytes, dst: int, base: int, off: int) {
+    x_b1(c, 0xF2)
+    if dst >= 8 or base >= 8 { x_b1(c, x_rex(0, dst, 0, base)) }
+    x_b2(c, 0x0F, 0x10)
+    if off >= -128 and off <= 127 {
+        x_b1(c, 0x40 | ((dst & 7) << 3) | (base & 7))
+        if (base & 7) == 4 { x_b1(c, 0x24) }
+        x_b1(c, off & 255)
+    } else {
+        x_b1(c, 0x80 | ((dst & 7) << 3) | (base & 7))
+        if (base & 7) == 4 { x_b1(c, 0x24) }
+        x_u32(c, off)
+    }
+}
+
+pure fn x_movsd_st(c: bytes, src: int, base: int, off: int) {
+    x_b1(c, 0xF2)
+    if src >= 8 or base >= 8 { x_b1(c, x_rex(0, src, 0, base)) }
+    x_b2(c, 0x0F, 0x11)
+    if off >= -128 and off <= 127 {
+        x_b1(c, 0x40 | ((src & 7) << 3) | (base & 7))
+        if (base & 7) == 4 { x_b1(c, 0x24) }
+        x_b1(c, off & 255)
+    } else {
+        x_b1(c, 0x80 | ((src & 7) << 3) | (base & 7))
+        if (base & 7) == 4 { x_b1(c, 0x24) }
+        x_u32(c, off)
+    }
+}
+
+pure fn x_sd_op(c: bytes, opc: int, dst: int, src: int) {
+    # opc: 0x58=addsd, 0x5C=subsd, 0x59=mulsd, 0x5E=divsd
+    x_b1(c, 0xF2)
+    if dst >= 8 or src >= 8 { x_b1(c, x_rex(0, dst, 0, src)) }
+    x_b3(c, 0x0F, opc, 0xC0 | ((dst & 7) << 3) | (src & 7))
+}
+
+pure fn x_movq_xr(c: bytes, xd: int, gr: int) {
+    # movq xmm, r64: 66 REX.W 0F 6E /r
+    x_b4(c, 0x66, x_rex(1, xd, 0, gr), 0x0F, 0x6E)
+    x_b1(c, 0xC0 | ((xd & 7) << 3) | (gr & 7))
+}
+
+pure fn x_movq_rx(c: bytes, gr: int, xs: int) {
+    # movq r64, xmm: 66 REX.W 0F 7E /r
+    x_b4(c, 0x66, x_rex(1, xs, 0, gr), 0x0F, 0x7E)
+    x_b1(c, 0xC0 | ((xs & 7) << 3) | (gr & 7))
+}
+
+pure fn x_cvtsi2sd(c: bytes, xd: int, gr: int) {
+    x_b4(c, 0xF2, x_rex(1, xd, 0, gr), 0x0F, 0x2A)
+    x_b1(c, 0xC0 | ((xd & 7) << 3) | (gr & 7))
+}
+
+pure fn x_cvttsd2si(c: bytes, gr: int, xs: int) {
+    x_b4(c, 0xF2, x_rex(1, gr, 0, xs), 0x0F, 0x2C)
+    x_b1(c, 0xC0 | ((gr & 7) << 3) | (xs & 7))
+}
+
+pure fn x_ucomisd(c: bytes, xa: int, xb: int) {
+    x_b1(c, 0x66)
+    if xa >= 8 or xb >= 8 { x_b1(c, x_rex(0, xa, 0, xb)) }
+    x_b3(c, 0x0F, 0x2E, 0xC0 | ((xa & 7) << 3) | (xb & 7))
+}
+
+# ---- Value Load / Store Helpers (GPR: rax=0, r10=10, r11=11; XMM: 13, 14, 15) ----
+pure fn x_get_gpr(ir: SSA, code: bytes, v: int, scratch: int) int {
+    r = ir.val_reg[v]
+    if r >= 0 { return r }
+    sp = ir.val_spill[v]
+    if sp >= 0 {
+        x_ldr64_off(code, scratch, 4, sp * 8)
+        return scratch
+    }
+    if ir.ins_op[v] == OP_CONST_I64() {
+        x_mov_imm64(code, scratch, ir.ins_imm[v])
+        return scratch
+    }
+    return scratch
+}
+
+pure fn x_dst_gpr(ir: SSA, v: int) int {
+    r = ir.val_reg[v]
+    if r >= 0 { return r }
+    return 0
+}
+
+pure fn x_store_gpr(ir: SSA, code: bytes, v: int, r: int) {
+    if ir.val_reg[v] >= 0 {
+        if r != ir.val_reg[v] { x_mov_rr(code, ir.val_reg[v], r) }
+        return
+    }
+    sp = ir.val_spill[v]
+    if sp >= 0 {
+        x_str64_off(code, r, 4, sp * 8)
+    }
+}
+
+pure fn x_get_fpr(ir: SSA, code: bytes, v: int, scratch: int) int {
+    r = ir.val_reg[v]
+    if r >= 0 { return r }
+    sp = ir.val_spill[v]
+    if sp >= 0 {
+        x_movsd_ld(code, scratch, 4, sp * 8)
+        return scratch
+    }
+    return scratch
+}
+
+pure fn x_dst_fpr(ir: SSA, v: int) int {
+    r = ir.val_reg[v]
+    if r >= 0 { return r }
+    return 14
+}
+
+pure fn x_store_fpr(ir: SSA, code: bytes, v: int, r: int) {
+    if ir.val_reg[v] >= 0 {
+        if r != ir.val_reg[v] { x_movsd_rr(code, ir.val_reg[v], r) }
+        return
+    }
+    sp = ir.val_spill[v]
+    if sp >= 0 {
+        x_movsd_st(code, r, 4, sp * 8)
+    }
+}
+
+# ---- Parallel-Copy Cycle-Breaking Engine (uses r10/r11 or xmm14/xmm15) ----
+pure fn x_move_loc(code: bytes, is_fp: int, dst: int, src: int) {
+    if dst == src { return }
+    if is_fp == 0 {
+        if dst < 1000 and src < 1000 {
+            x_mov_rr(code, dst, src)
+        } elif dst < 1000 and src >= 1000 {
+            x_ldr64_off(code, dst, 4, (src - 1000) * 8)
+        } elif dst >= 1000 and src < 1000 {
+            x_str64_off(code, src, 4, (dst - 1000) * 8)
+        } else {
+            x_ldr64_off(code, 11, 4, (src - 1000) * 8)
+            x_str64_off(code, 11, 4, (dst - 1000) * 8)
+        }
+    } else {
+        if dst < 1000 and src < 1000 {
+            x_movsd_rr(code, dst, src)
+        } elif dst < 1000 and src >= 1000 {
+            x_movsd_ld(code, dst, 4, (src - 1000) * 8)
+        } elif dst >= 1000 and src < 1000 {
+            x_movsd_st(code, src, 4, (dst - 1000) * 8)
+        } else {
+            x_movsd_ld(code, 15, 4, (src - 1000) * 8)
+            x_movsd_st(code, 15, 4, (dst - 1000) * 8)
+        }
+    }
+}
+
+pure fn x_emit_parallel_copies(ec: EmitCtx, code: bytes, is_fp: int, nc: int) {
+    done_cnt = 0
+    guard = 0
+    for done_cnt < nc and guard < (MAX_VARS() * 2) {
+        guard += 1
+        picked = -1
+        for i in 0..nc {
+            d = ec.pcopy_buf[i * 2]
+            if d < 0 { continue }
+            used_as_src = 0
+            for j in 0..nc {
+                if j != i and ec.pcopy_buf[j * 2] >= 0 and ec.pcopy_buf[(j * 2) + 1] == d {
+                    used_as_src = 1
+                    break
+                }
+            }
+            if used_as_src == 0 {
+                picked = i
+                break
+            }
+        }
+        if picked >= 0 {
+            d = ec.pcopy_buf[picked * 2]
+            s = ec.pcopy_buf[(picked * 2) + 1]
+            x_move_loc(code, is_fp, d, s)
+            ints_set(ec.pcopy_buf, picked * 2, -1)
+            done_cnt += 1
+        } else {
+            cyc = -1
+            for i in 0..nc {
+                if ec.pcopy_buf[i * 2] >= 0 { cyc = i; break }
+            }
+            if cyc < 0 { break }
+            cd = ec.pcopy_buf[cyc * 2]
+            scratch = 10
+            if is_fp == 1 { scratch = 14 }
+            x_move_loc(code, is_fp, scratch, cd)
+            for j in 0..nc {
+                if ec.pcopy_buf[j * 2] >= 0 and ec.pcopy_buf[(j * 2) + 1] == cd {
+                    ints_set(ec.pcopy_buf, (j * 2) + 1, scratch)
+                }
+            }
+        }
+    }
+}
+
+pure fn x_emit_phi_copies_for_edge(ir: SSA, ec: EmitCtx, code: bytes, from_blk: int, to_blk: int) {
+    for pass_fp in 0..2 {
+        nc = 0
+        v = ir.blk_head[to_blk]
+        for v >= 0 and ir.ins_op[v] == OP_PHI() {
+            if ty_is_fp(ir.ins_ty[v]) == pass_fp {
+                dloc = -1
+                if ir.val_reg[v] >= 0 { dloc = ir.val_reg[v] }
+                elif ir.val_spill[v] >= 0 { dloc = 1000 + ir.val_spill[v] }
+                if dloc >= 0 {
+                    pbase = ir.ins_a[v]
+                    pcnt = ir.ins_b[v]
+                    sval = -1
+                    for k in 0..pcnt {
+                        if ir.arg_pool[pbase + (k * 2)] == from_blk {
+                            sval = ir.arg_pool[pbase + (k * 2) + 1]
+                            break
+                        }
+                    }
+                    if sval >= 0 {
+                        sloc = -1
+                        if ir.val_reg[sval] >= 0 { sloc = ir.val_reg[sval] }
+                        elif ir.val_spill[sval] >= 0 { sloc = 1000 + ir.val_spill[sval] }
+                        if sloc >= 0 and sloc != dloc {
+                            if nc >= MAX_VARS() { ints_set(ir.meta, 9, 9016); return }
+                            ints_set(ec.pcopy_buf, nc * 2, dloc)
+                            ints_set(ec.pcopy_buf, (nc * 2) + 1, sloc)
+                            nc += 1
+                        }
+                    }
+                }
+            }
+            v = ir.ins_next[v]
+        }
+        x_emit_parallel_copies(ec, code, pass_fp, nc)
+    }
+}
+
+pure fn x_emit_win_call(ir: SSA, ec: EmitCtx, code: bytes, sym_id: int) {
+    # 6-byte RIP-relative indirect call: call qword ptr [rip + disp32] (patched by emit_pe64.spar!)
+    x_b2(code, 0xFF, 0x15)
+    add_call_patch(ir, ec, len(code), (0 - sym_id) - 1)
+    x_u32(code, 0)
+}
+
+pure fn x_sub_rsp_win(code: bytes, sz: int) {
+    # Windows x64 4 KB guard-page stack probe (prevents STATUS_STACK_OVERFLOW on frames >= 4096 B)
+    rem = sz
+    for rem > 4096 {
+        x_sub_ri(code, 4, 4096)
+        x_b3(code, 0x85, 0x04, 0x24)    # test dword ptr [rsp], eax
+        rem -= 4096
+    }
+    if rem > 0 {
+        x_sub_ri(code, 4, rem)
+        # High #3 fix: always probe [rsp] on Win64 frames so subsequent OP_CALL stack-arg sub (<=256 B) can NEVER skip a 4 KB guard page!
+        x_b3(code, 0x85, 0x04, 0x24)
+    }
+}
+
+# ---- Tree-Shaken x86_64 Runtime Helpers (0 B on Linux minimal hello; Win64 ABI for PE32+) ----
+pure fn x_emit_rt_helpers(ir: SSA, ec: EmitCtx, code: bytes) {
+    is_win = ec.ec_st[10]
+    ints_set(ec.ec_st, 3, -1)
+    ints_set(ec.ec_st, 4, -1)
+    ints_set(ec.ec_st, 5, -1)
+    ints_set(ec.ec_st, 6, -1)
+    ints_set(ec.ec_st, 9, -1)
+    ints_set(ec.ec_st, 11, -1)
+
+    # _rt_trap(rdi = code[, rsi = line]): [stderr "trap <code> at line <line>\n" if --debug-traps] + exit
+    dbg_traps = ir.meta[25]
+    if (is_win == 1 and dbg_traps == 0) or ir.meta[14] != 0 or ir.meta[12] != 0 {
+        ints_set(ec.ec_st, 6, len(code))
+        if dbg_traps != 0 {
+            x_b4(code, 0x48, 0x83, 0xE4, 0xF0)  # and rsp, -16
+            x_b4(code, 0x48, 0x81, 0xEC, 0x80)  # sub rsp, 128 ([0..31] shadow, [32] NULL, [40] written, [48..127] msg)
+            x_b3(code, 0x00, 0x00, 0x00)
+            x_mov_rr(code, 12, 7)               # r12 = code
+            x_mov_rr(code, 13, 6)               # r13 = line
+            x_mov_rr(code, 14, 4)
+            x_add_ri(code, 14, 127)             # r14 = rsp + 127
+            x_mov_imm64(code, 10, 10)           # '\n'
+            x_strb_off(code, 10, 14, 0)
+            x_mov_imm64(code, 11, 10)           # divisor = 10
+            # format line (r13)
+            x_mov_rr(code, 0, 13)
+            l_xdln = len(code)
+            x_mov_imm64(code, 2, 0)
+            x_b3(code, 0x49, 0xF7, 0xF3)        # div r11 -> rax=quot, rdx=rem
+            x_add_ri(code, 2, 48)
+            x_sub_ri(code, 14, 1)
+            x_strb_off(code, 2, 14, 0)
+            x_test_rr(code, 0)
+            j_xdln = x_jcc(code, 0x85)
+            x_patch_rel(code, j_xdln, l_xdln)
+            # " at line " (9 bytes)
+            x_sub_ri(code, 14, 1)
+            x_mov_imm64(code, 10, 32)
+            x_strb_off(code, 10, 14, 0)
+            x_sub_ri(code, 14, 8)
+            x_mov_imm64(code, 10, 0x656E696C20746120)
+            x_str64_off(code, 10, 14, 0)
+            # format code (r12)
+            x_mov_rr(code, 0, 12)
+            l_xdcd = len(code)
+            x_mov_imm64(code, 2, 0)
+            x_b3(code, 0x49, 0xF7, 0xF3)
+            x_add_ri(code, 2, 48)
+            x_sub_ri(code, 14, 1)
+            x_strb_off(code, 2, 14, 0)
+            x_test_rr(code, 0)
+            j_xdcd = x_jcc(code, 0x85)
+            x_patch_rel(code, j_xdcd, l_xdcd)
+            # "trap " (5 bytes)
+            x_sub_ri(code, 14, 5)
+            x_mov_imm64(code, 10, 116); x_strb_off(code, 10, 14, 0)
+            x_mov_imm64(code, 10, 114); x_strb_off(code, 10, 14, 1)
+            x_mov_imm64(code, 10, 97);  x_strb_off(code, 10, 14, 2)
+            x_mov_imm64(code, 10, 112); x_strb_off(code, 10, 14, 3)
+            x_mov_imm64(code, 10, 32);  x_strb_off(code, 10, 14, 4)
+            # r15 = (rsp + 128) - r14
+            x_mov_rr(code, 15, 4)
+            x_add_ri(code, 15, 128)
+            x_sub_rr(code, 15, 14)
+            if is_win == 1 {
+                x_mov_imm64(code, 1, -12)       # STD_ERROR_HANDLE
+                x_emit_win_call(ir, ec, code, 1)
+                x_test_rr(code, 0)
+                j_xte1 = x_jcc(code, 0x84)
+                x_mov_imm64(code, 10, -1)
+                x_cmp_rr(code, 0, 10)
+                j_xte2 = x_jcc(code, 0x84)
+                x_mov_rr(code, 1, 0)            # hFile = hStdErr
+                x_mov_rr(code, 2, 14)           # lpBuffer
+                x_mov_rr(code, 8, 15)           # nNumberOfBytesToWrite
+                x_b4(code, 0x4C, 0x8D, 0x4C, 0x24)
+                x_b1(code, 40)                  # r9 = &written
+                x_mov_imm64(code, 10, 0)
+                x_str64_off(code, 10, 4, 32)
+                x_str64_off(code, 10, 4, 40)
+                x_emit_win_call(ir, ec, code, 2)
+                x_patch_rel(code, j_xte1, len(code))
+                x_patch_rel(code, j_xte2, len(code))
+                x_mov_rr(code, 1, 12)
+                x_emit_win_call(ir, ec, code, 0)
+                x_b1(code, 0xCC)
+            } else {
+                x_mov_imm64(code, 7, 2)         # fd = 2 (stderr)
+                x_mov_rr(code, 6, 14)           # buf
+                x_mov_rr(code, 2, 15)           # len
+                x_mov_imm64(code, 0, 1)         # SYS_write
+                x_b2(code, 0x0F, 0x05)
+                x_mov_rr(code, 7, 12)           # status = code
+                x_mov_imm64(code, 0, 231)       # SYS_exit_group
+                x_b2(code, 0x0F, 0x05)
+            }
+        } elif is_win == 1 {
+            x_b4(code, 0x48, 0x83, 0xE4, 0xF0)  # and rsp, -16
+            x_b4(code, 0x48, 0x83, 0xEC, 0x20)  # sub rsp, 32 (Win64 shadow space)
+            x_mov_rr(code, 1, 7)                # mov rcx, rdi
+            x_emit_win_call(ir, ec, code, 0)    # call [rip + IAT_ExitProcess]
+            x_b1(code, 0xCC)                    # int3 (unreachable guard)
+        } else {
+            x_mov_imm64(code, 0, 231)
+            x_b2(code, 0x0F, 0x05)
+        }
+    }
+
+    # _rt_win_write(rsi = ptr, rdx = len): Win64 GetStdHandle(-11) + partial-write-safe WriteFile loop
+    if is_win == 1 and (ec.ec_st[13] != 0 or ir.meta[13] != 0 or ir.meta[15] != 0) {
+        ints_set(ec.ec_st, 11, len(code))
+        x_test_rr(code, 2)
+        j_wempty = x_jcc(code, 0x8E)            # jle .ret_early (len <= 0)
+        x_push(code, 5)
+        x_mov_rr(code, 5, 4)
+        x_b4(code, 0x48, 0x83, 0xE4, 0xF0)      # and rsp, -16
+        x_b4(code, 0x48, 0x83, 0xEC, 0x50)      # sub rsp, 80 ([0..31] shadow, [32] NULL, [40] written, [48] ptr, [56] rem, [64] hStdout)
+        x_str64_off(code, 6, 4, 48)
+        x_str64_off(code, 2, 4, 56)
+        x_mov_imm64(code, 1, -11)               # STD_OUTPUT_HANDLE = -11
+        x_emit_win_call(ir, ec, code, 1)        # call [rip + IAT_GetStdHandle]
+        x_test_rr(code, 0)
+        j_wnull = x_jcc(code, 0x84)             # jz .done
+        x_mov_imm64(code, 10, -1)
+        x_cmp_rr(code, 0, 10)
+        j_winv = x_jcc(code, 0x84)              # je .done (INVALID_HANDLE_VALUE)
+        x_str64_off(code, 0, 4, 64)             # [rsp + 64] = hStdout
+        l_wloop = len(code)
+        x_ldr64_off(code, 8, 4, 56)             # r8 = rem
+        x_test_rr(code, 8)
+        j_wfin = x_jcc(code, 0x8E)              # jle .done
+        x_mov_imm64(code, 10, 0x40000000)       # 1 GiB DWORD-safe chunk cap
+        x_cmp_rr(code, 8, 10)
+        j_wchk = x_jcc(code, 0x8E)              # jle .chunk_ok
+        x_mov_rr(code, 8, 10)
+        x_patch_rel(code, j_wchk, len(code))
+        x_ldr64_off(code, 1, 4, 64)             # rcx = hStdout
+        x_ldr64_off(code, 2, 4, 48)             # rdx = ptr
+        x_b4(code, 0x4C, 0x8D, 0x4C, 0x24)      # lea r9, [rsp + 40] (&written)
+        x_b1(code, 40)
+        x_mov_imm64(code, 10, 0)
+        x_str64_off(code, 10, 4, 32)            # [rsp + 32] = lpOverlapped = NULL
+        x_str64_off(code, 10, 4, 40)            # zero written before WriteFile
+        x_emit_win_call(ir, ec, code, 2)        # call [rip + IAT_WriteFile]
+        x_b2(code, 0x85, 0xC0)                  # test eax, eax (32-bit Win32 BOOL!)
+        j_werr = x_jcc(code, 0x84)              # jz .done
+        x_b4(code, 0x8B, 0x44, 0x24, 0x28)      # mov eax, dword ptr [rsp + 40] (zero-extended to rax)
+        x_test_rr(code, 0)
+        j_wzero = x_jcc(code, 0x84)             # jz .done (zero-progress guard)
+        x_ldr64_off(code, 10, 4, 48)
+        x_add_rr(code, 10, 0)
+        x_str64_off(code, 10, 4, 48)            # ptr += written
+        x_ldr64_off(code, 10, 4, 56)
+        x_sub_rr(code, 10, 0)
+        x_str64_off(code, 10, 4, 56)            # rem -= written
+        x_jmp_rel(code, l_wloop)
+        l_wdone = len(code)
+        x_patch_rel(code, j_wnull, l_wdone)
+        x_patch_rel(code, j_winv, l_wdone)
+        x_patch_rel(code, j_wfin, l_wdone)
+        x_patch_rel(code, j_werr, l_wdone)
+        x_patch_rel(code, j_wzero, l_wdone)
+        x_mov_rr(code, 4, 5)
+        x_pop(code, 5)
+        x_patch_rel(code, j_wempty, len(code))
+        x_b1(code, 0xC3)
+    }
+
+    # _rt_alloc(rdi = nbytes[, rcx = line]) -> rax = zeroed RW memory (fail-closed trap 104 on <0, >=2^50, or OS error)
+    if ir.meta[12] != 0 {
+        ints_set(ec.ec_st, 5, len(code))
+        if dbg_traps != 0 { x_push(code, 1) }
+        x_test_rr(code, 7)
+        j_aneg = x_jcc(code, 0x88)
+        x_mov_imm64(code, 10, 1 << 50)
+        x_cmp_rr(code, 7, 10)
+        j_abig = x_jcc(code, 0x83)
+        # r6 (Linux) / r2 (Win) = (rdi + 4095) & -4096 (0 -> 4096)
+        sz_reg = 6
+        if is_win == 1 { sz_reg = 2 }
+        x_mov_rr(code, sz_reg, 7)
+        x_test_rr(code, sz_reg)
+        j_anz = x_jcc(code, 0x85)
+        x_mov_imm64(code, sz_reg, 4096)
+        x_patch_rel(code, j_anz, len(code))
+        x_add_ri(code, sz_reg, 4095)
+        x_mov_imm64(code, 10, -4096)
+        x_and_rr(code, sz_reg, 10)
+        j_aerr = 0
+        if is_win == 1 {
+            # VirtualAlloc(rcx=NULL, rdx=dwSize, r8=0x3000 MEM_COMMIT|MEM_RESERVE, r9=4 PAGE_READWRITE)
+            x_push(code, 5)
+            x_mov_rr(code, 5, 4)
+            x_b4(code, 0x48, 0x83, 0xE4, 0xF0)
+            x_b4(code, 0x48, 0x83, 0xEC, 0x20)
+            x_mov_imm64(code, 1, 0)
+            x_mov_imm64(code, 8, 0x3000)
+            x_mov_imm64(code, 9, 4)
+            x_emit_win_call(ir, ec, code, 3)    # call [rip + IAT_VirtualAlloc]
+            x_mov_rr(code, 4, 5)
+            x_pop(code, 5)
+            x_test_rr(code, 0)
+            j_aerr = x_jcc(code, 0x84)          # jz trap 104 (NULL on failure)
+        } else {
+            # SYS_mmap(9): rdi=0, rsi=len, rdx=3, r10=0x22, r8=-1, r9=0
+            x_mov_imm64(code, 7, 0)
+            x_mov_imm64(code, 2, 3)
+            x_mov_imm64(code, 10, 0x22)
+            x_mov_imm64(code, 8, -1)
+            x_mov_imm64(code, 9, 0)
+            x_mov_imm64(code, 0, 9)
+            x_b2(code, 0x0F, 0x05)
+            # Check rax >= -4095 (unsigned) -> -errno!
+            x_mov_imm64(code, 10, -4095)
+            x_cmp_rr(code, 0, 10)
+            j_aerr = x_jcc(code, 0x83)
+        }
+        if dbg_traps != 0 { x_pop(code, 1) }
+        x_b1(code, 0xC3)
+        l_atrp = len(code)
+        x_patch_rel(code, j_aneg, l_atrp)
+        x_patch_rel(code, j_abig, l_atrp)
+        x_patch_rel(code, j_aerr, l_atrp)
+        if dbg_traps != 0 { x_pop(code, 6) }
+        x_mov_imm64(code, 7, 104)
+        x_jmp_rel(code, ec.ec_st[6])
+    }
+
+    # Wave 26K: Scoped zero-leak `arena N { ... }` helpers (0 B when unused!)
+    if ir.meta[23] != 0 {
+        # _rt_arena_enter(rdi = budget) -> rax = ah ([0]=32, [8]=32+budget, [16]=mapped_sz)
+        ints_set(ec.ec_st, 16, len(code))
+        x_mov_rr(code, 10, 7)
+        x_sub_ri(code, 10, 1)
+        x_sh_imm(code, 5, 10, 27)
+        x_test_rr(code, 10)
+        j_aebad = x_jcc(code, 0x85)
+        x_push(code, 3)                         # rbx saved; rsp 16B aligned
+        x_mov_rr(code, 3, 7)
+        x_add_ri(code, 7, 32)
+        x_call_rel(code, ec.ec_st[5])           # rax = _rt_alloc(budget + 32)
+        x_mov_imm64(code, 10, 32)
+        x_str64_off(code, 10, 0, 0)
+        x_mov_rr(code, 10, 3)
+        x_add_ri(code, 10, 32)
+        x_str64_off(code, 10, 0, 8)
+        x_add_ri(code, 10, 4095)
+        x_mov_imm64(code, 11, -4096)
+        x_and_rr(code, 10, 11)
+        x_str64_off(code, 10, 0, 16)
+        x_pop(code, 3)
+        x_b1(code, 0xC3)
+        x_patch_rel(code, j_aebad, len(code))
+        if dbg_traps != 0 { x_mov_rr(code, 6, 1) }
+        x_mov_imm64(code, 7, 104)
+        x_jmp_rel(code, ec.ec_st[6])
+
+        # _rt_arena_alloc(rdi = ah, rsi = byte_size, rdx = elem_count) -> rax = hdr
+        ints_set(ec.ec_st, 17, len(code))
+        x_mov_rr(code, 10, 2)
+        x_sh_imm(code, 5, 10, 30)
+        x_test_rr(code, 10)
+        j_aabad = x_jcc(code, 0x85)
+        x_mov_rr(code, 8, 6)
+        x_add_ri(code, 8, 31)
+        x_mov_imm64(code, 10, -16)
+        x_and_rr(code, 8, 10)
+        x_ldr64_off(code, 9, 7, 0)              # cur_off
+        x_ldr64_off(code, 10, 7, 8)             # cap_limit
+        x_mov_rr(code, 11, 9)
+        x_add_rr(code, 11, 8)                   # nxt_off
+        x_cmp_rr(code, 11, 10)
+        j_aaoom = x_jcc(code, 0x87)             # ja trap 104
+        x_str64_off(code, 11, 7, 0)
+        x_mov_rr(code, 0, 7)
+        x_add_rr(code, 0, 9)
+        x_mov_rr(code, 10, 0)
+        x_add_ri(code, 10, 16)
+        x_str64_off(code, 10, 0, 0)
+        x_str64_off(code, 2, 0, 8)
+        x_b1(code, 0xC3)
+        l_aatrp = len(code)
+        x_patch_rel(code, j_aabad, l_aatrp)
+        x_patch_rel(code, j_aaoom, l_aatrp)
+        if dbg_traps != 0 { x_mov_rr(code, 6, 1) }
+        x_mov_imm64(code, 7, 104)
+        x_jmp_rel(code, ec.ec_st[6])
+
+        # _rt_arena_exit(rdi = ah) -> VirtualFree / SYS_munmap(11)
+        ints_set(ec.ec_st, 18, len(code))
+        if is_win == 1 {
+            x_push(code, 5)
+            x_mov_rr(code, 5, 4)
+            x_b4(code, 0x48, 0x83, 0xE4, 0xF0)
+            x_b4(code, 0x48, 0x83, 0xEC, 0x20)
+            x_mov_rr(code, 1, 7)                # rcx = ah
+            x_mov_imm64(code, 2, 0)             # rdx = 0
+            x_mov_imm64(code, 8, 0x8000)        # r8  = MEM_RELEASE
+            x_emit_win_call(ir, ec, code, 4)    # call [rip + IAT_VirtualFree]
+            x_mov_rr(code, 4, 5)
+            x_pop(code, 5)
+        } else {
+            x_ldr64_off(code, 6, 7, 16)         # rsi = mapped_sz
+            x_mov_imm64(code, 0, 11)            # SYS_munmap = 11
+            x_b2(code, 0x0F, 0x05)
+        }
+        x_b1(code, 0xC3)
+    }
+
+    # Wave 26M: Tree-shaken counted-loop vector/unrolled kernels (`0 B` when unused!)
+    # `_rt_axpy_i64(rdi=c_ptr, rsi=c_base, rdx=b_ptr, rcx=b_base, r8=scale, r9=count)`
+    if (ir.meta[24] & 1) != 0 {
+        ints_set(ec.ec_st, 19, len(code))
+        x_test_rr(code, 9)
+        j_xax_dn = x_jcc(code, 0x8E)            # jle .done
+        x_sh_imm(code, 4, 6, 3); x_add_rr(code, 7, 6)   # rdi = c_ptr + c_base*8
+        x_sh_imm(code, 4, 1, 3); x_add_rr(code, 2, 1)   # rdx = b_ptr + b_base*8
+        # Non-overlap alias check: if rdi > rdx and (rdi - rdx) < count*8 -> scalar
+        x_cmp_rr(code, 7, 2)
+        j_xax_noov = x_jcc(code, 0x86)          # jbe .chk4
+        x_mov_rr(code, 10, 7); x_sub_rr(code, 10, 2)
+        x_mov_rr(code, 11, 9); x_sh_imm(code, 4, 11, 3)
+        x_cmp_rr(code, 10, 11)
+        j_xax_ov = x_jcc(code, 0x82)            # jb .scalar
+        x_patch_rel(code, j_xax_noov, len(code))
+        x_mov_imm64(code, 10, 4)
+        x_cmp_rr(code, 9, 10)
+        j_xax_lt4 = x_jcc(code, 0x8C)           # jl .scalar
+        l_xax4 = len(code)
+        for uoff in 0..4 {
+            boff = uoff * 8
+            x_ldr64_off(code, 0, 2, boff)
+            x_imul_rr(code, 0, 8)
+            x_ldr64_off(code, 10, 7, boff)
+            x_add_rr(code, 10, 0)
+            x_str64_off(code, 10, 7, boff)
+        }
+        x_add_ri(code, 7, 32)
+        x_add_ri(code, 2, 32)
+        x_sub_ri(code, 9, 4)
+        x_mov_imm64(code, 10, 4)
+        x_cmp_rr(code, 9, 10)
+        j_xax4 = x_jcc(code, 0x8D)              # jge .loop4
+        x_patch_rel(code, j_xax4, l_xax4)
+        l_xax_sc = len(code)
+        x_patch_rel(code, j_xax_ov, l_xax_sc)
+        x_patch_rel(code, j_xax_lt4, l_xax_sc)
+        x_test_rr(code, 9)
+        j_xax_sc0 = x_jcc(code, 0x8E)
+        l_xax1 = len(code)
+        x_ldr64_off(code, 0, 2, 0)
+        x_imul_rr(code, 0, 8)
+        x_ldr64_off(code, 10, 7, 0)
+        x_add_rr(code, 10, 0)
+        x_str64_off(code, 10, 7, 0)
+        x_add_ri(code, 7, 8)
+        x_add_ri(code, 2, 8)
+        x_sub_ri(code, 9, 1)
+        x_test_rr(code, 9)
+        j_xax1 = x_jcc(code, 0x85)
+        x_patch_rel(code, j_xax1, l_xax1)
+        l_xax_end = len(code)
+        x_patch_rel(code, j_xax_dn, l_xax_end)
+        x_patch_rel(code, j_xax_sc0, l_xax_end)
+        x_b1(code, 0xC3)
+    }
+
+    # `_rt_axpy_f64(rdi=c_ptr, rsi=c_base, rdx=b_ptr, rcx=b_base, xmm0=scale, r8=count)` — SSE2 2x packed f64!
+    if (ir.meta[24] & 2) != 0 {
+        ints_set(ec.ec_st, 20, len(code))
+        x_test_rr(code, 8)
+        j_xaf_dn = x_jcc(code, 0x8E)
+        x_sh_imm(code, 4, 6, 3); x_add_rr(code, 7, 6)
+        x_sh_imm(code, 4, 1, 3); x_add_rr(code, 2, 1)
+        x_cmp_rr(code, 7, 2)
+        j_xaf_noov = x_jcc(code, 0x86)
+        x_mov_rr(code, 10, 7); x_sub_rr(code, 10, 2)
+        x_mov_rr(code, 11, 8); x_sh_imm(code, 4, 11, 3)
+        x_cmp_rr(code, 10, 11)
+        j_xaf_ov = x_jcc(code, 0x82)
+        x_patch_rel(code, j_xaf_noov, len(code))
+        x_mov_imm64(code, 10, 2)
+        x_cmp_rr(code, 8, 10)
+        j_xaf_lt2 = x_jcc(code, 0x8C)
+        # unpcklpd xmm0, xmm0 (66 0F 14 C0 — pure SSE2 baseline, works on EVERY x86_64 CPU!)
+        x_b4(code, 0x66, 0x0F, 0x14, 0xC0)
+        l_xaf2 = len(code)
+        x_b4(code, 0x66, 0x0F, 0x10, 0x0A)      # movupd xmm1, [rdx]
+        x_b4(code, 0x66, 0x0F, 0x59, 0xC8)      # mulpd  xmm1, xmm0
+        x_b4(code, 0x66, 0x0F, 0x10, 0x17)      # movupd xmm2, [rdi]
+        x_b4(code, 0x66, 0x0F, 0x58, 0xCA)      # addpd  xmm1, xmm2
+        x_b4(code, 0x66, 0x0F, 0x11, 0x0F)      # movupd [rdi], xmm1
+        x_add_ri(code, 7, 16)
+        x_add_ri(code, 2, 16)
+        x_sub_ri(code, 8, 2)
+        x_mov_imm64(code, 10, 2)
+        x_cmp_rr(code, 8, 10)
+        j_xaf2 = x_jcc(code, 0x8D)
+        x_patch_rel(code, j_xaf2, l_xaf2)
+        l_xaf_sc = len(code)
+        x_patch_rel(code, j_xaf_ov, l_xaf_sc)
+        x_patch_rel(code, j_xaf_lt2, l_xaf_sc)
+        x_test_rr(code, 8)
+        j_xaf_sc0 = x_jcc(code, 0x8E)
+        l_xaf1 = len(code)
+        x_b4(code, 0xF2, 0x0F, 0x10, 0x0A)      # movsd xmm1, [rdx]
+        x_b4(code, 0xF2, 0x0F, 0x59, 0xC8)      # mulsd xmm1, xmm0
+        x_b4(code, 0xF2, 0x0F, 0x10, 0x17)      # movsd xmm2, [rdi]
+        x_b4(code, 0xF2, 0x0F, 0x58, 0xCA)      # addsd xmm1, xmm2
+        x_b4(code, 0xF2, 0x0F, 0x11, 0x0F)      # movsd [rdi], xmm1
+        x_add_ri(code, 7, 8)
+        x_add_ri(code, 2, 8)
+        x_sub_ri(code, 8, 1)
+        x_test_rr(code, 8)
+        j_xaf1 = x_jcc(code, 0x85)
+        x_patch_rel(code, j_xaf1, l_xaf1)
+        l_xaf_end = len(code)
+        x_patch_rel(code, j_xaf_dn, l_xaf_end)
+        x_patch_rel(code, j_xaf_sc0, l_xaf_end)
+        x_b1(code, 0xC3)
+    }
+
+    # `_rt_dot_i64(rdi=a_ptr, rsi=a_base, rdx=b_ptr, rcx=b_base, r8=count) -> rax`
+    if (ir.meta[24] & 4) != 0 {
+        ints_set(ec.ec_st, 21, len(code))
+        x_mov_imm64(code, 0, 0)
+        x_test_rr(code, 8)
+        j_xdt_dn = x_jcc(code, 0x8E)
+        x_sh_imm(code, 4, 6, 3); x_add_rr(code, 7, 6)
+        x_sh_imm(code, 4, 1, 3); x_add_rr(code, 2, 1)
+        x_mov_imm64(code, 9, 0)
+        x_mov_imm64(code, 10, 4)
+        x_cmp_rr(code, 8, 10)
+        j_xdt_lt4 = x_jcc(code, 0x8C)
+        l_xdt4 = len(code)
+        for uoff in 0..4 {
+            boff = uoff * 8
+            x_ldr64_off(code, 10, 7, boff)
+            x_ldr64_off(code, 11, 2, boff)
+            x_imul_rr(code, 10, 11)
+            if (uoff & 1) == 0 { x_add_rr(code, 0, 10) } else { x_add_rr(code, 9, 10) }
+        }
+        x_add_ri(code, 7, 32)
+        x_add_ri(code, 2, 32)
+        x_sub_ri(code, 8, 4)
+        x_mov_imm64(code, 10, 4)
+        x_cmp_rr(code, 8, 10)
+        j_xdt4 = x_jcc(code, 0x8D)
+        x_patch_rel(code, j_xdt4, l_xdt4)
+        l_xdt_sc = len(code)
+        x_patch_rel(code, j_xdt_lt4, l_xdt_sc)
+        x_test_rr(code, 8)
+        j_xdt_sc0 = x_jcc(code, 0x8E)
+        l_xdt1 = len(code)
+        x_ldr64_off(code, 10, 7, 0)
+        x_ldr64_off(code, 11, 2, 0)
+        x_imul_rr(code, 10, 11)
+        x_add_rr(code, 0, 10)
+        x_add_ri(code, 7, 8)
+        x_add_ri(code, 2, 8)
+        x_sub_ri(code, 8, 1)
+        x_test_rr(code, 8)
+        j_xdt1 = x_jcc(code, 0x85)
+        x_patch_rel(code, j_xdt1, l_xdt1)
+        l_xdt_end = len(code)
+        x_patch_rel(code, j_xdt_sc0, l_xdt_end)
+        x_add_rr(code, 0, 9)
+        x_patch_rel(code, j_xdt_dn, len(code))
+        x_b1(code, 0xC3)
+    }
+
+    # _rt_print_int(rdi = int64): stack decimal + '\n' -> stdout
+    if ir.meta[13] != 0 {
+        ints_set(ec.ec_st, 3, len(code))
+        x_sub_ri(code, 4, 48)
+        x_mov_rr(code, 0, 7)
+        x_mov_imm64(code, 8, 0)
+        x_mov_rr(code, 6, 4)
+        x_add_ri(code, 6, 47)
+        x_mov_imm64(code, 10, 10)
+        x_strb_off(code, 10, 6, 0)
+        x_test_rr(code, 0)
+        j_ige = x_jcc(code, 0x8D)
+        x_mov_imm64(code, 8, 1)
+        x_neg(code, 0)
+        x_patch_rel(code, j_ige, len(code))
+        l_idig = len(code)
+        x_b2(code, 0x31, 0xD2)
+        x_b3(code, 0x49, 0xF7, 0xF2)
+        x_b3(code, 0x80, 0xC2, 0x30)
+        x_sub_ri(code, 6, 1)
+        x_b2(code, 0x88, 0x16)
+        x_test_rr(code, 0)
+        x_jcc_rel(code, 0x85, l_idig)
+        x_test_rr(code, 8)
+        j_ins = x_jcc(code, 0x84)
+        x_sub_ri(code, 6, 1)
+        x_b3(code, 0xC6, 0x06, 0x2D)
+        x_patch_rel(code, j_ins, len(code))
+        x_mov_rr(code, 2, 4)
+        x_add_ri(code, 2, 48)
+        x_sub_rr(code, 2, 6)
+        if is_win == 1 {
+            x_call_rel(code, ec.ec_st[11])
+        } else {
+            x_mov_imm64(code, 7, 1)
+            x_mov_imm64(code, 0, 1)
+            x_b2(code, 0x0F, 0x05)
+        }
+        x_add_ri(code, 4, 48)
+        x_b1(code, 0xC3)
+    }
+
+    # _rt_print_f64(xmm0 = f64): prints signed integer + 4 decimal places + '\n'
+    if ir.meta[15] != 0 {
+        ints_set(ec.ec_st, 4, len(code))
+        x_sub_ri(code, 4, 56)
+        x_mov_imm64(code, 10, 10000)
+        x_cvtsi2sd(code, 14, 10)
+        x_sd_op(code, 0x59, 0, 14)
+        x_cvttsd2si(code, 0, 0)
+        x_mov_imm64(code, 8, 0)
+        x_test_rr(code, 0)
+        j_fge = x_jcc(code, 0x8D)
+        x_mov_imm64(code, 8, 1)
+        x_neg(code, 0)
+        x_patch_rel(code, j_fge, len(code))
+        x_mov_rr(code, 6, 4)
+        x_add_ri(code, 6, 47)
+        x_mov_imm64(code, 10, 10)
+        x_strb_off(code, 10, 6, 0)
+        x_mov_imm64(code, 9, 4)
+        l_ffrac = len(code)
+        x_b2(code, 0x31, 0xD2)
+        x_b3(code, 0x49, 0xF7, 0xF2)
+        x_b3(code, 0x80, 0xC2, 0x30)
+        x_sub_ri(code, 6, 1)
+        x_b2(code, 0x88, 0x16)
+        x_sub_ri(code, 9, 1)
+        x_test_rr(code, 9)
+        x_jcc_rel(code, 0x85, l_ffrac)
+        x_sub_ri(code, 6, 1)
+        x_b3(code, 0xC6, 0x06, 0x2E)
+        l_fint = len(code)
+        x_b2(code, 0x31, 0xD2)
+        x_b3(code, 0x49, 0xF7, 0xF2)
+        x_b3(code, 0x80, 0xC2, 0x30)
+        x_sub_ri(code, 6, 1)
+        x_b2(code, 0x88, 0x16)
+        x_test_rr(code, 0)
+        x_jcc_rel(code, 0x85, l_fint)
+        x_test_rr(code, 8)
+        j_fns = x_jcc(code, 0x84)
+        x_sub_ri(code, 6, 1)
+        x_b3(code, 0xC6, 0x06, 0x2D)
+        x_patch_rel(code, j_fns, len(code))
+        x_mov_rr(code, 2, 4)
+        x_add_ri(code, 2, 48)
+        x_sub_rr(code, 2, 6)
+        if is_win == 1 {
+            x_call_rel(code, ec.ec_st[11])
+        } else {
+            x_mov_imm64(code, 7, 1)
+            x_mov_imm64(code, 0, 1)
+            x_b2(code, 0x0F, 0x05)
+        }
+        x_add_ri(code, 4, 56)
+        x_b1(code, 0xC3)
+    }
+
+    # _rt_count_bitset128(rdi=ptr, rsi=start, rdx=end, rcx=mask_lo, r8=mask_hi) -> rax=count
+    if ir.meta[17] != 0 {
+        ints_set(ec.ec_st, 9, len(code))
+        x_mov_imm64(code, 0, 0)         # rax = total = 0
+        x_cmp_rr(code, 6, 2)            # cmp rsi, rdx
+        j_cb_done = x_jcc(code, 0x8D)   # jge done (start >= end)
+        x_mov_rr(code, 9, 1)            # r9 = mask_lo (free rcx for shift cl!)
+        l_cb_loop = len(code)
+        # r10 = *(u8*)(rdi + rsi)
+        x_mov_rr(code, 10, 7)
+        x_add_rr(code, 10, 6)
+        x_ldrb_off(code, 10, 10, 0)
+        x_mov_imm64(code, 11, 128)
+        x_cmp_rr(code, 10, 11)
+        j_cb_next = x_jcc(code, 0x83)   # jae next (>= 128)
+        x_mov_imm64(code, 11, 64)
+        x_cmp_rr(code, 10, 11)
+        j_cb_hi = x_jcc(code, 0x83)     # jae hi
+        x_mov_rr(code, 11, 9)           # r11 = mask_lo
+        x_b1(code, 0xE9)
+        j_cb_sh = len(code)
+        x_u32(code, 0)
+        x_patch_rel(code, j_cb_hi, len(code))
+        x_mov_rr(code, 11, 8)           # r11 = mask_hi
+        x_patch_rel(code, j_cb_sh, len(code))
+        x_mov_rr(code, 1, 10)           # rcx = c
+        x_sh_cl(code, 5, 11)            # shr r11, cl
+        x_mov_imm64(code, 10, 1)
+        x_and_rr(code, 11, 10)          # r11 &= 1
+        x_add_rr(code, 0, 11)           # rax += r11
+        x_patch_rel(code, j_cb_next, len(code))
+        x_add_ri(code, 6, 1)            # rsi += 1
+        x_cmp_rr(code, 6, 2)            # cmp rsi, rdx
+        x_jcc_rel(code, 0x8C, l_cb_loop) # jl loop
+        x_patch_rel(code, j_cb_done, len(code))
+        x_b1(code, 0xC3)
+    }
+}
+
+pure fn x_sysv_arg_reg(idx: int) int {
+    if idx == 0 { return 7 }
+    if idx == 1 { return 6 }
+    if idx == 2 { return 2 }
+    if idx == 3 { return 1 }
+    if idx == 4 { return 8 }
+    return 9
+}
+
+pure fn x_cmp_cc(op: int) int {
+    # Returns low byte of 0F 8x / 0F 9x condition code (offset from 0x80)
+    if op == OP_EQ() { return 0x04 }
+    if op == OP_NE() { return 0x05 }
+    if op == OP_LT() { return 0x0C }
+    if op == OP_LE() { return 0x0E }
+    if op == OP_GT() { return 0x0F }
+    return 0x0D
+}
+
+pure fn x_scan_needs_reachable(ir: SSA, ec: EmitCtx) {
+    ints_set(ir.meta, 12, 0)
+    ints_set(ir.meta, 13, 0)
+    ints_set(ir.meta, 14, 0)
+    ints_set(ir.meta, 15, 0)
+    ints_set(ir.meta, 17, 0)
+    ints_set(ir.meta, 23, 0)
+    ints_set(ir.meta, 24, 0)
+    ints_set(ec.ec_st, 13, 0)
+    nblks = ir.meta[1]
+    for b in 0..nblks {
+        bf = ir.blk_fn[b]
+        if bf < 0 or ir.fn_code_off[bf] != -2 { continue }
+        if ir.blk_term_op[b] == TERM_TRAP() { ints_set(ir.meta, 14, 1) }
+        v = ir.blk_head[b]
+        for v >= 0 {
+            op = ir.ins_op[v]
+            if op == OP_BYTES_NEW() or op == OP_INTS_NEW() {
+                ints_set(ir.meta, 12, 1)
+                ints_set(ir.meta, 14, 1)
+            } elif op == OP_ARENA_ENTER() or op == OP_ARENA_EXIT() {
+                ints_set(ir.meta, 12, 1)
+                ints_set(ir.meta, 14, 1)
+                ints_set(ir.meta, 23, 1)
+            } elif op == OP_PRINT_STR() {
+                ints_set(ec.ec_st, 13, 1)
+            } elif op == OP_PRINT_INT() {
+                ints_set(ir.meta, 13, 1)
+            } elif op == OP_PRINT_F64() {
+                ints_set(ir.meta, 15, 1)
+            } elif op == OP_COUNT_BITSET128() {
+                ints_set(ir.meta, 17, 1)
+            } elif op == OP_AXPY_I64() {
+                ints_set(ir.meta, 24, ir.meta[24] | 1)
+            } elif op == OP_AXPY_F64() {
+                ints_set(ir.meta, 24, ir.meta[24] | 2)
+            } elif op == OP_DOT_I64() {
+                ints_set(ir.meta, 24, ir.meta[24] | 4)
+            } elif op == OP_BYTES_GET() or op == OP_BYTES_SET() or op == OP_INTS_GET() or op == OP_INTS_SET() or op == OP_CHK_IDX() or op == OP_SDIV() or op == OP_SREM() {
+                ints_set(ir.meta, 14, 1)
+            }
+            v = ir.ins_next[v]
+        }
+    }
+}
+
+pure fn x_emit_fn(ir: SSA, ec: EmitCtx, code: bytes, fid: int) {
+    s2_regalloc_fn_arch(ir, fid, 1)
+    if ir.meta[9] != 0 { return }
+    cs_gpr = ir.bwork2[0]
+    spill_cnt = ir.bwork2[2]
+    has_calls = ir.bwork2[3]
+    cnt = ir.bwork2[4]
+    if cnt <= 0 { return }
+
+    # Precompute exact per-value use count in ir.work4[v] across all blocks of fid (Critical-1 + C7 safety!)
+    for bi in 0..cnt {
+        b = ir.bwork1[bi]
+        v = ir.blk_head[b]
+        for v >= 0 {
+            ints_set(ir.work4, v, 0)
+            v = ir.ins_next[v]
+        }
+    }
+    for bi in 0..cnt {
+        b = ir.bwork1[bi]
+        v = ir.blk_head[b]
+        for v >= 0 {
+            op = ir.ins_op[v]
+            if op == OP_PHI() {
+                pb = ir.ins_a[v]; pc = ir.ins_b[v]
+                for k in 0..pc {
+                    u = ir.arg_pool[pb + (k * 2) + 1]
+                    if u >= 0 { ints_set(ir.work4, u, ir.work4[u] + 1) }
+                }
+            } elif op_uses_arg_pool(op) == 1 {
+                ab = ir.ins_a[v]; ac = ir.ins_b[v]
+                for k in 0..ac {
+                    u = ir.arg_pool[ab + k]
+                    if u >= 0 { ints_set(ir.work4, u, ir.work4[u] + 1) }
+                }
+            } else {
+                a = ir.ins_a[v]; bb = ir.ins_b[v]; c = ir.ins_c[v]
+                if a >= 0 { ints_set(ir.work4, a, ir.work4[a] + 1) }
+                if bb >= 0 { ints_set(ir.work4, bb, ir.work4[bb] + 1) }
+                if c >= 0 { ints_set(ir.work4, c, ir.work4[c] + 1) }
+            }
+            v = ir.ins_next[v]
+        }
+        top = ir.blk_term_op[b]
+        if (top == TERM_BR() or top == TERM_RET()) and ir.blk_term_cond[b] >= 0 {
+            u = ir.blk_term_cond[b]
+            ints_set(ir.work4, u, ir.work4[u] + 1)
+        }
+    }
+
+    is_main = 0
+    if fid == ir.meta[8] { is_main = 1 }
+
+    # Count callee-saved GPRs to push (rbx=3, r12..r15)
+    nc_cs = 0
+    if is_main == 0 {
+        for r in 0..16 {
+            if (cs_gpr & (1 << r)) != 0 { nc_cs += 1 }
+        }
+    }
+    need_frame = 0
+    sub_bytes = 0
+    if is_main == 1 {
+        if ec.ec_st[10] == 1 {
+            # M1: Windows PE EntryPoint enters via `call` with rsp % 16 == 8; align main to rsp % 16 == 0!
+            sub_bytes = (((spill_cnt * 8) + 7) & (~15)) + 8
+        } else {
+            # Linux _start enters with rsp%16==0 and exits via exit_group(231): only need stack if spill_cnt > 0!
+            sub_bytes = ((spill_cnt * 8) + 15) & (~15)
+        }
+    } else {
+        if spill_cnt > 0 or nc_cs > 0 or has_calls == 1 { need_frame = 1 }
+        sub_bytes = spill_cnt * 8
+        if need_frame == 1 {
+            # SysV 16B alignment: non-main enters rsp%16==8; push rbp makes rsp%16==0; nc_cs pushes + sub_bytes must be 16B-aligned!
+            if (((nc_cs * 8) + sub_bytes) & 15) != 0 { sub_bytes += 8 }
+        }
+    }
+
+    ints_set(ir.fn_code_off, fid, len(code))
+
+    # ---- Prologue ----
+    if is_main == 1 {
+        if sub_bytes > 0 {
+            if ec.ec_st[10] == 1 { x_sub_rsp_win(code, sub_bytes) }
+            else { x_sub_ri(code, 4, sub_bytes) }
+        }
+    } elif need_frame == 1 {
+        x_push(code, 5)
+        x_mov_rr(code, 5, 4)
+        for r in 0..16 {
+            if (cs_gpr & (1 << r)) != 0 { x_push(code, r) }
+        }
+        if sub_bytes > 0 {
+            if ec.ec_st[10] == 1 { x_sub_rsp_win(code, sub_bytes) }
+            else { x_sub_ri(code, 4, sub_bytes) }
+        }
+    }
+
+    # Move incoming SysV AMD64 args (rdi,rsi,rdx,rcx,r8,r9 / xmm0..xmm7) + stack args (>6 GPR / >8 FP) via parallel copy
+    entry_b = ir.fn_entry_blk[fid]
+    in_words = 1
+    if need_frame == 1 {
+        in_words = (sub_bytes / 8) + nc_cs + 2
+    }
+    n_stk_in = 0
+    gc_p = 0
+    fc_p = 0
+    vc = ir.blk_head[entry_b]
+    for vc >= 0 {
+        if ir.ins_op[vc] == OP_PARAM() {
+            if ty_is_rec(ir.ins_ty[vc]) == 1 { ints_set(ir.meta, 9, 9011); return }
+            if ty_is_fp(ir.ins_ty[vc]) == 0 {
+                if gc_p >= 6 { n_stk_in += 1 }
+                gc_p += 1
+            } else {
+                if fc_p >= 8 { n_stk_in += 1 }
+                fc_p += 1
+            }
+        }
+        vc = ir.ins_next[vc]
+    }
+    if n_stk_in > 32 { ints_set(ir.meta, 9, 9010); return }
+    for pass_fp in 0..2 {
+        nc_p = 0
+        gpr_i = 0
+        fp_i = 0
+        stk_i = 0
+        vp = ir.blk_head[entry_b]
+        for vp >= 0 {
+            if ir.ins_op[vp] == OP_PARAM() {
+                p_fp = ty_is_fp(ir.ins_ty[vp])
+                sloc = -1
+                if p_fp == 0 {
+                    if gpr_i < 6 { sloc = x_sysv_arg_reg(gpr_i) }
+                    else { sloc = 1000 + in_words + stk_i; stk_i += 1 }
+                    gpr_i += 1
+                } else {
+                    if fp_i < 8 { sloc = fp_i }
+                    else { sloc = 1000 + in_words + stk_i; stk_i += 1 }
+                    fp_i += 1
+                }
+                if p_fp == pass_fp {
+                    dloc = -1
+                    if ir.val_reg[vp] >= 0 { dloc = ir.val_reg[vp] }
+                    elif ir.val_spill[vp] >= 0 { dloc = 1000 + ir.val_spill[vp] }
+                    # Critical-1 fix: skip dead unused OP_PARAMs so they never clobber live ABI arg regs!
+                    if ir.work4[vp] > 0 and dloc >= 0 and dloc != sloc {
+                        if nc_p >= MAX_VARS() { ints_set(ir.meta, 9, 9016); return }
+                        ints_set(ec.pcopy_buf, nc_p * 2, dloc)
+                        ints_set(ec.pcopy_buf, (nc_p * 2) + 1, sloc)
+                        nc_p += 1
+                    }
+                }
+            }
+            vp = ir.ins_next[vp]
+        }
+        x_emit_parallel_copies(ec, code, pass_fp, nc_p)
+    }
+
+    # ---- Emit Blocks in RPO Order ----
+    for bi in 0..cnt {
+        b = ir.bwork1[bi]
+        ints_set(ec.blk_off, b, len(code))
+
+        # Check fused CMP + TERM_BR ONLY when cmp has exact use_cnt == 1 AND is last ins in block!
+        fused_cmp = -1
+        if ir.blk_term_op[b] == TERM_BR() {
+            cv = ir.blk_term_cond[b]
+            if cv >= 0 and ir.ins_blk[cv] == b and ir.work4[cv] == 1 and ir.ins_next[cv] < 0 {
+                cop = ir.ins_op[cv]
+                if cop >= OP_EQ() and cop <= OP_GE() {
+                    fused_cmp = cv
+                }
+            }
+        }
+
+        v = ir.blk_head[b]
+        for v >= 0 {
+            op = ir.ins_op[v]
+            if op == OP_REC_GET() {
+                ints_set(ir.meta, 9, 9011)
+                return
+            }
+            if op == OP_PHI() or op == OP_PARAM() or op == OP_NOP() or op == OP_REC_NEW() or op == OP_REC_SET() or v == fused_cmp {
+                v = ir.ins_next[v]
+                continue
+            }
+
+            if op == OP_CONST_I64() {
+                rd = x_dst_gpr(ir, v)
+                x_mov_imm64(code, rd, ir.ins_imm[v])
+                x_store_gpr(ir, code, v, rd)
+            } elif op == OP_CONST_F64() {
+                x_mov_imm64(code, 0, ir.ins_imm[v])
+                xd = x_dst_fpr(ir, v)
+                x_movq_xr(code, xd, 0)
+                x_store_fpr(ir, code, v, xd)
+            } elif op == OP_COPY() {
+                if ty_is_fp(ir.ins_ty[v]) == 0 {
+                    ra = x_get_gpr(ir, code, ir.ins_a[v], 0)
+                    rd = x_dst_gpr(ir, v)
+                    x_mov_rr(code, rd, ra)
+                    x_store_gpr(ir, code, v, rd)
+                } else {
+                    xa = x_get_fpr(ir, code, ir.ins_a[v], 14)
+                    xd = x_dst_fpr(ir, v)
+                    x_movsd_rr(code, xd, xa)
+                    x_store_fpr(ir, code, v, xd)
+                }
+            } elif op == OP_ADD() or op == OP_ADD_W() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                rb = x_get_gpr(ir, code, ir.ins_b[v], 11)
+                x_mov_rr(code, 0, ra)
+                x_add_rr(code, 0, rb)
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_SUB() or op == OP_SUB_W() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                rb = x_get_gpr(ir, code, ir.ins_b[v], 11)
+                x_mov_rr(code, 0, ra)
+                x_sub_rr(code, 0, rb)
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_MUL() or op == OP_MUL_W() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                rb = x_get_gpr(ir, code, ir.ins_b[v], 11)
+                x_mov_rr(code, 0, ra)
+                x_imul_rr(code, 0, rb)
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_UMULH() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 0)
+                rb = x_get_gpr(ir, code, ir.ins_b[v], 10)
+                x_mov_rr(code, 10, rb)
+                x_mov_rr(code, 0, ra)
+                x_mov_rr(code, 11, 2)
+                # mul r10 -> rdx:rax = rax * r10 (unsigned): 49 F7 E2
+                x_b3(code, 0x49, 0xF7, 0xE2)
+                x_mov_rr(code, 10, 2)
+                x_mov_rr(code, 2, 11)
+                x_store_gpr(ir, code, v, 10)
+            } elif op == OP_MADD_W() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                rb = x_get_gpr(ir, code, ir.ins_b[v], 11)
+                x_mov_rr(code, 0, ra)
+                x_imul_rr(code, 0, rb)
+                rc = x_get_gpr(ir, code, ir.ins_c[v], 11)
+                x_add_rr(code, 0, rc)
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_SDIV() or op == OP_SREM() {
+                # Preserve allocatable rdx(2) in r11 around cqo + idiv r10!
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 0)
+                rb = x_get_gpr(ir, code, ir.ins_b[v], 10)
+                x_mov_rr(code, 10, rb)
+                x_mov_rr(code, 0, ra)
+                x_test_rr(code, 10)
+                j_nz = x_jcc(code, 0x85)
+                if ir.meta[25] != 0 { x_mov_imm64(code, 6, ir.ins_flags[v] >> 8) }
+                x_mov_imm64(code, 7, 102)
+                x_jmp_rel(code, ec.ec_st[6])
+                x_patch_rel(code, j_nz, len(code))
+                x_mov_rr(code, 11, 2)
+                # Guard INT64_MIN / -1 (#DE SIGFPE on x86_64!) -> trap 101 (or 0 for mod)
+                x_mov_imm64(code, 2, (-9223372036854775807) - 1)
+                x_cmp_rr(code, 0, 2)
+                j_nmin = x_jcc(code, 0x85)
+                x_mov_imm64(code, 2, -1)
+                x_cmp_rr(code, 10, 2)
+                j_nm1 = x_jcc(code, 0x85)
+                j_m0 = -1
+                if op == OP_SDIV() {
+                    if ir.meta[25] != 0 { x_mov_imm64(code, 6, ir.ins_flags[v] >> 8) }
+                    x_mov_imm64(code, 7, 101)
+                    x_jmp_rel(code, ec.ec_st[6])
+                } else {
+                    x_mov_imm64(code, 10, 0)
+                    x_b1(code, 0xE9)
+                    j_m0 = len(code)
+                    x_u32(code, 0)
+                }
+                l_dok = len(code)
+                x_patch_rel(code, j_nmin, l_dok)
+                x_patch_rel(code, j_nm1, l_dok)
+                x_b2(code, 0x48, 0x99)
+                x_b3(code, 0x49, 0xF7, 0xFA)
+                if op == OP_SDIV() { x_mov_rr(code, 10, 0) }
+                else { x_mov_rr(code, 10, 2) }
+                if j_m0 >= 0 { x_patch_rel(code, j_m0, len(code)) }
+                x_mov_rr(code, 2, 11)
+                x_store_gpr(ir, code, v, 10)
+            } elif op == OP_NEG() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 0)
+                x_mov_rr(code, 0, ra)
+                x_neg(code, 0)
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_AND() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                rb = x_get_gpr(ir, code, ir.ins_b[v], 11)
+                x_mov_rr(code, 0, ra)
+                x_and_rr(code, 0, rb)
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_OR() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                rb = x_get_gpr(ir, code, ir.ins_b[v], 11)
+                x_mov_rr(code, 0, ra)
+                x_or_rr(code, 0, rb)
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_XOR() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                rb = x_get_gpr(ir, code, ir.ins_b[v], 11)
+                x_mov_rr(code, 0, ra)
+                x_xor_rr(code, 0, rb)
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_BITNOT() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 0)
+                x_mov_rr(code, 0, ra)
+                x_not(code, 0)
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_NOT() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                x_test_rr(code, ra)
+                x_setcc(code, 0x94, 0)
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_EOR_LSL() or op == OP_EOR_ASR() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                rb = x_get_gpr(ir, code, ir.ins_b[v], 11)
+                x_mov_rr(code, 0, rb)
+                if op == OP_EOR_LSL() { x_sh_imm(code, 4, 0, ir.ins_imm[v]) }
+                else { x_sh_imm(code, 7, 0, ir.ins_imm[v]) }
+                x_xor_rr(code, 0, ra)
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_SHL() or op == OP_ASR() or op == OP_LSR() {
+                ext = 4
+                if op == OP_ASR() { ext = 7 }
+                elif op == OP_LSR() { ext = 5 }
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 0)
+                x_mov_rr(code, 0, ra)
+                bv = ir.ins_b[v]
+                if ir.ins_op[bv] == OP_CONST_I64() {
+                    x_sh_imm(code, ext, 0, ir.ins_imm[bv])
+                } else {
+                    rb = x_get_gpr(ir, code, bv, 10)
+                    x_mov_rr(code, 10, rb)
+                    x_mov_rr(code, 11, 1)
+                    x_mov_rr(code, 1, 10)
+                    x_sh_cl(code, ext, 0)
+                    x_mov_rr(code, 1, 11)
+                }
+                x_store_gpr(ir, code, v, 0)
+            } elif op >= OP_EQ() and op <= OP_GE() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                rb = x_get_gpr(ir, code, ir.ins_b[v], 11)
+                x_cmp_rr(code, ra, rb)
+                x_setcc(code, 0x90 + x_cmp_cc(op), 0)
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_CINC() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                rc = x_get_gpr(ir, code, ir.ins_b[v], 11)
+                x_mov_rr(code, 0, ra)
+                x_test_rr(code, rc)
+                x_setcc(code, 0x95, 11)
+                x_add_rr(code, 0, 11)
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_BITSET128() {
+                # Return 1 iff 0 <= x < 128 and ((lo_mask / hi_mask) >> (x & 63)) & 1 != 0
+                # Operands match emit_a64: ins_a=x, ins_b=lo_mask SSA val, ins_c=hi_mask SSA val!
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                x_mov_rr(code, 10, ra)
+                x_mov_imm64(code, 11, 128)
+                x_cmp_rr(code, 10, 11)
+                j_bs_out = x_jcc(code, 0x83)
+                x_mov_imm64(code, 11, 64)
+                x_cmp_rr(code, 10, 11)
+                j_bs_hi = x_jcc(code, 0x83)
+                rlo = x_get_gpr(ir, code, ir.ins_b[v], 0)
+                x_mov_rr(code, 0, rlo)
+                x_b1(code, 0xE9)
+                j_bs_sh = len(code)
+                x_u32(code, 0)
+                x_patch_rel(code, j_bs_hi, len(code))
+                rhi = x_get_gpr(ir, code, ir.ins_c[v], 0)
+                x_mov_rr(code, 0, rhi)
+                x_patch_rel(code, j_bs_sh, len(code))
+                x_mov_rr(code, 11, 1)
+                x_mov_rr(code, 1, 10)
+                x_sh_cl(code, 5, 0)
+                x_mov_rr(code, 1, 11)
+                x_mov_imm64(code, 11, 1)
+                x_and_rr(code, 0, 11)
+                x_b1(code, 0xE9)
+                j_bs_dn = len(code)
+                x_u32(code, 0)
+                x_patch_rel(code, j_bs_out, len(code))
+                x_mov_imm64(code, 0, 0)
+                x_patch_rel(code, j_bs_dn, len(code))
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_SELECT() {
+                # Branchless CMOVNE: rax = fv; test rc, rc; cmovne rax, rt
+                rf = x_get_gpr(ir, code, ir.ins_c[v], 0)
+                x_mov_rr(code, 0, rf)
+                rt = x_get_gpr(ir, code, ir.ins_b[v], 10)
+                if rt != 10 { x_mov_rr(code, 10, rt) }
+                rc = x_get_gpr(ir, code, ir.ins_a[v], 11)
+                x_test_rr(code, rc)
+                # 49 0F 45 C2 = cmovne rax, r10
+                x_b4(code, 0x49, 0x0F, 0x45, 0xC2)
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_COUNT_BITSET128() {
+                abase = ir.ins_a[v]
+                nc_a = 0
+                for k in 0..5 {
+                    av = ir.arg_pool[abase + k]
+                    dreg = x_sysv_arg_reg(k)
+                    sloc = -1
+                    if ir.val_reg[av] >= 0 { sloc = ir.val_reg[av] }
+                    elif ir.val_spill[av] >= 0 { sloc = 1000 + ir.val_spill[av] }
+                    if sloc >= 0 and sloc != dreg {
+                        ints_set(ec.pcopy_buf, nc_a * 2, dreg)
+                        ints_set(ec.pcopy_buf, (nc_a * 2) + 1, sloc)
+                        nc_a += 1
+                    }
+                }
+                x_emit_parallel_copies(ec, code, 0, nc_a)
+                x_call_rel(code, ec.ec_st[9])
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_AXPY_I64() or op == OP_DOT_I64() {
+                abase = ir.ins_a[v]
+                acnt = ir.ins_b[v]
+                nc_v = 0
+                for k in 0..acnt {
+                    av = ir.arg_pool[abase + k]
+                    dreg = x_sysv_arg_reg(k)
+                    sloc = -1
+                    if ir.val_reg[av] >= 0 { sloc = ir.val_reg[av] }
+                    elif ir.val_spill[av] >= 0 { sloc = 1000 + ir.val_spill[av] }
+                    if sloc >= 0 and sloc != dreg {
+                        ints_set(ec.pcopy_buf, nc_v * 2, dreg)
+                        ints_set(ec.pcopy_buf, (nc_v * 2) + 1, sloc)
+                        nc_v += 1
+                    }
+                }
+                x_emit_parallel_copies(ec, code, 0, nc_v)
+                for k in 0..acnt {
+                    av = ir.arg_pool[abase + k]
+                    if ir.val_reg[av] < 0 and ir.val_spill[av] < 0 and ir.ins_op[av] == OP_CONST_I64() {
+                        x_mov_imm64(code, x_sysv_arg_reg(k), ir.ins_imm[av])
+                    }
+                }
+                if op == OP_AXPY_I64() {
+                    x_call_rel(code, ec.ec_st[19])
+                } else {
+                    x_call_rel(code, ec.ec_st[21])
+                    x_store_gpr(ir, code, v, 0)
+                }
+            } elif op == OP_AXPY_F64() {
+                abase = ir.ins_a[v]
+                nc_vg = 0
+                for k in 0..5 {
+                    ai = k
+                    if k == 4 { ai = 5 }
+                    av = ir.arg_pool[abase + ai]
+                    dreg = x_sysv_arg_reg(k)
+                    sloc = -1
+                    if ir.val_reg[av] >= 0 { sloc = ir.val_reg[av] }
+                    elif ir.val_spill[av] >= 0 { sloc = 1000 + ir.val_spill[av] }
+                    if sloc >= 0 and sloc != dreg {
+                        ints_set(ec.pcopy_buf, nc_vg * 2, dreg)
+                        ints_set(ec.pcopy_buf, (nc_vg * 2) + 1, sloc)
+                        nc_vg += 1
+                    }
+                }
+                x_emit_parallel_copies(ec, code, 0, nc_vg)
+                for k in 0..5 {
+                    ai = k
+                    if k == 4 { ai = 5 }
+                    av = ir.arg_pool[abase + ai]
+                    if ir.val_reg[av] < 0 and ir.val_spill[av] < 0 and ir.ins_op[av] == OP_CONST_I64() {
+                        x_mov_imm64(code, x_sysv_arg_reg(k), ir.ins_imm[av])
+                    }
+                }
+                xs = x_get_fpr(ir, code, ir.arg_pool[abase + 4], 0)
+                if xs != 0 { x_movsd_rr(code, 0, xs) }
+                x_call_rel(code, ec.ec_st[20])
+            } elif op == OP_FADD() or op == OP_FSUB() or op == OP_FMUL() or op == OP_FDIV() {
+                opc = 0x58
+                if op == OP_FSUB() { opc = 0x5C }
+                elif op == OP_FMUL() { opc = 0x59 }
+                elif op == OP_FDIV() { opc = 0x5E }
+                xa = x_get_fpr(ir, code, ir.ins_a[v], 13)
+                xb = x_get_fpr(ir, code, ir.ins_b[v], 15)
+                x_movsd_rr(code, 14, xa)
+                x_sd_op(code, opc, 14, xb)
+                x_store_fpr(ir, code, v, 14)
+            } elif op == OP_FMADD() {
+                xa = x_get_fpr(ir, code, ir.ins_a[v], 13)
+                xb = x_get_fpr(ir, code, ir.ins_b[v], 15)
+                x_movsd_rr(code, 14, xa)
+                x_sd_op(code, 0x59, 14, xb)
+                xc = x_get_fpr(ir, code, ir.ins_c[v], 15)
+                x_sd_op(code, 0x58, 14, xc)
+                x_store_fpr(ir, code, v, 14)
+            } elif op == OP_FNEG() {
+                xa = x_get_fpr(ir, code, ir.ins_a[v], 14)
+                x_movq_rx(code, 0, xa)
+                x_mov_imm64(code, 10, (-9223372036854775807) - 1)
+                x_xor_rr(code, 0, 10)
+                xd = x_dst_fpr(ir, v)
+                x_movq_xr(code, xd, 0)
+                x_store_fpr(ir, code, v, xd)
+            } elif op == OP_FSQRT() {
+                xa = x_get_fpr(ir, code, ir.ins_a[v], 14)
+                xd = x_dst_fpr(ir, v)
+                x_sqrtsd(code, xd, xa)
+                x_store_fpr(ir, code, v, xd)
+            } elif op == OP_I2F() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                xd = x_dst_fpr(ir, v)
+                x_cvtsi2sd(code, xd, ra)
+                x_store_fpr(ir, code, v, xd)
+            } elif op == OP_F2I() {
+                xa = x_get_fpr(ir, code, ir.ins_a[v], 14)
+                rd = x_dst_gpr(ir, v)
+                x_cvttsd2si(code, rd, xa)
+                x_store_gpr(ir, code, v, rd)
+            } elif op == OP_F2BITS() {
+                xa = x_get_fpr(ir, code, ir.ins_a[v], 14)
+                rd = x_dst_gpr(ir, v)
+                x_movq_rx(code, rd, xa)
+                x_store_gpr(ir, code, v, rd)
+            } elif op == OP_BITS2F() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                xd = x_dst_fpr(ir, v)
+                x_movq_xr(code, xd, ra)
+                x_store_fpr(ir, code, v, xd)
+            } elif op == OP_CHK_IDX() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                rb = x_get_gpr(ir, code, ir.ins_b[v], 11)
+                x_cmp_rr(code, ra, rb)
+                j_ok = x_jcc(code, 0x82)
+                if ir.meta[25] != 0 { x_mov_imm64(code, 6, ir.ins_flags[v] >> 8) }
+                x_mov_imm64(code, 7, 102)
+                x_jmp_rel(code, ec.ec_st[6])
+                x_patch_rel(code, j_ok, len(code))
+            } elif op >= OP_FEQ() and op <= OP_FGE() {
+                xa = x_get_fpr(ir, code, ir.ins_a[v], 13)
+                xb = x_get_fpr(ir, code, ir.ins_b[v], 15)
+                if op == OP_FEQ() {
+                    x_ucomisd(code, xa, xb)
+                    x_setcc(code, 0x94, 0)
+                    x_setcc(code, 0x9B, 10)
+                    x_and_rr(code, 0, 10)
+                } elif op == OP_FNE() {
+                    x_ucomisd(code, xa, xb)
+                    x_setcc(code, 0x95, 0)
+                    x_setcc(code, 0x9A, 10)
+                    x_or_rr(code, 0, 10)
+                } elif op == OP_FGT() {
+                    x_ucomisd(code, xa, xb)
+                    x_setcc(code, 0x97, 0)
+                } elif op == OP_FGE() {
+                    x_ucomisd(code, xa, xb)
+                    x_setcc(code, 0x93, 0)
+                } elif op == OP_FLT() {
+                    x_ucomisd(code, xb, xa)
+                    x_setcc(code, 0x97, 0)
+                } else {
+                    x_ucomisd(code, xb, xa)
+                    x_setcc(code, 0x93, 0)
+                }
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_ARENA_ENTER() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 7)
+                if ra != 7 { x_mov_rr(code, 7, ra) }
+                if ir.meta[25] != 0 { x_mov_imm64(code, 1, ir.ins_flags[v] >> 8) }
+                x_call_rel(code, ec.ec_st[16])
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_ARENA_EXIT() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 7)
+                if ra != 7 { x_mov_rr(code, 7, ra) }
+                x_call_rel(code, ec.ec_st[18])
+            } elif op == OP_BYTES_NEW() or op == OP_INTS_NEW() {
+                if ir.ins_b[v] >= 0 {
+                    ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                    if ra != 10 { x_mov_rr(code, 10, ra) }
+                    rah = x_get_gpr(ir, code, ir.ins_b[v], 11)
+                    if rah != 7 { x_mov_rr(code, 7, rah) }
+                    x_mov_rr(code, 2, 10)
+                    x_mov_rr(code, 6, 10)
+                    if op == OP_INTS_NEW() { x_sh_imm(code, 4, 6, 3) }
+                    if ir.meta[25] != 0 { x_mov_imm64(code, 1, ir.ins_flags[v] >> 8) }
+                    x_call_rel(code, ec.ec_st[17])
+                    x_store_gpr(ir, code, v, 0)
+                } else {
+                    # Descriptor layout matches emit_a64: [base+0]=base+16 (data ptr), [base+8]=len, [base+16..]=payload
+                    ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                    x_mov_rr(code, 10, ra)
+                    x_test_rr(code, 10)
+                    j_neg = x_jcc(code, 0x88)
+                    x_mov_imm64(code, 11, 1 << 46)
+                    x_cmp_rr(code, 10, 11)
+                    j_big = x_jcc(code, 0x83)
+                    x_mov_rr(code, 7, 10)
+                    if op == OP_INTS_NEW() { x_sh_imm(code, 4, 7, 3) }
+                    x_add_ri(code, 7, 16)
+                    if ir.meta[25] != 0 { x_mov_imm64(code, 1, ir.ins_flags[v] >> 8) }
+                    # Preserve len (r10) across _rt_alloc via 16B-aligned stack push
+                    x_push(code, 10)
+                    x_push(code, 10)
+                    x_call_rel(code, ec.ec_st[5])
+                    x_pop(code, 10)
+                    x_pop(code, 10)
+                    x_mov_rr(code, 11, 0)
+                    x_add_ri(code, 11, 16)
+                    x_str64_off(code, 11, 0, 0)
+                    x_str64_off(code, 10, 0, 8)
+                    x_store_gpr(ir, code, v, 0)
+                    x_b1(code, 0xE9)
+                    j_an_dn = len(code)
+                    x_u32(code, 0)
+                    l_an_trp = len(code)
+                    x_patch_rel(code, j_neg, l_an_trp)
+                    x_patch_rel(code, j_big, l_an_trp)
+                    if ir.meta[25] != 0 { x_mov_imm64(code, 6, ir.ins_flags[v] >> 8) }
+                    x_mov_imm64(code, 7, 104)
+                    x_jmp_rel(code, ec.ec_st[6])
+                    x_patch_rel(code, j_an_dn, len(code))
+                }
+            } elif op == OP_BYTES_LEN() or op == OP_INTS_LEN() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                rd = x_dst_gpr(ir, v)
+                x_ldr64_off(code, rd, ra, 8)
+                x_store_gpr(ir, code, v, rd)
+            } elif op == OP_BYTES_PTR() or op == OP_INTS_PTR() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                rd = x_dst_gpr(ir, v)
+                x_ldr64_off(code, rd, ra, 0)
+                x_store_gpr(ir, code, v, rd)
+            } elif op == OP_LOAD_U8() {
+                rp = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                ri = x_get_gpr(ir, code, ir.ins_b[v], 11)
+                x_mov_rr(code, 10, rp)
+                x_add_rr(code, 10, ri)
+                x_ldrb_off(code, 0, 10, 0)
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_STORE_U8() {
+                rp = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                ri = x_get_gpr(ir, code, ir.ins_b[v], 11)
+                x_mov_rr(code, 10, rp)
+                x_add_rr(code, 10, ri)
+                rv = x_get_gpr(ir, code, ir.ins_c[v], 0)
+                x_strb_off(code, rv, 10, 0)
+            } elif op == OP_LOAD_I64() {
+                rp = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                ri = x_get_gpr(ir, code, ir.ins_b[v], 11)
+                x_mov_rr(code, 11, ri)
+                x_sh_imm(code, 4, 11, 3)
+                x_add_rr(code, 11, rp)
+                x_ldr64_off(code, 0, 11, 0)
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_STORE_I64() {
+                rp = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                ri = x_get_gpr(ir, code, ir.ins_b[v], 11)
+                x_mov_rr(code, 11, ri)
+                x_sh_imm(code, 4, 11, 3)
+                x_add_rr(code, 11, rp)
+                rv = x_get_gpr(ir, code, ir.ins_c[v], 0)
+                x_str64_off(code, rv, 11, 0)
+            } elif op == OP_BYTES_GET() or op == OP_INTS_GET() {
+                rb = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                ri = x_get_gpr(ir, code, ir.ins_b[v], 11)
+                x_ldr64_off(code, 0, rb, 8)
+                x_cmp_rr(code, ri, 0)
+                j_ok = x_jcc(code, 0x82)
+                if ir.meta[25] != 0 { x_mov_imm64(code, 6, ir.ins_flags[v] >> 8) }
+                x_mov_imm64(code, 7, 102)
+                x_jmp_rel(code, ec.ec_st[6])
+                x_patch_rel(code, j_ok, len(code))
+                x_ldr64_off(code, 10, rb, 0)
+                if op == OP_BYTES_GET() {
+                    x_add_rr(code, 10, ri)
+                    x_ldrb_off(code, 0, 10, 0)
+                } else {
+                    x_mov_rr(code, 11, ri)
+                    x_sh_imm(code, 4, 11, 3)
+                    x_add_rr(code, 10, 11)
+                    x_ldr64_off(code, 0, 10, 0)
+                }
+                x_store_gpr(ir, code, v, 0)
+            } elif op == OP_BYTES_SET() or op == OP_INTS_SET() {
+                rb = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                ri = x_get_gpr(ir, code, ir.ins_b[v], 11)
+                x_ldr64_off(code, 0, rb, 8)
+                x_cmp_rr(code, ri, 0)
+                j_ok = x_jcc(code, 0x82)
+                if ir.meta[25] != 0 { x_mov_imm64(code, 6, ir.ins_flags[v] >> 8) }
+                x_mov_imm64(code, 7, 102)
+                x_jmp_rel(code, ec.ec_st[6])
+                x_patch_rel(code, j_ok, len(code))
+                x_ldr64_off(code, 10, rb, 0)
+                if op == OP_BYTES_SET() {
+                    x_add_rr(code, 10, ri)
+                    rv = x_get_gpr(ir, code, ir.ins_c[v], 0)
+                    x_strb_off(code, rv, 10, 0)
+                } else {
+                    x_mov_rr(code, 11, ri)
+                    x_sh_imm(code, 4, 11, 3)
+                    x_add_rr(code, 10, 11)
+                    rv = x_get_gpr(ir, code, ir.ins_c[v], 0)
+                    x_str64_off(code, rv, 10, 0)
+                }
+            } elif op == OP_CONST_STR() {
+                sid_s = ir.ins_imm[v]
+                if sid_s < 0 or sid_s >= ir.meta[6] { ints_set(ir.meta, 9, 9015); return }
+                rd = x_dst_gpr(ir, v)
+                x_b3(code, 0x48 | ((rd >> 3) << 2), 0x8D, ((rd & 7) << 3) | 5)
+                add_str_patch(ir, ec, len(code), sid_s, rd)
+                x_u32(code, 0)
+                x_store_gpr(ir, code, v, rd)
+            } elif op == OP_STR_LEN() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 10)
+                rd = x_dst_gpr(ir, v)
+                x_ldr64_off(code, rd, ra, -8)
+                x_store_gpr(ir, code, v, rd)
+            } elif op == OP_CONST_INTS_PTR() {
+                cid_p = ir.ins_imm[v]
+                if cid_p < 0 or cid_p >= ir.meta[20] { ints_set(ir.meta, 9, 9015); return }
+                rd = x_dst_gpr(ir, v)
+                x_b3(code, 0x48 | ((rd >> 3) << 2), 0x8D, ((rd & 7) << 3) | 5)
+                add_str_patch(ir, ec, len(code), MAX_STRS() + cid_p, rd)
+                x_u32(code, 0)
+                x_store_gpr(ir, code, v, rd)
+            } elif op == OP_PRINT_STR() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 6)
+                if ra != 6 { x_mov_rr(code, 6, ra) }
+                x_ldr64_off(code, 2, 6, -8)
+                x_mov_imm64(code, 0, 1)
+                x_add_rr(code, 2, 0)
+                if ec.ec_st[10] == 1 {
+                    x_call_rel(code, ec.ec_st[11])
+                } else {
+                    x_mov_imm64(code, 7, 1)
+                    x_mov_imm64(code, 0, 1)
+                    x_b2(code, 0x0F, 0x05)
+                }
+            } elif op == OP_PRINT_INT() {
+                ra = x_get_gpr(ir, code, ir.ins_a[v], 7)
+                x_mov_rr(code, 7, ra)
+                x_call_rel(code, ec.ec_st[3])
+            } elif op == OP_PRINT_F64() {
+                xa = x_get_fpr(ir, code, ir.ins_a[v], 0)
+                x_movsd_rr(code, 0, xa)
+                x_call_rel(code, ec.ec_st[4])
+            } elif op == OP_CALL() {
+                if ty_is_rec(ir.ins_ty[v]) == 1 {
+                    ints_set(ir.meta, 9, 9011)
+                    return
+                }
+                abase = ir.ins_a[v]
+                acnt = ir.ins_b[v]
+                cfid = ir.ins_imm[v]
+                n_stk_out = 0
+                gc_o = 0
+                fc_o = 0
+                for k in 0..acnt {
+                    av = ir.arg_pool[abase + k]
+                    if ty_is_rec(ir.ins_ty[av]) == 1 {
+                        ints_set(ir.meta, 9, 9011)
+                        return
+                    }
+                    if ty_is_fp(ir.ins_ty[av]) == 0 {
+                        if gc_o >= 6 { n_stk_out += 1 }
+                        gc_o += 1
+                    } else {
+                        if fc_o >= 8 { n_stk_out += 1 }
+                        fc_o += 1
+                    }
+                }
+                if n_stk_out > 32 { ints_set(ir.meta, 9, 9010); return }
+                out_sz = ((n_stk_out * 8) + 15) & (~15)
+                out_words = out_sz / 8
+                if out_sz > 0 {
+                    x_sub_ri(code, 4, out_sz)
+                    gc_s = 0
+                    fc_s = 0
+                    stk_s = 0
+                    for k in 0..acnt {
+                        av = ir.arg_pool[abase + k]
+                        if ty_is_fp(ir.ins_ty[av]) == 0 {
+                            if gc_s >= 6 {
+                                sr = ir.val_reg[av]
+                                if sr < 0 {
+                                    sr = 10
+                                    if ir.val_spill[av] >= 0 {
+                                        x_ldr64_off(code, 10, 4, (ir.val_spill[av] + out_words) * 8)
+                                    } elif ir.ins_op[av] == OP_CONST_I64() {
+                                        x_mov_imm64(code, 10, ir.ins_imm[av])
+                                    } else {
+                                        ints_set(ir.meta, 9, 9015)
+                                        return
+                                    }
+                                }
+                                x_str64_off(code, sr, 4, stk_s * 8)
+                                stk_s += 1
+                            }
+                            gc_s += 1
+                        } else {
+                            if fc_s >= 8 {
+                                fr = ir.val_reg[av]
+                                if fr < 0 {
+                                    fr = 14
+                                    if ir.val_spill[av] >= 0 {
+                                        x_movsd_ld(code, 14, 4, (ir.val_spill[av] + out_words) * 8)
+                                    } elif ir.ins_op[av] == OP_CONST_F64() {
+                                        x_mov_imm64(code, 10, ir.ins_imm[av])
+                                        x_movq_xr(code, 14, 10)
+                                    } else {
+                                        ints_set(ir.meta, 9, 9015)
+                                        return
+                                    }
+                                }
+                                x_movsd_st(code, fr, 4, stk_s * 8)
+                                stk_s += 1
+                            }
+                            fc_s += 1
+                        }
+                    }
+                }
+                for pass_fp in 0..2 {
+                    ai = 0
+                    nc_a = 0
+                    for k in 0..acnt {
+                        av = ir.arg_pool[abase + k]
+                        if ty_is_fp(ir.ins_ty[av]) == pass_fp {
+                            max_reg = 6
+                            if pass_fp == 1 { max_reg = 8 }
+                            if ai < max_reg {
+                                dreg = ai
+                                if pass_fp == 0 { dreg = x_sysv_arg_reg(ai) }
+                                sloc = -1
+                                if ir.val_reg[av] >= 0 { sloc = ir.val_reg[av] }
+                                elif ir.val_spill[av] >= 0 { sloc = 1000 + ir.val_spill[av] + out_words }
+                                if sloc >= 0 and sloc != dreg {
+                                    if nc_a >= MAX_VARS() { ints_set(ir.meta, 9, 9016); return }
+                                    ints_set(ec.pcopy_buf, nc_a * 2, dreg)
+                                    ints_set(ec.pcopy_buf, (nc_a * 2) + 1, sloc)
+                                    nc_a += 1
+                                }
+                            }
+                            ai += 1
+                        }
+                    }
+                    x_emit_parallel_copies(ec, code, pass_fp, nc_a)
+                }
+                x_b1(code, 0xE8)
+                add_call_patch(ir, ec, len(code), cfid)
+                x_u32(code, 0)
+                if out_sz > 0 {
+                    x_add_ri(code, 4, out_sz)
+                }
+                if ir.ins_ty[v] != TY_VOID() {
+                    if ty_is_fp(ir.ins_ty[v]) == 0 {
+                        x_store_gpr(ir, code, v, 0)
+                    } else {
+                        x_store_fpr(ir, code, v, 0)
+                    }
+                }
+            } else {
+                ints_set(ir.meta, 9, 9015)
+                return
+            }
+
+            v = ir.ins_next[v]
+        }
+
+        # ---- Terminator ----
+        top = ir.blk_term_op[b]
+        next_blk = -1
+        if (bi + 1) < cnt { next_blk = ir.bwork1[bi + 1] }
+
+        if top == TERM_JMP() {
+            tgt = ir.blk_term_t[b]
+            x_emit_phi_copies_for_edge(ir, ec, code, b, tgt)
+            if ir.meta[9] != 0 { return }
+            if tgt != next_blk {
+                x_b1(code, 0xE9)
+                add_br_patch(ir, ec, len(code), tgt, 0, 0)
+                x_u32(code, 0)
+            }
+        } elif top == TERM_BR() {
+            tb = ir.blk_term_t[b]
+            fb = ir.blk_term_f[b]
+            if fused_cmp >= 0 {
+                cop = ir.ins_op[fused_cmp]
+                ra = x_get_gpr(ir, code, ir.ins_a[fused_cmp], 10)
+                rb = x_get_gpr(ir, code, ir.ins_b[fused_cmp], 11)
+                x_cmp_rr(code, ra, rb)
+                cc = x_cmp_cc(cop)
+                if tb == next_blk {
+                    x_b2(code, 0x0F, 0x80 + (cc ^ 1))
+                    add_br_patch(ir, ec, len(code), fb, 0, 0)
+                    x_u32(code, 0)
+                } elif fb == next_blk {
+                    x_b2(code, 0x0F, 0x80 + cc)
+                    add_br_patch(ir, ec, len(code), tb, 0, 0)
+                    x_u32(code, 0)
+                } else {
+                    x_b2(code, 0x0F, 0x80 + cc)
+                    add_br_patch(ir, ec, len(code), tb, 0, 0)
+                    x_u32(code, 0)
+                    x_b1(code, 0xE9)
+                    add_br_patch(ir, ec, len(code), fb, 0, 0)
+                    x_u32(code, 0)
+                }
+            } else {
+                rc = x_get_gpr(ir, code, ir.blk_term_cond[b], 10)
+                x_test_rr(code, rc)
+                if tb == next_blk {
+                    x_b2(code, 0x0F, 0x84)
+                    add_br_patch(ir, ec, len(code), fb, 0, 0)
+                    x_u32(code, 0)
+                } elif fb == next_blk {
+                    x_b2(code, 0x0F, 0x85)
+                    add_br_patch(ir, ec, len(code), tb, 0, 0)
+                    x_u32(code, 0)
+                } else {
+                    x_b2(code, 0x0F, 0x85)
+                    add_br_patch(ir, ec, len(code), tb, 0, 0)
+                    x_u32(code, 0)
+                    x_b1(code, 0xE9)
+                    add_br_patch(ir, ec, len(code), fb, 0, 0)
+                    x_u32(code, 0)
+                }
+            }
+        } elif top == TERM_RET() {
+            rv = ir.blk_term_cond[b]
+            if is_main == 1 {
+                if rv >= 0 and ir.ins_ty[rv] != TY_VOID() {
+                    rr = x_get_gpr(ir, code, rv, 7)
+                    x_mov_rr(code, 7, rr)
+                } else {
+                    x_mov_imm64(code, 7, 0)
+                }
+                if ec.ec_st[10] == 1 {
+                    if ir.meta[25] != 0 {
+                        x_b4(code, 0x48, 0x83, 0xE4, 0xF0)  # and rsp, -16
+                        x_b4(code, 0x48, 0x83, 0xEC, 0x20)  # sub rsp, 32 (Win64 shadow space)
+                        x_mov_rr(code, 1, 7)                # mov rcx, rdi
+                        x_emit_win_call(ir, ec, code, 0)    # call [rip + IAT_ExitProcess]
+                        x_b1(code, 0xCC)                    # int3
+                    } else {
+                        x_jmp_rel(code, ec.ec_st[6])
+                    }
+                } else {
+                    x_mov_imm64(code, 0, 231)
+                    x_b2(code, 0x0F, 0x05)
+                }
+            } else {
+                if rv >= 0 and ir.ins_ty[rv] != TY_VOID() {
+                    if ty_is_fp(ir.ins_ty[rv]) == 0 {
+                        rr = x_get_gpr(ir, code, rv, 0)
+                        x_mov_rr(code, 0, rr)
+                    } else {
+                        xr = x_get_fpr(ir, code, rv, 0)
+                        x_movsd_rr(code, 0, xr)
+                    }
+                }
+                if need_frame == 1 {
+                    if sub_bytes > 0 { x_add_ri(code, 4, sub_bytes) }
+                    for idx_r in 0..16 {
+                        r = 15 - idx_r
+                        if (cs_gpr & (1 << r)) != 0 { x_pop(code, r) }
+                    }
+                    x_pop(code, 5)
+                }
+                x_b1(code, 0xC3)
+            }
+        } elif top == TERM_TRAP() {
+            if ir.meta[25] != 0 {
+                tln = ir.blk_term_f[b]
+                if tln < 0 { tln = 0 }
+                x_mov_imm64(code, 6, tln)
+            }
+            x_mov_imm64(code, 7, ir.blk_term_cond[b])
+            x_jmp_rel(code, ec.ec_st[6])
+        }
+    }
+}
+
+# ---- Shared x86_64 Machine-Code Generator (is_win64=0: Linux ELF64; is_win64=1: Windows PE32+) ----
+# When is_win64==1:
+#   - Uses Win64 kernel32.dll IAT calls (negative call_patch entries -1..-4 patched by emit_pe64.spar!)
+#   - Populates ec.ec_st[12] = win_sym_mask (bit 0=ExitProcess, 1=GetStdHandle, 2=WriteFile, 3=VirtualAlloc)
+pure fn s2_emit_x64_core(ir: SSA, ec: EmitCtx, code: bytes, is_win64: int) int {
+    if ir.meta[9] != 0 { return ir.meta[9] }
+    if len(ec.ec_st) < 22 { return 9601 }
+    main_fid = ir.meta[8]
+    nfns = ir.meta[2]
+    if main_fid < 0 or main_fid >= nfns { return 404 }
+    ints_set(ec.ec_st, 0, 0)
+    ints_set(ec.ec_st, 1, 0)
+    ints_set(ec.ec_st, 2, 0)
+    ints_set(ec.ec_st, 10, is_win64)
+    ints_set(ec.ec_st, 12, 0)
+
+    # Exact transitive reachability from `main_fid` (dead functions never drag helpers or IAT imports!)
+    for fid in 0..nfns { ints_set(ir.fn_code_off, fid, -1) }
+    ints_set(ir.fn_code_off, main_fid, -2)
+    nblks = ir.meta[1]
+    r_changed = 1
+    for r_changed == 1 {
+        r_changed = 0
+        for b in 0..nblks {
+            bf = ir.blk_fn[b]
+            if bf < 0 or ir.fn_code_off[bf] != -2 { continue }
+            v = ir.blk_head[b]
+            for v >= 0 {
+                if ir.ins_op[v] == OP_CALL() {
+                    cf = ir.ins_imm[v]
+                    if cf >= 0 and cf < nfns and ir.fn_code_off[cf] == -1 {
+                        ints_set(ir.fn_code_off, cf, -2)
+                        r_changed = 1
+                    }
+                }
+                v = ir.ins_next[v]
+            }
+        }
+    }
+    x_scan_needs_reachable(ir, ec)
+
+    x_emit_rt_helpers(ir, ec, code)
+    if ir.meta[9] != 0 { return ir.meta[9] }
+
+    for fid in 0..nfns {
+        if ir.fn_code_off[fid] == -2 {
+            x_emit_fn(ir, ec, code, fid)
+            if ir.meta[9] != 0 { return ir.meta[9] }
+        }
+    }
+    if ir.fn_code_off[main_fid] < 0 { return 9602 }
+
+    # Patch intra-function rel32 branches (M2: explicit signed-32 bounds check!)
+    nbr = ec.ec_st[0]
+    for i in 0..nbr {
+        b = i * 4
+        poff = ec.br_patch[b]
+        tblk = ec.br_patch[b + 1]
+        disp_b = ec.blk_off[tblk] - (poff + 4)
+        if disp_b < -2147483648 or disp_b > 2147483647 { return 9018 }
+        x_p32(code, poff, disp_b)
+    }
+
+    # Patch internal inter-function rel32 calls; collect tree-shaken Win32 IAT mask for negative call patches
+    win_mask = 0
+    if is_win64 == 1 { win_mask = 1 }  # Always keep ExitProcess (bit 0)
+    ncall = ec.ec_st[1]
+    for i in 0..ncall {
+        poff = ec.call_patch[i * 2]
+        tfid = ec.call_patch[(i * 2) + 1]
+        if tfid >= 0 {
+            if tfid >= nfns or ir.fn_code_off[tfid] < 0 { return 9602 }
+            disp_c = ir.fn_code_off[tfid] - (poff + 4)
+            if disp_c < -2147483648 or disp_c > 2147483647 { return 9018 }
+            x_p32(code, poff, disp_c)
+        } else {
+            if is_win64 == 0 { return 9603 }
+            sid = (0 - tfid) - 1
+            if sid < 0 or sid > 4 { return 9603 }
+            win_mask = win_mask | (1 << sid)
+        }
+    }
+    ints_set(ec.ec_st, 12, win_mask)
+    if ir.meta[9] != 0 { return ir.meta[9] }
+
+    # H1: Mark ONLY live strings referenced by reachable str_patch entries (zero dead string leaks!).
+    #   - Linux ELF64 (is_win64==0): append live strings to `code` and patch RIP-rel `lea rsi`.
+    #   - Windows PE32+ (is_win64==1): leave `.text` 100% pure machine code; emit_pe64 places live strings in `.rdata`!
+    nstrs = ir.meta[6]
+    ncints = ir.meta[20]
+    for sid in 0..nstrs { ints_set(ir.work1, sid, -1) }
+    for cid in 0..ncints { ints_set(ir.work1, MAX_STRS() + cid, -1) }
+    nstrp = ec.ec_st[2]
+    for i in 0..nstrp {
+        sid_u = ec.str_patch[(i * 3) + 1]
+        if not ((sid_u >= 0 and sid_u < nstrs) or (sid_u >= MAX_STRS() and sid_u < (MAX_STRS() + ncints))) { return 9018 }
+        ints_set(ir.work1, sid_u, 1)
+    }
+    if is_win64 == 0 {
+        for sid in 0..nstrs {
+            if ir.work1[sid] == 1 {
+                for (len(code) & 7) != 0 { bytes_push(code, 0) }
+                sl = ir.str_len[sid]
+                e_u64(code, sl)
+                ints_set(ir.work1, sid, len(code))
+                so = ir.str_off[sid]
+                for j in 0..sl {
+                    bytes_push(code, bytes_get(ir.str_buf, so + j))
+                }
+                bytes_push(code, 10)
+            }
+        }
+        for cid in 0..ncints {
+            if ir.work1[MAX_STRS() + cid] == 1 {
+                for (len(code) & 7) != 0 { bytes_push(code, 0) }
+                ints_set(ir.work1, MAX_STRS() + cid, len(code))
+                co = ir.cint_off[cid]
+                cl = ir.cint_len[cid]
+                for j in 0..cl {
+                    e_u64(code, ir.cint_buf[co + j])
+                }
+            }
+        }
+        for i in 0..nstrp {
+            b = i * 3
+            poff = ec.str_patch[b]
+            sid = ec.str_patch[b + 1]
+            disp_s = ir.work1[sid] - (poff + 4)
+            if disp_s < -2147483648 or disp_s > 2147483647 { return 9018 }
+            x_p32(code, poff, disp_s)
+        }
+    }
+    return 0
+}
+
+# ---- Build Strict W^X Static Linux x86_64 ELF64 Executable ----
+pure fn s2_emit_elf64_x64(ir: SSA, ec: EmitCtx, code: bytes, elf: bytes) int {
+    crc = s2_emit_x64_core(ir, ec, code, 0)
+    if crc != 0 { return crc }
+    main_fid = ir.meta[8]
+
+    # Minimal strict W^X ELF64 (EM_X86_64 = 62, 1 PT_LOAD R-X, 0 dynamic libs, 0 RWE!)
+    base_vaddr = 0x400000
+    text_off = 128
+    entry_vaddr = base_vaddr + text_off + ir.fn_code_off[main_fid]
+    total_sz = text_off + len(code)
+
+    bytes_push(elf, 127); bytes_push(elf, 69); bytes_push(elf, 76); bytes_push(elf, 70)
+    bytes_push(elf, 2); bytes_push(elf, 1); bytes_push(elf, 1)
+    for z in 0..9 { bytes_push(elf, 0) }
+    e_u16(elf, 2)               # ET_EXEC
+    e_u16(elf, 62)              # EM_X86_64
+    e_u32(elf, 1)               # EV_CURRENT
+    e_u64(elf, entry_vaddr)     # e_entry
+    e_u64(elf, 64)              # e_phoff
+    e_u64(elf, 0)               # e_shoff
+    e_u32(elf, 0)               # e_flags
+    e_u16(elf, 64)              # e_ehsize
+    e_u16(elf, 56)              # e_phentsize
+    e_u16(elf, 1)               # e_phnum = 1 (strict W^X R-X only!)
+    e_u16(elf, 0); e_u16(elf, 0); e_u16(elf, 0)
+
+    # PT_LOAD #0: PF_R | PF_X = 5 (strict W^X, 0 RWE!)
+    e_u32(elf, 1)               # PT_LOAD
+    e_u32(elf, 5)               # PF_R | PF_X
+    e_u64(elf, 0)               # p_offset
+    e_u64(elf, base_vaddr)      # p_vaddr
+    e_u64(elf, base_vaddr)      # p_paddr
+    e_u64(elf, total_sz)        # p_filesz
+    e_u64(elf, total_sz)        # p_memsz
+    e_u64(elf, 0x1000)          # p_align
+
+    for len(elf) < text_off { bytes_push(elf, 0) }
+    clen = len(code)
+    for i in 0..clen {
+        bytes_push(elf, bytes_get(code, i))
+    }
+    return 0
+}

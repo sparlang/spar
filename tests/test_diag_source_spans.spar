@@ -1,0 +1,163 @@
+# Build with spar, then run the executable with an absolute compiler path.
+# A second absolute path to the baseline compiler enables byte parity and 100 paired timings.
+allow stdout
+allow fs.read
+allow fs.write
+allow proc
+allow alloc
+allow clock
+allow rand
+
+use std/harness allow stdout, fs.read, fs.write, proc, alloc, clock, rand
+
+fn put(s: [int], dir: str, name: str, text: str) {
+    h_assert_eq(s, name, h_write_excl(dir + "/" + name, text), 0)
+}
+
+fn report(s: [int], compiler: str, dir: str, name: str, flag: str, expected_rc: int) str {
+    args = [compiler, "check"]
+    if len(flag) > 0 { push(args, flag) }
+    push(args, name)
+    out = bytes_new(65536)
+    err = bytes_new(1024)
+    rc = h_exec_io(compiler, args, [], dir, "", out, err)
+    h_assert_eq(s, name + " " + flag, rc, expected_rc)
+    return bytes_take_str(out)
+}
+
+fn check_import(s: [int], compiler: str, dir: str, name: str, leaf: str) {
+    human = report(s, compiler, dir, name, "", 1)
+    compact = report(s, compiler, dir, name, "--compact", 1)
+    json = report(s, compiler, dir, name, "--diag=json", 1)
+    agent = report(s, compiler, dir, name, "--format=agent", 1)
+    h_assert_contains(s, "human " + name, human, leaf + ":2:12: error[E0310]")
+    h_assert_contains(s, "compact " + name, compact, leaf + ":2:12 E0310")
+    point = "\"file\":\"" + leaf + "\",\"line\":2,\"col\":12"
+    h_assert_contains(s, "span " + name, json, point)
+    h_assert_contains(s, "agent " + name, agent, point)
+    h_assert_contains(s, "request path", agent, "\"ok\":false,\"file\":\"" + name + "\"")
+}
+
+fn fixture(count: int, padding: int) str {
+    b = bytes_new(150000)
+    for i in 0..padding {
+        bytes_push(b, 35)
+        number = int_to_str(i + 1)
+        for j in 0..(126 - len(number)) { bytes_push(b, 32) }
+        bytes_push_str(b, number)
+        bytes_push(b, 10)
+    }
+    if count == 0 { bytes_push_str(b, "run \{\}\n") }
+    else {
+        bytes_push_str(b, "run \{\n")
+        for k in 0..count { bytes_push_str(b, "    _ = missing" + int_to_str(k + 1) + "()\n") }
+        bytes_push_str(b, "\}\n")
+    }
+    return bytes_take_str(b)
+}
+
+fn timed(compiler: str, dir: str, name: str, want: int) int {
+    args = [compiler, "check", "--format=agent", name]
+    out = bytes_new(65536)
+    err = bytes_new(1024)
+    start = clock_ns()
+    rc = h_exec_io(compiler, args, [], dir, "", out, err)
+    elapsed = clock_ns() - start
+    if rc != want or len(out) == 0 { exit(2) }
+    return elapsed
+}
+
+fn insert_sample(series: [int], index: int, sample: int) {
+    i = index
+    for i > 0 and series[i - 1] > sample {
+        ints_set(series, i, series[i - 1])
+        i -= 1
+    }
+    ints_set(series, i, sample)
+}
+
+fn compare(s: [int], base: str, candidate: str, dir: str, name: str, want: int) {
+    before = ints_new(100)
+    after = ints_new(100)
+    for i in 0..104 {
+        a = 0
+        b = 0
+        if (i & 1) == 0 {
+            a = timed(base, dir, name, want)
+            b = timed(candidate, dir, name, want)
+        } else {
+            b = timed(candidate, dir, name, want)
+            a = timed(base, dir, name, want)
+        }
+        if i >= 4 {
+            insert_sample(before, i - 4, a)
+            insert_sample(after, i - 4, b)
+        }
+    }
+    # Nearest-rank percentiles, nanoseconds, including process launch and output capture.
+    print("{name} 100 pairs | baseline p50={before[49]} p99={before[98]} | candidate p50={after[49]} p99={after[98]}")
+    if want == 1 {
+        h_check(s, "diagnostics median >=3x", after[49] * 3 <= before[49], name)
+        h_check(s, "diagnostics p99 >=2x", after[98] * 2 <= before[98], name)
+    } else {
+        h_check(s, "clean median within 5%", after[49] * 100 <= before[49] * 105, name)
+    }
+}
+
+run {
+    if arg_count() < 2 or arg_count() > 3 { exit(2) }
+    compiler = sanitize(arg_at(1))
+    dir = h_mktemp_dir("/tmp", "spar_spans")
+    if len(dir) == 0 { exit(2) }
+    s = h_new_suite()
+    leaf = "fn answer() int \{\n    return missing()\n\}\n"
+    put(s, dir, "leaf.spar", leaf)
+    put(s, dir, "main.spar", "use leaf\nrun \{ _ = leaf.answer() \}\n")
+    check_import(s, compiler, dir, "main.spar", "leaf.spar")
+    h_assert_eq(s, "mkdir pkg", fs_mkdir(dir + "/pkg"), 0)
+    put(s, dir, "pkg/leaf.spar", leaf)
+    put(s, dir, "pkg/outer.spar", "use leaf\nfn answer() int \{ return leaf.answer() \}\n")
+    put(s, dir, "alias.spar", "use pkg/outer as p\nrun \{ _ = p.answer() \}\n")
+    check_import(s, compiler, dir, "alias.spar", "pkg/leaf.spar")
+    put(s, dir, "pair.spar", "use leaf as a\nuse pkg/leaf as b\nrun \{ _ = lost() + a.answer() + b.answer() \}\n")
+    pair = report(s, compiler, dir, "pair.spar", "--format=agent", 1)
+    h_assert_contains(s, "equal lines in distinct files", pair, "\"affected_locs\":[\"leaf.spar:2\",\"pkg/leaf.spar:2\"]")
+    put(s, dir, "bad.spar", "fn answer() int \{\n    return 2 + 3 & 1\n\}\n")
+    put(s, dir, "badmain.spar", "use bad\nrun \{ _ = bad.answer() \}\n")
+    bad = report(s, compiler, dir, "badmain.spar", "--format=agent", 1)
+    h_assert_contains(s, "imported precedence error", bad, "\"file\":\"bad.spar\",\"line\":2,\"col\":18")
+    h_check(s, "no root patch for an import", not h_str_contains(bad, "\"patch\""), bad)
+    bad_json = report(s, compiler, dir, "badmain.spar", "--diag=json", 1)
+    h_check(s, "no JSON patch for an import", not h_str_contains(bad_json, "\"patch\""), bad_json)
+    put(s, dir, "root.spar", "run \{ _ = 2 + 3 & 1 \}\n")
+    good_patch = report(s, compiler, dir, "root.spar", "--format=agent", 1)
+    h_assert_contains(s, "root patch preserved", good_patch, "\"op\":\"wrap_parens\"")
+    put(s, dir, "duplicate.spar", "# café\r\nrun \{\r\n    _ = x() + y() + z()\r\n\}\r\n")
+    dup = report(s, compiler, dir, "duplicate.spar", "--format=agent", 1)
+    h_assert_contains(s, "deduplicate lines", dup, "\"cascade_count\":1,\"affected_locs\":[\"duplicate.spar:3\"]")
+    put(s, dir, "warnings.spar", "allow stdout\nrun \{ unused = 42 \}\n")
+    put(s, dir, "clean.spar", fixture(0, 1024))
+    put(s, dir, "diag64.spar", fixture(64, 1024))
+    put(s, dir, "many.spar", fixture(270, 0))
+    many = report(s, compiler, dir, "many.spar", "--format=agent", 1)
+    h_assert_contains(s, "truncated", many, "\"truncated\":true")
+    h_assert_contains(s, "cascade cap", many, "\"cascade_count\":16")
+    if arg_count() == 3 {
+        base = sanitize(arg_at(2))
+        cases = ["clean.spar", "warnings.spar", "duplicate.spar", "many.spar", "diag64.spar", "root.spar"]
+        flags = ["", "--diag=json", "--compact", "--format=agent"]
+        for i in 0..len(cases) {
+            want = 1
+            if i < 2 { want = 0 }
+            for j in 0..len(flags) {
+                old = report(s, base, dir, cases[i], flags[j], want)
+                new = report(s, compiler, dir, cases[i], flags[j], want)
+                h_check(s, "root byte parity " + cases[i], h_str_eq(old, new), flags[j])
+            }
+        }
+        compare(s, base, compiler, dir, "diag64.spar", 1)
+        compare(s, base, compiler, dir, "clean.spar", 0)
+    }
+    h_assert_eq(s, "cleanup", h_rmtree(dir), 0)
+    exit(h_finish(s, "diag_source_spans"))
+}

@@ -1,0 +1,2430 @@
+# stage1/macho.spar — Apple Silicon Mach-O 64 emitter, SHA-256 ad-hoc signing & macOS Seatbelt sandbox
+# Copyright (c) 2026 Kirtan Desai (@kirtandesai) | SPDX-License-Identifier: Apache-2.0 OR MIT
+
+allow alloc
+
+use common
+use enc_a64
+
+# =============================================================================
+# Direct Apple Silicon Mach-O 64 Emitter (`--target=macos-arm64`) +
+# Pure-Spar SHA-256 Ad-Hoc `LC_CODE_SIGNATURE` (Zero-C, Zero-ld, Strict W^X)
+# =============================================================================
+
+pure fn macho_sym_name(sym_idx: int) str {
+    if sym_idx == 0 { return "_exit" }
+    if sym_idx == 1 { return "_write" }
+    if sym_idx == 2 { return "_read" }
+    if sym_idx == 3 { return "_open" }
+    if sym_idx == 4 { return "_close" }
+    if sym_idx == 5 { return "_lseek" }
+    if sym_idx == 6 { return "_mmap" }
+    if sym_idx == 7 { return "_munmap" }
+    if sym_idx == 8 { return "_clock_gettime" }
+    if sym_idx == 9 { return "_arc4random_buf" }
+    if sym_idx == 10 { return "_fchmod" }
+    if sym_idx == 11 { return "_fsync" }
+    if sym_idx == 12 { return "_rename" }
+    if sym_idx == 13 { return "_getenv" }
+    if sym_idx == 14 { return "_getpid" }
+    if sym_idx == 15 { return "___error" }
+    if sym_idx == 16 { return "_pipe" }
+    if sym_idx == 17 { return "_fork" }
+    if sym_idx == 18 { return "_dup2" }
+    if sym_idx == 19 { return "_execve" }
+    if sym_idx == 20 { return "_waitpid" }
+    if sym_idx == 21 { return "_setrlimit" }
+    if sym_idx == 22 { return "_unlink" }
+    if sym_idx == 23 { return "_kill" }
+    if sym_idx == 24 { return "_socket" }
+    if sym_idx == 25 { return "_bind" }
+    if sym_idx == 26 { return "_listen" }
+    if sym_idx == 27 { return "_accept" }
+    if sym_idx == 28 { return "_connect" }
+    if sym_idx == 29 { return "_setsockopt" }
+    if sym_idx == 30 { return "_sendto" }
+    if sym_idx == 31 { return "_recvfrom" }
+    if sym_idx == 32 { return "_fcntl" }
+    if sym_idx == 33 { return "_pthread_create" }
+    if sym_idx == 34 { return "_pthread_join" }
+    if sym_idx == 35 { return "_sysconf" }
+    if sym_idx == 36 { return "_sysctl" }
+    if sym_idx == 37 { return "_mlock" }
+    if sym_idx == 38 { return "_munlock" }
+    if sym_idx == 39 { return "_kqueue" }
+    if sym_idx == 40 { return "_kevent" }
+    if sym_idx == 41 { return "_recvmsg" }
+    if sym_idx == 42 { return "_sandbox_init" }
+    if sym_idx == 43 { return "_sandbox_free_error" }
+    if sym_idx == 44 { return "_sched_yield" }
+    if sym_idx == 45 { return "_usleep" }
+    if sym_idx == 46 { return "_fdopendir" }
+    if sym_idx == 47 { return "_readdir" }
+    if sym_idx == 48 { return "_closedir" }
+    if sym_idx == 49 { return "_lstat" }
+    if sym_idx == 50 { return "_fstat" }
+    if sym_idx == 51 { return "_ftruncate" }
+    if sym_idx == 52 { return "_pread" }
+    if sym_idx == 53 { return "_realpath$DARWIN_EXTSN" }
+    if sym_idx == 54 { return "_nanosleep" }
+    if sym_idx == 55 { return "_mkdir" }
+    if sym_idx == 56 { return "_getsockname" }
+    if sym_idx == 57 { return "_sandbox_check" }
+    if sym_idx == 58 { return "_geteuid" }
+    if sym_idx == 59 { return "_rmdir" }
+    if sym_idx == 60 { return "_symlink" }
+    if sym_idx == 61 { return "_chdir" }
+    if sym_idx == 62 { return "_poll" }
+    if sym_idx == 63 { return "_sigaction" }
+    if sym_idx == 64 { return "_fchmodat" }
+    if sym_idx == 65 { return "_getsockopt" }
+    if sym_idx == 67 { return "_renamex_np" }
+    return "_openat"
+}
+
+pure fn macho_build_platform(st: [int]) int {
+    if st[489] == 2 { return 2 }
+    if st[489] == 7 { return 7 }
+    return 1
+}
+
+pure fn macho_build_minos(st: [int]) int {
+    if st[489] == 2 or st[489] == 7 { return 0x00100000 }
+    return 0x000E0000
+}
+
+pure fn macho_sym_used(st: [int], si: int) int {
+    if si < 64 {
+        if (st[374] & (1 << si)) != 0 { return 1 }
+        return 0
+    }
+    if (st[488] & (1 << (si - 64))) != 0 { return 1 }
+    return 0
+}
+
+pure fn sbpl_validate_path(strb: bytes, soff: int, slen: int, is_proc: int) int {
+    if slen <= 1 { return 0 }
+    if bytes_get(strb, soff) != 47 { return 0 }
+    if is_proc == 1 {
+        if bytes_get(strb, (soff + slen) - 1) == 47 { return 0 }
+    }
+    for k in 0..slen {
+        b = bytes_get(strb, soff + k)
+        if b < 32 or b == 127 { return 0 }
+        # F1-04: Reject SBPL metacharacters & backslashes ('\', '"', '(', ')', ';', '*')
+        if ((b == 92 or b == 34) or (b == 40 or b == 41)) or (b == 59 or b == 42) {
+            return 0
+        }
+        if b == 47 {
+            if (k + 1) < slen and bytes_get(strb, (soff + k) + 1) == 47 {
+                return 0
+            }
+            if (k + 1) < slen and bytes_get(strb, (soff + k) + 1) == 46 {
+                if (k + 2) == slen { return 0 }
+                b2 = bytes_get(strb, (soff + k) + 2)
+                if b2 == 47 { return 0 }
+                if b2 == 46 {
+                    if (k + 3) == slen { return 0 }
+                    if bytes_get(strb, (soff + k) + 3) == 47 { return 0 }
+                }
+            }
+        }
+    }
+    return 1
+}
+
+pure fn sbpl_eff_len(strb: bytes, soff: int, slen: int, strip_slash: int) int {
+    el = slen
+    if strip_slash == 1 {
+        for el > 1 and bytes_get(strb, (soff + el) - 1) == 47 {
+            el -= 1
+        }
+    }
+    return el
+}
+
+pure fn sbpl_needs_private_alias(strb: bytes, soff: int, eff_len: int) int {
+    if eff_len < 4 { return 0 }
+    if bytes_get(strb, soff) != 47 { return 0 }
+    if eff_len > 4 and bytes_get(strb, soff + 4) != 47 { return 0 }
+    b1 = bytes_get(strb, soff + 1)
+    b2 = bytes_get(strb, soff + 2)
+    b3 = bytes_get(strb, soff + 3)
+    if (b1 == 116 and b2 == 109) and b3 == 112 { return 1 }
+    if (b1 == 118 and b2 == 97) and b3 == 114 { return 1 }
+    if (b1 == 101 and b2 == 116) and b3 == 99 { return 1 }
+    return 0
+}
+
+pure fn sbpl_escaped_len(strb: bytes, soff: int, eff_len: int) int {
+    n = eff_len
+    for k in 0..eff_len {
+        b = bytes_get(strb, soff + k)
+        if b == 92 or b == 34 {
+            n += 1
+        }
+    }
+    return n
+}
+
+pure fn sbpl_push_escaped(out: bytes, strb: bytes, soff: int, eff_len: int, add_private: int) {
+    if add_private == 1 {
+        buf_push_str(out, "/private")
+    }
+    for k in 0..eff_len {
+        b = bytes_get(strb, soff + k)
+        if b == 92 or b == 34 {
+            bytes_push(out, 92)
+        }
+        bytes_push(out, b)
+    }
+}
+
+pure fn sbpl_ancestor_meta_len(strb: bytes, soff: int, eff_len: int, add_private: int) int {
+    tot = 0
+    priv_add = 0
+    if add_private == 1 { priv_add = 8 }
+    for k in 1..eff_len {
+        if bytes_get(strb, soff + k) == 47 {
+            tot += (12 + priv_add) + sbpl_escaped_len(strb, soff, k)
+        }
+    }
+    return tot
+}
+
+pure fn sbpl_push_ancestor_meta(out: bytes, strb: bytes, soff: int, eff_len: int, add_private: int) {
+    for k in 1..eff_len {
+        if bytes_get(strb, soff + k) == 47 {
+            buf_push_str(out, "(literal \"")
+            sbpl_push_escaped(out, strb, soff, k, add_private)
+            buf_push_str(out, "\")")
+        }
+    }
+}
+
+pure fn sbpl_contains_slice(hay: bytes, hstart: int, needle: bytes) int {
+    hlen = len(hay)
+    nlen = len(needle)
+    if nlen <= 0 or (hlen - hstart) < nlen { return 0 }
+    lim = (hlen - nlen) + 1
+    p = hstart
+    for p < lim {
+        ok = 1
+        for j in 0..nlen {
+            if bytes_get(hay, p + j) != bytes_get(needle, j) {
+                ok = 0
+                break
+            }
+        }
+        if ok == 1 { return 1 }
+        p += 1
+    }
+    return 0
+}
+
+fn sbpl_push_meta_lit_uniq(sbpl: bytes, meta_start: int, strb: bytes, soff: int, plen: int, with_priv: int) {
+    tmp = bytes_new((plen * 2) + 32)
+    buf_push_str(tmp, "(literal \"")
+    sbpl_push_escaped(tmp, strb, soff, plen, with_priv)
+    buf_push_str(tmp, "\")")
+    if sbpl_contains_slice(sbpl, meta_start, tmp) == 0 {
+        for j in 0..len(tmp) { bytes_push(sbpl, bytes_get(tmp, j)) }
+    }
+}
+
+fn sbpl_push_ancestor_meta_uniq(sbpl: bytes, meta_start: int, strb: bytes, soff: int, elen: int, with_priv: int) {
+    if with_priv == 1 {
+        tmp_p = bytes_new(24)
+        buf_push_str(tmp_p, "(literal \"/private\")")
+        if sbpl_contains_slice(sbpl, meta_start, tmp_p) == 0 {
+            for j in 0..len(tmp_p) { bytes_push(sbpl, bytes_get(tmp_p, j)) }
+        }
+    }
+    i = 1
+    for i < elen {
+        if bytes_get(strb, soff + i) == 47 {
+            sbpl_push_meta_lit_uniq(sbpl, meta_start, strb, soff, i, with_priv)
+        }
+        i += 1
+    }
+}
+
+pure fn sbpl_is_dup_fs_scope(strb: bytes, tbl: [int], r: int, mode: int, soff: int, el: int) int {
+    for prev in 0..r {
+        pb = 172032 + (prev * 4)
+        if tbl[pb + 1] == mode {
+            psb = 557056 + (tbl[pb] * 3)
+            psoff = tbl[psb]
+            pel = sbpl_eff_len(strb, psoff, tbl[psb + 1], 1)
+            if pel == el and slices_eq(strb, psoff, pel, soff, el) { return 1 }
+        }
+    }
+    return 0
+}
+
+pure fn sbpl_is_dup_proc_scope(strb: bytes, tbl: [int], p: int, soff: int, el: int) int {
+    for prev in 0..p {
+        pb = 663552 + (prev * 4)
+        psb = 557056 + (tbl[pb] * 3)
+        psoff = tbl[psb]
+        pel = sbpl_eff_len(strb, psoff, tbl[psb + 1], 0)
+        if pel == el and slices_eq(strb, psoff, pel, soff, el) { return 1 }
+    }
+    return 0
+}
+
+fn emit_rt_macos_sandbox(st: [int], code: bytes, strb: bytes, tbl: [int]) {
+    # Fail-closed compile-time validation of every scoped fs/proc path literal
+    rcnt = st[144]
+    pcnt = st[238]
+    full_sb = st[24]
+    bad = 0
+    for r in 0..rcnt {
+        rb = 172032 + (r * 4)
+        sid_r = tbl[rb]
+        sbase_r = 557056 + (sid_r * 3)
+        if sbpl_validate_path(strb, tbl[sbase_r], tbl[sbase_r + 1], 0) == 0 {
+            add_diag(st, tbl, 410, 4, tbl[rb + 3], 1)
+            bad = 1
+        }
+    }
+    if full_sb == 1 {
+        for p in 0..pcnt {
+            pb = 663552 + (p * 4)
+            sid_p = tbl[pb]
+            sbase_p = 557056 + (sid_p * 3)
+            if sbpl_validate_path(strb, tbl[sbase_p], tbl[sbase_p + 1], 1) == 0 {
+                add_diag(st, tbl, 410, 4, tbl[pb + 1], 1)
+                bad = 1
+            }
+        }
+    }
+    if bad == 1 {
+        patch32(code, st[25], 0xD503201F)
+        return
+    }
+
+    # Compute exact upper bound for SBPL profile buffer BEFORE allocating (prevents trap 103)
+    need = 3072
+    for r in 0..rcnt {
+        rb = 172032 + (r * 4)
+        sid_r = tbl[rb]
+        sbase_r = 557056 + (sid_r * 3)
+        soff_r = tbl[sbase_r]
+        el_r = sbpl_eff_len(strb, soff_r, tbl[sbase_r + 1], 1)
+        esc_r = sbpl_escaped_len(strb, soff_r, el_r)
+        priv_r = sbpl_needs_private_alias(strb, soff_r, el_r)
+        need += 40 + esc_r
+        if priv_r == 1 { need += 48 + esc_r }
+        if full_sb == 1 {
+            need += sbpl_ancestor_meta_len(strb, soff_r, el_r, 0)
+            if tbl[rb + 1] == 2 { need += 52 + (2 * esc_r) }
+            if priv_r == 1 {
+                need += sbpl_ancestor_meta_len(strb, soff_r, el_r, 1)
+                if tbl[rb + 1] == 2 { need += 68 + (2 * esc_r) }
+            }
+        }
+    }
+    if full_sb == 1 {
+        for p in 0..pcnt {
+            pb = 663552 + (p * 4)
+            sid_p = tbl[pb]
+            sbase_p = 557056 + (sid_p * 3)
+            soff_p = tbl[sbase_p]
+            el_p = sbpl_eff_len(strb, soff_p, tbl[sbase_p + 1], 0)
+            esc_p = sbpl_escaped_len(strb, soff_p, el_p)
+            priv_p = sbpl_needs_private_alias(strb, soff_p, el_p)
+            need += 120 + (3 * esc_p)
+            need += sbpl_ancestor_meta_len(strb, soff_p, el_p, 0)
+            if priv_p == 1 {
+                need += 144 + (3 * esc_p)
+                need += sbpl_ancestor_meta_len(strb, soff_p, el_p, 1)
+            }
+        }
+        need += st[789] * 160
+    }
+    if need > 32768 or ((len(strb) + need) + 128) >= 262144 {
+        cap_pos = 0
+        if rcnt > 0 { cap_pos = tbl[172032 + 3] }
+        elif pcnt > 0 { cap_pos = tbl[663552 + 1] }
+        add_diag(st, tbl, 410, 4, cap_pos, 1)
+        patch32(code, st[25], 0xD503201F)
+        return
+    }
+
+    sbpl = bytes_new(need)
+    allow_m = st[2]
+    if full_sb == 1 {
+        # Strict deny-default macOS Seatbelt SBPL profile from static `allow` capabilities
+        buf_push_str(sbpl, "(version 1)(deny default)")
+        if (((st[87] == 1 or st[212] == 1) or (st[41] == 1 or st[237] == 1)) or
+            (st[149] == 1 or st[414] == 1)) or (allow_m & 8192) != 0 {
+            buf_push_str(sbpl, "(allow sysctl-read)")
+        }
+
+        has_fs_meta = 0
+        if (allow_m & 8) != 0 {
+            if (st[451] & 1) != 0 {
+                buf_push_str(sbpl, "(allow file-read*)")
+            } else {
+                for r in 0..rcnt {
+                    rb = 172032 + (r * 4)
+                    if tbl[rb + 1] == 1 {
+                        sid_r = tbl[rb]
+                        sbase_r = 557056 + (sid_r * 3)
+                        soff_r = tbl[sbase_r]
+                        el_r = sbpl_eff_len(strb, soff_r, tbl[sbase_r + 1], 1)
+                        if sbpl_is_dup_fs_scope(strb, tbl, r, 1, soff_r, el_r) == 1 { continue }
+                        buf_push_str(sbpl, "(allow file-read* (subpath \"")
+                        sbpl_push_escaped(sbpl, strb, soff_r, el_r, 0)
+                        buf_push_str(sbpl, "\"))")
+                        if sbpl_needs_private_alias(strb, soff_r, el_r) == 1 {
+                            buf_push_str(sbpl, "(allow file-read* (subpath \"")
+                            sbpl_push_escaped(sbpl, strb, soff_r, el_r, 1)
+                            buf_push_str(sbpl, "\"))")
+                        }
+                        has_fs_meta = 1
+                    }
+                }
+            }
+        }
+        if (allow_m & 16) != 0 {
+            need_w_meta = 0
+            if ((st[700] == 1 or st[824] == 1) or (st[628] == 1 or st[782] == 1)) or (st[795] == 1 or st[797] == 1) { need_w_meta = 1 }
+            if (st[451] & 1) == 0 { has_fs_meta = 1 }
+            if (st[451] & 2) != 0 {
+                buf_push_str(sbpl, "(allow file-write*)")
+                if need_w_meta == 1 { buf_push_str(sbpl, "(allow file-read-metadata)") }
+            } else {
+                for r in 0..rcnt {
+                    rb = 172032 + (r * 4)
+                    if tbl[rb + 1] == 2 {
+                        sid_w = tbl[rb]
+                        sbase_w = 557056 + (sid_w * 3)
+                        soff_w = tbl[sbase_w]
+                        el_w = sbpl_eff_len(strb, soff_w, tbl[sbase_w + 1], 1)
+                        if sbpl_is_dup_fs_scope(strb, tbl, r, 2, soff_w, el_w) == 1 { continue }
+                        buf_push_str(sbpl, "(allow file-write* (subpath \"")
+                        sbpl_push_escaped(sbpl, strb, soff_w, el_w, 0)
+                        buf_push_str(sbpl, "\"))")
+                        if need_w_meta == 1 {
+                            buf_push_str(sbpl, "(allow file-read-metadata (subpath \"")
+                            sbpl_push_escaped(sbpl, strb, soff_w, el_w, 0)
+                            buf_push_str(sbpl, "\"))")
+                        }
+                        if sbpl_needs_private_alias(strb, soff_w, el_w) == 1 {
+                            buf_push_str(sbpl, "(allow file-write* (subpath \"")
+                            sbpl_push_escaped(sbpl, strb, soff_w, el_w, 1)
+                            buf_push_str(sbpl, "\"))")
+                            if need_w_meta == 1 {
+                                buf_push_str(sbpl, "(allow file-read-metadata (subpath \"")
+                                sbpl_push_escaped(sbpl, strb, soff_w, el_w, 1)
+                                buf_push_str(sbpl, "\"))")
+                            }
+                        }
+                        has_fs_meta = 1
+                    }
+                }
+            }
+        }
+        # S1 (Issue #61): Skip literal file-read-metadata block when allow proc emits blanket (allow file-read-metadata)
+        if has_fs_meta == 1 and (allow_m & 8192) == 0 {
+            meta_start = len(sbpl)
+            if (allow_m & 16) != 0 and (st[451] & 2) != 0 {
+                buf_push_str(sbpl, "(allow file-read-metadata (literal \"/\")(literal \"/private\")(literal \"/tmp\")(literal \"/var\")(literal \"/etc\")(literal \"/private/tmp\")(literal \"/private/var\")(literal \"/private/etc\")")
+            } else {
+                buf_push_str(sbpl, "(allow file-read-metadata (literal \"/\")")
+            }
+            if (allow_m & 8) != 0 and (st[451] & 1) == 0 {
+                for r in 0..rcnt {
+                    rb = 172032 + (r * 4)
+                    if tbl[rb + 1] == 1 {
+                        sid_r = tbl[rb]
+                        sbase_r = 557056 + (sid_r * 3)
+                        soff_r = tbl[sbase_r]
+                        el_r = sbpl_eff_len(strb, soff_r, tbl[sbase_r + 1], 1)
+                        if sbpl_is_dup_fs_scope(strb, tbl, r, 1, soff_r, el_r) == 1 { continue }
+                        sbpl_push_ancestor_meta_uniq(sbpl, meta_start, strb, soff_r, el_r, 0)
+                        if sbpl_needs_private_alias(strb, soff_r, el_r) == 1 {
+                            sbpl_push_ancestor_meta_uniq(sbpl, meta_start, strb, soff_r, el_r, 1)
+                        }
+                    }
+                }
+            }
+            if (allow_m & 16) != 0 and (st[451] & 2) == 0 {
+                for r in 0..rcnt {
+                    rb = 172032 + (r * 4)
+                    if tbl[rb + 1] == 2 {
+                        sid_w = tbl[rb]
+                        sbase_w = 557056 + (sid_w * 3)
+                        soff_w = tbl[sbase_w]
+                        el_w = sbpl_eff_len(strb, soff_w, tbl[sbase_w + 1], 1)
+                        if sbpl_is_dup_fs_scope(strb, tbl, r, 2, soff_w, el_w) == 1 { continue }
+                        sbpl_push_ancestor_meta_uniq(sbpl, meta_start, strb, soff_w, el_w, 0)
+                        if el_w > 1 {
+                            sbpl_push_meta_lit_uniq(sbpl, meta_start, strb, soff_w, el_w, 0)
+                        }
+                        if sbpl_needs_private_alias(strb, soff_w, el_w) == 1 {
+                            sbpl_push_ancestor_meta_uniq(sbpl, meta_start, strb, soff_w, el_w, 1)
+                            sbpl_push_meta_lit_uniq(sbpl, meta_start, strb, soff_w, el_w, 1)
+                        }
+                    }
+                }
+            }
+            bytes_push(sbpl, 41)
+        }
+        if (allow_m & 512) != 0 {
+            has_sc_lis = 0
+            if (st[451] & 4) == 0 and st[789] > 0 {
+                for ri in 0..st[789] {
+                    if tbl[172160 + (ri * 6) + 3] == 1 { has_sc_lis = 1 }
+                }
+            }
+            if has_sc_lis == 1 {
+                # F1-01 / R2-F1-01: XNU Seatbelt SBPL host grammar requires "localhost:<port>" or "*:<port>" (0 numeric IP literals)
+                for ri in 0..st[789] {
+                    rb = 172160 + (ri * 6)
+                    if tbl[rb + 3] != 1 { continue }
+                    ip32 = tbl[rb]
+                    rmask = tbl[rb + 1]
+                    rport = tbl[rb + 2]
+                    is_loop = 0
+                    if (rmask & 255) == 255 and (ip32 & 255) == 127 { is_loop = 1 }
+                    if is_loop == 1 {
+                        buf_push_str(sbpl, "(allow network-inbound (local ip \"localhost:")
+                        if rport > 0 { buf_push_int(sbpl, rport) } else { bytes_push(sbpl, 42) }
+                        buf_push_str(sbpl, "\"))(allow network-bind (local ip \"localhost:")
+                        if rport > 0 { buf_push_int(sbpl, rport) } else { bytes_push(sbpl, 42) }
+                        buf_push_str(sbpl, "\"))")
+                    } else {
+                        buf_push_str(sbpl, "(allow network-inbound (local ip \"*:")
+                        if rport > 0 { buf_push_int(sbpl, rport) } else { bytes_push(sbpl, 42) }
+                        buf_push_str(sbpl, "\"))(allow network-bind (local ip \"*:")
+                        if rport > 0 { buf_push_int(sbpl, rport) } else { bytes_push(sbpl, 42) }
+                        buf_push_str(sbpl, "\"))")
+                    }
+                }
+            } else {
+                buf_push_str(sbpl, "(allow network-inbound)(allow network-bind)")
+            }
+            if (allow_m & 1024) == 0 and st[706] == 1 {
+                # N2b/UDP parity: allow UDP datagram replies for bound UDP servers without allowing outbound TCP
+                buf_push_str(sbpl, "(allow network-outbound (remote udp))")
+            }
+        }
+        if (allow_m & 1024) != 0 {
+            has_sc_con = 0
+            if (st[451] & 8) == 0 and st[789] > 0 {
+                for ri in 0..st[789] {
+                    if tbl[172160 + (ri * 6) + 3] == 2 { has_sc_con = 1 }
+                }
+            }
+            if has_sc_con == 1 {
+                # F1-01 / R2-F1-01: XNU Seatbelt SBPL host grammar requires "localhost:<port>" or "*:<port>" (0 numeric IP literals)
+                need_dns_sb = 0
+                for ri in 0..st[789] {
+                    rb = 172160 + (ri * 6)
+                    if tbl[rb + 3] != 2 { continue }
+                    ip32 = tbl[rb]
+                    rmask = tbl[rb + 1]
+                    rport = tbl[rb + 2]
+                    is_loop = 0
+                    if (rmask & 255) == 255 and (ip32 & 255) == 127 { is_loop = 1 }
+                    if is_loop == 1 {
+                        buf_push_str(sbpl, "(allow network-outbound (remote ip \"localhost:")
+                        if rport > 0 { buf_push_int(sbpl, rport) } else { bytes_push(sbpl, 42) }
+                        buf_push_str(sbpl, "\"))")
+                    } else {
+                        buf_push_str(sbpl, "(allow network-outbound (remote ip \"*:")
+                        if rport > 0 { buf_push_int(sbpl, rport) } else { bytes_push(sbpl, 42) }
+                        buf_push_str(sbpl, "\"))")
+                        if rmask != 0xFFFFFFFF { need_dns_sb = 1 }
+                    }
+                }
+                if need_dns_sb == 1 {
+                    buf_push_str(sbpl, "(allow network-outbound (remote udp \"*:53\"))")
+                }
+            } else {
+                buf_push_str(sbpl, "(allow network-outbound)")
+            }
+        }
+        if (allow_m & 8192) != 0 {
+            buf_push_str(sbpl, "(allow file-read-metadata)(allow process-fork)(allow process-info* (target self))(allow signal (target self))(allow ipc-posix-shm-read-data (ipc-posix-name \"apple.shm.notification_center\"))(allow mach-lookup (global-name \"com.apple.secinitd\")(global-name \"com.apple.system.logger\")(global-name \"com.apple.system.notification_center\")(global-name \"com.apple.system.opendirectoryd.libinfo\")(global-name \"com.apple.diagnosticd\"))")
+            if st[240] == 1 {
+                buf_push_str(sbpl, "(allow process-exec)(allow file-map-executable)(allow file-read* (subpath \"/usr/lib\")(subpath \"/System/Library\")(subpath \"/System/Volumes/Preboot/Cryptexes\")(subpath \"/System/Cryptexes\")(subpath \"/Library/Apple/System/Library\")(subpath \"/usr/share/locale\")(subpath \"/usr/share/zoneinfo\")(subpath \"/private/var/db/dyld\")(subpath \"/private/var/db/timezone\")(subpath \"/bin\")(subpath \"/usr/bin\")(subpath \"/sbin\")(subpath \"/usr/sbin\")(literal \"/\")(literal \"/dev/null\")(literal \"/dev/zero\")(literal \"/dev/urandom\")(literal \"/dev/random\")(literal \"/dev/dtracehelper\")(literal \"/dev/autofs_nowait\"))")
+            } else {
+                buf_push_str(sbpl, "(allow file-read* (subpath \"/usr/lib\")(subpath \"/System/Library\")(subpath \"/System/Volumes/Preboot/Cryptexes\")(subpath \"/System/Cryptexes\")(subpath \"/Library/Apple/System/Library\")(subpath \"/usr/share/locale\")(subpath \"/usr/share/zoneinfo\")(subpath \"/private/var/db/dyld\")(subpath \"/private/var/db/timezone\")(literal \"/\")(literal \"/dev/null\")(literal \"/dev/zero\")(literal \"/dev/urandom\")(literal \"/dev/random\")(literal \"/dev/dtracehelper\")(literal \"/dev/autofs_nowait\"))(allow file-map-executable (subpath \"/usr/lib\")(subpath \"/System/Library\")(subpath \"/System/Volumes/Preboot/Cryptexes\")(subpath \"/System/Cryptexes\")(subpath \"/Library/Apple/System/Library\")(subpath \"/private/var/db/dyld\"))")
+                for p in 0..pcnt {
+                    pb = 663552 + (p * 4)
+                    sid_p = tbl[pb]
+                    sbase_p = 557056 + (sid_p * 3)
+                    soff_p = tbl[sbase_p]
+                    el_p = sbpl_eff_len(strb, soff_p, tbl[sbase_p + 1], 0)
+                    if sbpl_is_dup_proc_scope(strb, tbl, p, soff_p, el_p) == 1 { continue }
+                    buf_push_str(sbpl, "(allow process-exec (literal \"")
+                    sbpl_push_escaped(sbpl, strb, soff_p, el_p, 0)
+                    buf_push_str(sbpl, "\"))(allow file-read* (literal \"")
+                    sbpl_push_escaped(sbpl, strb, soff_p, el_p, 0)
+                    buf_push_str(sbpl, "\"))(allow file-map-executable (literal \"")
+                    sbpl_push_escaped(sbpl, strb, soff_p, el_p, 0)
+                    buf_push_str(sbpl, "\"))")
+                    if sbpl_needs_private_alias(strb, soff_p, el_p) == 1 {
+                        buf_push_str(sbpl, "(allow process-exec (literal \"")
+                        sbpl_push_escaped(sbpl, strb, soff_p, el_p, 1)
+                        buf_push_str(sbpl, "\"))(allow file-read* (literal \"")
+                        sbpl_push_escaped(sbpl, strb, soff_p, el_p, 1)
+                        buf_push_str(sbpl, "\"))(allow file-map-executable (literal \"")
+                        sbpl_push_escaped(sbpl, strb, soff_p, el_p, 1)
+                        buf_push_str(sbpl, "\"))")
+                    }
+                }
+            }
+        }
+    } else {
+        # Landlock-equivalent FS-only path confinement on macOS without --sandbox
+        buf_push_str(sbpl, "(version 1)(allow default)")
+        if (allow_m & 8) != 0 and (st[451] & 1) == 0 {
+            buf_push_str(sbpl, "(deny file-read-data)(allow file-read-data (subpath \"/usr/lib\")(subpath \"/System/Library\")(subpath \"/System/Volumes/Preboot/Cryptexes\")(subpath \"/System/Cryptexes\")(literal \"/dev/null\")(literal \"/dev/urandom\")(literal \"/dev/random\"))")
+            if (allow_m & 8192) != 0 {
+                buf_push_str(sbpl, "(allow file-read-data (subpath \"/Library/Apple/System/Library\")(subpath \"/private/var/db/dyld\")(subpath \"/usr/share/locale\")(subpath \"/usr/share/zoneinfo\")(subpath \"/private/var/db/timezone\")(literal \"/\")(literal \"/dev/zero\")(literal \"/dev/dtracehelper\")(literal \"/dev/autofs_nowait\"))")
+            }
+            for r in 0..rcnt {
+                rb = 172032 + (r * 4)
+                if tbl[rb + 1] == 1 {
+                    sid_r = tbl[rb]
+                    sbase_r = 557056 + (sid_r * 3)
+                    soff_r = tbl[sbase_r]
+                    el_r = sbpl_eff_len(strb, soff_r, tbl[sbase_r + 1], 1)
+                    buf_push_str(sbpl, "(allow file-read-data (subpath \"")
+                    sbpl_push_escaped(sbpl, strb, soff_r, el_r, 0)
+                    buf_push_str(sbpl, "\"))")
+                    if sbpl_needs_private_alias(strb, soff_r, el_r) == 1 {
+                        buf_push_str(sbpl, "(allow file-read-data (subpath \"")
+                        sbpl_push_escaped(sbpl, strb, soff_r, el_r, 1)
+                        buf_push_str(sbpl, "\"))")
+                    }
+                }
+            }
+        }
+        if (allow_m & 16) != 0 and (st[451] & 2) == 0 {
+            buf_push_str(sbpl, "(deny file-write*)(allow file-write* (literal \"/dev/null\"))")
+            for r in 0..rcnt {
+                rb = 172032 + (r * 4)
+                if tbl[rb + 1] == 2 {
+                    sid_w = tbl[rb]
+                    sbase_w = 557056 + (sid_w * 3)
+                    soff_w = tbl[sbase_w]
+                    el_w = sbpl_eff_len(strb, soff_w, tbl[sbase_w + 1], 1)
+                    buf_push_str(sbpl, "(allow file-write* (subpath \"")
+                    sbpl_push_escaped(sbpl, strb, soff_w, el_w, 0)
+                    buf_push_str(sbpl, "\"))")
+                    if sbpl_needs_private_alias(strb, soff_w, el_w) == 1 {
+                        buf_push_str(sbpl, "(allow file-write* (subpath \"")
+                        sbpl_push_escaped(sbpl, strb, soff_w, el_w, 1)
+                        buf_push_str(sbpl, "\"))")
+                    }
+                }
+            }
+        }
+    }
+
+    sb_soff = len(strb)
+    sb_slen = len(sbpl)
+    if sb_slen > 32768 or ((sb_soff + sb_slen) + 128) >= 262144 {
+        cap_pos2 = 0
+        if rcnt > 0 { cap_pos2 = tbl[172032 + 3] }
+        elif pcnt > 0 { cap_pos2 = tbl[663552 + 1] }
+        add_diag(st, tbl, 410, 4, cap_pos2, 1)
+        patch32(code, st[25], 0xD503201F)
+        return
+    }
+    for si in 0..sb_slen {
+        bytes_push(strb, bytes_get(sbpl, si))
+    }
+    sb_sid = add_str_lit(st, strb, tbl, sb_soff, sb_slen)
+
+    # Emit _rt_macos_sandbox_init() and patch _start call site at st[25]
+    # ISSUE-100 (Red-Team H1/H2 hardened):
+    # - `full_sb == 0` (non-`--sandbox` scoped FS path confinement): NEVER skips `_sandbox_init`
+    #   (always enforces declared Landlock-parity path confinement or fails closed `_exit(126)`).
+    # - `full_sb == 1` capability-bearing `--sandbox` binaries: verify via 4 orthogonal Darwin XNU
+    #   kernel `_sandbox_check(pid, op, SANDBOX_CHECK_NO_REPORT=0x40000000) == 1` probes
+    #   ("mach-register", "system-kext-load", "system-reboot", "ipc-sysv-shm") — rejects unsandboxed,
+    #   attacker `(allow default)`, and attacker `(allow default)(deny mach-register)`; succeeds ONLY
+    #   under a genuine deny-default Seatbelt profile (0 stderr spam).
+    # - `full_sb == 1` minimal 0-capability allow-stdout hello (`33,332 B` exact floor, links ONLY
+    #   `_exit`/`_write`/`_sandbox_init`/`_sandbox_free_error`, 0 dangerous syscalls): preserves
+    #   0 extra imports and tolerates only exact EPERM errbuf ("Operation not permitted\0").
+    # ISSUE-144 (P0 SECURITY): NEVER skip _sandbox_init when scoped FS (rcnt > 0) or scoped
+    # proc (pcnt > 0) confinement is declared — a Seatbelt-sandboxed parent may hold broader
+    # fs.read / fs.write / proc rights; skipping _sandbox_init would let the child silently
+    # inherit broader rights instead of failing closed (_exit(126)).
+    use_sb_check = 0
+    if (full_sb == 1 and ((rcnt == 0) and (pcnt == 0))) and ((allow_m & (~1)) != 0) {
+        use_sb_check = 1
+    }
+    p_sid0 = -1
+    p_sid1 = -1
+    p_sid2 = -1
+    p_sid3 = -1
+    if use_sb_check == 1 {
+        ps0 = len(strb)
+        buf_push_str(strb, "mach-register")
+        p_sid0 = add_str_lit(st, strb, tbl, ps0, 13)
+        ps1 = len(strb)
+        buf_push_str(strb, "system-kext-load")
+        p_sid1 = add_str_lit(st, strb, tbl, ps1, 16)
+        ps2 = len(strb)
+        buf_push_str(strb, "system-reboot")
+        p_sid2 = add_str_lit(st, strb, tbl, ps2, 13)
+        ps3 = len(strb)
+        buf_push_str(strb, "ipc-sysv-shm")
+        p_sid3 = add_str_lit(st, strb, tbl, ps3, 12)
+    }
+
+    for (len(code) & 3) != 0 { bytes_push(code, 0) }
+    sb_off = len(code)
+    patch32(code, st[25], a64_bl((sb_off - st[25]) / 4))
+
+    # stp x29, x30, [sp, #-48]!; mov x29, sp; str xzr, [sp, #16]; str x19, [sp, #24]
+    emit32(code, 0xA9BD7BFD)
+    emit32(code, a64_add_imm(29, 31, 0))
+    emit32(code, a64_str64(31, 31, 16))
+    emit32(code, a64_str64(19, 31, 24))
+
+    b_nested_ok = -1
+    if use_sb_check == 1 {
+        # x19 = _getpid() (sym 14); require ALL 4 orthogonal deny-default probes to return 1
+        emit_macos_call(st, code, tbl, 14)
+        emit32(code, a64_mov(19, 0))
+        # Probe 0: mach-register
+        add_str_patch(st, tbl, len(code), 1, p_sid0)
+        emit_mov_imm64_fixed4(code, 1, 0)
+        emit32(code, a64_ldr64(1, 1, 0))
+        emit_mov_imm64(code, 2, 0x40000000)
+        emit_macos_call(st, code, tbl, 57)
+        emit32(code, a64_sxtw(0, 0))
+        emit32(code, a64_cmp_imm(0, 1))
+        b_p0_fail = len(code)
+        emit32(code, 0)
+        # Probe 1: system-kext-load
+        emit32(code, a64_mov(0, 19))
+        add_str_patch(st, tbl, len(code), 1, p_sid1)
+        emit_mov_imm64_fixed4(code, 1, 0)
+        emit32(code, a64_ldr64(1, 1, 0))
+        emit_mov_imm64(code, 2, 0x40000000)
+        emit_macos_call(st, code, tbl, 57)
+        emit32(code, a64_sxtw(0, 0))
+        emit32(code, a64_cmp_imm(0, 1))
+        b_p1_fail = len(code)
+        emit32(code, 0)
+        # Probe 2: iokit-open
+        emit32(code, a64_mov(0, 19))
+        add_str_patch(st, tbl, len(code), 1, p_sid2)
+        emit_mov_imm64_fixed4(code, 1, 0)
+        emit32(code, a64_ldr64(1, 1, 0))
+        emit_mov_imm64(code, 2, 0x40000000)
+        emit_macos_call(st, code, tbl, 57)
+        emit32(code, a64_sxtw(0, 0))
+        emit32(code, a64_cmp_imm(0, 1))
+        b_p2_fail = len(code)
+        emit32(code, 0)
+        # Probe 3: ipc-sysv-shm
+        emit32(code, a64_mov(0, 19))
+        add_str_patch(st, tbl, len(code), 1, p_sid3)
+        emit_mov_imm64_fixed4(code, 1, 0)
+        emit32(code, a64_ldr64(1, 1, 0))
+        emit_mov_imm64(code, 2, 0x40000000)
+        emit_macos_call(st, code, tbl, 57)
+        emit32(code, a64_sxtw(0, 0))
+        emit32(code, a64_cmp_imm(0, 1))
+        b_nested_ok = len(code)
+        emit32(code, 0)
+        l_try_init = len(code)
+        patch32(code, b_p0_fail, a64_bcond(1, (l_try_init - b_p0_fail) / 4))
+        patch32(code, b_p1_fail, a64_bcond(1, (l_try_init - b_p1_fail) / 4))
+        patch32(code, b_p2_fail, a64_bcond(1, (l_try_init - b_p2_fail) / 4))
+    }
+
+    # x0 = SBPL C string, x1 = 0 (raw SBPL), x2 = &errbuf ([sp + 16])
+    add_str_patch(st, tbl, len(code), 0, sb_sid)
+    emit_mov_imm64_fixed4(code, 0, 0)
+    emit32(code, a64_ldr64(0, 0, 0))
+    emit_mov_imm64(code, 1, 0)
+    emit32(code, a64_add_imm(2, 31, 16))
+    emit_macos_call(st, code, tbl, 42)
+    emit32(code, a64_sxtw(0, 0))
+    b_ok = len(code)
+    emit32(code, 0)
+
+    b_min_eperm_ok = -1
+    if (use_sb_check == 0 and full_sb == 1) and ((rcnt == 0) and (pcnt == 0)) {
+        # Minimal 0-capability allow-stdout binary: short-circuit check errbuf == "Operation not permitted\0"
+        emit32(code, a64_ldr64(9, 31, 16))
+        b_m_null = len(code)
+        emit32(code, 0)
+        emit32(code, a64_ldr64(10, 9, 0))
+        emit_mov_imm64(code, 11, 0x6F6974617265704F)
+        emit32(code, a64_cmp(10, 11))
+        b_m_ne0 = len(code)
+        emit32(code, 0)
+        emit32(code, a64_ldr64(10, 9, 8))
+        emit_mov_imm64(code, 11, 0x657020746F6E206E)
+        emit32(code, a64_cmp(10, 11))
+        b_m_ne1 = len(code)
+        emit32(code, 0)
+        emit32(code, a64_ldr64(10, 9, 16))
+        emit_mov_imm64(code, 11, 0x0064657474696D72)
+        emit32(code, a64_cmp(10, 11))
+        b_m_ne2 = len(code)
+        emit32(code, 0)
+        emit32(code, a64_mov(0, 9))
+        emit_macos_call(st, code, tbl, 43)
+        b_min_eperm_ok = len(code)
+        emit32(code, 0)
+        l_m_fail = len(code)
+        patch32(code, b_m_null, a64_cbz(9, (l_m_fail - b_m_null) / 4))
+        patch32(code, b_m_ne0, a64_bcond(1, (l_m_fail - b_m_ne0) / 4))
+        patch32(code, b_m_ne1, a64_bcond(1, (l_m_fail - b_m_ne1) / 4))
+        patch32(code, b_m_ne2, a64_bcond(1, (l_m_fail - b_m_ne2) / 4))
+    }
+
+    # Fail-closed path: free errbuf if non-NULL, then _exit(126)
+    emit32(code, a64_ldr64(0, 31, 16))
+    b_no_err = len(code)
+    emit32(code, 0)
+    emit_macos_call(st, code, tbl, 43)
+    patch32(code, b_no_err, a64_cbz(0, (len(code) - b_no_err) / 4))
+    emit_mov_imm64(code, 0, 126)
+    emit_macos_call(st, code, tbl, 0)
+    # Success path: ldr x19, [sp, #24]; ldp x29, x30, [sp], #48; ret
+    l_sb_ok = len(code)
+    patch32(code, b_ok, a64_cbz(0, (l_sb_ok - b_ok) / 4))
+    if b_nested_ok >= 0 {
+        patch32(code, b_nested_ok, a64_bcond(0, (l_sb_ok - b_nested_ok) / 4))
+    }
+    if b_min_eperm_ok >= 0 {
+        patch32(code, b_min_eperm_ok, a64_b((l_sb_ok - b_min_eperm_ok) / 4))
+    }
+    emit32(code, a64_ldr64(19, 31, 24))
+    emit32(code, 0xA8C37BFD)
+    emit32(code, 0xD65F03C0)
+}
+
+pure fn macho_push_str16(buf: bytes, s: str) {
+    n = len(s)
+    for i in 0..16 {
+        if i < n { bytes_push(buf, str_byte(s, i)) }
+        else { bytes_push(buf, 0) }
+    }
+}
+
+fn emit_rt_macho_stubs(st: [int], src: bytes, code: bytes, strb: bytes, tbl: [int]) {
+    for (len(code) & 3) != 0 { bytes_push(code, 0) }
+    ints_set(st, 379, len(code))
+
+    # Tree-shake imported libSystem.B.dylib symbols to ONLY referenced stubs
+    got_cnt = 0
+    for si in 0..68 {
+        if macho_sym_used(st, si) != 0 {
+            ints_set(tbl, 840000 + si, got_cnt)
+            got_cnt += 1
+        } else {
+            ints_set(tbl, 840000 + si, -1)
+        }
+    }
+    ints_set(st, 381, got_cnt)
+
+    # Emit 3-instruction ARM64 stubs (__TEXT,__stubs): adrp x16; ldr x16; br x16
+    stubs_off = len(code)
+    ints_set(st, 376, stubs_off)
+    ints_set(st, 377, got_cnt * 12)
+    for g in 0..got_cnt {
+        emit32(code, 0xD503201F)
+        emit32(code, 0xD503201F)
+        emit32(code, a64_br(16))
+    }
+
+    # Patch all macOS runtime bl sites -> __stubs[slot]
+    mc_cnt = st[375]
+    for ci in 0..mc_cnt {
+        call_off = tbl[850000 + (ci * 2)]
+        sym_i = tbl[(850000 + (ci * 2)) + 1]
+        slot = tbl[840000 + sym_i]
+        stub_off = stubs_off + (slot * 12)
+        patch32(code, call_off, a64_bl((stub_off - call_off) / 4))
+    }
+
+    # Emit ONLY deduplicated live NUL-terminated C strings in __TEXT,__cstring (dead string pool DCE + P3-a dedup)
+    # P3-b (Issue #61): Pack __text right after Mach-O load commands (max 1,160 B <= 0x500), reclaiming 2,816 B in __TEXT!
+    text_file_off = 0x500
+    ints_set(st, 378, len(code))
+    scnt = st[4]
+    sp_cnt = st[6]
+    used_sid = ints_new(scnt + 1)
+    desc_off = ints_new(scnt + 1)
+    ro_off = ints_new(scnt + 1)
+    for i in 0..sp_cnt {
+        sid_u = tbl[393216 + (i * 3) + 2]
+        if sid_u >= 0 and sid_u < scnt { ints_set(used_sid, sid_u, 1) }
+    }
+    ht_cap = 64
+    for ht_cap < (scnt * 2 + 16) { ht_cap = ht_cap * 2 }
+    ht_mask = ht_cap - 1
+    ht_sid = ints_new(ht_cap)
+    for hi in 0..ht_cap { ints_set(ht_sid, hi, -1) }
+    live_scnt = 0
+    cur_desc_off = 0
+    for i in 0..scnt {
+        sbase = 557056 + (i * 3)
+        if used_sid[i] == 0 {
+            ints_set(tbl, sbase + 2, 0)
+            ints_set(desc_off, i, -1)
+            ints_set(ro_off, i, 0)
+            continue
+        }
+        soff = tbl[sbase]
+        slen = tbl[sbase + 1]
+        tag_i = 0
+        if st[684] > 0 and i < 16384 { tag_i = tbl[1642496 + i] }
+        h = 2166136261
+        for j in 0..slen {
+            h = ((h ^ bytes_get(strb, soff + j)) *% 16777619) & 0x7FFFFFFF
+        }
+        slot_h = h & ht_mask
+        dup_sid = -1
+        for _pr in 0..ht_cap {
+            cand = ht_sid[slot_h]
+            if cand < 0 { break }
+            cb = 557056 + (cand * 3)
+            tag_c = 0
+            if st[684] > 0 and cand < 16384 { tag_c = tbl[1642496 + cand] }
+            if (tag_c == tag_i and tbl[cb + 1] == slen) and slices_eq(strb, tbl[cb], slen, soff, slen) {
+                dup_sid = cand
+                break
+            }
+            slot_h = (slot_h + 1) & ht_mask
+        }
+        if dup_sid >= 0 {
+            ints_set(tbl, sbase + 2, 0)
+            ints_set(desc_off, i, desc_off[dup_sid])
+            ints_set(ro_off, i, ro_off[dup_sid])
+            continue
+        }
+        ints_set(ht_sid, slot_h, i)
+        if tag_i == 1 {
+            for (len(code) & 7) != 0 { bytes_push(code, 0) }
+            cstr_file_off = text_file_off + len(code) + 8
+            for j in 0..slen {
+                bytes_push(code, bytes_get(strb, soff + j))
+            }
+            ints_set(tbl, sbase + 2, 0)
+            ints_set(desc_off, i, -1)
+            ints_set(ro_off, i, cstr_file_off)
+        } else {
+            cstr_file_off = text_file_off + len(code)
+            for j in 0..slen {
+                bytes_push(code, bytes_get(strb, soff + j))
+            }
+            bytes_push(code, 0)
+            ints_set(tbl, sbase + 2, cstr_file_off)
+            ints_set(desc_off, i, cur_desc_off)
+            ints_set(ro_off, i, 0)
+            if tag_i == 2 { cur_desc_off += 32 }
+            else { cur_desc_off += 16 }
+            live_scnt += 1
+        }
+    }
+    if len(code) == st[378] {
+        bytes_push(code, 0)
+    }
+    dbg_sym_off = -1
+    if st[799] == 1 and st[802] > 0 {
+        dbg_sym_off = emit_debug_symtab(st, src, code, tbl)
+    }
+
+    # Compute 16KB-aligned __TEXT and __DATA_CONST virtual addresses
+    raw_text_end = text_file_off + len(code)
+    text_seg_size = ((raw_text_end + 16383) / 16384) * 16384
+    base_vaddr = 0x100000000
+    if st[720] == 1 { base_vaddr = 0 }
+    dc_vaddr = base_vaddr + text_seg_size
+    ints_set(st, 380, dc_vaddr)
+
+    # Patch __stubs with exact PC-relative adrp + ldr x16, [x16, got@PAGEOFF] + br x16
+    for g in 0..got_cnt {
+        st_code_off = stubs_off + (g * 12)
+        pc_vaddr = (base_vaddr + text_file_off) + st_code_off
+        got_vaddr = dc_vaddr + (g * 8)
+        patch32(code, st_code_off, a64_adrp(16, pc_vaddr, got_vaddr))
+        patch32(code, st_code_off + 4, a64_ldr64(16, 16, got_vaddr & 0xFFF))
+        patch32(code, st_code_off + 8, a64_br(16))
+    }
+
+    # Patch string/const descriptor loads in __text with PIE-safe PC-relative adrp + add + nop + nop
+    desc_base_off = (((got_cnt * 8) + 15) / 16) * 16
+    for i in 0..sp_cnt {
+        pbase = 393216 + (i * 3)
+        poff = tbl[pbase]
+        reg = tbl[pbase + 1]
+        sid = tbl[pbase + 2]
+        tag_s = 0
+        if st[684] > 0 and sid < 16384 { tag_s = tbl[1642496 + sid] }
+        desc_vaddr = 0
+        if tag_s == 1 {
+            desc_vaddr = base_vaddr + ro_off[sid]
+        } else {
+            desc_vaddr = (dc_vaddr + desc_base_off) + desc_off[sid]
+        }
+        pc_vaddr = (base_vaddr + text_file_off) + poff
+        patch32(code, poff, a64_adrp(reg, pc_vaddr, desc_vaddr))
+        patch32(code, poff + 4, a64_add_imm(reg, reg, desc_vaddr & 0xFFF))
+        patch32(code, poff + 8, 0xD503201F)
+        patch32(code, poff + 12, 0xD503201F)
+    }
+    if dbg_sym_off >= 0 {
+        dbg_pc = (base_vaddr + text_file_off) + st[802]
+        dbg_va = (base_vaddr + text_file_off) + dbg_sym_off
+        patch32(code, st[802], a64_adrp(20, dbg_pc, dbg_va))
+        patch32(code, st[802] + 4, a64_add_imm(20, 20, dbg_va & 0xFFF))
+        patch32(code, st[802] + 8, 0xD503201F)
+        patch32(code, st[802] + 12, 0xD503201F)
+    }
+
+    # Patch any .bss adrp + add sites to __DATA segment right after __DATA_CONST
+    dc_raw = desc_base_off + cur_desc_off
+    if dc_raw < 16 { dc_raw = 16 }
+    dc_size = ((dc_raw + 16383) / 16384) * 16384
+    bss_vaddr = dc_vaddr + dc_size
+    ints_set(st, 382, bss_vaddr)
+    bcnt = st[383]
+    for bi in 0..bcnt {
+        bb = 920000 + (bi * 3)
+        boff = tbl[bb]
+        rd = tbl[bb + 1]
+        off_b = tbl[bb + 2]
+        tgt_vaddr = bss_vaddr + off_b
+        pc_vaddr = (base_vaddr + text_file_off) + boff
+        patch32(code, boff, a64_adrp(rd, pc_vaddr, tgt_vaddr))
+        patch32(code, boff + 4, a64_add_imm(rd, rd, tgt_vaddr & 0xFFF))
+    }
+}
+
+pure fn sha256_rotr(x: int, n: int) int {
+    return ((x >> n) | ((x << (32 - n)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+}
+
+pure fn sha256_fill_k(k: [int]) {
+    ints_set(k, 0, 0x428A2F98)
+    ints_set(k, 1, 0x71374491)
+    ints_set(k, 2, 0xB5C0FBCF)
+    ints_set(k, 3, 0xE9B5DBA5)
+    ints_set(k, 4, 0x3956C25B)
+    ints_set(k, 5, 0x59F111F1)
+    ints_set(k, 6, 0x923F82A4)
+    ints_set(k, 7, 0xAB1C5ED5)
+    ints_set(k, 8, 0xD807AA98)
+    ints_set(k, 9, 0x12835B01)
+    ints_set(k, 10, 0x243185BE)
+    ints_set(k, 11, 0x550C7DC3)
+    ints_set(k, 12, 0x72BE5D74)
+    ints_set(k, 13, 0x80DEB1FE)
+    ints_set(k, 14, 0x9BDC06A7)
+    ints_set(k, 15, 0xC19BF174)
+    ints_set(k, 16, 0xE49B69C1)
+    ints_set(k, 17, 0xEFBE4786)
+    ints_set(k, 18, 0x0FC19DC6)
+    ints_set(k, 19, 0x240CA1CC)
+    ints_set(k, 20, 0x2DE92C6F)
+    ints_set(k, 21, 0x4A7484AA)
+    ints_set(k, 22, 0x5CB0A9DC)
+    ints_set(k, 23, 0x76F988DA)
+    ints_set(k, 24, 0x983E5152)
+    ints_set(k, 25, 0xA831C66D)
+    ints_set(k, 26, 0xB00327C8)
+    ints_set(k, 27, 0xBF597FC7)
+    ints_set(k, 28, 0xC6E00BF3)
+    ints_set(k, 29, 0xD5A79147)
+    ints_set(k, 30, 0x06CA6351)
+    ints_set(k, 31, 0x14292967)
+    ints_set(k, 32, 0x27B70A85)
+    ints_set(k, 33, 0x2E1B2138)
+    ints_set(k, 34, 0x4D2C6DFC)
+    ints_set(k, 35, 0x53380D13)
+    ints_set(k, 36, 0x650A7354)
+    ints_set(k, 37, 0x766A0ABB)
+    ints_set(k, 38, 0x81C2C92E)
+    ints_set(k, 39, 0x92722C85)
+    ints_set(k, 40, 0xA2BFE8A1)
+    ints_set(k, 41, 0xA81A664B)
+    ints_set(k, 42, 0xC24B8B70)
+    ints_set(k, 43, 0xC76C51A3)
+    ints_set(k, 44, 0xD192E819)
+    ints_set(k, 45, 0xD6990624)
+    ints_set(k, 46, 0xF40E3585)
+    ints_set(k, 47, 0x106AA070)
+    ints_set(k, 48, 0x19A4C116)
+    ints_set(k, 49, 0x1E376C08)
+    ints_set(k, 50, 0x2748774C)
+    ints_set(k, 51, 0x34B0BCB5)
+    ints_set(k, 52, 0x391C0CB3)
+    ints_set(k, 53, 0x4ED8AA4A)
+    ints_set(k, 54, 0x5B9CCA4F)
+    ints_set(k, 55, 0x682E6FF3)
+    ints_set(k, 56, 0x748F82EE)
+    ints_set(k, 57, 0x78A5636F)
+    ints_set(k, 58, 0x84C87814)
+    ints_set(k, 59, 0x8CC70208)
+    ints_set(k, 60, 0x90BEFFFA)
+    ints_set(k, 61, 0xA4506CEB)
+    ints_set(k, 62, 0xBEF9A3F7)
+    ints_set(k, 63, 0xC67178F2)
+}
+
+fn sha256_append_slice(buf: bytes, start: int, slen: int, k: [int], w: [int], out: bytes) {
+    h0 = 0x6A09E667
+    h1 = 0xBB67AE85
+    h2 = 0x3C6EF372
+    h3 = 0xA54FF53A
+    h4 = 0x510E527F
+    h5 = 0x9B05688C
+    h6 = 0x1F83D9AB
+    h7 = 0x5BE0CD19
+    total_len = (((slen + 9) + 63) / 64) * 64
+    bit_len = slen * 8
+    blk = 0
+    for blk < total_len {
+        for t in 0..16 {
+            boff = blk + (t * 4)
+            word = 0
+            for bi in 0..4 {
+                pos = boff + bi
+                bv = 0
+                if pos < slen {
+                    bv = bytes_get(buf, start + pos)
+                } elif pos == slen {
+                    bv = 0x80
+                } elif pos >= (total_len - 8) {
+                    sh = ((total_len - 1) - pos) * 8
+                    bv = (bit_len >> sh) & 255
+                }
+                word = (word << 8) | bv
+            }
+            ints_set(w, t, word & 0xFFFFFFFF)
+        }
+        for t in 16..64 {
+            wm15 = w[t - 15]
+            wm2 = w[t - 2]
+            s0 = (sha256_rotr(wm15, 7) ^ sha256_rotr(wm15, 18)) ^ (wm15 >> 3)
+            s1 = (sha256_rotr(wm2, 17) ^ sha256_rotr(wm2, 19)) ^ (wm2 >> 10)
+            ints_set(w, t, (((w[t - 16] + s0) + w[t - 7]) + s1) & 0xFFFFFFFF)
+        }
+        a = h0
+        b = h1
+        c = h2
+        d = h3
+        e = h4
+        f = h5
+        g = h6
+        hh = h7
+        for t in 0..64 {
+            s1e = (sha256_rotr(e, 6) ^ sha256_rotr(e, 11)) ^ sha256_rotr(e, 25)
+            ch = (e & f) ^ (((~e) & 0xFFFFFFFF) & g)
+            t1 = ((((hh + s1e) + ch) + k[t]) + w[t]) & 0xFFFFFFFF
+            s0a = (sha256_rotr(a, 2) ^ sha256_rotr(a, 13)) ^ sha256_rotr(a, 22)
+            maj = ((a & b) ^ (a & c)) ^ (b & c)
+            t2 = (s0a + maj) & 0xFFFFFFFF
+            hh = g
+            g = f
+            f = e
+            e = (d + t1) & 0xFFFFFFFF
+            d = c
+            c = b
+            b = a
+            a = (t1 + t2) & 0xFFFFFFFF
+        }
+        h0 = (h0 + a) & 0xFFFFFFFF
+        h1 = (h1 + b) & 0xFFFFFFFF
+        h2 = (h2 + c) & 0xFFFFFFFF
+        h3 = (h3 + d) & 0xFFFFFFFF
+        h4 = (h4 + e) & 0xFFFFFFFF
+        h5 = (h5 + f) & 0xFFFFFFFF
+        h6 = (h6 + g) & 0xFFFFFFFF
+        h7 = (h7 + hh) & 0xFFFFFFFF
+        blk += 64
+    }
+    push_u32_be(out, h0)
+    push_u32_be(out, h1)
+    push_u32_be(out, h2)
+    push_u32_be(out, h3)
+    push_u32_be(out, h4)
+    push_u32_be(out, h5)
+    push_u32_be(out, h6)
+    push_u32_be(out, h7)
+}
+
+fn build_macho64_arm64(st: [int], code: bytes, tbl: [int], out: bytes) {
+    base_vaddr = 0x100000000
+    text_file_off = 0x500
+    text_code_sz = st[379]
+    stubs_off = st[376]
+    stubs_sz = st[377]
+    cstr_off = st[378]
+    cstr_sz = len(code) - cstr_off
+    got_cnt = st[381]
+    scnt = st[4]
+    live_sids = ints_new(scnt + 1)
+    live_scnt = 0
+    for s in 0..scnt {
+        if tbl[557056 + (s * 3) + 2] > 0 {
+            ints_set(live_sids, live_scnt, s)
+            live_scnt += 1
+        }
+    }
+
+    live_desc_offs = ints_new(live_scnt + 1)
+    cur_doff = 0
+    for s in 0..live_scnt {
+        orig_s = live_sids[s]
+        ints_set(live_desc_offs, s, cur_doff)
+        tag_s = 0
+        if st[684] > 0 and orig_s < 16384 { tag_s = tbl[1642496 + orig_s] }
+        if tag_s == 2 { cur_doff += 32 }
+        else { cur_doff += 16 }
+    }
+
+    raw_text_end = text_file_off + len(code)
+    text_seg_size = ((raw_text_end + 16383) / 16384) * 16384
+
+    desc_base_off = (((got_cnt * 8) + 15) / 16) * 16
+    dc_raw = desc_base_off + cur_doff
+    if dc_raw < 16 { dc_raw = 16 }
+    dc_size = ((dc_raw + 16383) / 16384) * 16384
+    dc_pages = dc_size / 16384
+    dc_vaddr = base_vaddr + text_seg_size
+    dc_file_off = text_seg_size
+
+    need_bss = 0
+    if (((st[41] == 1 or st[105] == 1) or (st[244] == 1 or st[251] == 1)) or ((st[325] == 1 or st[336] == 1) or st[383] > 0)) or ((((st[52] == 1 or st[515] > 0) or st[549] == 1) or st[692] == 1) or st[734] == 1) {
+        need_bss = 1
+    }
+    bss_vmsize = 0
+    if need_bss == 1 {
+        bss_vmsize = 0x40000
+    }
+    bss_vaddr = dc_vaddr + dc_size
+    linkedit_vaddr = bss_vaddr + bss_vmsize
+    linkedit_file_off = dc_file_off + dc_size
+
+    # Pre-build __DATA_CONST payload & collect page_start[] for LC_DYLD_CHAINED_FIXUPS
+    dc_buf = bytes_new(dc_size + 64)
+    page_starts = ints_new(dc_pages + 4)
+    for p in 0..dc_pages {
+        ints_set(page_starts, p, 0xFFFF)
+    }
+
+    # Build flat list of fixup offsets: [0..got_cnt-1] binds, [got_cnt..got_cnt+live_scnt-1] rebases
+    total_fix = got_cnt + live_scnt
+    fix_offs = ints_new(total_fix + 4)
+    for g in 0..got_cnt {
+        ints_set(fix_offs, g, g * 8)
+    }
+    for s in 0..live_scnt {
+        ints_set(fix_offs, got_cnt + s, desc_base_off + live_desc_offs[s])
+    }
+    for fi in 0..total_fix {
+        foff = fix_offs[fi]
+        pg = foff / 16384
+        if page_starts[pg] == 0xFFFF {
+            ints_set(page_starts, pg, foff - (pg * 16384))
+        }
+    }
+
+    # Write __got bind entries
+    for g in 0..got_cnt {
+        foff = g * 8
+        pg = foff / 16384
+        nxt = 0
+        if (g + 1) < total_fix {
+            noff = fix_offs[g + 1]
+            if (noff / 16384) == pg {
+                nxt = (noff - foff) / 4
+            }
+        }
+        lo32 = g & 0xFFFFFF
+        hi32 = 0x80000000 | ((nxt & 0xFFF) << 19)
+        push_u32(dc_buf, lo32)
+        push_u32(dc_buf, hi32)
+    }
+    for len(dc_buf) < desc_base_off { bytes_push(dc_buf, 0) }
+    # Write ONLY live string/const descriptors ({rebase_target, slen} or 32B {rebase_target, slen, 0, 0} for const bytes)
+    for s in 0..live_scnt {
+        fi = got_cnt + s
+        foff = desc_base_off + live_desc_offs[s]
+        pg = foff / 16384
+        nxt = 0
+        if (fi + 1) < total_fix {
+            noff = fix_offs[fi + 1]
+            if (noff / 16384) == pg {
+                nxt = (noff - foff) / 4
+            }
+        }
+        orig_s = live_sids[s]
+        sbase = 557056 + (orig_s * 3)
+        slen = tbl[sbase + 1]
+        cstr_off_from_text = tbl[sbase + 2]
+        lo32 = cstr_off_from_text & 0xFFFFFFFF
+        hi32 = ((cstr_off_from_text >> 32) & 15) | ((nxt & 0xFFF) << 19)
+        push_u32(dc_buf, lo32)
+        push_u32(dc_buf, hi32)
+        push_u64(dc_buf, slen)
+        if st[684] > 0 and orig_s < 16384 {
+            if tbl[1642496 + orig_s] == 2 {
+                push_u64(dc_buf, 0)
+                push_u64(dc_buf, -1)
+            }
+        }
+    }
+    for len(dc_buf) < dc_size { bytes_push(dc_buf, 0) }
+
+    # Pre-build LC_DYLD_CHAINED_FIXUPS payload
+    fix_buf = bytes_new(8192)
+    seg_cnt = 4
+    if need_bss == 1 { seg_cnt = 5 }
+    seg_starts_hdr_sz = 4 + (seg_cnt * 4)
+    dc_seg_info_sz = (((22 + (dc_pages * 2)) + 3) / 4) * 4
+    starts_off = 32
+    imports_off = starts_off + seg_starts_hdr_sz + dc_seg_info_sz
+    imports_off = ((imports_off + 3) / 4) * 4
+    symbols_off = imports_off + (got_cnt * 4)
+
+    # dyld_chained_fixups_header (28 B + 4 B pad = 32 B)
+    push_u32(fix_buf, 0)
+    push_u32(fix_buf, starts_off)
+    push_u32(fix_buf, imports_off)
+    push_u32(fix_buf, symbols_off)
+    push_u32(fix_buf, got_cnt)
+    push_u32(fix_buf, 1)
+    push_u32(fix_buf, 0)
+    push_u32(fix_buf, 0)
+
+    # dyld_chained_starts_in_image
+    push_u32(fix_buf, seg_cnt)
+    push_u32(fix_buf, 0)
+    push_u32(fix_buf, 0)
+    push_u32(fix_buf, seg_starts_hdr_sz)
+    if need_bss == 1 { push_u32(fix_buf, 0) }
+    push_u32(fix_buf, 0)
+
+    # dyld_chained_starts_in_segment for __DATA_CONST (seg 2)
+    push_u32(fix_buf, dc_seg_info_sz)
+    push_u16(fix_buf, 16384)
+    push_u16(fix_buf, 6)
+    push_u64(fix_buf, text_seg_size)
+    push_u32(fix_buf, 0)
+    push_u16(fix_buf, dc_pages)
+    for p in 0..dc_pages {
+        push_u16(fix_buf, page_starts[p])
+    }
+    for len(fix_buf) < imports_off { bytes_push(fix_buf, 0) }
+
+    # Symbol pool + dyld_chained_import[got_cnt]
+    sym_pool = bytes_new(2048)
+    bytes_push(sym_pool, 0)
+    for si in 0..68 {
+        if macho_sym_used(st, si) != 0 {
+            name_off = len(sym_pool)
+            sname = macho_sym_name(si)
+            snlen = len(sname)
+            for k in 0..snlen {
+                bytes_push(sym_pool, str_byte(sname, k))
+            }
+            bytes_push(sym_pool, 0)
+            imp_val = 1 | ((name_off & 0x7FFFFF) << 9)
+            push_u32(fix_buf, imp_val)
+        }
+    }
+    for bi in 0..len(sym_pool) {
+        bytes_push(fix_buf, bytes_get(sym_pool, bi))
+    }
+    for (len(fix_buf) & 7) != 0 { bytes_push(fix_buf, 0) }
+
+    # __LINKEDIT layout: chained_fixups | exports_trie (8 B) | strtab (4 B) | align16 | LC_CODE_SIGNATURE
+    cf_off = linkedit_file_off
+    cf_sz = len(fix_buf)
+    exp_off = cf_off + cf_sz
+    exp_sz = 8
+    sym_off = exp_off + exp_sz
+    str_off = sym_off
+    str_sz = 4
+    pre_cs = str_off + str_sz
+    codesig_off = ((pre_cs + 15) / 16) * 16
+    n_code_slots = (codesig_off + 4095) / 4096
+    cd_hdr_sz = 88
+    cd_ident_sz = 8
+    cd_hash_off = cd_hdr_sz + cd_ident_sz
+    cd_len = cd_hash_off + (n_code_slots * 32)
+    codesig_sz = 20 + cd_len
+    linkedit_filesz = (codesig_off + codesig_sz) - linkedit_file_off
+    linkedit_vmsz = ((linkedit_filesz + 16383) / 16384) * 16384
+
+    # Compute ncmds and sizeofcmds
+    dc_nsects = 1
+    if live_scnt > 0 { dc_nsects = 2 }
+    dc_cmd_sz = 72 + (dc_nsects * 80)
+    ncmds = 13
+    sizeofcmds = (((((((((((72 + 312) + dc_cmd_sz) + 72) + 16) + 16) + 24) + 80) + 32) + 24) + 24) + 56) + 16
+    if need_bss == 1 {
+        ncmds = 14
+        sizeofcmds += 152
+    }
+
+    # 1. mach_header_64 (32 bytes)
+    push_u32(out, 0xFEEDFACF)
+    push_u32(out, 0x0100000C)
+    push_u32(out, 0)
+    push_u32(out, 2)
+    push_u32(out, ncmds)
+    push_u32(out, sizeofcmds)
+    push_u32(out, 0x00200085)
+    push_u32(out, 0)
+
+    # LC #1: __PAGEZERO (72 B)
+    push_u32(out, 0x19)
+    push_u32(out, 72)
+    macho_push_str16(out, "__PAGEZERO")
+    push_u64(out, 0)
+    push_u64(out, base_vaddr)
+    push_u64(out, 0)
+    push_u64(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 0)
+
+    # LC #2: __TEXT (72 + 3*80 = 312 B, strict W^X R|X = 5)
+    push_u32(out, 0x19)
+    push_u32(out, 312)
+    macho_push_str16(out, "__TEXT")
+    push_u64(out, base_vaddr)
+    push_u64(out, text_seg_size)
+    push_u64(out, 0)
+    push_u64(out, text_seg_size)
+    push_u32(out, 5)
+    push_u32(out, 5)
+    push_u32(out, 3)
+    push_u32(out, 0)
+    # Section __text
+    macho_push_str16(out, "__text")
+    macho_push_str16(out, "__TEXT")
+    push_u64(out, base_vaddr + text_file_off)
+    push_u64(out, text_code_sz)
+    push_u32(out, text_file_off)
+    push_u32(out, 2)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 0x80000400)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    # Section __stubs
+    macho_push_str16(out, "__stubs")
+    macho_push_str16(out, "__TEXT")
+    push_u64(out, (base_vaddr + text_file_off) + stubs_off)
+    push_u64(out, stubs_sz)
+    push_u32(out, text_file_off + stubs_off)
+    push_u32(out, 2)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 0x80000408)
+    push_u32(out, 0)
+    push_u32(out, 12)
+    push_u32(out, 0)
+    # Section __cstring
+    macho_push_str16(out, "__cstring")
+    macho_push_str16(out, "__TEXT")
+    push_u64(out, (base_vaddr + text_file_off) + cstr_off)
+    push_u64(out, cstr_sz)
+    push_u32(out, text_file_off + cstr_off)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 2)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 0)
+
+    # LC #3: __DATA_CONST (R|W = 3, SG_READ_ONLY = 0x10, 16KB aligned)
+    push_u32(out, 0x19)
+    push_u32(out, dc_cmd_sz)
+    macho_push_str16(out, "__DATA_CONST")
+    push_u64(out, dc_vaddr)
+    push_u64(out, dc_size)
+    push_u64(out, dc_file_off)
+    push_u64(out, dc_size)
+    push_u32(out, 3)
+    push_u32(out, 3)
+    push_u32(out, dc_nsects)
+    push_u32(out, 0x10)
+    # Section __got
+    macho_push_str16(out, "__got")
+    macho_push_str16(out, "__DATA_CONST")
+    push_u64(out, dc_vaddr)
+    push_u64(out, got_cnt * 8)
+    push_u32(out, dc_file_off)
+    push_u32(out, 3)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 6)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    if live_scnt > 0 {
+        macho_push_str16(out, "__const")
+        macho_push_str16(out, "__DATA_CONST")
+        push_u64(out, dc_vaddr + desc_base_off)
+        push_u64(out, cur_doff)
+        push_u32(out, dc_file_off + desc_base_off)
+        push_u32(out, 4)
+        push_u32(out, 0)
+        push_u32(out, 0)
+        push_u32(out, 0)
+        push_u32(out, 0)
+        push_u32(out, 0)
+        push_u32(out, 0)
+    }
+
+    # Optional LC: __DATA (zero-init .bss, filesize = 0)
+    if need_bss == 1 {
+        push_u32(out, 0x19)
+        push_u32(out, 152)
+        macho_push_str16(out, "__DATA")
+        push_u64(out, bss_vaddr)
+        push_u64(out, bss_vmsize)
+        push_u64(out, 0)
+        push_u64(out, 0)
+        push_u32(out, 3)
+        push_u32(out, 3)
+        push_u32(out, 1)
+        push_u32(out, 0)
+        macho_push_str16(out, "__bss")
+        macho_push_str16(out, "__DATA")
+        push_u64(out, bss_vaddr)
+        push_u64(out, bss_vmsize)
+        push_u32(out, 0)
+        push_u32(out, 4)
+        push_u32(out, 0)
+        push_u32(out, 0)
+        push_u32(out, 1)
+        push_u32(out, 0)
+        push_u32(out, 0)
+        push_u32(out, 0)
+    }
+
+    # LC: __LINKEDIT (R = 1, 16KB aligned)
+    push_u32(out, 0x19)
+    push_u32(out, 72)
+    macho_push_str16(out, "__LINKEDIT")
+    push_u64(out, linkedit_vaddr)
+    push_u64(out, linkedit_vmsz)
+    push_u64(out, linkedit_file_off)
+    push_u64(out, linkedit_filesz)
+    push_u32(out, 1)
+    push_u32(out, 1)
+    push_u32(out, 0)
+    push_u32(out, 0)
+
+    # LC_DYLD_CHAINED_FIXUPS (0x80000034, 16 B)
+    push_u32(out, 0x80000034)
+    push_u32(out, 16)
+    push_u32(out, cf_off)
+    push_u32(out, cf_sz)
+
+    # LC_DYLD_EXPORTS_TRIE (0x80000033, 16 B)
+    push_u32(out, 0x80000033)
+    push_u32(out, 16)
+    push_u32(out, exp_off)
+    push_u32(out, exp_sz)
+
+    # LC_SYMTAB (0x02, 24 B)
+    push_u32(out, 2)
+    push_u32(out, 24)
+    push_u32(out, sym_off)
+    push_u32(out, 0)
+    push_u32(out, str_off)
+    push_u32(out, str_sz)
+
+    # LC_DYSYMTAB (0x0B, 80 B)
+    push_u32(out, 11)
+    push_u32(out, 80)
+    for zi in 0..18 { push_u32(out, 0) }
+
+    # LC_LOAD_DYLINKER (0x0E, 32 B) "/usr/lib/dyld"
+    push_u32(out, 14)
+    push_u32(out, 32)
+    push_u32(out, 12)
+    dyl = "/usr/lib/dyld"
+    for k in 0..len(dyl) { bytes_push(out, str_byte(dyl, k)) }
+    for k in 0..7 { bytes_push(out, 0) }
+
+    # LC_BUILD_VERSION (0x32, 24 B): PLATFORM_MACOS=1 (14.0) | PLATFORM_IOS=2 (16.0) | PLATFORM_IOSSIMULATOR=7 (16.0)
+    bv_plat = macho_build_platform(st)
+    bv_ver = macho_build_minos(st)
+    push_u32(out, 0x32)
+    push_u32(out, 24)
+    push_u32(out, bv_plat)
+    push_u32(out, bv_ver)
+    push_u32(out, bv_ver)
+    push_u32(out, 0)
+
+    # LC_MAIN (0x80000028, 24 B)
+    push_u32(out, 0x80000028)
+    push_u32(out, 24)
+    push_u64(out, text_file_off + st[10])
+    push_u64(out, 0)
+
+    # LC_LOAD_DYLIB (0x0C, 56 B) "/usr/lib/libSystem.B.dylib"
+    push_u32(out, 12)
+    push_u32(out, 56)
+    push_u32(out, 24)
+    push_u32(out, 2)
+    push_u32(out, 0x05470000)
+    push_u32(out, 0x00010000)
+    libsys = "/usr/lib/libSystem.B.dylib"
+    for k in 0..len(libsys) { bytes_push(out, str_byte(libsys, k)) }
+    for k in 0..6 { bytes_push(out, 0) }
+
+    # LC_CODE_SIGNATURE (0x1D, 16 B)
+    push_u32(out, 0x1D)
+    push_u32(out, 16)
+    push_u32(out, codesig_off)
+    push_u32(out, codesig_sz)
+
+    # Pad to text_file_off (0x500), write __TEXT payload, pad to text_seg_size
+    for len(out) < text_file_off { bytes_push(out, 0) }
+    for i in 0..len(code) { bytes_push(out, bytes_get(code, i)) }
+    for len(out) < text_seg_size { bytes_push(out, 0) }
+
+    # Write __DATA_CONST payload (16KB aligned)
+    for i in 0..len(dc_buf) { bytes_push(out, bytes_get(dc_buf, i)) }
+
+    # Write __LINKEDIT pre-signature data
+    for i in 0..len(fix_buf) { bytes_push(out, bytes_get(fix_buf, i)) }
+    for i in 0..8 { bytes_push(out, 0) }
+    for i in 0..4 { bytes_push(out, 0) }
+    for len(out) < codesig_off { bytes_push(out, 0) }
+
+    # Append Ad-Hoc LC_CODE_SIGNATURE (big-endian CS_SuperBlob + CS_CodeDirectory + SHA-256 page hashes)
+    push_u32_be(out, 0xFADE0CC0)
+    push_u32_be(out, codesig_sz)
+    push_u32_be(out, 1)
+    push_u32_be(out, 0)
+    push_u32_be(out, 20)
+
+    # CS_CodeDirectory (version 0x20400, CS_ADHOC | CS_LINKER_SIGNED = 0x20002, SHA-256, 4096B pages)
+    push_u32_be(out, 0xFADE0C02)
+    push_u32_be(out, cd_len)
+    push_u32_be(out, 0x00020400)
+    push_u32_be(out, 0x00020002)
+    push_u32_be(out, cd_hash_off)
+    push_u32_be(out, cd_hdr_sz)
+    push_u32_be(out, 0)
+    push_u32_be(out, n_code_slots)
+    push_u32_be(out, codesig_off)
+    bytes_push(out, 32)
+    bytes_push(out, 2)
+    bytes_push(out, 0)
+    bytes_push(out, 12)
+    push_u32_be(out, 0)
+    push_u32_be(out, 0)
+    push_u32_be(out, 0)
+    push_u32_be(out, 0)
+    push_u64_be(out, 0)
+    push_u64_be(out, 0)
+    push_u64_be(out, text_seg_size)
+    push_u64_be(out, 1)
+
+    # Identifier "sparbin\0" (8 bytes)
+    ident = "sparbin"
+    for k in 0..len(ident) { bytes_push(out, str_byte(ident, k)) }
+    bytes_push(out, 0)
+
+    # Compute exact SHA-256 of EVERY 4096-byte page in [0 .. codesig_off)
+    sha_k = ints_new(64)
+    sha_w = ints_new(64)
+    sha256_fill_k(sha_k)
+    for slot in 0..n_code_slots {
+        p_off = slot * 4096
+        p_len = codesig_off - p_off
+        if p_len > 4096 { p_len = 4096 }
+        sha256_append_slice(out, p_off, p_len, sha_k, sha_w, out)
+    }
+}
+
+# =============================================================================
+# Phase B Wave 1 (I1): Native Apple Silicon Mach-O 64 Shared Library (`.dylib`)
+#   - MH_DYLIB (`filetype = 6`), strict 16 KB W^X (`__TEXT` RX, `__DATA_CONST`
+#     RW/SG_READ_ONLY, `__LINKEDIT` R), NO `__PAGEZERO`, NO `LC_MAIN`
+#   - `LC_ID_DYLIB` (`@rpath/<basename>`), `LC_DYLD_EXPORTS_TRIE` (radix-compressed
+#     ULEB128 export trie with Darwin `_` C-ABI prefix), `LC_SYMTAB` + `LC_DYSYMTAB`
+#   - `/usr/lib/libSystem.B.dylib`-only (`0` raw `svc #0`), ad-hoc SHA-256
+#     `LC_CODE_SIGNATURE` (`execSegFlags = 0`)
+# =============================================================================
+
+pure fn macho_uleb_len(v: int) int {
+    if v < 0 { return 1 }
+    n = 1
+    x = v >> 7
+    for x > 0 {
+        n += 1
+        x = x >> 7
+    }
+    return n
+}
+
+pure fn macho_push_uleb(buf: bytes, v: int) {
+    x = v
+    if x < 0 { x = 0 }
+    for true {
+        b = x & 127
+        x = x >> 7
+        if x != 0 {
+            bytes_push(buf, b | 128)
+        } else {
+            bytes_push(buf, b)
+            break
+        }
+    }
+}
+
+pure fn macho_cmp_src_names(src: bytes, p1: int, l1: int, p2: int, l2: int) int {
+    ml = l1
+    if l2 < ml { ml = l2 }
+    for i in 0..ml {
+        b1 = bytes_get(src, p1 + i)
+        b2 = bytes_get(src, p2 + i)
+        if b1 < b2 { return -1 }
+        if b1 > b2 { return 1 }
+    }
+    if l1 < l2 { return -1 }
+    if l1 > l2 { return 1 }
+    return 0
+}
+
+fn macho_build_exports_trie(src: bytes, tbl: [int], ecnt: int, text_file_off: int) bytes {
+    out = bytes_new(1024)
+    if ecnt <= 0 {
+        for z in 0..8 { bytes_push(out, 0) }
+        return out
+    }
+    # 1. Sort export indices [0..ecnt) lexicographically by SparLang function name
+    order = ints_new(ecnt + 1)
+    for i in 0..ecnt { ints_set(order, i, i) }
+    for i in 1..ecnt {
+        cur_e = order[i]
+        cf = tbl[719456 + cur_e]
+        cp = tbl[cf * 6]
+        cl = tbl[(cf * 6) + 1]
+        j = i - 1
+        for j >= 0 {
+            pe = order[j]
+            pf = tbl[719456 + pe]
+            if macho_cmp_src_names(src, tbl[pf * 6], tbl[(pf * 6) + 1], cp, cl) <= 0 {
+                break
+            }
+            ints_set(order, j + 1, pe)
+            j -= 1
+        }
+        ints_set(order, j + 1, cur_e)
+    }
+
+    # 2. Build radix-compressed trie: root (0) -> edge "_" -> subtree (1)
+    max_n = (ecnt * 2) + 8
+    n_term = ints_new(max_n)
+    n_symoff = ints_new(max_n)
+    n_efirst = ints_new(max_n)
+    n_ecnt = ints_new(max_n)
+    e_child = ints_new(max_n)
+    e_lstart = ints_new(max_n)
+    e_llen = ints_new(max_n)
+    edge_str = bytes_new(2048)
+
+    # Work queue (BFS order keeps each node's edges contiguous in e_* arrays)
+    q_nid = ints_new(max_n)
+    q_lo = ints_new(max_n)
+    q_hi = ints_new(max_n)
+    q_dep = ints_new(max_n)
+
+    # Root node 0: single edge "_" -> node 1
+    bytes_push(edge_str, 95)
+    ints_set(n_efirst, 0, 0)
+    ints_set(n_ecnt, 0, 1)
+    ints_set(e_child, 0, 1)
+    ints_set(e_lstart, 0, 0)
+    ints_set(e_llen, 0, 1)
+
+    ncnt = 2
+    edge_cnt = 1
+    q_head = 0
+    q_tail = 1
+    ints_set(q_nid, 0, 1)
+    ints_set(q_lo, 0, 0)
+    ints_set(q_hi, 0, ecnt)
+    ints_set(q_dep, 0, 0)
+
+    for q_head < q_tail {
+        nid = q_nid[q_head]
+        lo = q_lo[q_head]
+        hi = q_hi[q_head]
+        dep = q_dep[q_head]
+        q_head += 1
+
+        # Consume any sorted entry(ies) ending at dep (H3 defensive guard against duplicates)
+        for lo < hi {
+            e0 = order[lo]
+            f0 = tbl[719456 + e0]
+            if tbl[(f0 * 6) + 1] != dep { break }
+            if n_term[nid] == 0 {
+                ints_set(n_term, nid, 1)
+                ints_set(n_symoff, nid, text_file_off + tbl[719200 + e0])
+            }
+            lo += 1
+        }
+        ints_set(n_efirst, nid, edge_cnt)
+        ce = 0
+        cur = lo
+        for cur < hi {
+            ec = order[cur]
+            fc = tbl[719456 + ec]
+            pc = tbl[fc * 6]
+            lc = tbl[(fc * 6) + 1]
+            ch = bytes_get(src, pc + dep)
+            nxt = cur + 1
+            for nxt < hi {
+                en = order[nxt]
+                fn_i = tbl[719456 + en]
+                if bytes_get(src, tbl[fn_i * 6] + dep) != ch { break }
+                nxt += 1
+            }
+            # LCP of sorted group [cur, nxt) equals LCP of first and last entries
+            el = order[nxt - 1]
+            fl = tbl[719456 + el]
+            pl = tbl[fl * 6]
+            ll = tbl[(fl * 6) + 1]
+            max_k = lc - dep
+            if (ll - dep) < max_k { max_k = ll - dep }
+            lcp = 1
+            for lcp < max_k {
+                if bytes_get(src, (pc + dep) + lcp) != bytes_get(src, (pl + dep) + lcp) { break }
+                lcp += 1
+            }
+            cnid = ncnt
+            ncnt += 1
+            ls = len(edge_str)
+            for k in 0..lcp {
+                bytes_push(edge_str, bytes_get(src, (pc + dep) + k))
+            }
+            ints_set(e_child, edge_cnt, cnid)
+            ints_set(e_lstart, edge_cnt, ls)
+            ints_set(e_llen, edge_cnt, lcp)
+            edge_cnt += 1
+            ce += 1
+            ints_set(q_nid, q_tail, cnid)
+            ints_set(q_lo, q_tail, cur)
+            ints_set(q_hi, q_tail, nxt)
+            ints_set(q_dep, q_tail, dep + lcp)
+            q_tail += 1
+            cur = nxt
+        }
+        ints_set(n_ecnt, nid, ce)
+    }
+
+    # 3. Fixed-point ULEB128 offset layout (M2: generous 64-pass cap, converges in <= 4 normally)
+    node_off = ints_new(ncnt + 1)
+    for _pass in 0..64 {
+        changed = 0
+        pos = 0
+        for nid in 0..ncnt {
+            if node_off[nid] != pos {
+                ints_set(node_off, nid, pos)
+                changed = 1
+            }
+            if n_term[nid] == 1 {
+                tlen = 1 + macho_uleb_len(n_symoff[nid])
+                pos += macho_uleb_len(tlen) + tlen
+            } else {
+                pos += 1
+            }
+            pos += 1
+            ef = n_efirst[nid]
+            ec_n = n_ecnt[nid]
+            for ei in 0..ec_n {
+                eid = ef + ei
+                pos += (e_llen[eid] + 1) + macho_uleb_len(node_off[e_child[eid]])
+            }
+        }
+        if changed == 0 { break }
+    }
+
+    # 4. Serialize trie bytes and pad to 8-byte alignment
+    for nid in 0..ncnt {
+        if n_term[nid] == 1 {
+            tlen = 1 + macho_uleb_len(n_symoff[nid])
+            macho_push_uleb(out, tlen)
+            bytes_push(out, 0)
+            macho_push_uleb(out, n_symoff[nid])
+        } else {
+            bytes_push(out, 0)
+        }
+        ec_n = n_ecnt[nid]
+        bytes_push(out, ec_n & 255)
+        ef = n_efirst[nid]
+        for ei in 0..ec_n {
+            eid = ef + ei
+            ls = e_lstart[eid]
+            ll = e_llen[eid]
+            for k in 0..ll {
+                bytes_push(out, bytes_get(edge_str, ls + k))
+            }
+            bytes_push(out, 0)
+            macho_push_uleb(out, node_off[e_child[eid]])
+        }
+    }
+    for (len(out) & 7) != 0 { bytes_push(out, 0) }
+    return out
+}
+
+fn build_macho64_dylib(st: [int], src: bytes, code: bytes, tbl: [int], out: bytes, out_path: str) {
+    base_vaddr = 0
+    text_file_off = 0x500
+    text_code_sz = st[379]
+    stubs_off = st[376]
+    stubs_sz = st[377]
+    cstr_off = st[378]
+    cstr_sz = len(code) - cstr_off
+    got_cnt = st[381]
+    ecnt = st[728]
+
+    scnt = st[4]
+    live_sids = ints_new(scnt + 1)
+    live_scnt = 0
+    for s in 0..scnt {
+        if tbl[557056 + (s * 3) + 2] > 0 {
+            ints_set(live_sids, live_scnt, s)
+            live_scnt += 1
+        }
+    }
+
+    live_desc_offs = ints_new(live_scnt + 1)
+    cur_doff = 0
+    for s in 0..live_scnt {
+        orig_s = live_sids[s]
+        ints_set(live_desc_offs, s, cur_doff)
+        tag_s = 0
+        if st[684] > 0 and orig_s < 16384 { tag_s = tbl[1642496 + orig_s] }
+        if tag_s == 2 { cur_doff += 32 }
+        else { cur_doff += 16 }
+    }
+
+    raw_text_end = text_file_off + len(code)
+    text_seg_size = ((raw_text_end + 16383) / 16384) * 16384
+
+    desc_base_off = (((got_cnt * 8) + 15) / 16) * 16
+    dc_raw = desc_base_off + cur_doff
+    if dc_raw < 16 { dc_raw = 16 }
+    dc_size = ((dc_raw + 16383) / 16384) * 16384
+    dc_pages = dc_size / 16384
+    dc_vaddr = base_vaddr + text_seg_size
+    dc_file_off = text_seg_size
+
+    need_bss = 0
+    if (((st[41] == 1 or st[105] == 1) or (st[244] == 1 or st[251] == 1)) or ((st[325] == 1 or st[336] == 1) or st[383] > 0)) or ((((st[52] == 1 or st[515] > 0) or st[549] == 1) or st[692] == 1) or st[734] == 1) {
+        need_bss = 1
+    }
+    bss_vmsize = 0
+    if need_bss == 1 {
+        bss_vmsize = 0x40000
+    }
+    bss_vaddr = dc_vaddr + dc_size
+    linkedit_vaddr = bss_vaddr + bss_vmsize
+    linkedit_file_off = dc_file_off + dc_size
+
+    # Pre-build __DATA_CONST payload & page_starts[] for LC_DYLD_CHAINED_FIXUPS
+    dc_buf = bytes_new(dc_size + 64)
+    page_starts = ints_new(dc_pages + 4)
+    for p in 0..dc_pages {
+        ints_set(page_starts, p, 0xFFFF)
+    }
+
+    total_fix = got_cnt + live_scnt
+    fix_offs = ints_new(total_fix + 4)
+    for g in 0..got_cnt {
+        ints_set(fix_offs, g, g * 8)
+    }
+    for s in 0..live_scnt {
+        ints_set(fix_offs, got_cnt + s, desc_base_off + live_desc_offs[s])
+    }
+    for fi in 0..total_fix {
+        foff = fix_offs[fi]
+        pg = foff / 16384
+        if page_starts[pg] == 0xFFFF {
+            ints_set(page_starts, pg, foff - (pg * 16384))
+        }
+    }
+
+    for g in 0..got_cnt {
+        foff = g * 8
+        pg = foff / 16384
+        nxt = 0
+        if (g + 1) < total_fix {
+            noff = fix_offs[g + 1]
+            if (noff / 16384) == pg {
+                nxt = (noff - foff) / 4
+            }
+        }
+        lo32 = g & 0xFFFFFF
+        hi32 = 0x80000000 | ((nxt & 0xFFF) << 19)
+        push_u32(dc_buf, lo32)
+        push_u32(dc_buf, hi32)
+    }
+    for len(dc_buf) < desc_base_off { bytes_push(dc_buf, 0) }
+    for s in 0..live_scnt {
+        fi = got_cnt + s
+        foff = desc_base_off + live_desc_offs[s]
+        pg = foff / 16384
+        nxt = 0
+        if (fi + 1) < total_fix {
+            noff = fix_offs[fi + 1]
+            if (noff / 16384) == pg {
+                nxt = (noff - foff) / 4
+            }
+        }
+        orig_s = live_sids[s]
+        sbase = 557056 + (orig_s * 3)
+        slen = tbl[sbase + 1]
+        cstr_off_from_text = tbl[sbase + 2]
+        lo32 = cstr_off_from_text & 0xFFFFFFFF
+        hi32 = ((cstr_off_from_text >> 32) & 15) | ((nxt & 0xFFF) << 19)
+        push_u32(dc_buf, lo32)
+        push_u32(dc_buf, hi32)
+        push_u64(dc_buf, slen)
+        if st[684] > 0 and orig_s < 16384 {
+            if tbl[1642496 + orig_s] == 2 {
+                push_u64(dc_buf, 0)
+                push_u64(dc_buf, -1)
+            }
+        }
+    }
+    for len(dc_buf) < dc_size { bytes_push(dc_buf, 0) }
+
+    # Pre-build LC_DYLD_CHAINED_FIXUPS for MH_DYLIB (3 or 4 segments: 0=__TEXT, 1=__DATA_CONST, [2=__DATA], last=__LINKEDIT)
+    fix_buf = bytes_new(8192)
+    seg_cnt = 3
+    if need_bss == 1 { seg_cnt = 4 }
+    seg_starts_hdr_sz = 4 + (seg_cnt * 4)
+    dc_seg_info_sz = (((22 + (dc_pages * 2)) + 3) / 4) * 4
+    starts_off = 32
+    imports_off = starts_off + seg_starts_hdr_sz + dc_seg_info_sz
+    imports_off = ((imports_off + 3) / 4) * 4
+    symbols_off = imports_off + (got_cnt * 4)
+
+    push_u32(fix_buf, 0)
+    push_u32(fix_buf, starts_off)
+    push_u32(fix_buf, imports_off)
+    push_u32(fix_buf, symbols_off)
+    push_u32(fix_buf, got_cnt)
+    push_u32(fix_buf, 1)
+    push_u32(fix_buf, 0)
+    push_u32(fix_buf, 0)
+
+    # dyld_chained_starts_in_image (seg 0 = __TEXT, seg 1 = __DATA_CONST, [seg 2 = __DATA], last = __LINKEDIT)
+    push_u32(fix_buf, seg_cnt)
+    push_u32(fix_buf, 0)
+    push_u32(fix_buf, seg_starts_hdr_sz)
+    if need_bss == 1 { push_u32(fix_buf, 0) }
+    push_u32(fix_buf, 0)
+
+    # dyld_chained_starts_in_segment for __DATA_CONST (seg 1)
+    push_u32(fix_buf, dc_seg_info_sz)
+    push_u16(fix_buf, 16384)
+    push_u16(fix_buf, 6)
+    push_u64(fix_buf, text_seg_size)
+    push_u32(fix_buf, 0)
+    push_u16(fix_buf, dc_pages)
+    for p in 0..dc_pages {
+        push_u16(fix_buf, page_starts[p])
+    }
+    for len(fix_buf) < imports_off { bytes_push(fix_buf, 0) }
+
+    sym_pool = bytes_new(2048)
+    bytes_push(sym_pool, 0)
+    for si in 0..68 {
+        if macho_sym_used(st, si) != 0 {
+            name_off = len(sym_pool)
+            sname = macho_sym_name(si)
+            snlen = len(sname)
+            for k in 0..snlen {
+                bytes_push(sym_pool, str_byte(sname, k))
+            }
+            bytes_push(sym_pool, 0)
+            imp_val = 1 | ((name_off & 0x7FFFFF) << 9)
+            push_u32(fix_buf, imp_val)
+        }
+    }
+    for bi in 0..len(sym_pool) {
+        bytes_push(fix_buf, bytes_get(sym_pool, bi))
+    }
+    for (len(fix_buf) & 7) != 0 { bytes_push(fix_buf, 0) }
+
+    # Build radix-compressed LC_DYLD_EXPORTS_TRIE & LC_SYMTAB (nlist_64 + strtab)
+    exp_buf = macho_build_exports_trie(src, tbl, ecnt, text_file_off)
+    sym_buf = bytes_new((ecnt * 16) + 32)
+    strtab = bytes_new(512)
+    bytes_push(strtab, 0)
+    for e in 0..ecnt {
+        fid = tbl[719456 + e]
+        np = tbl[fid * 6]
+        nl = tbl[(fid * 6) + 1]
+        strx = len(strtab)
+        bytes_push(strtab, 95)
+        for k in 0..nl { bytes_push(strtab, bytes_get(src, np + k)) }
+        bytes_push(strtab, 0)
+        push_u32(sym_buf, strx)
+        bytes_push(sym_buf, 0x0F)
+        bytes_push(sym_buf, 1)
+        push_u16(sym_buf, 0)
+        push_u64(sym_buf, text_file_off + tbl[719200 + e])
+    }
+    for (len(strtab) & 7) != 0 { bytes_push(strtab, 0) }
+
+    # Build LC_ID_DYLIB install name "@rpath/<basename>" (capped safely so header <= 0x500)
+    id_name = bytes_new(160)
+    buf_push_str(id_name, "@rpath/")
+    olen = len(out_path)
+    last_sl = -1
+    for k in 0..olen {
+        ch_p = str_byte(out_path, k)
+        if ch_p == 47 or ch_p == 92 { last_sl = k }
+    }
+    bstart = last_sl + 1
+    blen = olen - bstart
+    if blen <= 0 or blen > 120 {
+        buf_push_str(id_name, "libspar.dylib")
+    } else {
+        for k in 0..blen { bytes_push(id_name, str_byte(out_path, bstart + k)) }
+    }
+    bytes_push(id_name, 0)
+    id_cmd_sz = (((24 + len(id_name)) + 7) / 8) * 8
+
+    # __LINKEDIT layout: chained_fixups | exports_trie | symtab | strtab | align16 | LC_CODE_SIGNATURE
+    cf_off = linkedit_file_off
+    cf_sz = len(fix_buf)
+    exp_off = cf_off + cf_sz
+    exp_sz = len(exp_buf)
+    sym_off = exp_off + exp_sz
+    str_off = sym_off + len(sym_buf)
+    str_sz = len(strtab)
+    pre_cs = str_off + str_sz
+    codesig_off = ((pre_cs + 15) / 16) * 16
+    n_code_slots = (codesig_off + 4095) / 4096
+    cd_hdr_sz = 88
+    cd_ident_sz = 8
+    cd_hash_off = cd_hdr_sz + cd_ident_sz
+    cd_len = cd_hash_off + (n_code_slots * 32)
+    codesig_sz = 20 + cd_len
+    linkedit_filesz = (codesig_off + codesig_sz) - linkedit_file_off
+    linkedit_vmsz = ((linkedit_filesz + 16383) / 16384) * 16384
+
+    dc_nsects = 1
+    if live_scnt > 0 { dc_nsects = 2 }
+    dc_cmd_sz = 72 + (dc_nsects * 80)
+    ncmds = 12
+    sizeofcmds = ((((((((((312 + dc_cmd_sz) + 72) + id_cmd_sz) + 16) + 16) + 24) + 80) + 24) + 24) + 56) + 16
+    if need_bss == 1 {
+        ncmds = 13
+        sizeofcmds += 152
+    }
+
+    # 1. mach_header_64 (32 B): MH_DYLIB (6), MH_NOUNDEFS|MH_DYLDLINK|MH_TWOLEVEL|MH_NO_REEXPORTED_DYLIBS (0x00100085)
+    push_u32(out, 0xFEEDFACF)
+    push_u32(out, 0x0100000C)
+    push_u32(out, 0)
+    push_u32(out, 6)
+    push_u32(out, ncmds)
+    push_u32(out, sizeofcmds)
+    push_u32(out, 0x00100085)
+    push_u32(out, 0)
+
+    # LC #1: __TEXT (312 B, strict W^X R|X = 5, vmaddr = 0)
+    push_u32(out, 0x19)
+    push_u32(out, 312)
+    macho_push_str16(out, "__TEXT")
+    push_u64(out, base_vaddr)
+    push_u64(out, text_seg_size)
+    push_u64(out, 0)
+    push_u64(out, text_seg_size)
+    push_u32(out, 5)
+    push_u32(out, 5)
+    push_u32(out, 3)
+    push_u32(out, 0)
+    # Section __text
+    macho_push_str16(out, "__text")
+    macho_push_str16(out, "__TEXT")
+    push_u64(out, base_vaddr + text_file_off)
+    push_u64(out, text_code_sz)
+    push_u32(out, text_file_off)
+    push_u32(out, 2)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 0x80000400)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    # Section __stubs
+    macho_push_str16(out, "__stubs")
+    macho_push_str16(out, "__TEXT")
+    push_u64(out, (base_vaddr + text_file_off) + stubs_off)
+    push_u64(out, stubs_sz)
+    push_u32(out, text_file_off + stubs_off)
+    push_u32(out, 2)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 0x80000408)
+    push_u32(out, 0)
+    push_u32(out, 12)
+    push_u32(out, 0)
+    # Section __cstring
+    macho_push_str16(out, "__cstring")
+    macho_push_str16(out, "__TEXT")
+    push_u64(out, (base_vaddr + text_file_off) + cstr_off)
+    push_u64(out, cstr_sz)
+    push_u32(out, text_file_off + cstr_off)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 2)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 0)
+
+    # LC #2: __DATA_CONST (R|W = 3, SG_READ_ONLY = 0x10)
+    push_u32(out, 0x19)
+    push_u32(out, dc_cmd_sz)
+    macho_push_str16(out, "__DATA_CONST")
+    push_u64(out, dc_vaddr)
+    push_u64(out, dc_size)
+    push_u64(out, dc_file_off)
+    push_u64(out, dc_size)
+    push_u32(out, 3)
+    push_u32(out, 3)
+    push_u32(out, dc_nsects)
+    push_u32(out, 0x10)
+    macho_push_str16(out, "__got")
+    macho_push_str16(out, "__DATA_CONST")
+    push_u64(out, dc_vaddr)
+    push_u64(out, got_cnt * 8)
+    push_u32(out, dc_file_off)
+    push_u32(out, 3)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 6)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    if live_scnt > 0 {
+        macho_push_str16(out, "__const")
+        macho_push_str16(out, "__DATA_CONST")
+        push_u64(out, dc_vaddr + desc_base_off)
+        push_u64(out, cur_doff)
+        push_u32(out, dc_file_off + desc_base_off)
+        push_u32(out, 4)
+        push_u32(out, 0)
+        push_u32(out, 0)
+        push_u32(out, 0)
+        push_u32(out, 0)
+        push_u32(out, 0)
+        push_u32(out, 0)
+    }
+
+    # Optional LC: __DATA (zero-init PIC .bss, 0 bytes on disk — enables allow alloc, MT-safe arena, std/crypto in .dylib!)
+    if need_bss == 1 {
+        push_u32(out, 0x19)
+        push_u32(out, 152)
+        macho_push_str16(out, "__DATA")
+        push_u64(out, bss_vaddr)
+        push_u64(out, bss_vmsize)
+        push_u64(out, 0)
+        push_u64(out, 0)
+        push_u32(out, 3)
+        push_u32(out, 3)
+        push_u32(out, 1)
+        push_u32(out, 0)
+        macho_push_str16(out, "__bss")
+        macho_push_str16(out, "__DATA")
+        push_u64(out, bss_vaddr)
+        push_u64(out, bss_vmsize)
+        push_u32(out, 0)
+        push_u32(out, 4)
+        push_u32(out, 0)
+        push_u32(out, 0)
+        push_u32(out, 1)
+        push_u32(out, 0)
+        push_u32(out, 0)
+        push_u32(out, 0)
+    }
+
+    # LC #3: __LINKEDIT (R = 1)
+    push_u32(out, 0x19)
+    push_u32(out, 72)
+    macho_push_str16(out, "__LINKEDIT")
+    push_u64(out, linkedit_vaddr)
+    push_u64(out, linkedit_vmsz)
+    push_u64(out, linkedit_file_off)
+    push_u64(out, linkedit_filesz)
+    push_u32(out, 1)
+    push_u32(out, 1)
+    push_u32(out, 0)
+    push_u32(out, 0)
+
+    # LC #4: LC_ID_DYLIB (0x0D)
+    push_u32(out, 0x0D)
+    push_u32(out, id_cmd_sz)
+    push_u32(out, 24)
+    push_u32(out, 1)
+    push_u32(out, 0x00010000)
+    push_u32(out, 0x00010000)
+    for k in 0..len(id_name) { bytes_push(out, bytes_get(id_name, k)) }
+    id_pad = id_cmd_sz - (24 + len(id_name))
+    for _p in 0..id_pad { bytes_push(out, 0) }
+
+    # LC #5: LC_DYLD_CHAINED_FIXUPS (0x80000034, 16 B)
+    push_u32(out, 0x80000034)
+    push_u32(out, 16)
+    push_u32(out, cf_off)
+    push_u32(out, cf_sz)
+
+    # LC #6: LC_DYLD_EXPORTS_TRIE (0x80000033, 16 B)
+    push_u32(out, 0x80000033)
+    push_u32(out, 16)
+    push_u32(out, exp_off)
+    push_u32(out, exp_sz)
+
+    # LC #7: LC_SYMTAB (0x02, 24 B)
+    push_u32(out, 2)
+    push_u32(out, 24)
+    push_u32(out, sym_off)
+    push_u32(out, ecnt)
+    push_u32(out, str_off)
+    push_u32(out, str_sz)
+
+    # LC #8: LC_DYSYMTAB (0x0B, 80 B) — extdef [0..ecnt)
+    push_u32(out, 11)
+    push_u32(out, 80)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, 0)
+    push_u32(out, ecnt)
+    push_u32(out, ecnt)
+    push_u32(out, 0)
+    for _zi in 0..12 { push_u32(out, 0) }
+
+    # LC #9: LC_UUID (0x1B, 24 B) — deterministic SHA-256-derived UUID (platform-domain-separated for iOS/iOS-Sim XCFrameworks)
+    u_in = bytes_new(len(code) + len(exp_buf) + 16)
+    for ui in 0..len(code) { bytes_push(u_in, bytes_get(code, ui)) }
+    for ui in 0..len(exp_buf) { bytes_push(u_in, bytes_get(exp_buf, ui)) }
+    if st[489] == 2 or st[489] == 7 { bytes_push(u_in, st[489]) }
+    u_hash = bytes_new(32)
+    u_k = ints_new(64)
+    u_w = ints_new(64)
+    sha256_fill_k(u_k)
+    sha256_append_slice(u_in, 0, len(u_in), u_k, u_w, u_hash)
+    push_u32(out, 0x1B)
+    push_u32(out, 24)
+    for ui in 0..16 {
+        ub = bytes_get(u_hash, ui)
+        if ui == 6 { ub = (ub & 15) | 80 }
+        elif ui == 8 { ub = (ub & 63) | 128 }
+        bytes_push(out, ub)
+    }
+
+    # LC #10: LC_BUILD_VERSION (0x32, 24 B): PLATFORM_MACOS=1 (14.0) | PLATFORM_IOS=2 (16.0) | PLATFORM_IOSSIMULATOR=7 (16.0)
+    bv_dplat = macho_build_platform(st)
+    bv_dver = macho_build_minos(st)
+    push_u32(out, 0x32)
+    push_u32(out, 24)
+    push_u32(out, bv_dplat)
+    push_u32(out, bv_dver)
+    push_u32(out, bv_dver)
+    push_u32(out, 0)
+
+    # LC #11: LC_LOAD_DYLIB (0x0C, 56 B) "/usr/lib/libSystem.B.dylib"
+    push_u32(out, 12)
+    push_u32(out, 56)
+    push_u32(out, 24)
+    push_u32(out, 2)
+    push_u32(out, 0x05470000)
+    push_u32(out, 0x00010000)
+    libsys = "/usr/lib/libSystem.B.dylib"
+    for k in 0..len(libsys) { bytes_push(out, str_byte(libsys, k)) }
+    for _k in 0..6 { bytes_push(out, 0) }
+
+    # LC #12: LC_CODE_SIGNATURE (0x1D, 16 B)
+    push_u32(out, 0x1D)
+    push_u32(out, 16)
+    push_u32(out, codesig_off)
+    push_u32(out, codesig_sz)
+
+    # Emit __TEXT, __DATA_CONST, and __LINKEDIT payloads
+    for len(out) < text_file_off { bytes_push(out, 0) }
+    for i in 0..len(code) { bytes_push(out, bytes_get(code, i)) }
+    for len(out) < text_seg_size { bytes_push(out, 0) }
+    for i in 0..len(dc_buf) { bytes_push(out, bytes_get(dc_buf, i)) }
+    for i in 0..len(fix_buf) { bytes_push(out, bytes_get(fix_buf, i)) }
+    for i in 0..len(exp_buf) { bytes_push(out, bytes_get(exp_buf, i)) }
+    for i in 0..len(sym_buf) { bytes_push(out, bytes_get(sym_buf, i)) }
+    for i in 0..len(strtab) { bytes_push(out, bytes_get(strtab, i)) }
+    for len(out) < codesig_off { bytes_push(out, 0) }
+
+    # Append Ad-Hoc LC_CODE_SIGNATURE (execSegFlags = 0 for MH_DYLIB!)
+    push_u32_be(out, 0xFADE0CC0)
+    push_u32_be(out, codesig_sz)
+    push_u32_be(out, 1)
+    push_u32_be(out, 0)
+    push_u32_be(out, 20)
+
+    push_u32_be(out, 0xFADE0C02)
+    push_u32_be(out, cd_len)
+    push_u32_be(out, 0x00020400)
+    push_u32_be(out, 0x00020002)
+    push_u32_be(out, cd_hash_off)
+    push_u32_be(out, cd_hdr_sz)
+    push_u32_be(out, 0)
+    push_u32_be(out, n_code_slots)
+    push_u32_be(out, codesig_off)
+    bytes_push(out, 32)
+    bytes_push(out, 2)
+    bytes_push(out, 0)
+    bytes_push(out, 12)
+    push_u32_be(out, 0)
+    push_u32_be(out, 0)
+    push_u32_be(out, 0)
+    push_u32_be(out, 0)
+    push_u64_be(out, 0)
+    push_u64_be(out, 0)
+    push_u64_be(out, text_seg_size)
+    push_u64_be(out, 0)
+
+    ident = "sparlib"
+    for k in 0..len(ident) { bytes_push(out, str_byte(ident, k)) }
+    bytes_push(out, 0)
+
+    sha_k = ints_new(64)
+    sha_w = ints_new(64)
+    sha256_fill_k(sha_k)
+    for slot in 0..n_code_slots {
+        p_off = slot * 4096
+        p_len = codesig_off - p_off
+        if p_len > 4096 { p_len = 4096 }
+        sha256_append_slice(out, p_off, p_len, sha_k, sha_w, out)
+    }
+}

@@ -1,0 +1,3284 @@
+# std/infer_kernels.spar — Zero-C quantized LLM & LoRA inference kernels
+# Import with: `use std/infer_kernels allow alloc`
+# All inner compute kernels (`*_into`, `infer_f16_to_f64`, `infer_silu`, `infer_argmax`,
+# `infer_sample_top_k`) are `pure fn` (0 allow) and safe inside `parallel {}` & `--sandbox`.
+
+allow alloc
+
+use std/math
+use std/crypto allow alloc
+
+# Little-endian unsigned 16-bit loader (pure, bounds-checked by bytes_get)
+pure fn infer_le16(b: bytes, off: int) int {
+    return bytes_get(b, off) | (bytes_get(b, off + 1) << 8)
+}
+
+# Exact IEEE-754 binary16 (u16 bits) -> IEEE-754 binary64 conversion (pure, 0 allow, O(1) 0-loop).
+# Bit-exact across all 65,536 u16 values (+/-0.0, subnormals, normals, +/-Inf, NaN) across all ISAs.
+pure fn infer_f16_to_f64(bits16: int) float {
+    h = bits16 & 0xFFFF
+    sign = (h >> 15) & 1
+    exp = (h >> 10) & 0x1F
+    mant = h & 0x3FF
+    if exp == 0 {
+        if mant == 0 {
+            if sign == 1 { return -0.0 }
+            return 0.0
+        }
+        # Subnormal: (-1)^sign * mant * 2^-24
+        v = (mant as float) * 0.000000059604644775390625
+        if sign == 1 { return -v }
+        return v
+    }
+    if exp == 31 {
+        if mant != 0 { return math_nan() }
+        if sign == 1 { return -math_inf() }
+        return math_inf()
+    }
+    # Normal: (-1)^sign * (1024 | mant) * 2^(exp - 25) via exact 5-bit power-of-2 ladder (0 loops, 0 ULP, 0 .rodata!)
+    u = exp - 1
+    sc_p = 0.000000059604644775390625
+    if (u & 1) != 0 { sc_p = sc_p * 2.0 }
+    if (u & 2) != 0 { sc_p = sc_p * 4.0 }
+    if (u & 4) != 0 { sc_p = sc_p * 16.0 }
+    if (u & 8) != 0 { sc_p = sc_p * 256.0 }
+    if (u & 16) != 0 { sc_p = sc_p * 65536.0 }
+    res = ((1024 | mant) as float) * sc_p
+    if sign == 1 { return -res }
+    return res
+}
+
+# Quantize `n` floats (`n > 0`, `n % 32 == 0`) from `x[x_off .. x_off + n)` into
+# contiguous signed int8 blocks in `out_q` (length >= n) and per-block f64 scales in `out_scales` (len >= n/32).
+# Returns number of 32-element blocks written, or -1 on invalid dimensions / NaN / Inf.
+pure fn infer_quantize_q8_0_into(x: [float], x_off: int, n: int, out_q: bytes, out_scales: [float]) int {
+    if (n <= 0 or (n & 31) != 0) or x_off < 0 { return -1 }
+    if (n > len(x) or x_off > (len(x) - n)) or len(out_q) < n { return -1 }
+    nblocks = n >> 5
+    if len(out_scales) < nblocks { return -1 }
+    for b in 0..nblocks {
+        base = x_off + (b << 5)
+        qbase = b << 5
+        amax = 0.0
+        for i in 0..32 {
+            v = x[base + i]
+            if not math_is_finite(v) { return -1 }
+            av = math_abs(v)
+            if av > amax { amax = av }
+        }
+        sc = amax / 127.0
+        inv = 0.0
+        if amax > 0.0 { inv = 127.0 / amax }
+        if (amax == 0.0 or sc == 0.0) or (not math_is_finite(inv)) {
+            out_scales[b] = 0.0
+            for i in 0..32 { bytes_set(out_q, qbase + i, 0) }
+        } else {
+            out_scales[b] = sc
+            for i in 0..32 {
+                qv = math_round(x[base + i] * inv) as int
+                if qv > 127 { qv = 127 }
+                elif qv < -127 { qv = -127 }
+                bytes_set(out_q, qbase + i, qv & 0xFF)
+            }
+        }
+    }
+    return nblocks
+}
+
+# GGML Q8_0 (34 B/32 weights: 2B f16 scale + 32B signed int8) matrix-vector multiply into `out[0..rows)`.
+# Uses hardware NEON/SSE2 `bytes_dot_i8` (100% cross-ISA bit-exact integer dot products!).
+# Returns 0 on success, -1 on invalid dimensions or truncated buffers.
+pure fn infer_matvec_q8_0_into(w_q8: bytes, w_off: int, x_q8: bytes, x_scales: [float], rows: int, cols: int, out: [float]) int {
+    if ((rows <= 0 or cols <= 0) or (cols & 31) != 0) or w_off < 0 { return -1 }
+    nblocks = cols >> 5
+    if (len(x_q8) < cols or len(x_scales) < nblocks) or (len(out) < rows or w_off > len(w_q8)) { return -1 }
+    avail = len(w_q8) - w_off
+    if nblocks > (avail / 34) { return -1 }
+    row_bytes = nblocks * 34
+    if rows > (avail / row_bytes) { return -1 }
+    for r in 0..rows {
+        rbase = w_off + (r * row_bytes)
+        acc = 0.0
+        for b in 0..nblocks {
+            boff = rbase + (b * 34)
+            h = bytes_get(w_q8, boff) | (bytes_get(w_q8, boff + 1) << 8)
+            exp = (h >> 10) & 31
+            w_sc = 0.0
+            if exp != 0 and exp != 31 {
+                u = exp - 1
+                sc_p = 0.000000059604644775390625
+                if (u & 1) != 0 { sc_p = sc_p * 2.0 }
+                if (u & 2) != 0 { sc_p = sc_p * 4.0 }
+                if (u & 4) != 0 { sc_p = sc_p * 16.0 }
+                if (u & 8) != 0 { sc_p = sc_p * 256.0 }
+                if (u & 16) != 0 { sc_p = sc_p * 65536.0 }
+                w_sc = ((1024 | (h & 1023)) as float) * sc_p
+                if (h & 0x8000) != 0 { w_sc = -w_sc }
+            } else {
+                w_sc = infer_f16_to_f64(h)
+            }
+            dot_i = bytes_dot_i8(w_q8, boff + 2, x_q8, b << 5, 32)
+            acc = acc + ((w_sc * x_scales[b]) * (dot_i as float))
+        }
+        out[r] = acc
+    }
+    return 0
+}
+
+# Helper: extract 6-bit scale and min for sub-block j (0..7) from GGML Q4_K `scales[12]` at `soff`.
+pure fn _q4k_scale_min(b: bytes, soff: int, j: int, is_min: int) int {
+    if j < 4 {
+        if is_min == 0 { return bytes_get(b, soff + j) & 63 }
+        return bytes_get(b, soff + 4 + j) & 63
+    }
+    if is_min == 0 {
+        return (bytes_get(b, soff + 4 + j) & 15) | ((bytes_get(b, soff + (j - 4)) >> 6) << 4)
+    }
+    return (bytes_get(b, soff + 4 + j) >> 4) | ((bytes_get(b, soff + j) >> 6) << 4)
+}
+
+# GGML Q4_K (144 B per 256 weights: f16 d, f16 dmin, 12B packed 6-bit scales/mins, 128B 4-bit nibbles)
+# matrix-vector multiply into `out[0..rows)` using hardware NEON/SSE2 `bytes_dot_q4_k_f64`.
+# Returns 0 on success, -1 on invalid dimensions/bounds.
+pure fn infer_matvec_q4_k_into(w_q4k: bytes, w_off: int, x: [float], rows: int, cols: int, out: [float]) int {
+    if ((rows <= 0 or cols <= 0) or (cols & 255) != 0) or w_off < 0 { return -1 }
+    nblocks = cols >> 8
+    if (len(x) < cols or len(out) < rows) or w_off > len(w_q4k) { return -1 }
+    avail = len(w_q4k) - w_off
+    if nblocks > (avail / 144) { return -1 }
+    row_bytes = nblocks * 144
+    if rows > (avail / row_bytes) { return -1 }
+    for r in 0..rows {
+        rbase = w_off + (r * row_bytes)
+        out[r] = bytes_dot_q4_k_f64(w_q4k, rbase, x, nblocks)
+    }
+    return 0
+}
+
+# RMSNorm in-place / into `out`: out[i] = (x[i] / sqrt(mean(x^2) + eps)) * w[i]
+pure fn infer_rmsnorm_into(x: [float], w: [float], n: int, eps: float, out: [float]) int {
+    if (n <= 0 or (len(x) < n or len(w) < n)) or len(out) < n { return -1 }
+    if (not math_is_finite(eps)) or eps <= 0.0 { return -1 }
+    # Pass 1: validate all x[i] and w[i] before mutating out (aliasing-safe) and track max-abs
+    amax = 0.0
+    for i in 0..n {
+        v = x[i]
+        wi = w[i]
+        if (not math_is_finite(v)) or (not math_is_finite(wi)) { return -1 }
+        av = math_abs(v)
+        if av > amax { amax = av }
+    }
+    if amax > 1e150 {
+        # Overflow-safe scaled RMSNorm for very large finite magnitudes
+        ss = 0.0
+        for i in 0..n {
+            s = x[i] / amax
+            ss = ss + (s * s)
+        }
+        e_sc = eps / amax
+        e_sc = e_sc / amax
+        rms = amax * math_sqrt((ss / (n as float)) + e_sc)
+        if (not math_is_finite(rms)) or rms <= 0.0 { return -1 }
+        for i in 0..n {
+            out[i] = (x[i] / rms) * w[i]
+        }
+        return 0
+    }
+    ss = 0.0
+    for i in 0..n {
+        v = x[i]
+        ss = ss + (v * v)
+    }
+    if not math_is_finite(ss) { return -1 }
+    inv = 1.0 / math_sqrt((ss / (n as float)) + eps)
+    if not math_is_finite(inv) { return -1 }
+    for i in 0..n {
+        out[i] = (x[i] * inv) * w[i]
+    }
+    return 0
+}
+
+# Overflow-safe SiLU activation: x / (1 + exp(-x))
+pure fn infer_silu(x: float) float {
+    if not math_is_finite(x) { return math_nan() }
+    if x < -80.0 { return 0.0 }
+    if x > 80.0 { return x }
+    return x / (1.0 + math_exp(-x))
+}
+
+# SwiGLU elementwise fusion: out[i] = silu(gate[i]) * up[i]
+pure fn infer_swiglu_into(gate: [float], up: [float], n: int, out: [float]) int {
+    if (n <= 0 or (len(gate) < n or len(up) < n)) or len(out) < n { return -1 }
+    for i in 0..n {
+        g = gate[i]
+        u = up[i]
+        if (not math_is_finite(g)) or (not math_is_finite(u)) { return -1 }
+        out[i] = infer_silu(g) * u
+    }
+    return 0
+}
+
+# Rotary Position Embedding (RoPE) in-place on `vec[off .. off + head_dim)` (head_dim > 0, even).
+pure fn infer_rope_apply_into(vec: [float], off: int, head_dim: int, pos: int, theta: float) int {
+    if ((head_dim <= 0 or (head_dim & 1) != 0) or off < 0) or (head_dim > len(vec) or off > (len(vec) - head_dim)) { return -1 }
+    if (not math_is_finite(theta)) or theta <= 0.0 { return -1 }
+    half = head_dim >> 1
+    fpos = pos as float
+    fhd = head_dim as float
+    for i in 0..half {
+        freq = 1.0 / math_pow(theta, ((2 * i) as float) / fhd)
+        ang = fpos * freq
+        c = math_cos(ang)
+        s = math_sin(ang)
+        idx = off + (2 * i)
+        x0 = vec[idx]
+        x1 = vec[idx + 1]
+        vec[idx] = (x0 * c) - (x1 * s)
+        vec[idx + 1] = (x0 * s) + (x1 * c)
+    }
+    return 0
+}
+
+# Numerically stable max-shifted Softmax into `out[0..n)`. Fail-closed (-1) on NaN/Inf/empty.
+pure fn infer_softmax_into(logits: [float], n: int, out: [float]) int {
+    if (n <= 0 or len(logits) < n) or len(out) < n { return -1 }
+    mx = logits[0]
+    if not math_is_finite(mx) { return -1 }
+    for i in 1..n {
+        v = logits[i]
+        if not math_is_finite(v) { return -1 }
+        if v > mx { mx = v }
+    }
+    sum_e = 0.0
+    for i in 0..n {
+        d = logits[i] - mx
+        e = 0.0
+        if d > -700.0 { e = math_exp(d) }
+        out[i] = e
+        sum_e = sum_e + e
+    }
+    if sum_e <= 0.0 or (not math_is_finite(sum_e)) { return -1 }
+    inv = 1.0 / sum_e
+    for i in 0..n {
+        out[i] = out[i] * inv
+    }
+    return 0
+}
+
+# Zero-copy Low-Rank Adapter (LoRA) Q8_0 delta accumulation supporting ANY `rank > 0` (incl. 4, 8, 16, 32...)
+# and rectangular `(in_dim, out_dim)` projections (e.g. GQA `k_proj`/`v_proj`) at arbitrary packed byte offsets:
+#   out[r] += (alpha / rank) * (B_q8 * (A_q8 * x_q8))[r]
+# Q8_0 Row Padding Layout (exact for `rank % 32 != 0`):
+#   - `r_blocks = (rank + 31) >> 5`, `r_padded = r_blocks << 5`
+#   - `a_q8` at `a_off`: `rank` rows x `(in_dim >> 5) * 34` bytes (`in_dim > 0`, `in_dim % 32 == 0`)
+#   - `b_q8` at `b_off`: `out_dim` rows x `r_blocks * 34` bytes (final block zero-pads elements `rank..r_padded-1` to 0)
+#   - Caller scratch: `len(tmp_h) >= rank`, `len(tmp_q8) >= r_padded`, `len(tmp_scales) >= r_blocks`, `len(out) >= out_dim`
+pure fn infer_lora_apply_q8_at(a_q8: bytes, a_off: int, b_q8: bytes, b_off: int, x_q8: bytes, x_scales: [float], in_dim: int, out_dim: int, rank: int, alpha: float, tmp_h: [float], tmp_q8: bytes, tmp_scales: [float], out: [float]) int {
+    if ((in_dim <= 0 or out_dim <= 0) or (rank <= 0 or (in_dim & 31) != 0)) { return -1 }
+    if ((a_off < 0 or b_off < 0) or (not math_is_finite(alpha))) or len(out) < out_dim { return -1 }
+    r_blocks = (rank + 31) >> 5
+    r_padded = r_blocks << 5
+    if (len(tmp_h) < rank or len(tmp_q8) < r_padded) or len(tmp_scales) < r_blocks { return -1 }
+    if b_off > len(b_q8) { return -1 }
+    b_avail = len(b_q8) - b_off
+    if r_blocks > (b_avail / 34) { return -1 }
+    row_bytes = r_blocks * 34
+    if out_dim > (b_avail / row_bytes) { return -1 }
+    rc1 = infer_matvec_q8_0_into(a_q8, a_off, x_q8, x_scales, rank, in_dim, tmp_h)
+    if rc1 != 0 { return -1 }
+    # Quantize tmp_h[0..rank) into tmp_q8[0..r_padded) with zero-padded tail for rank % 32 != 0
+    full_n = (rank >> 5) << 5
+    if full_n > 0 {
+        nb = infer_quantize_q8_0_into(tmp_h, 0, full_n, tmp_q8, tmp_scales)
+        if nb < 0 { return -1 }
+    }
+    rem = rank - full_n
+    if rem > 0 {
+        last_b = rank >> 5
+        amax = 0.0
+        for i in 0..rem {
+            v = tmp_h[full_n + i]
+            if not math_is_finite(v) { return -1 }
+            av = math_abs(v)
+            if av > amax { amax = av }
+        }
+        sc = amax / 127.0
+        inv = 0.0
+        if amax > 0.0 { inv = 127.0 / amax }
+        if (amax == 0.0 or sc == 0.0) or (not math_is_finite(inv)) {
+            tmp_scales[last_b] = 0.0
+            for i in 0..32 { bytes_set(tmp_q8, full_n + i, 0) }
+        } else {
+            tmp_scales[last_b] = sc
+            for i in 0..rem {
+                qv = math_round(tmp_h[full_n + i] * inv) as int
+                if qv > 127 { qv = 127 }
+                elif qv < -127 { qv = -127 }
+                bytes_set(tmp_q8, full_n + i, qv & 0xFF)
+            }
+            for i in rem..32 { bytes_set(tmp_q8, full_n + i, 0) }
+        }
+    }
+    scale = alpha / (rank as float)
+    for r in 0..out_dim {
+        rbase = b_off + (r * row_bytes)
+        acc = 0.0
+        for b in 0..r_blocks {
+            boff = rbase + (b * 34)
+            w_sc = infer_f16_to_f64(infer_le16(b_q8, boff))
+            dot_i = bytes_dot_i8(b_q8, boff + 2, tmp_q8, b << 5, 32)
+            acc = acc + ((w_sc * tmp_scales[b]) * (dot_i as float))
+        }
+        out[r] = out[r] + (scale * acc)
+    }
+    return 0
+}
+
+# Square convenience wrapper for LoRA Q8_0 delta at offsets 0 (supports any `rank > 0`, incl. 4, 8, 16, 32...):
+#   out[r] += (alpha / rank) * (B_q8 * (A_q8 * x_q8))[r]
+pure fn infer_lora_apply_q8_into(a_q8: bytes, b_q8: bytes, x_q8: bytes, x_scales: [float], hidden: int, rank: int, alpha: float, tmp_h: [float], tmp_q8: bytes, tmp_scales: [float], out: [float]) int {
+    return infer_lora_apply_q8_at(a_q8, 0, b_q8, 0, x_q8, x_scales, hidden, hidden, rank, alpha, tmp_h, tmp_q8, tmp_scales, out)
+}
+
+# Deterministic argmax (lowest index wins ties); returns -1 on n <= 0 or any NaN/Inf.
+pure fn infer_argmax(logits: [float], n: int) int {
+    if n <= 0 or len(logits) < n { return -1 }
+    best_i = 0
+    best_v = logits[0]
+    if not math_is_finite(best_v) { return -1 }
+    for i in 1..n {
+        v = logits[i]
+        if not math_is_finite(v) { return -1 }
+        if v > best_v {
+            best_v = v
+            best_i = i
+        }
+    }
+    return best_i
+}
+
+# Deterministic overflow-safe uniform [0.0, 1.0) from 64-bit integer seed (bit-exact across all ISAs).
+pure fn _infer_seed_u01(seed: int) float {
+    s = (seed ^ 0x517CC1B727220A95) & 0x7FFFFFFF
+    s = ((s ^ (s >> 16)) * 0x45D9F3B) & 0x7FFFFFFF
+    s = ((s ^ (s >> 16)) * 0x45D9F3B) & 0x7FFFFFFF
+    s = s ^ (s >> 16)
+    s2 = (((seed >> 31) ^ 0x2545F491) & 0x7FFFFFFF) ^ s
+    s2 = ((s2 ^ (s2 >> 15)) * 0x2C1B3C6D) & 0x7FFFFFFF
+    s2 = s2 ^ (s2 >> 16)
+    u53 = ((s & 0x3FFFFFF) << 27) | (s2 & 0x7FFFFFF)
+    return (u53 as float) / 9007199254740992.0
+}
+
+# Deterministic top-k sampling with caller-provided scratch buffers (`len >= min(k, n)`).
+# If `temp <= 0.0` or `k == 1`, falls back to exact deterministic `infer_argmax`.
+# Tie-break: strictly descending insertion (`v > scratch_prob[pos - 1]`), so lowest token index wins ties.
+# Exact PRNG uniform `u01(seed)` in `[0.0, 1.0)` (all intermediate products masked `& 0x7FFFFFFF`, arithmetic `>>`):
+#   s  = (seed ^ 0x517CC1B727220A95) & 0x7FFFFFFF
+#   s  = ((s ^ (s >> 16)) * 0x45D9F3B) & 0x7FFFFFFF
+#   s  = ((s ^ (s >> 16)) * 0x45D9F3B) & 0x7FFFFFFF
+#   s  = s ^ (s >> 16)
+#   s2 = (((seed >> 31) ^ 0x2545F491) & 0x7FFFFFFF) ^ s
+#   s2 = ((s2 ^ (s2 >> 15)) * 0x2C1B3C6D) & 0x7FFFFFFF
+#   s2 = s2 ^ (s2 >> 16)
+#   u53 = ((s & 0x3FFFFFF) << 27) | (s2 & 0x7FFFFFF)
+#   u01 = (u53 as float) / 9007199254740992.0  (then selects first `i` with `cdf >= u01 * sum_p`)
+# Returns chosen token index in `0..n`, or -1 on invalid inputs (`n <= 0`, `k <= 0`, non-finite `temp`/logits).
+pure fn infer_sample_top_k(logits: [float], n: int, k: int, temp: float, seed: int, scratch_idx: [int], scratch_prob: [float]) int {
+    if ((n <= 0 or k <= 0) or len(logits) < n) or (not math_is_finite(temp)) { return -1 }
+    if temp <= 0.0 or k == 1 { return infer_argmax(logits, n) }
+    kk = k
+    if kk > n { kk = n }
+    if len(scratch_idx) < kk or len(scratch_prob) < kk { return -1 }
+    # Maintain top-kk descending by insertion (deterministic tie-break: lower index wins)
+    filled = 0
+    for i in 0..n {
+        v = logits[i]
+        if not math_is_finite(v) { return -1 }
+        if filled < kk or v > scratch_prob[filled - 1] {
+            pos = filled
+            if pos == kk { pos = kk - 1 }
+            else { filled += 1 }
+            for pos > 0 and v > scratch_prob[pos - 1] {
+                scratch_prob[pos] = scratch_prob[pos - 1]
+                scratch_idx[pos] = scratch_idx[pos - 1]
+                pos -= 1
+            }
+            scratch_prob[pos] = v
+            scratch_idx[pos] = i
+        }
+    }
+    mx = scratch_prob[0]
+    sum_p = 0.0
+    for i in 0..kk {
+        d = (scratch_prob[i] - mx) / temp
+        p = 0.0
+        if d > -700.0 { p = math_exp(d) }
+        scratch_prob[i] = p
+        sum_p = sum_p + p
+    }
+    if sum_p <= 0.0 or (not math_is_finite(sum_p)) { return scratch_idx[0] }
+    u = _infer_seed_u01(seed) * sum_p
+    cdf = 0.0
+    for i in 0..kk {
+        cdf = cdf + scratch_prob[i]
+        if u <= cdf { return scratch_idx[i] }
+    }
+    return scratch_idx[kk - 1]
+}
+
+# Allocate zero-initialized [float] of length `n` (allow alloc)
+fn infer_zeros_f64(n: int)[float] {
+    out: [float] = seq_new(n)
+    for _ in 0..n { push(out, 0.0) }
+    return out
+}
+
+# Convenience allocating wrapper for Q8_0 matvec: quantizes `x` and returns `out[0..rows)`.
+fn infer_matvec_q8_0(w_q8: bytes, x: [float], rows: int, cols: int)[float] ! str {
+    if (rows <= 0 or cols <= 0) or (cols & 31) != 0 {
+        fail "infer_matvec_q8_0: invalid dims (cols must be positive multiple of 32)"
+    }
+    if len(x) < cols {
+        fail "infer_matvec_q8_0: input vector shorter than cols"
+    }
+    nblocks = cols >> 5
+    if nblocks > (len(w_q8) / 34) {
+        fail "infer_matvec_q8_0: weight buffer size mismatch"
+    }
+    row_bytes = nblocks * 34
+    if rows > (len(w_q8) / row_bytes) {
+        fail "infer_matvec_q8_0: weight buffer size mismatch"
+    }
+    xq = bytes_zeroed(cols)
+    xsc = infer_zeros_f64(nblocks)
+    nb = infer_quantize_q8_0_into(x, 0, cols, xq, xsc)
+    if nb < 0 {
+        fail "infer_matvec_q8_0: input vector invalid or non-finite"
+    }
+    out = infer_zeros_f64(rows)
+    rc = infer_matvec_q8_0_into(w_q8, 0, xq, xsc, rows, cols, out)
+    if rc != 0 {
+        fail "infer_matvec_q8_0: weight buffer size mismatch"
+    }
+    return out
+}
+
+# Convenience allocating wrapper for Q4_K matvec: returns `out[0..rows)`.
+fn infer_matvec_q4_k(w_q4k: bytes, x: [float], rows: int, cols: int)[float] ! str {
+    if (rows <= 0 or cols <= 0) or (cols & 255) != 0 {
+        fail "infer_matvec_q4_k: invalid dims (cols must be positive multiple of 256)"
+    }
+    if len(x) < cols {
+        fail "infer_matvec_q4_k: input vector shorter than cols"
+    }
+    nblocks = cols >> 8
+    if nblocks > (len(w_q4k) / 144) {
+        fail "infer_matvec_q4_k: weight/input buffer size mismatch"
+    }
+    row_bytes = nblocks * 144
+    if rows > (len(w_q4k) / row_bytes) {
+        fail "infer_matvec_q4_k: weight/input buffer size mismatch"
+    }
+    out = infer_zeros_f64(rows)
+    rc = infer_matvec_q4_k_into(w_q4k, 0, x, rows, cols, out)
+    if rc != 0 {
+        fail "infer_matvec_q4_k: weight/input buffer size mismatch"
+    }
+    return out
+}
+
+# Helper: append 64-bit little-endian integer into bytes buffer
+fn _infer_push_le64(dst: bytes, v: int) {
+    for sh in 0..8 {
+        bytes_push(dst, (v >> (sh * 8)) & 0xFF)
+    }
+}
+
+# Deterministic SHA-256 inference receipt commitment (32-byte digest):
+#   SHA256("SPAR-INFER-V1\0" || model_hash32 || lora_hash32 || le64(len(prompt)) || prompt || le64(len(tokens)) || le64(tok_i)...)
+fn infer_commit_receipt(model_hash32: bytes, lora_hash32: bytes, prompt_bytes: bytes, token_ids: [int]) bytes ! str {
+    if len(model_hash32) != 32 or len(lora_hash32) != 32 {
+        fail "infer_commit_receipt: model_hash32 and lora_hash32 must be 32 bytes"
+    }
+    plen = len(prompt_bytes)
+    tlen = len(token_ids)
+    buf = bytes_new(128 + plen + (tlen * 8))
+    bytes_push_str(buf, "SPAR-INFER-V1")
+    bytes_push(buf, 0)
+    bytes_copy_slice(buf, model_hash32, 0, 32)
+    bytes_copy_slice(buf, lora_hash32, 0, 32)
+    _infer_push_le64(buf, plen)
+    if plen > 0 { bytes_copy_slice(buf, prompt_bytes, 0, plen) }
+    _infer_push_le64(buf, tlen)
+    for i in 0..tlen {
+        _infer_push_le64(buf, token_ids[i])
+    }
+    return sha256_bytes(buf)
+}
+
+# =============================================================================
+# Wave 10B — CPU-First Edge/IoT/Local Inference Kernels (0 GPU Dependency!)
+#   1. BitNet 1.58-bit Ternary (TQ1_58): 10 B/32 weights, 0-mul inner loop
+#   2. Multi-core `par for` row-sharded quantized matvec (TQ1_58 / Q8_0 / Q4_K)
+#   3. Quantized int8 Paged KV-Cache (InferPagedKvQ8): 8x RAM savings + O(1) prefix sharing
+#   4. Tiled FlashAttention-style online-softmax attention (O(1) working memory, GQA)
+# =============================================================================
+
+# Pure IEEE-754 binary64 -> binary16 (u16 bits) encoder (handles +/-0.0, subnormal, normal, +/-Inf, NaN).
+# Matches `sparow_f16_to_bits` bit-for-bit across all boundary values (>= 65520.0 -> +/-Inf 0x7C00).
+pure fn infer_f64_to_f16_bits(v: float) int {
+    if math_is_nan(v) { return 0x7E00 }
+    if v == 0.0 {
+        if (1.0 / v) < 0.0 { return 0x8000 }
+        return 0
+    }
+    sign = 0
+    av = v
+    if av < 0.0 {
+        sign = 0x8000
+        av = 0.0 - av
+    }
+    if (not math_is_finite(av)) or av >= 65520.0 { return sign | 0x7C00 }
+    if av >= 65504.0 { return sign | 0x7BFF }
+    # Subnormal range: < 2^-14 (~6.103515625e-5)
+    if av < 0.00006103515625 {
+        mant = ((av * 16777216.0) + 0.5) as int
+        if mant <= 0 { return sign }
+        if mant >= 1024 { return sign | 0x0400 }
+        return sign | mant
+    }
+    # Normalize av into [1.0, 2.0)
+    exp = 15
+    nv = av
+    for nv >= 2.0 and exp < 30 {
+        nv = nv * 0.5
+        exp += 1
+    }
+    for nv < 1.0 and exp > 1 {
+        nv = nv * 2.0
+        exp -= 1
+    }
+    frac = (((nv - 1.0) * 1024.0) + 0.5) as int
+    if frac >= 1024 {
+        frac = 0
+        exp += 1
+        if exp >= 31 { return sign | 0x7C00 }
+    }
+    return sign | ((exp << 10) | (frac & 0x3FF))
+}
+
+# BitNet 1.58-bit Ternary (TQ1_58) AbsMean quantizer: 10 B per 32 weights (2B f16 scale + 8B 2-bit trits).
+# Encoding per 2-bit trit: 00 = 0, 01 = +1, 10 = -1, 11 = 0 (fail-safe).
+# Atomic pre-validation rejects NaN/Inf or f16-overflowing scales before mutating `out_tq`.
+# Returns 0 on success, -1 on invalid dimensions / non-finite values / truncated output buffer.
+pure fn infer_quantize_tq158_into(w_f64: [float], rows: int, cols: int, out_tq: bytes) int {
+    if ((rows <= 0 or cols <= 0) or (cols & 31) != 0) { return -1 }
+    max_i64 = 9223372036854775807
+    if rows > (max_i64 / cols) { return -1 }
+    if len(w_f64) < (rows * cols) { return -1 }
+    nblocks = cols >> 5
+    row_bytes = nblocks * 10
+    if rows > (len(out_tq) / row_bytes) { return -1 }
+
+    # Pass 1: atomic validation (no NaN/Inf or f16 overflow)
+    for r in 0..rows {
+        rbase = r * cols
+        for b in 0..nblocks {
+            cbase = rbase + (b << 5)
+            asum0 = 0.0
+            for j in 0..32 {
+                v0 = w_f64[cbase + j]
+                if not math_is_finite(v0) { return -1 }
+                av0 = v0
+                if av0 < 0.0 { av0 = 0.0 - av0 }
+                asum0 = asum0 + av0
+            }
+            sc0 = asum0 * 0.03125
+            if (not math_is_finite(sc0)) or (infer_f64_to_f16_bits(sc0) & 0x7C00) == 0x7C00 { return -1 }
+        }
+    }
+
+    # Pass 2: quantize and pack 4 trits per byte
+    for r in 0..rows {
+        rbase = r * cols
+        obase = r * row_bytes
+        for b in 0..nblocks {
+            cbase = rbase + (b << 5)
+            boff = obase + (b * 10)
+            asum = 0.0
+            for j in 0..32 {
+                v = w_f64[cbase + j]
+                av = v
+                if av < 0.0 { av = 0.0 - av }
+                asum = asum + av
+            }
+            sc_bits = infer_f64_to_f16_bits(asum * 0.03125)
+            sc_q = infer_f16_to_f64(sc_bits)
+            half_sc = sc_q * 0.5
+            bytes_set(out_tq, boff, sc_bits & 255)
+            bytes_set(out_tq, boff + 1, (sc_bits >> 8) & 255)
+            qoff = boff + 2
+            for k in 0..8 {
+                cb = cbase + (k << 2)
+                pk = 0
+                if sc_q > 0.0 {
+                    v0 = w_f64[cb]
+                    if v0 >= half_sc { pk = pk | 1 }
+                    elif v0 <= (0.0 - half_sc) { pk = pk | 2 }
+                    v1 = w_f64[cb + 1]
+                    if v1 >= half_sc { pk = pk | 4 }
+                    elif v1 <= (0.0 - half_sc) { pk = pk | 8 }
+                    v2 = w_f64[cb + 2]
+                    if v2 >= half_sc { pk = pk | 16 }
+                    elif v2 <= (0.0 - half_sc) { pk = pk | 32 }
+                    v3 = w_f64[cb + 3]
+                    if v3 >= half_sc { pk = pk | 64 }
+                    elif v3 <= (0.0 - half_sc) { pk = pk | 128 }
+                }
+                bytes_set(out_tq, qoff + k, pk)
+            }
+        }
+    }
+    return 0
+}
+
+# Pure inner row kernel for TQ1_58: branchless 2-bit trit decode `(t & 1) - (t >> 1)` -> {0, +1, -1, 0}
+# (0 branch mispredictions per weight; reserved trit 11 cleanly maps to 1 - 1 = 0; inline O(1) f16 decode).
+pure fn _infer_tq158_row(w_tq: bytes, rbase: int, x: [float], nblocks: int) float {
+    acc = 0.0
+    for b in 0..nblocks {
+        boff = rbase + (b * 10)
+        h = bytes_get(w_tq, boff) | (bytes_get(w_tq, boff + 1) << 8)
+        exp = (h >> 10) & 31
+        sc = 0.0
+        if exp != 0 and exp != 31 {
+            u = exp - 1
+            sc_p = 0.000000059604644775390625
+            if (u & 1) != 0 { sc_p = sc_p * 2.0 }
+            if (u & 2) != 0 { sc_p = sc_p * 4.0 }
+            if (u & 4) != 0 { sc_p = sc_p * 16.0 }
+            if (u & 8) != 0 { sc_p = sc_p * 256.0 }
+            if (u & 16) != 0 { sc_p = sc_p * 65536.0 }
+            sc = ((1024 | (h & 1023)) as float) * sc_p
+            if (h & 0x8000) != 0 { sc = -sc }
+        } else {
+            sc = infer_f16_to_f64(h)
+        }
+        qoff = boff + 2
+        xbase = b << 5
+        blk0 = 0.0
+        blk1 = 0.0
+        for k in 0..8 {
+            pk = bytes_get(w_tq, qoff + k)
+            xb = xbase + (k << 2)
+            s0 = (pk & 1) - ((pk >> 1) & 1)
+            s1 = ((pk >> 2) & 1) - ((pk >> 3) & 1)
+            s2 = ((pk >> 4) & 1) - ((pk >> 5) & 1)
+            s3 = ((pk >> 6) & 1) - ((pk >> 7) & 1)
+            blk0 = blk0 + (((s0 as float) * x[xb]) + ((s1 as float) * x[xb + 1]))
+            blk1 = blk1 + (((s2 as float) * x[xb + 2]) + ((s3 as float) * x[xb + 3]))
+        }
+        acc = acc + ((blk0 + blk1) * sc)
+    }
+    return acc
+}
+
+# T-MAC 4-trit LUT builder for BitNet 1.58-bit TQ1_58 (`0 allow`, `0` heap allocs, aliasing-safe!).
+# Precomputes all 256 possible 4-trit byte sums for every 4-element group of `x[0..cols)`.
+# Required `len(lut) >= (cols >> 2) * 256` (= `cols * 64` floats). Reserved trit `11` maps to `0.0`.
+# Reverse group iteration makes `lut == x` in-place calls 100% safe (H1); atomic pre-validation rejects
+# NaN, Inf, and 4-element group sum overflow BEFORE mutating `lut` (H2).
+# Amortizes across Q/K/V or Gate/Up projections sharing `x`! Returns 0 on success, -1 on invalid dims/NaN/Inf/overflow.
+pure fn infer_tq158_build_lut_into(x: [float], cols: int, lut: [float]) int {
+    if (cols <= 0 or (cols & 31) != 0) or len(x) < cols { return -1 }
+    max_i64 = 9223372036854775807
+    if cols > (max_i64 / 64) { return -1 }
+    need = cols * 64
+    if len(lut) < need { return -1 }
+    ngroups = cols >> 2
+    # Atomic finiteness & 4-element worst-case sum overflow validation before mutating lut (H2)
+    for g0 in 0..ngroups {
+        xb0 = g0 << 2
+        a0 = math_abs(x[xb0])
+        a1 = math_abs(x[xb0 + 1])
+        a2 = math_abs(x[xb0 + 2])
+        a3 = math_abs(x[xb0 + 3])
+        if not math_is_finite(((a3 + a2) + a1) + a0) { return -1 }
+    }
+    # Reverse group order guarantees 256*g > 4*g + 3 for all g >= 1 -> 100% safe even when lut aliases x (H1)
+    g = ngroups - 1
+    for g >= 0 {
+        xb = g << 2
+        x0 = x[xb]
+        x1 = x[xb + 1]
+        x2 = x[xb + 2]
+        x3 = x[xb + 3]
+        gbase = g << 8
+        for t3 in 0..4 {
+            v3 = 0.0
+            if t3 == 1 { v3 = x3 }
+            elif t3 == 2 { v3 = 0.0 - x3 }
+            b3 = gbase + (t3 << 6)
+            for t2 in 0..4 {
+                v23 = v3
+                if t2 == 1 { v23 = v3 + x2 }
+                elif t2 == 2 { v23 = v3 - x2 }
+                b2 = b3 + (t2 << 4)
+                for t1 in 0..4 {
+                    v123 = v23
+                    if t1 == 1 { v123 = v23 + x1 }
+                    elif t1 == 2 { v123 = v23 - x1 }
+                    b1 = b2 + (t1 << 2)
+                    lut[b1] = v123
+                    lut[b1 + 1] = v123 + x0
+                    lut[b1 + 2] = v123 - x0
+                    lut[b1 + 3] = v123
+                }
+            }
+        }
+        g -= 1
+    }
+    return 0
+}
+
+# Pure T-MAC single-row BitNet 1.58-bit TQ1_58 kernel: 8 table lookups + 7 adds + 1 scale mul per 32 weights!
+# Zero branches, zero shifts, zero int->float casts, zero per-weight multiplies.
+pure fn _infer_tq158_lut_row(w_tq: bytes, rbase: int, lut: [float], nblocks: int) float {
+    acc = 0.0
+    for b in 0..nblocks {
+        boff = rbase + (b * 10)
+        h = bytes_get(w_tq, boff) | (bytes_get(w_tq, boff + 1) << 8)
+        exp = (h >> 10) & 31
+        sc = 0.0
+        if exp != 0 and exp != 31 {
+            u = exp - 1
+            sc_p = 0.000000059604644775390625
+            if (u & 1) != 0 { sc_p = sc_p * 2.0 }
+            if (u & 2) != 0 { sc_p = sc_p * 4.0 }
+            if (u & 4) != 0 { sc_p = sc_p * 16.0 }
+            if (u & 8) != 0 { sc_p = sc_p * 256.0 }
+            if (u & 16) != 0 { sc_p = sc_p * 65536.0 }
+            sc = ((1024 | (h & 1023)) as float) * sc_p
+            if (h & 0x8000) != 0 { sc = -sc }
+        } else {
+            sc = infer_f16_to_f64(h)
+        }
+        qoff = boff + 2
+        gb = b << 11
+        s01 = lut[gb + bytes_get(w_tq, qoff)] + lut[gb + 256 + bytes_get(w_tq, qoff + 1)]
+        s23 = lut[gb + 512 + bytes_get(w_tq, qoff + 2)] + lut[gb + 768 + bytes_get(w_tq, qoff + 3)]
+        s45 = lut[gb + 1024 + bytes_get(w_tq, qoff + 4)] + lut[gb + 1280 + bytes_get(w_tq, qoff + 5)]
+        s67 = lut[gb + 1536 + bytes_get(w_tq, qoff + 6)] + lut[gb + 1792 + bytes_get(w_tq, qoff + 7)]
+        acc = acc + (((s01 + s23) + (s45 + s67)) * sc)
+    }
+    return acc
+}
+
+# Pure single-core T-MAC LUT BitNet 1.58-bit TQ1_58 matvec (`0 allow`, `0` heap allocs, 0 per-weight multiplies).
+# Precondition: `lut` built via `infer_tq158_build_lut_into(x, cols, lut)` (`len(lut) >= cols * 64`, all finite);
+# `w_tq` holds validated finite f16 block scales; `out` MUST NOT alias `lut`.
+# Matches `infer_matvec_tq158_into` within a few ULPs on general floats (exact on integers).
+pure fn infer_matvec_tq158_lut_into(w_tq: bytes, w_off: int, lut: [float], rows: int, cols: int, out: [float]) int {
+    if ((rows <= 0 or cols <= 0) or (cols & 31) != 0) or w_off < 0 { return -1 }
+    max_i64 = 9223372036854775807
+    if cols > (max_i64 / 64) { return -1 }
+    if (len(lut) < (cols * 64) or len(out) < rows) or w_off > len(w_tq) { return -1 }
+    nblocks = cols >> 5
+    avail = len(w_tq) - w_off
+    if nblocks > (avail / 10) { return -1 }
+    row_bytes = nblocks * 10
+    if rows > (avail / row_bytes) { return -1 }
+    for r in 0..rows {
+        out[r] = _infer_tq158_lut_row(w_tq, w_off + (r * row_bytes), lut, nblocks)
+    }
+    return 0
+}
+
+# Multi-core `par for` T-MAC LUT BitNet 1.58-bit TQ1_58 matvec (0 GPU dependency, 0 per-weight multiplies).
+# Precondition: `lut` built via `infer_tq158_build_lut_into(x, cols, lut)` (`len(lut) >= cols * 64`, all finite);
+# `w_tq` holds validated finite f16 block scales; `out` MUST NOT alias `lut` (data race under `par for`).
+fn infer_matvec_tq158_lut_par(w_tq: bytes, w_off: int, lut: [float], rows: int, cols: int, out: [float]) int {
+    if ((rows <= 0 or cols <= 0) or (cols & 31) != 0) or w_off < 0 { return -1 }
+    max_i64 = 9223372036854775807
+    if cols > (max_i64 / 64) { return -1 }
+    if (len(lut) < (cols * 64) or len(out) < rows) or w_off > len(w_tq) { return -1 }
+    nblocks = cols >> 5
+    avail = len(w_tq) - w_off
+    if nblocks > (avail / 10) { return -1 }
+    row_bytes = nblocks * 10
+    if rows > (avail / row_bytes) { return -1 }
+    if (rows < 64) or (rows <= (262144 / cols)) {
+        return infer_matvec_tq158_lut_into(w_tq, w_off, lut, rows, cols, out)
+    }
+    par for r in 0..rows {
+        out[r] = _infer_tq158_lut_row(w_tq, w_off + (r * row_bytes), lut, nblocks)
+    }
+    return 0
+}
+
+# Pure single-core BitNet 1.58-bit Ternary (TQ1_58) matrix-vector multiply into `out[0..rows)`.
+# 0 allow, 0 heap allocs, branchless 2-bit trit decode (for 0-mul peak throughput, use `infer_matvec_tq158_lut_into`).
+# Rejects non-finite `x[0..cols)` atomically before mutating `out` (M3). Precondition: `out` must not alias `x`.
+pure fn infer_matvec_tq158_into(w_tq: bytes, w_off: int, x: [float], rows: int, cols: int, out: [float]) int {
+    if ((rows <= 0 or cols <= 0) or (cols & 31) != 0) or w_off < 0 { return -1 }
+    nblocks = cols >> 5
+    if (len(x) < cols or len(out) < rows) or w_off > len(w_tq) { return -1 }
+    avail = len(w_tq) - w_off
+    if nblocks > (avail / 10) { return -1 }
+    row_bytes = nblocks * 10
+    if rows > (avail / row_bytes) { return -1 }
+    for c in 0..cols {
+        if not math_is_finite(x[c]) { return -1 }
+    }
+    for r in 0..rows {
+        out[r] = _infer_tq158_row(w_tq, w_off + (r * row_bytes), x, nblocks)
+    }
+    return 0
+}
+
+# Convenience allocating wrapper for BitNet 1.58-bit Ternary (TQ1_58) matvec.
+fn infer_matvec_tq158(w_tq: bytes, x: [float], rows: int, cols: int)[float] ! str {
+    if (rows <= 0 or cols <= 0) or (cols & 31) != 0 {
+        fail "infer_matvec_tq158: invalid dims (cols must be positive multiple of 32)"
+    }
+    if len(x) < cols {
+        fail "infer_matvec_tq158: input vector shorter than cols"
+    }
+    for c in 0..cols {
+        if not math_is_finite(x[c]) {
+            fail "infer_matvec_tq158: non-finite input element"
+        }
+    }
+    nblocks = cols >> 5
+    if nblocks > (len(w_tq) / 10) {
+        fail "infer_matvec_tq158: weight buffer size mismatch"
+    }
+    row_bytes = nblocks * 10
+    if rows > (len(w_tq) / row_bytes) {
+        fail "infer_matvec_tq158: weight buffer size mismatch"
+    }
+    out = infer_zeros_f64(rows)
+    rc = infer_matvec_tq158_into(w_tq, 0, x, rows, cols, out)
+    if rc != 0 {
+        fail "infer_matvec_tq158: weight buffer size mismatch"
+    }
+    return out
+}
+
+# Pure single-row Q8_0 helper for multi-core `par for` sharding
+pure fn _infer_q8_0_row(w_q8: bytes, rbase: int, x_q8: bytes, x_scales: [float], nblocks: int) float {
+    acc = 0.0
+    for b in 0..nblocks {
+        boff = rbase + (b * 34)
+        h = bytes_get(w_q8, boff) | (bytes_get(w_q8, boff + 1) << 8)
+        exp = (h >> 10) & 31
+        w_sc = 0.0
+        if exp != 0 and exp != 31 {
+            u = exp - 1
+            sc_p = 0.000000059604644775390625
+            if (u & 1) != 0 { sc_p = sc_p * 2.0 }
+            if (u & 2) != 0 { sc_p = sc_p * 4.0 }
+            if (u & 4) != 0 { sc_p = sc_p * 16.0 }
+            if (u & 8) != 0 { sc_p = sc_p * 256.0 }
+            if (u & 16) != 0 { sc_p = sc_p * 65536.0 }
+            w_sc = ((1024 | (h & 1023)) as float) * sc_p
+            if (h & 0x8000) != 0 { w_sc = -w_sc }
+        } else {
+            w_sc = infer_f16_to_f64(h)
+        }
+        dot_i = bytes_dot_i8(w_q8, boff + 2, x_q8, b << 5, 32)
+        acc = acc + ((w_sc * x_scales[b]) * (dot_i as float))
+    }
+    return acc
+}
+
+# Multi-core CPU-first `par for` BitNet TQ1_58 matvec (zero GPU dependency).
+# Rejects non-finite `x[0..cols)` atomically before mutating `out` (M3). Precondition: `out` must not alias `x`.
+fn infer_matvec_tq158_par(w_tq: bytes, w_off: int, x: [float], rows: int, cols: int, out: [float]) int {
+    if ((rows <= 0 or cols <= 0) or (cols & 31) != 0) or w_off < 0 { return -1 }
+    nblocks = cols >> 5
+    if (len(x) < cols or len(out) < rows) or w_off > len(w_tq) { return -1 }
+    avail = len(w_tq) - w_off
+    if nblocks > (avail / 10) { return -1 }
+    row_bytes = nblocks * 10
+    if rows > (avail / row_bytes) { return -1 }
+    for c in 0..cols {
+        if not math_is_finite(x[c]) { return -1 }
+    }
+    if (rows < 64) or (rows <= (262144 / cols)) {
+        return infer_matvec_tq158_into(w_tq, w_off, x, rows, cols, out)
+    }
+    par for r in 0..rows {
+        out[r] = _infer_tq158_row(w_tq, w_off + (r * row_bytes), x, nblocks)
+    }
+    return 0
+}
+
+# Multi-core CPU-first `par for` GGML Q8_0 matvec using hardware NEON/SSE2 `bytes_dot_i8`.
+# Precondition: `out` must not alias `x_scales`.
+fn infer_matvec_q8_0_par(w_q8: bytes, w_off: int, x_q8: bytes, x_scales: [float], rows: int, cols: int, out: [float]) int {
+    if ((rows <= 0 or cols <= 0) or (cols & 31) != 0) or w_off < 0 { return -1 }
+    nblocks = cols >> 5
+    if (len(x_q8) < cols or len(x_scales) < nblocks) or (len(out) < rows or w_off > len(w_q8)) { return -1 }
+    avail = len(w_q8) - w_off
+    if nblocks > (avail / 34) { return -1 }
+    row_bytes = nblocks * 34
+    if rows > (avail / row_bytes) { return -1 }
+    if (rows < 64) or (rows <= (262144 / cols)) {
+        return infer_matvec_q8_0_into(w_q8, w_off, x_q8, x_scales, rows, cols, out)
+    }
+    par for r in 0..rows {
+        out[r] = _infer_q8_0_row(w_q8, w_off + (r * row_bytes), x_q8, x_scales, nblocks)
+    }
+    return 0
+}
+
+# Multi-core CPU-first `par for` GGML Q4_K matvec using hardware NEON/SSE2 `bytes_dot_q4_k_f64`.
+# Precondition: `out` must not alias `x`.
+fn infer_matvec_q4_k_par(w_q4k: bytes, w_off: int, x: [float], rows: int, cols: int, out: [float]) int {
+    if ((rows <= 0 or cols <= 0) or (cols & 255) != 0) or w_off < 0 { return -1 }
+    nblocks = cols >> 8
+    if (len(x) < cols or len(out) < rows) or w_off > len(w_q4k) { return -1 }
+    avail = len(w_q4k) - w_off
+    if nblocks > (avail / 144) { return -1 }
+    row_bytes = nblocks * 144
+    if rows > (avail / row_bytes) { return -1 }
+    if (rows < 64) or (rows <= (262144 / cols)) {
+        return infer_matvec_q4_k_into(w_q4k, w_off, x, rows, cols, out)
+    }
+    par for r in 0..rows {
+        out[r] = bytes_dot_q4_k_f64(w_q4k, w_off + (r * row_bytes), x, nblocks)
+    }
+    return 0
+}
+
+# -----------------------------------------------------------------------------
+# Quantized int8 Paged KV-Cache (InferPagedKvQ8): 8x RAM Reduction + Prefix Sharing
+# -----------------------------------------------------------------------------
+
+record InferPagedKvQ8 {
+    num_kv_heads: int
+    head_dim: int
+    page_size: int
+    max_pages: int
+    k_pages: bytes
+    v_pages: bytes
+    k_scales: [float]
+    v_scales: [float]
+    page_table: [int]
+    page_refcnt: [int]
+    meta: [int]
+}
+
+# Return current token length stored in the paged Q8 KV-cache.
+pure fn infer_kv_q8_seq_len(kv: InferPagedKvQ8) int {
+    if len(kv.meta) < 2 { return 0 }
+    return kv.meta[0]
+}
+
+# Create a quantized int8 paged KV-cache (8x smaller than f64 KV-cache, zero fragmentation).
+fn infer_kv_q8_new(num_kv_heads: int, head_dim: int, page_size: int, max_pages: int) InferPagedKvQ8 ! str {
+    if ((num_kv_heads <= 0 or head_dim <= 0) or page_size <= 0) or max_pages <= 0 {
+        fail "infer_kv_q8_new: dimensions must be positive"
+    }
+    max_i64 = 9223372036854775807
+    if max_pages > (max_i64 / page_size) { fail "infer_kv_q8_new: page capacity overflow" }
+    max_tokens = max_pages * page_size
+    if max_tokens > (max_i64 / num_kv_heads) { fail "infer_kv_q8_new: scale capacity overflow" }
+    total_scales = max_tokens * num_kv_heads
+    if total_scales > (max_i64 / head_dim) { fail "infer_kv_q8_new: byte capacity overflow" }
+    total_bytes = total_scales * head_dim
+    pt = ints_new(max_pages)
+    rc = ints_new(max_pages)
+    for i in 0..max_pages {
+        ints_set(pt, i, -1)
+        ints_set(rc, i, 0)
+    }
+    m = ints_new(2)
+    ints_set(m, 0, 0)
+    ints_set(m, 1, 0)
+    return InferPagedKvQ8(
+        num_kv_heads: num_kv_heads,
+        head_dim: head_dim,
+        page_size: page_size,
+        max_pages: max_pages,
+        k_pages: bytes_zeroed(total_bytes),
+        v_pages: bytes_zeroed(total_bytes),
+        k_scales: infer_zeros_f64(total_scales),
+        v_scales: infer_zeros_f64(total_scales),
+        page_table: pt,
+        page_refcnt: rc,
+        meta: m
+    )
+}
+
+# Overflow-safe structural & backing-buffer validator for `InferPagedKvQ8` (H5/M2/M3).
+pure fn _infer_kv_q8_validate(kv: InferPagedKvQ8) bool {
+    if ((kv.num_kv_heads <= 0 or kv.head_dim <= 0) or (kv.page_size <= 0 or kv.max_pages <= 0)) { return false }
+    if (len(kv.meta) < 2 or len(kv.page_table) < kv.max_pages) or len(kv.page_refcnt) < kv.max_pages { return false }
+    max_i64 = 9223372036854775807
+    if kv.max_pages > (max_i64 / kv.page_size) { return false }
+    max_tokens = kv.max_pages * kv.page_size
+    if max_tokens > (max_i64 / kv.num_kv_heads) { return false }
+    total_scales = max_tokens * kv.num_kv_heads
+    if total_scales > (max_i64 / kv.head_dim) { return false }
+    total_bytes = total_scales * kv.head_dim
+    if (len(kv.k_pages) < total_bytes or len(kv.v_pages) < total_bytes) { return false }
+    if (len(kv.k_scales) < total_scales or len(kv.v_scales) < total_scales) { return false }
+    cur_seq = kv.meta[0]
+    nlp = kv.meta[1]
+    if (cur_seq < 0 or cur_seq > max_tokens) or (nlp < 0 or nlp > kv.max_pages) { return false }
+    return true
+}
+
+pure fn _infer_kv_alloc_phys_page(kv: InferPagedKvQ8) int {
+    for p in 0..kv.max_pages {
+        if kv.page_refcnt[p] == 0 {
+            ints_set(kv.page_refcnt, p, 1)
+            return p
+        }
+    }
+    return -1
+}
+
+# Quantize one token's K and V vectors (length num_kv_heads * head_dim) into the paged int8 KV-cache.
+# Performs Copy-on-Write if the tail physical page is shared (refcnt > 1).
+# Atomic pre-validation rejects NaN/Inf/corrupt-cache before mutating state. Returns new seq_len or -1 on error/full.
+fn infer_kv_q8_append(kv: InferPagedKvQ8, k_vec: [float], v_vec: [float]) int {
+    if not _infer_kv_q8_validate(kv) { return -1 }
+    kv_dim = kv.num_kv_heads * kv.head_dim
+    cur_seq = kv.meta[0]
+    if len(k_vec) < kv_dim or len(v_vec) < kv_dim { return -1 }
+    if cur_seq >= (kv.max_pages * kv.page_size) { return -1 }
+    # Atomic NaN/Inf validation
+    for i in 0..kv_dim {
+        if (not math_is_finite(k_vec[i])) or (not math_is_finite(v_vec[i])) { return -1 }
+    }
+    lpage = cur_seq / kv.page_size
+    slot = cur_seq - (lpage * kv.page_size)
+    if lpage >= kv.max_pages { return -1 }
+    ppage = kv.page_table[lpage]
+    if ppage < 0 {
+        ppage = _infer_kv_alloc_phys_page(kv)
+        if ppage < 0 { return -1 }
+        ints_set(kv.page_table, lpage, ppage)
+        if (lpage + 1) > kv.meta[1] { ints_set(kv.meta, 1, lpage + 1) }
+    } else {
+        if ppage >= kv.max_pages or kv.page_refcnt[ppage] <= 0 { return -1 }
+        if kv.page_refcnt[ppage] > 1 {
+            # Copy-on-Write detach shared tail page before mutating
+            new_p = _infer_kv_alloc_phys_page(kv)
+            if new_p < 0 { return -1 }
+            page_sc = kv.page_size * kv.num_kv_heads
+            page_by = page_sc * kv.head_dim
+            src_b = ppage * page_by
+            dst_b = new_p * page_by
+            for bi in 0..page_by {
+                bytes_set(kv.k_pages, dst_b + bi, bytes_get(kv.k_pages, src_b + bi))
+                bytes_set(kv.v_pages, dst_b + bi, bytes_get(kv.v_pages, src_b + bi))
+            }
+            src_s = ppage * page_sc
+            dst_s = new_p * page_sc
+            for si in 0..page_sc {
+                kv.k_scales[dst_s + si] = kv.k_scales[src_s + si]
+                kv.v_scales[dst_s + si] = kv.v_scales[src_s + si]
+            }
+            ints_set(kv.page_refcnt, ppage, kv.page_refcnt[ppage] - 1)
+            ints_set(kv.page_table, lpage, new_p)
+            ppage = new_p
+        }
+    }
+    tok_idx = (ppage * kv.page_size) + slot
+    for h in 0..kv.num_kv_heads {
+        src_off = h * kv.head_dim
+        sc_idx = (tok_idx * kv.num_kv_heads) + h
+        dst_off = sc_idx * kv.head_dim
+        k_amax = 0.0
+        v_amax = 0.0
+        for d in 0..kv.head_dim {
+            ka = k_vec[src_off + d]
+            if ka < 0.0 { ka = 0.0 - ka }
+            if ka > k_amax { k_amax = ka }
+            va = v_vec[src_off + d]
+            if va < 0.0 { va = 0.0 - va }
+            if va > v_amax { v_amax = va }
+        }
+        # H1 Red-Team: guard subnormal/tiny amax where 127.0 / amax overflows to +Inf (prevents ISA-divergent NaN/-127!)
+        k_sc = k_amax / 127.0
+        k_inv = 0.0
+        if k_amax > 0.0 { k_inv = 127.0 / k_amax }
+        if (k_amax == 0.0 or k_sc == 0.0) or (not math_is_finite(k_inv)) {
+            kv.k_scales[sc_idx] = 0.0
+            for d in 0..kv.head_dim { bytes_set(kv.k_pages, dst_off + d, 0) }
+        } else {
+            kv.k_scales[sc_idx] = k_sc
+            for d in 0..kv.head_dim {
+                kf = k_vec[src_off + d] * k_inv
+                kq = 0
+                if kf >= 0.0 { kq = (kf + 0.5) as int }
+                else { kq = (kf - 0.5) as int }
+                if kq > 127 { kq = 127 }
+                elif kq < -127 { kq = -127 }
+                bytes_set(kv.k_pages, dst_off + d, kq & 255)
+            }
+        }
+        v_sc = v_amax / 127.0
+        v_inv = 0.0
+        if v_amax > 0.0 { v_inv = 127.0 / v_amax }
+        if (v_amax == 0.0 or v_sc == 0.0) or (not math_is_finite(v_inv)) {
+            kv.v_scales[sc_idx] = 0.0
+            for d in 0..kv.head_dim { bytes_set(kv.v_pages, dst_off + d, 0) }
+        } else {
+            kv.v_scales[sc_idx] = v_sc
+            for d in 0..kv.head_dim {
+                vf = v_vec[src_off + d] * v_inv
+                vq = 0
+                if vf >= 0.0 { vq = (vf + 0.5) as int }
+                else { vq = (vf - 0.5) as int }
+                if vq > 127 { vq = 127 }
+                elif vq < -127 { vq = -127 }
+                bytes_set(kv.v_pages, dst_off + d, vq & 255)
+            }
+        }
+    }
+    ints_set(kv.meta, 0, cur_seq + 1)
+    return cur_seq + 1
+}
+
+# O(pages) zero-copy prefix fork: shares existing physical KV pages via reference counting (CoW on append!).
+fn infer_kv_q8_fork_prefix(src: InferPagedKvQ8) InferPagedKvQ8 ! str {
+    if not _infer_kv_q8_validate(src) { fail "infer_kv_q8_fork_prefix: invalid source cache" }
+    nlp = src.meta[1]
+    # Pre-validate all active page table entries before mutating refcounts (M2 atomic)
+    for i in 0..nlp {
+        pp = src.page_table[i]
+        if pp >= src.max_pages { fail "infer_kv_q8_fork_prefix: corrupted physical page index" }
+        if pp >= 0 and src.page_refcnt[pp] <= 0 { fail "infer_kv_q8_fork_prefix: unreferenced active page" }
+    }
+    pt = ints_new(src.max_pages)
+    for i in 0..src.max_pages { ints_set(pt, i, -1) }
+    for i in 0..nlp {
+        pp = src.page_table[i]
+        ints_set(pt, i, pp)
+        if pp >= 0 {
+            ints_set(src.page_refcnt, pp, src.page_refcnt[pp] + 1)
+        }
+    }
+    m = ints_new(2)
+    ints_set(m, 0, src.meta[0])
+    ints_set(m, 1, nlp)
+    return InferPagedKvQ8(
+        num_kv_heads: src.num_kv_heads,
+        head_dim: src.head_dim,
+        page_size: src.page_size,
+        max_pages: src.max_pages,
+        k_pages: src.k_pages,
+        v_pages: src.v_pages,
+        k_scales: src.k_scales,
+        v_scales: src.v_scales,
+        page_table: pt,
+        page_refcnt: src.page_refcnt,
+        meta: m
+    )
+}
+
+# Release all logical pages owned by this cache view back to the shared physical page pool.
+fn infer_kv_q8_reset(kv: InferPagedKvQ8) {
+    if len(kv.meta) < 2 { return }
+    lim = len(kv.page_table)
+    if kv.max_pages > 0 and kv.max_pages < lim { lim = kv.max_pages }
+    for i in 0..lim {
+        pp = kv.page_table[i]
+        if pp >= 0 and pp < len(kv.page_refcnt) {
+            if kv.page_refcnt[pp] > 0 {
+                ints_set(kv.page_refcnt, pp, kv.page_refcnt[pp] - 1)
+            }
+        }
+        ints_set(kv.page_table, i, -1)
+    }
+    ints_set(kv.meta, 0, 0)
+    ints_set(kv.meta, 1, 0)
+}
+
+# Exact live quantized KV memory footprint in bytes (K+V int8 pages + f64 scales for allocated logical pages).
+# Returns -1 on invalid/corrupted cache or overflow (M3).
+pure fn infer_kv_q8_used_bytes(kv: InferPagedKvQ8) int {
+    if not _infer_kv_q8_validate(kv) { return -1 }
+    nlp = kv.meta[1]
+    active = 0
+    for i in 0..nlp {
+        if kv.page_table[i] >= 0 { active += 1 }
+    }
+    if active == 0 { return 0 }
+    max_i64 = 9223372036854775807
+    # per_page_bytes = 2 * page_size * num_kv_heads * (head_dim + 8)
+    page_sc = kv.page_size * kv.num_kv_heads
+    if kv.head_dim > (max_i64 - 8) { return -1 }
+    per_sc = (kv.head_dim + 8)
+    if per_sc > (max_i64 / 2) { return -1 }
+    per_sc2 = per_sc * 2
+    if page_sc > (max_i64 / per_sc2) { return -1 }
+    per_page = page_sc * per_sc2
+    if active > (max_i64 / per_page) { return -1 }
+    return active * per_page
+}
+
+# -----------------------------------------------------------------------------
+# Tiled FlashAttention-Style Online-Softmax Attention (O(1) Memory, 0 Allocs, GQA)
+# -----------------------------------------------------------------------------
+
+# Pure FlashAttention-style online-softmax decode step over flat f64 KV-cache (`[seq_len * num_kv_heads * head_dim]`).
+# Uses ZERO O(seq_len) temporary memory (streams in O(head_dim) working memory) with exact numerical stability.
+# Precondition: `out` must not alias `q`.
+# Returns 0 on success, -1 on invalid dimensions / overflow / NaN / Inf / truncated buffers.
+pure fn infer_flash_attention_f64_into(q: [float], k_cache: [float], v_cache: [float], seq_len: int, num_heads: int, num_kv_heads: int, head_dim: int, out: [float]) int {
+    if (((seq_len <= 0 or num_heads <= 0) or num_kv_heads <= 0) or head_dim <= 0) { return -1 }
+    if (num_heads % num_kv_heads) != 0 { return -1 }
+    max_i64 = 9223372036854775807
+    # H2 Red-Team: overflow-safe division bounds before computing products
+    if num_heads > (max_i64 / head_dim) or num_kv_heads > (max_i64 / head_dim) { return -1 }
+    q_dim = num_heads * head_dim
+    kv_dim = num_kv_heads * head_dim
+    if (len(q) < q_dim or len(out) < q_dim) { return -1 }
+    if seq_len > (len(k_cache) / kv_dim) or seq_len > (len(v_cache) / kv_dim) { return -1 }
+    total_kv = seq_len * kv_dim
+    # H4 Red-Team: atomic finiteness validation on q, k_cache, v_cache before mutating out
+    for i in 0..q_dim {
+        if not math_is_finite(q[i]) { return -1 }
+    }
+    for i in 0..total_kv {
+        if (not math_is_finite(k_cache[i])) or (not math_is_finite(v_cache[i])) { return -1 }
+    }
+    heads_per_kv = num_heads / num_kv_heads
+    inv_sqrt_d = 1.0 / math_sqrt(head_dim as float)
+
+    for h in 0..num_heads {
+        kv_h = h / heads_per_kv
+        q_off = h * head_dim
+        kv_h_off = kv_h * head_dim
+        for d in 0..head_dim { out[q_off + d] = 0.0 }
+        m_val = -1.0e300
+        l_val = 0.0
+        for t in 0..seq_len {
+            kv_off = (t * kv_dim) + kv_h_off
+            dot = 0.0
+            for d in 0..head_dim {
+                dot = dot + (q[q_off + d] * k_cache[kv_off + d])
+            }
+            sc = dot * inv_sqrt_d
+            if not math_is_finite(sc) { return -1 }
+            if t == 0 {
+                m_val = sc
+                l_val = 1.0
+                for d in 0..head_dim { out[q_off + d] = v_cache[kv_off + d] }
+            } elif sc > m_val {
+                alpha = math_exp(m_val - sc)
+                m_val = sc
+                l_val = (l_val * alpha) + 1.0
+                for d in 0..head_dim {
+                    out[q_off + d] = (out[q_off + d] * alpha) + v_cache[kv_off + d]
+                }
+            } else {
+                beta = math_exp(sc - m_val)
+                l_val = l_val + beta
+                for d in 0..head_dim {
+                    out[q_off + d] = out[q_off + d] + (beta * v_cache[kv_off + d])
+                }
+            }
+        }
+        if (not math_is_finite(l_val)) or l_val <= 0.0 { return -1 }
+        inv_l = 1.0 / l_val
+        for d in 0..head_dim {
+            v_o = out[q_off + d] * inv_l
+            if not math_is_finite(v_o) { return -1 }
+            out[q_off + d] = v_o
+        }
+    }
+    return 0
+}
+
+# Pure FlashAttention-style online-softmax decode step directly over quantized int8 paged KV-cache (`InferPagedKvQ8`).
+# Uses hardware NEON/SSE2 `bytes_dot_i8` for Q*K dot products and ZERO O(seq_len) heap allocation!
+# Caller provides `q_q8_scratch` (length >= head_dim). Returns 0 on success, -1 on invalid/corrupt/non-finite inputs.
+pure fn infer_flash_attention_q8_into(q: [float], kv: InferPagedKvQ8, num_heads: int, q_q8_scratch: bytes, out: [float]) int {
+    if not _infer_kv_q8_validate(kv) { return -1 }
+    seq_len = kv.meta[0]
+    num_kv_heads = kv.num_kv_heads
+    head_dim = kv.head_dim
+    page_size = kv.page_size
+    if seq_len <= 0 or num_heads <= 0 { return -1 }
+    if (num_heads % num_kv_heads) != 0 { return -1 }
+    max_i64 = 9223372036854775807
+    if num_heads > (max_i64 / head_dim) { return -1 }
+    q_dim = num_heads * head_dim
+    if ((len(q) < q_dim or len(out) < q_dim) or len(q_q8_scratch) < head_dim) { return -1 }
+    for i in 0..q_dim {
+        if not math_is_finite(q[i]) { return -1 }
+    }
+    # H5/H4 Red-Team: atomic pre-validation of every needed logical page & scale finiteness BEFORE mutating `out`!
+    need_pages = ((seq_len - 1) / page_size) + 1
+    if need_pages > kv.max_pages { return -1 }
+    for lp in 0..need_pages {
+        pp0 = kv.page_table[lp]
+        if pp0 < 0 or pp0 >= kv.max_pages { return -1 }
+        t_start = lp * page_size
+        t_lim = t_start + page_size
+        if t_lim > seq_len { t_lim = seq_len }
+        n_tok = t_lim - t_start
+        for sl in 0..n_tok {
+            ti0 = (pp0 * page_size) + sl
+            for kh in 0..num_kv_heads {
+                si0 = (ti0 * num_kv_heads) + kh
+                if (not math_is_finite(kv.k_scales[si0])) or (not math_is_finite(kv.v_scales[si0])) { return -1 }
+            }
+        }
+    }
+    heads_per_kv = num_heads / num_kv_heads
+    inv_sqrt_d = 1.0 / math_sqrt(head_dim as float)
+
+    for h in 0..num_heads {
+        kv_h = h / heads_per_kv
+        q_off = h * head_dim
+        # Quantize query head h once into q_q8_scratch (int8 + q_sc) with H1 tiny-amax guard
+        q_amax = 0.0
+        for d in 0..head_dim {
+            qa = q[q_off + d]
+            if qa < 0.0 { qa = 0.0 - qa }
+            if qa > q_amax { q_amax = qa }
+        }
+        q_sc = q_amax / 127.0
+        q_inv = 0.0
+        if q_amax > 0.0 { q_inv = 127.0 / q_amax }
+        if (q_amax == 0.0 or q_sc == 0.0) or (not math_is_finite(q_inv)) {
+            q_sc = 0.0
+            for d in 0..head_dim {
+                bytes_set(q_q8_scratch, d, 0)
+                out[q_off + d] = 0.0
+            }
+        } else {
+            for d in 0..head_dim {
+                qf = q[q_off + d] * q_inv
+                qq = 0
+                if qf >= 0.0 { qq = (qf + 0.5) as int }
+                else { qq = (qf - 0.5) as int }
+                if qq > 127 { qq = 127 }
+                elif qq < -127 { qq = -127 }
+                bytes_set(q_q8_scratch, d, qq & 255)
+                out[q_off + d] = 0.0
+            }
+        }
+
+        m_val = -1.0e300
+        l_val = 0.0
+        q_scale_d = q_sc * inv_sqrt_d
+        t = 0
+        for t < seq_len {
+            lpage = t / page_size
+            ppage = kv.page_table[lpage]
+            tile_end = (lpage + 1) * page_size
+            if tile_end > seq_len { tile_end = seq_len }
+            slot = t - (lpage * page_size)
+            for t < tile_end {
+                tok_idx = (ppage * page_size) + slot
+                sc_idx = (tok_idx * num_kv_heads) + kv_h
+                kv_off = sc_idx * head_dim
+                dot_i = bytes_dot_i8(q_q8_scratch, 0, kv.k_pages, kv_off, head_dim)
+                sc = ((dot_i as float) * q_scale_d) * kv.k_scales[sc_idx]
+                if not math_is_finite(sc) { return -1 }
+                v_sc = kv.v_scales[sc_idx]
+                if t == 0 {
+                    m_val = sc
+                    l_val = 1.0
+                    for d in 0..head_dim {
+                        vb = (bytes_get(kv.v_pages, kv_off + d) ^ 128) - 128
+                        out[q_off + d] = (vb as float) * v_sc
+                    }
+                } elif sc > m_val {
+                    alpha = math_exp(m_val - sc)
+                    m_val = sc
+                    l_val = (l_val * alpha) + 1.0
+                    for d in 0..head_dim {
+                        vb = (bytes_get(kv.v_pages, kv_off + d) ^ 128) - 128
+                        out[q_off + d] = (out[q_off + d] * alpha) + ((vb as float) * v_sc)
+                    }
+                } else {
+                    beta = math_exp(sc - m_val)
+                    l_val = l_val + beta
+                    bv_sc = beta * v_sc
+                    for d in 0..head_dim {
+                        vb = (bytes_get(kv.v_pages, kv_off + d) ^ 128) - 128
+                        out[q_off + d] = out[q_off + d] + ((vb as float) * bv_sc)
+                    }
+                }
+                t += 1
+                slot += 1
+            }
+        }
+        if (not math_is_finite(l_val)) or l_val <= 0.0 { return -1 }
+        inv_l = 1.0 / l_val
+        for d in 0..head_dim {
+            v_o = out[q_off + d] * inv_l
+            if not math_is_finite(v_o) { return -1 }
+            out[q_off + d] = v_o
+        }
+    }
+    return 0
+}
+
+# =============================================================================
+# Wave 19E (Pillar 3 Tier 1): Cryptographically Paired Lossless Speculative Decoding
+#   100% pure (0 allow, 0 heap alloc), bit-for-bit deterministic under `spar sim`.
+#   Implements exact Leviathan/Chen rejection sampling with residual distribution
+#   norm(max(0, p_target - q_draft)) so the output token distribution is mathematically
+#   identical to sampling directly from the target model.
+# =============================================================================
+
+# Constant-time 32-byte BLAKE3 hash & vocab parity check binding a (draft.sparow, target.sparow) pair.
+# Returns 0 iff both 32-byte digests match expected hashes AND draft_vocab == target_vocab > 0; else -1.
+pure fn infer_speculative_pair_check(draft_hash: bytes, target_hash: bytes, expected_draft_hash: bytes, expected_target_hash: bytes, draft_vocab: int, target_vocab: int) int {
+    if ((len(draft_hash) != 32 or len(expected_draft_hash) != 32) or (len(target_hash) != 32 or len(expected_target_hash) != 32)) {
+        return -1
+    }
+    if (draft_vocab <= 0 or draft_vocab > 262144) or draft_vocab != target_vocab {
+        return -1
+    }
+    diff = 0
+    for i in 0..32 {
+        diff = diff | (bytes_get(draft_hash, i) ^ bytes_get(expected_draft_hash, i))
+        diff = diff | (bytes_get(target_hash, i) ^ bytes_get(expected_target_hash, i))
+    }
+    if diff != 0 { return -1 }
+    return 0
+}
+
+# Validate a non-negative finite probability slice probs[off..off+vocab_size) and return its positive sum, or -1.0.
+pure fn _infer_prob_row_sum(probs: [float], off: int, vocab_size: int) float {
+    if (off < 0 or vocab_size <= 0) or (off > len(probs) or vocab_size > (len(probs) - off)) {
+        return -1.0
+    }
+    s = 0.0
+    for v in 0..vocab_size {
+        p = probs[off + v]
+        if (not math_is_finite(p)) or p < 0.0 { return -1.0 }
+        s = s + p
+        if not math_is_finite(s) { return -1.0 }
+    }
+    if s <= 0.0 { return -1.0 }
+    return s
+}
+
+# Deterministic CDF sampler from unnormalized non-negative finite weights probs[off..off+vocab_size)
+# given uniform draw `u` in [0.0, 1.0). Returns sampled token ID in [0, vocab_size), or -1 fail-closed.
+pure fn infer_speculative_sample_cdf(probs: [float], off: int, vocab_size: int, u: float) int {
+    if (not math_is_finite(u)) or (u < 0.0 or u >= 1.0) { return -1 }
+    tot = _infer_prob_row_sum(probs, off, vocab_size)
+    if tot <= 0.0 { return -1 }
+    thresh = u * tot
+    if not math_is_finite(thresh) { return -1 }
+    acc = 0.0
+    last_pos = -1
+    for v in 0..vocab_size {
+        p = probs[off + v]
+        if p > 0.0 { last_pos = v }
+        acc = acc + p
+        if acc > thresh { return v }
+    }
+    if last_pos >= 0 { return last_pos }
+    return vocab_size - 1
+}
+
+# Exact Lossless Speculative Verification (Leviathan/Chen rejection sampling).
+# Inputs:
+#   - `draft_tokens[0..k)`        : k proposed draft token IDs (1 <= k <= 64), each in [0, vocab_size)
+#   - `draft_probs[0..k*V)`       : k draft probability rows q_0..q_{k-1} (finite, >= 0, positive sum)
+#   - `target_probs[0..(k+1)*V)`  : k+1 target probability rows p_0..p_k (p_k is the bonus distribution)
+#   - `u_samples[0..k]`           : k+1 deterministic uniform draws in [0.0, 1.0)
+#   - `scratch_res[0..V)`         : caller scratch buffer for residual distribution max(0, p_i - q_i)
+#   - `out_tokens[0..k+1)`        : caller output buffer receiving n_emitted tokens (1 <= n_emitted <= k+1)
+# Returns: number of emitted tokens in [1..k+1] on success, or -1 fail-closed on any invalid/NaN/OOB input.
+# Precondition: `scratch_res` MUST NOT alias `draft_probs` or `target_probs`; `out_tokens` MUST NOT alias `draft_tokens`.
+pure fn infer_speculative_verify_into(draft_tokens: [int], draft_probs: [float], target_probs: [float], u_samples: [float], k: int, vocab_size: int, scratch_res: [float], out_tokens: [int]) int {
+    if (k < 1 or k > 64) or (vocab_size < 1 or vocab_size > 262144) { return -1 }
+    kp1 = k + 1
+    if (len(draft_tokens) < k or len(u_samples) < kp1) or (len(scratch_res) < vocab_size or len(out_tokens) < kp1) {
+        return -1
+    }
+    if (len(draft_probs) / vocab_size) < k or (len(target_probs) / vocab_size) < kp1 {
+        return -1
+    }
+    for i in 0..k {
+        tid = draft_tokens[i]
+        if tid < 0 or tid >= vocab_size { return -1 }
+    }
+    for i in 0..kp1 {
+        u = u_samples[i]
+        if (not math_is_finite(u)) or (u < 0.0 or u >= 1.0) { return -1 }
+    }
+    # Fail-closed validation of ALL draft & target rows + draft support q_i(t_i) > 0 upfront (0 partial writes!)
+    for i in 0..k {
+        off_i = i * vocab_size
+        if _infer_prob_row_sum(draft_probs, off_i, vocab_size) <= 0.0 { return -1 }
+        if draft_probs[off_i + draft_tokens[i]] <= 0.0 { return -1 }
+    }
+    for i in 0..kp1 {
+        if _infer_prob_row_sum(target_probs, i * vocab_size, vocab_size) <= 0.0 { return -1 }
+    }
+
+    for step in 0..k {
+        off = step * vocab_size
+        q_sum = _infer_prob_row_sum(draft_probs, off, vocab_size)
+        p_sum = _infer_prob_row_sum(target_probs, off, vocab_size)
+        if q_sum <= 0.0 or p_sum <= 0.0 { return -1 }
+
+        # Direct division p/p_sum & q/q_sum is exact (0.5 ULP) and finite across full f64 [4.94e-324, 1.797e308] (H2!)
+        tid = draft_tokens[step]
+        qd = draft_probs[off + tid] / q_sum
+        pt = target_probs[off + tid] / p_sum
+
+        # Red-Team C1: NEVER accept pt == 0.0 even if qd underflowed to 0.0!
+        if pt > 0.0 and (pt >= qd or (u_samples[step] * qd) < pt) {
+            out_tokens[step] = tid
+        } else {
+            # Rejected at `step`: compute residual sum first (L3: aliasing-safe if fallback needed!)
+            res_sum = 0.0
+            for v in 0..vocab_size {
+                diff = (target_probs[off + v] / p_sum) - (draft_probs[off + v] / q_sum)
+                if diff > 0.0 { res_sum = res_sum + diff }
+            }
+            corr = -1
+            if math_is_finite(res_sum) and res_sum > 0.0 {
+                for v in 0..vocab_size {
+                    diff = (target_probs[off + v] / p_sum) - (draft_probs[off + v] / q_sum)
+                    if diff > 0.0 { scratch_res[v] = diff }
+                    else { scratch_res[v] = 0.0 }
+                }
+                corr = infer_speculative_sample_cdf(scratch_res, 0, vocab_size, u_samples[k])
+            } else {
+                # Floating-point tie fallback: sample directly from verified target distribution
+                corr = infer_speculative_sample_cdf(target_probs, off, vocab_size, u_samples[k])
+            }
+            if corr < 0 { return -1 }
+            out_tokens[step] = corr
+            return step + 1
+        }
+    }
+
+    # All k draft tokens accepted -> emit bonus token from target_probs[k]!
+    bonus = infer_speculative_sample_cdf(target_probs, k * vocab_size, vocab_size, u_samples[k])
+    if bonus < 0 { return -1 }
+    out_tokens[k] = bonus
+    return kp1
+}
+
+# =============================================================================
+# SparLang v0.9.4 — TinyASR (Zipformer / Zapformer RNN-T) Pure 0-Allow Kernels
+#   100% pure (0 allow, 0 heap alloc), cross-ISA deterministic, safe under
+#   `--sandbox` and `spar sim`.
+# =============================================================================
+
+# Overflow-safe Zipformer SwooshR activation:
+#   SwooshR(x) = ln(1 + exp(x - 1)) - 0.08 * x - 0.3132616875182228
+pure fn infer_swoosh_r(x: float) float {
+    if not math_is_finite(x) { return math_nan() }
+    z = x - 1.0
+    sp = 0.0
+    if z > 40.0 { sp = z }
+    elif z < -40.0 { sp = 0.0 }
+    else { sp = math_ln(1.0 + math_exp(z)) }
+    return (sp - (0.08 * x)) - 0.3132616875182228
+}
+
+# Overflow-safe Zipformer SwooshL activation:
+#   SwooshL(x) = ln(1 + exp(x - 4)) - 0.08 * x - 0.035
+pure fn infer_swoosh_l(x: float) float {
+    if not math_is_finite(x) { return math_nan() }
+    z = x - 4.0
+    sp = 0.0
+    if z > 40.0 { sp = z }
+    elif z < -40.0 { sp = 0.0 }
+    else { sp = math_ln(1.0 + math_exp(z)) }
+    return (sp - (0.08 * x)) - 0.035
+}
+
+# Zipformer BiasNorm:
+#   rms = sqrt(mean((x[i] - bias[i])^2) + eps)
+#   out[i] = x[i] * (exp(log_scale) / rms)
+# Returns 0 on success, -1 fail-closed on invalid dims or NaN/Inf.
+pure fn infer_biasnorm_into(x: [float], bias: [float], log_scale: float, n: int, eps: float, out: [float]) int {
+    if (n <= 0 or (len(x) < n or len(bias) < n)) or len(out) < n { return -1 }
+    if ((not math_is_finite(log_scale)) or (not math_is_finite(eps))) or eps <= 0.0 { return -1 }
+    if log_scale < -80.0 or log_scale > 80.0 { return -1 }
+    ss = 0.0
+    for i in 0..n {
+        v = x[i]
+        b = bias[i]
+        if (not math_is_finite(v)) or (not math_is_finite(b)) { return -1 }
+        d = v - b
+        if not math_is_finite(d) { return -1 }
+        ss = ss + (d * d)
+        if not math_is_finite(ss) { return -1 }
+    }
+    rms = math_sqrt((ss / (n as float)) + eps)
+    if (not math_is_finite(rms)) or rms <= 0.0 { return -1 }
+    sc = math_exp(log_scale) / rms
+    if not math_is_finite(sc) { return -1 }
+    # Pass 2: validate all scaled outputs are finite before mutating `out` (aliasing-safe, blocks Inf bypass!)
+    for i in 0..n {
+        if not math_is_finite(x[i] * sc) { return -1 }
+    }
+    for i in 0..n {
+        out[i] = x[i] * sc
+    }
+    return 0
+}
+
+# Pure 2D Convolution (3x3 kernel) for TinyASR `encoder_embed` subsampling frontend.
+# Layout:
+#   inp    : [in_c, in_h, in_w] flat row-major
+#   weight : [out_c, in_c, 3, 3] flat row-major
+#   bias   : [out_c]
+#   out    : [out_c, out_h, out_w] where out_h = ((in_h + 2*pad_h - 3) / stride_h) + 1
+# Returns total output elements written (> 0), or -1 fail-closed on invalid dims/bounds/NaN.
+pure fn infer_conv2d_3x3_into(
+    inp: [float],
+    in_c: int,
+    in_h: int,
+    in_w: int,
+    weight: [float],
+    bias: [float],
+    out_c: int,
+    stride_h: int,
+    stride_w: int,
+    pad_h: int,
+    pad_w: int,
+    out: [float]
+) int {
+    if ((in_c <= 0 or out_c <= 0) or (in_h <= 0 or in_w <= 0)) or ((stride_h <= 0 or stride_w <= 0) or (pad_h < 0 or pad_w < 0)) {
+        return -1
+    }
+    max_i64 = 9223372036854775807
+    if (pad_h > (max_i64 / 4)) or (pad_w > (max_i64 / 4)) { return -1 }
+    if (in_h > (max_i64 - (2 * pad_h))) or (in_w > (max_i64 - (2 * pad_w))) { return -1 }
+    eff_h = (in_h + (2 * pad_h)) - 3
+    eff_w = (in_w + (2 * pad_w)) - 3
+    if eff_h < 0 or eff_w < 0 { return -1 }
+    out_h = (eff_h / stride_h) + 1
+    out_w = (eff_w / stride_w) + 1
+    if (in_h > (max_i64 / in_w)) or (out_h > (max_i64 / out_w)) { return -1 }
+    in_plane = in_h * in_w
+    out_plane = out_h * out_w
+    if (in_c > (max_i64 / in_plane)) or (out_c > (max_i64 / out_plane)) { return -1 }
+    if (out_c > (max_i64 / in_c)) or ((out_c * in_c) > (max_i64 / 9)) { return -1 }
+    in_tot = in_c * in_plane
+    w_tot = (out_c * in_c) * 9
+    out_tot = out_c * out_plane
+    if (len(inp) < in_tot or len(weight) < w_tot) or (len(bias) < out_c or len(out) < out_tot) {
+        return -1
+    }
+    # Pre-validate all inputs/weights/biases before mutating `out` (0 partial writes!)
+    for i in 0..in_tot { if not math_is_finite(inp[i]) { return -1 } }
+    for i in 0..w_tot { if not math_is_finite(weight[i]) { return -1 } }
+    for i in 0..out_c { if not math_is_finite(bias[i]) { return -1 } }
+    for oc in 0..out_c {
+        b_oc = bias[oc]
+        if not math_is_finite(b_oc) { return -1 }
+        w_oc_base = (oc * in_c) * 9
+        o_oc_base = oc * out_plane
+        for oh in 0..out_h {
+            ih0 = (oh * stride_h) - pad_h
+            for ow in 0..out_w {
+                iw0 = (ow * stride_w) - pad_w
+                acc = b_oc
+                for ic in 0..in_c {
+                    in_ic_base = ic * in_plane
+                    w_ic_base = w_oc_base + (ic * 9)
+                    for kh in 0..3 {
+                        ih = ih0 + kh
+                        if ih >= 0 and ih < in_h {
+                            in_row = in_ic_base + (ih * in_w)
+                            w_row = w_ic_base + (kh * 3)
+                            for kw in 0..3 {
+                                iw = iw0 + kw
+                                if iw >= 0 and iw < in_w {
+                                    iv = inp[in_row + iw]
+                                    wv = weight[w_row + kw]
+                                    if (not math_is_finite(iv)) or (not math_is_finite(wv)) { return -1 }
+                                    acc = acc + (iv * wv)
+                                }
+                            }
+                        }
+                    }
+                }
+                if not math_is_finite(acc) { return -1 }
+                out[(o_oc_base + (oh * out_w)) + ow] = acc
+            }
+        }
+    }
+    return out_c * out_plane
+}
+
+# Pure Streaming Causal Depthwise 1D Convolution (supports Zipformer k=7, 15, 16, 31)
+# with caller-owned left-context ring state (`state_buf[(k-1)*channels]` floats)!
+# Guarantees chunk-by-chunk streaming (`chunk=16`) equals batch output bit-for-bit!
+# Layout:
+#   x         : [t_steps, channels]
+#   state_buf : [(kernel_size - 1), channels] (updated in-place with last (k-1) frames!)
+#   weight    : [channels, kernel_size]
+#   bias      : [channels]
+#   out       : [t_steps, channels]
+# Returns 0 on success, -1 fail-closed on invalid args/bounds/NaN.
+pure fn infer_causal_dwconv1d_into(
+    x: [float],
+    state_buf: [float],
+    t_steps: int,
+    channels: int,
+    kernel_size: int,
+    weight: [float],
+    bias: [float],
+    out: [float]
+) int {
+    if ((t_steps <= 0 or channels <= 0) or (kernel_size < 1 or kernel_size > 64)) { return -1 }
+    max_i64 = 9223372036854775807
+    if (t_steps > (max_i64 / channels)) or (channels > (max_i64 / kernel_size)) { return -1 }
+    hist = kernel_size - 1
+    tc = t_steps * channels
+    ck = channels * kernel_size
+    hc = hist * channels
+    if (len(x) < tc or len(out) < tc) or (len(weight) < ck or len(bias) < channels) {
+        return -1
+    }
+    if hist > 0 and len(state_buf) < hc { return -1 }
+    # Pre-validate all inputs/state/weights/biases before mutating `out` or `state_buf` (0 partial writes!)
+    for i in 0..tc { if not math_is_finite(x[i]) { return -1 } }
+    for i in 0..hc { if not math_is_finite(state_buf[i]) { return -1 } }
+    for i in 0..ck { if not math_is_finite(weight[i]) { return -1 } }
+    for i in 0..channels { if not math_is_finite(bias[i]) { return -1 } }
+    for t in 0..t_steps {
+        t_off = t * channels
+        for c in 0..channels {
+            acc = bias[c]
+            if not math_is_finite(acc) { return -1 }
+            w_base = c * kernel_size
+            for k in 0..kernel_size {
+                # Causal tap: position = t - (hist - k), so k == hist is current frame t
+                pos = t - (hist - k)
+                xv = 0.0
+                if pos < 0 {
+                    s_idx = (hist + pos) * channels
+                    xv = state_buf[s_idx + c]
+                } else {
+                    xv = x[(pos * channels) + c]
+                }
+                wv = weight[w_base + k]
+                if (not math_is_finite(xv)) or (not math_is_finite(wv)) { return -1 }
+                acc = acc + (xv * wv)
+            }
+            if not math_is_finite(acc) { return -1 }
+            out[t_off + c] = acc
+        }
+    }
+    # Shift & update streaming left-context history state_buf[(k-1), channels]
+    if hist > 0 {
+        if t_steps >= hist {
+            src_t0 = t_steps - hist
+            for h in 0..hist {
+                s_off = (src_t0 + h) * channels
+                d_off = h * channels
+                for c in 0..channels {
+                    state_buf[d_off + c] = x[s_off + c]
+                }
+            }
+        } else {
+            keep = hist - t_steps
+            for h in 0..keep {
+                s_off = (h + t_steps) * channels
+                d_off = h * channels
+                for c in 0..channels {
+                    state_buf[d_off + c] = state_buf[s_off + c]
+                }
+            }
+            for h in 0..t_steps {
+                s_off = h * channels
+                d_off = (keep + h) * channels
+                for c in 0..channels {
+                    state_buf[d_off + c] = x[s_off + c]
+                }
+            }
+        }
+    }
+    return 0
+}
+
+# Pure Stateless RNN-T Joiner Step + Greedy Token Argmax:
+#   joint[j] = tanh( (j_enc_w * enc_frame + j_enc_b)[j] + (j_dec_w * dec_emb + j_dec_b)[j] )
+#   out_logits[v] = (j_out_w * joint + j_out_b)[v]
+# Returns argmax token id in [0..vocab_size), or -1 fail-closed on invalid dims/NaN.
+pure fn infer_rnnt_step_into(
+    enc_frame: [float],
+    enc_dim: int,
+    dec_emb: [float],
+    dec_dim: int,
+    join_dim: int,
+    j_enc_w: [float],
+    j_enc_b: [float],
+    j_dec_w: [float],
+    j_dec_b: [float],
+    j_out_w: [float],
+    j_out_b: [float],
+    vocab_size: int,
+    scratch_j: [float],
+    out_logits: [float]
+) int {
+    if ((enc_dim <= 0 or dec_dim <= 0) or (join_dim <= 0 or vocab_size <= 0)) { return -1 }
+    max_i64 = 9223372036854775807
+    if ((join_dim > (max_i64 / enc_dim)) or (join_dim > (max_i64 / dec_dim))) or (vocab_size > (max_i64 / join_dim)) {
+        return -1
+    }
+    if (len(enc_frame) < enc_dim or len(dec_emb) < dec_dim) or (len(scratch_j) < join_dim or len(out_logits) < vocab_size) {
+        return -1
+    }
+    if (len(j_enc_w) < (join_dim * enc_dim) or len(j_enc_b) < join_dim) or (len(j_dec_w) < (join_dim * dec_dim) or len(j_dec_b) < join_dim) {
+        return -1
+    }
+    if len(j_out_w) < (vocab_size * join_dim) or len(j_out_b) < vocab_size { return -1 }
+    for j in 0..join_dim {
+        acc = j_enc_b[j] + j_dec_b[j]
+        if not math_is_finite(acc) { return -1 }
+        ebase = j * enc_dim
+        for e in 0..enc_dim {
+            acc = acc + (j_enc_w[ebase + e] * enc_frame[e])
+        }
+        dbase = j * dec_dim
+        for d in 0..dec_dim {
+            acc = acc + (j_dec_w[dbase + d] * dec_emb[d])
+        }
+        if not math_is_finite(acc) { return -1 }
+        # Overflow-safe tanh(acc)
+        th = 0.0
+        if acc > 20.0 { th = 1.0 }
+        elif acc < -20.0 { th = -1.0 }
+        else {
+            e2 = math_exp(2.0 * acc)
+            th = (e2 - 1.0) / (e2 + 1.0)
+        }
+        scratch_j[j] = th
+    }
+    best_id = 0
+    best_val = -1e300
+    for v in 0..vocab_size {
+        acc = j_out_b[v]
+        if not math_is_finite(acc) { return -1 }
+        obase = v * join_dim
+        for j in 0..join_dim {
+            acc = acc + (j_out_w[obase + j] * scratch_j[j])
+        }
+        if not math_is_finite(acc) { return -1 }
+        out_logits[v] = acc
+        if v == 0 or acc > best_val {
+            best_val = acc
+            best_id = v
+        }
+    }
+    return best_id
+}
+
+# =============================================================================
+# 10. Native `f32` (`bytes`-Backed, 4 B/elem) Activation & SIMD Kernel Engine
+#     Eliminates 2x `f64` bandwidth/cache overhead using hardware NEON/AVX2
+#     `bytes_dot_f32`, `bytes_axpy_f32`, and `bytes_gemm_f32`.
+# =============================================================================
+
+# Exact O(1) 8-bit exponent-ladder IEEE-754 binary64 -> binary32 u32 encoder (pure, 0 allow).
+pure fn infer_f32_to_bits(x: float) int {
+    if x != x { return 0x7FC00000 }
+    if x == 0.0 {
+        if (1.0 / x) < 0.0 { return 0x80000000 }
+        return 0
+    }
+    sign = 0
+    v = x
+    if v < 0.0 {
+        sign = 0x80000000
+        v = -v
+    }
+    if (v - v) != 0.0 { return sign | 0x7F800000 }
+    if v >= 3.4028235677973366e38 { return sign | 0x7F800000 }
+    # Subnormal range (< 2^-126 = 1.1754943508222875e-38)
+    if v < 1.1754943508222875e-38 {
+        # mant = round(v * 2^149)
+        scaled = v * 7.1362384635297994e44
+        m = (scaled + 0.5) as int
+        if m <= 0 { return sign }
+        if m >= 8388608 { return sign | 0x00800000 }
+        return sign | m
+    }
+    # Normalize v into [1.0, 2.0) via O(1) 8-step power-of-2 binary ladder (zero unbounded loops)
+    exp = 127
+    if v >= 1.8446744073709552e19 {
+        v = v * 5.421010862427522e-20
+        exp += 64
+    }
+    if v >= 4294967296.0 {
+        v = v * 2.3283064365386963e-10
+        exp += 32
+    }
+    if v >= 65536.0 {
+        v = v * 0.0000152587890625
+        exp += 16
+    }
+    if v >= 256.0 {
+        v = v * 0.00390625
+        exp += 8
+    }
+    if v >= 16.0 {
+        v = v * 0.0625
+        exp += 4
+    }
+    if v >= 4.0 {
+        v = v * 0.25
+        exp += 2
+    }
+    if v >= 2.0 {
+        v = v * 0.5
+        exp += 1
+    }
+    if v < 5.421010862427522e-20 {
+        v = v * 1.8446744073709552e19
+        exp -= 64
+    }
+    if v < 2.3283064365386963e-10 {
+        v = v * 4294967296.0
+        exp -= 32
+    }
+    if v < 0.0000152587890625 {
+        v = v * 65536.0
+        exp -= 16
+    }
+    if v < 0.00390625 {
+        v = v * 256.0
+        exp -= 8
+    }
+    if v < 0.0625 {
+        v = v * 16.0
+        exp -= 4
+    }
+    if v < 0.25 {
+        v = v * 4.0
+        exp -= 2
+    }
+    if v < 0.5 {
+        v = v * 2.0
+        exp -= 1
+    }
+    if v < 1.0 {
+        v = v * 2.0
+        exp -= 1
+    }
+    if exp <= 0 {
+        # Rounded edge into subnormal
+        scaled = x
+        if scaled < 0.0 { scaled = -scaled }
+        m = ((scaled * 7.1362384635297994e44) + 0.5) as int
+        if m <= 0 { return sign }
+        if m >= 8388608 { return sign | 0x00800000 }
+        return sign | m
+    }
+    if exp >= 255 { return sign | 0x7F800000 }
+    frac = (v - 1.0) * 8388608.0
+    mant = (frac + 0.5) as int
+    if mant >= 8388608 {
+        mant = 0
+        exp += 1
+        if exp >= 255 { return sign | 0x7F800000 }
+    }
+    return (sign | (exp << 23)) | (mant & 0x7FFFFF)
+}
+
+# Hardware-accelerated `f32` element getter from `bytes` buffer (`idx` in float32 elements).
+pure fn infer_f32_get(buf: bytes, idx: int) float {
+    if (idx < 0) or (idx >= (len(buf) >> 2)) { return math_nan() }
+    return bytes_f32_at(buf, idx << 2)
+}
+
+# In-place little-endian IEEE-754 `f32` element setter (`idx` in float32 elements).
+pure fn infer_f32_set(buf: bytes, idx: int, v: float) int {
+    if (idx < 0) or (idx >= (len(buf) >> 2)) { return -1 }
+    boff = idx << 2
+    bits = infer_f32_to_bits(v)
+    bytes_set(buf, boff, bits & 255)
+    bytes_set(buf, boff + 1, (bits >> 8) & 255)
+    bytes_set(buf, boff + 2, (bits >> 16) & 255)
+    bytes_set(buf, boff + 3, (bits >> 24) & 255)
+    return 0
+}
+
+# Allocate a zero-initialized `n`-element contiguous `f32` activation buffer (`n * 4` bytes).
+fn infer_f32_zeros(n: int) bytes {
+    if (n <= 0) or (n > 268435456) { return bytes_new(0) }
+    return bytes_zeroed(n << 2)
+}
+
+# Pack `[float]` (f64) slice into contiguous `f32` `bytes` via hardware `bytes_push_f32`.
+fn infer_f32_from_f64(src: [float]) bytes {
+    n = len(src)
+    if (n <= 0) or (n > 268435456) { return bytes_new(0) }
+    out = bytes_new(n << 2)
+    for i in 0..n {
+        bytes_push_f32(out, src[i])
+    }
+    return out
+}
+
+# Unpack `n` elements from contiguous `f32` `bytes` into `[float]` (f64).
+fn infer_f32_to_f64(src: bytes, n: int)[float] {
+    if (n <= 0) or (n > (len(src) >> 2)) { return seq_new(1) }
+    out: [float] = seq_new(n)
+    for i in 0..n {
+        push(out, bytes_f32_at(src, i << 2))
+    }
+    return out
+}
+
+# Pure `f32` RMSNorm using hardware NEON/AVX2 `bytes_dot_f32` on the fast path + atomic overflow-safe fallback.
+pure fn infer_rmsnorm_f32_into(x: bytes, w: bytes, n: int, eps: float, out: bytes) int {
+    if (n <= 0) or ((not math_is_finite(eps)) or (eps < 0.0)) { return -1 }
+    if ((n > (len(x) >> 2)) or (n > (len(w) >> 2))) or (n > (len(out) >> 2)) { return -1 }
+    amax = 0.0
+    for i in 0..n {
+        xi = bytes_f32_at(x, i << 2)
+        wi = bytes_f32_at(w, i << 2)
+        if (not math_is_finite(xi)) or (not math_is_finite(wi)) { return -1 }
+        ax = xi
+        if ax < 0.0 { ax = -ax }
+        if ax > amax { amax = ax }
+    }
+    if amax == 0.0 {
+        for i in 0..n { _ = infer_f32_set(out, i, 0.0) }
+        return 0
+    }
+    f32_max = 3.4028235677973366e38
+    ss0 = bytes_dot_f32(x, 0, x, 0, n)
+    if math_is_finite(ss0) and (ss0 > 1e-18) {
+        ms = (ss0 / (n as float)) + eps
+        if math_is_finite(ms) and (ms > 0.0) {
+            inv_rms = 1.0 / math_sqrt(ms)
+            if math_is_finite(inv_rms) {
+                for i in 0..n {
+                    yv = (bytes_f32_at(x, i << 2) * inv_rms) * bytes_f32_at(w, i << 2)
+                    ay = yv
+                    if ay < 0.0 { ay = -ay }
+                    if (not math_is_finite(yv)) or (ay >= f32_max) { return -1 }
+                }
+                for i in 0..n {
+                    yv = (bytes_f32_at(x, i << 2) * inv_rms) * bytes_f32_at(w, i << 2)
+                    _ = infer_f32_set(out, i, yv)
+                }
+                return 0
+            }
+        }
+    }
+    m = amax
+    sq_eps = math_sqrt(eps)
+    if sq_eps > m { m = sq_eps }
+    ss = 0.0
+    for i in 0..n {
+        sv = bytes_f32_at(x, i << 2) / m
+        ss = ss + (sv * sv)
+    }
+    es = sq_eps / m
+    denom = math_sqrt((ss / (n as float)) + (es * es))
+    if (denom <= 0.0) or (not math_is_finite(denom)) { return -1 }
+    for i in 0..n {
+        yv = ((bytes_f32_at(x, i << 2) / m) / denom) * bytes_f32_at(w, i << 2)
+        ay = yv
+        if ay < 0.0 { ay = -ay }
+        if (not math_is_finite(yv)) or (ay >= f32_max) { return -1 }
+    }
+    for i in 0..n {
+        yv = ((bytes_f32_at(x, i << 2) / m) / denom) * bytes_f32_at(w, i << 2)
+        _ = infer_f32_set(out, i, yv)
+    }
+    return 0
+}
+
+# Pure atomic fused SwiGLU in `f32`: `out[i] = silu(gate[i]) * up[i]`.
+pure fn infer_swiglu_f32_into(gate: bytes, up: bytes, n: int, out: bytes) int {
+    if n <= 0 { return -1 }
+    if ((n > (len(gate) >> 2)) or (n > (len(up) >> 2))) or (n > (len(out) >> 2)) { return -1 }
+    f32_max = 3.4028235677973366e38
+    for i in 0..n {
+        g = bytes_f32_at(gate, i << 2)
+        u = bytes_f32_at(up, i << 2)
+        if (not math_is_finite(g)) or (not math_is_finite(u)) { return -1 }
+        yv = infer_silu(g) * u
+        ay = yv
+        if ay < 0.0 { ay = -ay }
+        if (not math_is_finite(yv)) or (ay >= f32_max) { return -1 }
+    }
+    for i in 0..n {
+        g = bytes_f32_at(gate, i << 2)
+        u = bytes_f32_at(up, i << 2)
+        _ = infer_f32_set(out, i, infer_silu(g) * u)
+    }
+    return 0
+}
+
+# Pure numerically-stable `f32` softmax: `out[i] = exp(x[i] - max) / sum`.
+pure fn infer_softmax_f32_into(x: bytes, n: int, out: bytes) int {
+    if n <= 0 { return -1 }
+    if (n > (len(x) >> 2)) or (n > (len(out) >> 2)) { return -1 }
+    mx = bytes_f32_at(x, 0)
+    if not math_is_finite(mx) { return -1 }
+    for i in 1..n {
+        v = bytes_f32_at(x, i << 2)
+        if not math_is_finite(v) { return -1 }
+        if v > mx { mx = v }
+    }
+    sum_e = 0.0
+    for i in 0..n {
+        d = bytes_f32_at(x, i << 2) - mx
+        ev = 0.0
+        if d > -700.0 { ev = math_exp(d) }
+        sum_e = sum_e + ev
+    }
+    if (sum_e <= 0.0) or (not math_is_finite(sum_e)) { return -1 }
+    inv_s = 1.0 / sum_e
+    for i in 0..n {
+        d = bytes_f32_at(x, i << 2) - mx
+        ev = 0.0
+        if d > -700.0 { ev = math_exp(d) }
+        _ = infer_f32_set(out, i, ev * inv_s)
+    }
+    return 0
+}
+
+# Full production atomic in-place `f32` RoPE supporting:
+#   - `neox_style == true`:  split-half `(i, i + rot_dim/2)` (Llama-3, Qwen-2/3, Mistral, Gemma, DeepSeek)
+#   - `neox_style == false`: interleaved `(2*i, 2*i + 1)` (GPT-J, legacy Llama)
+#   - `rot_dim <= head_dim`: partial RoPE (Phi-3/4, GLM, DeepSeek MLA)
+#   - `scale > 0.0`:         NTK / YaRN position scaling (`eff_pos = pos / scale`)
+pure fn infer_rope_f32_into(
+    x: bytes,
+    pos: int,
+    num_heads: int,
+    head_dim: int,
+    rot_dim: int,
+    theta: float,
+    scale: float,
+    neox_style: bool
+) int {
+    if ((num_heads <= 0) or (head_dim < 2)) or ((rot_dim < 2) or (rot_dim > head_dim)) { return -1 }
+    if (rot_dim & 1) != 0 { return -1 }
+    if ((not math_is_finite(theta)) or (theta <= 0.0)) or ((not math_is_finite(scale)) or (scale <= 0.0)) {
+        return -1
+    }
+    max_i64 = 9223372036854775807
+    if num_heads > (max_i64 / head_dim) { return -1 }
+    total = num_heads * head_dim
+    if total > (len(x) >> 2) { return -1 }
+    half = rot_dim >> 1
+    eff_pos = (pos as float) / scale
+    if not math_is_finite(eff_pos) { return -1 }
+    ln_theta = math_ln(theta)
+    if not math_is_finite(ln_theta) { return -1 }
+    frot = rot_dim as float
+    f32_max = 3.4028235677973366e38
+    for i in 0..half {
+        freq = math_exp((-((2 * i) as float) / frot) * ln_theta)
+        ang = eff_pos * freq
+        if (not math_is_finite(freq)) or (not math_is_finite(ang)) { return -1 }
+        cv = math_cos(ang)
+        sv = math_sin(ang)
+        if (not math_is_finite(cv)) or (not math_is_finite(sv)) { return -1 }
+        for h in 0..num_heads {
+            hbase = h * head_dim
+            i0 = hbase + (2 * i)
+            i1 = i0 + 1
+            if neox_style {
+                i0 = hbase + i
+                i1 = (hbase + i) + half
+            }
+            x0 = bytes_f32_at(x, i0 << 2)
+            x1 = bytes_f32_at(x, i1 << 2)
+            if (not math_is_finite(x0)) or (not math_is_finite(x1)) { return -1 }
+            y0 = (x0 * cv) - (x1 * sv)
+            y1 = (x0 * sv) + (x1 * cv)
+            ay0 = y0
+            if ay0 < 0.0 { ay0 = -ay0 }
+            ay1 = y1
+            if ay1 < 0.0 { ay1 = -ay1 }
+            if ((not math_is_finite(y0)) or (ay0 >= f32_max)) or ((not math_is_finite(y1)) or (ay1 >= f32_max)) {
+                return -1
+            }
+        }
+    }
+    for i in 0..half {
+        freq = math_exp((-((2 * i) as float) / frot) * ln_theta)
+        ang = eff_pos * freq
+        cv = math_cos(ang)
+        sv = math_sin(ang)
+        for h in 0..num_heads {
+            hbase = h * head_dim
+            i0 = hbase + (2 * i)
+            i1 = i0 + 1
+            if neox_style {
+                i0 = hbase + i
+                i1 = (hbase + i) + half
+            }
+            x0 = bytes_f32_at(x, i0 << 2)
+            x1 = bytes_f32_at(x, i1 << 2)
+            _ = infer_f32_set(x, i0, (x0 * cv) - (x1 * sv))
+            _ = infer_f32_set(x, i1, (x0 * sv) + (x1 * cv))
+        }
+    }
+    return 0
+}
+
+# =============================================================================
+# 11. Multi-Core `f32` / Quantized-to-`f32` MatVec & Batched Prefill GEMM
+# =============================================================================
+
+# Multi-core `f32` matrix-vector product `out[r] = dot(W[r, 0..cols), x[0..cols))` using hardware NEON/AVX2 `bytes_dot_f32`.
+fn infer_matvec_f32_par(w_f32: bytes, w_off: int, x_f32: bytes, rows: int, cols: int, out_f32: bytes) int {
+    if ((rows <= 0) or (cols <= 0)) or (w_off < 0) { return -1 }
+    if (cols > (len(x_f32) >> 2)) or (rows > (len(out_f32) >> 2)) { return -1 }
+    max_i64 = 9223372036854775807
+    row_bytes = cols << 2
+    if rows > (max_i64 / row_bytes) { return -1 }
+    need_w = rows * row_bytes
+    if (w_off > len(w_f32)) or (need_w > (len(w_f32) - w_off)) { return -1 }
+    tmp = infer_zeros_f64(rows)
+    if (rows >= 64) and (rows > (262144 / cols)) {
+        par for r in 0..rows {
+            tmp[r] = bytes_dot_f32(w_f32, w_off + (r * row_bytes), x_f32, 0, cols)
+        }
+    } else {
+        for r in 0..rows {
+            tmp[r] = bytes_dot_f32(w_f32, w_off + (r * row_bytes), x_f32, 0, cols)
+        }
+    }
+    f32_max = 3.4028235677973366e38
+    for r in 0..rows {
+        tr = tmp[r]
+        atr = tr
+        if atr < 0.0 { atr = -atr }
+        if (not math_is_finite(tr)) or (atr >= f32_max) { return -1 }
+    }
+    for r in 0..rows {
+        _ = infer_f32_set(out_f32, r, tmp[r])
+    }
+    return 0
+}
+
+# Quantize `f32` activation buffer directly into Q8_0 (signed i8 + f64 scales) and run multi-core NEON `SDOT`/SSE2 matvec -> `f32`.
+fn infer_matvec_q8_0_f32_par(w_q8: bytes, w_off: int, x_f32: bytes, rows: int, cols: int, out_f32: bytes) int {
+    if ((rows <= 0) or (cols <= 0)) or (((cols & 31) != 0) or (w_off < 0)) { return -1 }
+    if (cols > (len(x_f32) >> 2)) or (rows > (len(out_f32) >> 2)) { return -1 }
+    nblocks = cols >> 5
+    row_bytes = nblocks * 34
+    max_i64 = 9223372036854775807
+    if rows > (max_i64 / row_bytes) { return -1 }
+    if (w_off > len(w_q8)) or ((rows * row_bytes) > (len(w_q8) - w_off)) { return -1 }
+    x_q8 = bytes_zeroed(cols)
+    x_sc = infer_zeros_f64(nblocks)
+    for b in 0..nblocks {
+        base = b << 5
+        amax = 0.0
+        for i in 0..32 {
+            v = bytes_f32_at(x_f32, (base + i) << 2)
+            if not math_is_finite(v) { return -1 }
+            av = v
+            if av < 0.0 { av = -av }
+            if av > amax { amax = av }
+        }
+        if amax == 0.0 {
+            x_sc[b] = 0.0
+            for i in 0..32 { bytes_set(x_q8, base + i, 0) }
+        } else {
+            sc = amax / 127.0
+            inv = 127.0 / amax
+            x_sc[b] = sc
+            for i in 0..32 {
+                qv = bytes_f32_at(x_f32, (base + i) << 2) * inv
+                qi = 0
+                if qv >= 0.0 { qi = (qv + 0.5) as int }
+                else { qi = (qv - 0.5) as int }
+                if qi > 127 { qi = 127 }
+                elif qi < -127 { qi = -127 }
+                bytes_set(x_q8, base + i, qi & 255)
+            }
+        }
+    }
+    tmp = infer_zeros_f64(rows)
+    rc = infer_matvec_q8_0_par(w_q8, w_off, x_q8, x_sc, rows, cols, tmp)
+    if rc != 0 { return -1 }
+    f32_max = 3.4028235677973366e38
+    for r in 0..rows {
+        tr = tmp[r]
+        atr = tr
+        if atr < 0.0 { atr = -atr }
+        if (not math_is_finite(tr)) or (atr >= f32_max) { return -1 }
+    }
+    for r in 0..rows {
+        _ = infer_f32_set(out_f32, r, tmp[r])
+    }
+    return 0
+}
+
+# Multi-core Q4_K matvec with direct `f32` activation I/O via hardware `bytes_dot_q4_k_f64`.
+fn infer_matvec_q4_k_f32_par(w_q4k: bytes, w_off: int, x_f32: bytes, rows: int, cols: int, out_f32: bytes) int {
+    if ((rows <= 0) or (cols <= 0)) or (((cols & 255) != 0) or (w_off < 0)) { return -1 }
+    if (cols > (len(x_f32) >> 2)) or (rows > (len(out_f32) >> 2)) { return -1 }
+    x_f64 = infer_f32_to_f64(x_f32, cols)
+    for c in 0..cols {
+        if not math_is_finite(x_f64[c]) { return -1 }
+    }
+    tmp = infer_zeros_f64(rows)
+    rc = infer_matvec_q4_k_par(w_q4k, w_off, x_f64, rows, cols, tmp)
+    if rc != 0 { return -1 }
+    f32_max = 3.4028235677973366e38
+    for r in 0..rows {
+        tr = tmp[r]
+        atr = tr
+        if atr < 0.0 { atr = -atr }
+        if (not math_is_finite(tr)) or (atr >= f32_max) { return -1 }
+    }
+    for r in 0..rows {
+        _ = infer_f32_set(out_f32, r, tmp[r])
+    }
+    return 0
+}
+
+# Batched Prompt Prefill GEMM in native `f32` (`C[seq_len, n] = A[seq_len, k] @ B` or `A @ B^T`).
+# Dispatches straight to hardware NEON/AVX2 `bytes_gemm_f32` with full bounds & overflow guards!
+#   trans_b == 0: B is `[k, n]` row-major
+#   trans_b == 1: B is `[n, k]` row-major (standard linear weight layout `W[out_dim, in_dim]`)
+# SIMD-accelerated exact finiteness check over `n` `f32` elements:
+# Fast path uses hardware NEON/AVX2 `bytes_dot_f32(buf, 0, buf, 0, n)`: if finite, EVERY element is
+# mathematically guaranteed finite (NaN*NaN=NaN, (±Inf)^2=+Inf). Falls back to exact scalar scan
+# only if sum-of-squares overflows (giant finite values) or encounters NaN/Inf.
+pure fn _ik_all_f32_finite(buf: bytes, n: int) bool {
+    if n <= 0 { return true }
+    if n > (len(buf) >> 2) { return false }
+    if math_is_finite(bytes_dot_f32(buf, 0, buf, 0, n)) { return true }
+    for i in 0..n {
+        if not math_is_finite(bytes_f32_at(buf, i << 2)) { return false }
+    }
+    return true
+}
+
+# Public SIMD-accelerated exact finiteness check over `n` contiguous little-endian IEEE-754 f32 elements.
+pure fn infer_all_f32_finite(buf: bytes, n: int) bool {
+    return _ik_all_f32_finite(buf, n)
+}
+
+fn infer_prefill_gemm_f32_into(
+    a_f32: bytes,
+    b_f32: bytes,
+    c_f32: bytes,
+    seq_len: int,
+    k: int,
+    n: int,
+    trans_b: int,
+    accum: int
+) int {
+    if ((seq_len <= 0) or (k <= 0)) or (n <= 0) { return -1 }
+    max_i64 = 9223372036854775807
+    if ((seq_len > (max_i64 / k)) or (k > (max_i64 / n))) or (seq_len > (max_i64 / n)) { return -1 }
+    a_elems = seq_len * k
+    b_elems = k * n
+    c_elems = seq_len * n
+    if c_elems > 268435456 { return -1 }
+    if ((a_elems > (len(a_f32) >> 2)) or (b_elems > (len(b_f32) >> 2))) or (c_elems > (len(c_f32) >> 2)) {
+        return -1
+    }
+    if (not _ik_all_f32_finite(a_f32, a_elems)) or (not _ik_all_f32_finite(b_f32, b_elems)) {
+        return -1
+    }
+    tb = 0
+    if trans_b != 0 { tb = 1 }
+    ac = 0
+    if accum != 0 { ac = 1 }
+    # Stage into fresh buffer: eliminates a==c/b==c trap[103] AND guarantees atomic c_f32 on NaN/Inf overflow!
+    c_bytes = c_elems << 2
+    stage_c = bytes_zeroed(c_bytes)
+    if ac != 0 {
+        if not _ik_all_f32_finite(c_f32, c_elems) { return -1 }
+        _ = bytes_axpy_f32(stage_c, 0, c_f32, 0, 1.0, c_elems)
+    }
+    _ = bytes_gemm_f32(a_f32, b_f32, stage_c, seq_len, k, n, 0, tb, ac)
+    if not _ik_all_f32_finite(stage_c, c_elems) { return -1 }
+    if math_is_finite(bytes_dot_f32(c_f32, 0, c_f32, 0, c_elems)) {
+        _ = bytes_axpy_f32(c_f32, 0, c_f32, 0, -1.0, c_elems)
+        _ = bytes_axpy_f32(c_f32, 0, stage_c, 0, 1.0, c_elems)
+    } else {
+        for b in 0..c_bytes { bytes_set(c_f32, b, bytes_get(stage_c, b)) }
+    }
+    return 0
+}
+
+# =============================================================================
+# 12. Native `f32` GQA + Sliding-Window FlashAttention (Decode & Causal Prefill)
+#     Uses hardware NEON/AVX2 `bytes_dot_f32` & `bytes_axpy_f32`, ZERO O(seq_len) alloc!
+# =============================================================================
+
+fn infer_flash_attention_f32_into(
+    q_f32: bytes,
+    k_cache_f32: bytes,
+    v_cache_f32: bytes,
+    seq_len: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    window_size: int,
+    out_f32: bytes
+) int {
+    if ((seq_len <= 0) or (num_heads <= 0)) or ((num_kv_heads <= 0) or ((head_dim <= 0) or (window_size < 0))) {
+        return -1
+    }
+    if (num_heads % num_kv_heads) != 0 { return -1 }
+    max_i64 = 9223372036854775807
+    if (num_heads > (max_i64 / head_dim)) or (num_kv_heads > (max_i64 / head_dim)) { return -1 }
+    q_dim = num_heads * head_dim
+    kv_dim = num_kv_heads * head_dim
+    if seq_len > (max_i64 / kv_dim) { return -1 }
+    kv_elems = seq_len * kv_dim
+    if ((q_dim > (len(q_f32) >> 2)) or (q_dim > (len(out_f32) >> 2))) { return -1 }
+    if (kv_elems > (len(k_cache_f32) >> 2)) or (kv_elems > (len(v_cache_f32) >> 2)) { return -1 }
+
+    heads_per_kv = num_heads / num_kv_heads
+    inv_sqrt_d = 1.0 / math_sqrt(head_dim as float)
+    t_start = 0
+    if (window_size > 0) and (seq_len > window_size) {
+        t_start = seq_len - window_size
+    }
+    kv_stride_b = kv_dim << 2
+    f32_max = 3.4028235677973366e38
+    acc_h = infer_zeros_f64(head_dim)
+    out_stage = infer_zeros_f64(q_dim)
+
+    for h in 0..num_heads {
+        kv_h = h / heads_per_kv
+        q_boff = (h * head_dim) << 2
+        kv_head_boff = (kv_h * head_dim) << 2
+        for d in 0..head_dim { acc_h[d] = 0.0 }
+        m_max = -1e300
+        l_sum = 0.0
+        for t in t_start..seq_len {
+            kv_boff = (t * kv_stride_b) + kv_head_boff
+            dot = bytes_dot_f32(q_f32, q_boff, k_cache_f32, kv_boff, head_dim)
+            if not math_is_finite(dot) { return -1 }
+            sc = dot * inv_sqrt_d
+            if t == t_start {
+                m_max = sc
+                l_sum = 1.0
+                for d in 0..head_dim {
+                    vv = bytes_f32_at(v_cache_f32, kv_boff + (d << 2))
+                    if not math_is_finite(vv) { return -1 }
+                    acc_h[d] = vv
+                }
+            } elif sc > m_max {
+                alpha = math_exp(m_max - sc)
+                l_sum = (l_sum * alpha) + 1.0
+                m_max = sc
+                for d in 0..head_dim {
+                    vv = bytes_f32_at(v_cache_f32, kv_boff + (d << 2))
+                    if not math_is_finite(vv) { return -1 }
+                    acc_h[d] = (acc_h[d] * alpha) + vv
+                }
+            } else {
+                diff = sc - m_max
+                beta = 0.0
+                if diff > -700.0 { beta = math_exp(diff) }
+                l_sum = l_sum + beta
+                for d in 0..head_dim {
+                    vv = bytes_f32_at(v_cache_f32, kv_boff + (d << 2))
+                    if not math_is_finite(vv) { return -1 }
+                    acc_h[d] = acc_h[d] + (beta * vv)
+                }
+            }
+        }
+        if (l_sum <= 0.0) or (not math_is_finite(l_sum)) { return -1 }
+        inv_l = 1.0 / l_sum
+        out_base = h * head_dim
+        for d in 0..head_dim {
+            yv = acc_h[d] * inv_l
+            ay = yv
+            if ay < 0.0 { ay = -ay }
+            if (not math_is_finite(yv)) or (ay >= f32_max) { return -1 }
+            out_stage[out_base + d] = yv
+        }
+    }
+    for i in 0..q_dim {
+        _ = infer_f32_set(out_f32, i, out_stage[i])
+    }
+    return 0
+}
+
+# Batched Causal Prefill Attention in `f32` for `q_len` consecutive tokens starting at `start_pos`.
+# Uses zero-copy `bytes_view` slices of `q_seq_f32` for each token position!
+fn infer_prefill_causal_attn_f32_into(
+    q_seq_f32: bytes,
+    k_cache_f32: bytes,
+    v_cache_f32: bytes,
+    start_pos: int,
+    q_len: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    window_size: int,
+    out_seq_f32: bytes
+) int {
+    if ((start_pos < 0) or (q_len <= 0)) or (((num_heads <= 0) or ((num_kv_heads <= 0) or (head_dim <= 0))) or (window_size < 0)) {
+        return -1
+    }
+    if (num_heads % num_kv_heads) != 0 { return -1 }
+    max_i64 = 9223372036854775807
+    if (num_heads > (max_i64 / head_dim)) or (num_kv_heads > (max_i64 / head_dim)) { return -1 }
+    if start_pos > (max_i64 - q_len) { return -1 }
+    q_dim = num_heads * head_dim
+    kv_dim = num_kv_heads * head_dim
+    if (q_len > (max_i64 / q_dim)) or ((start_pos + q_len) > (max_i64 / kv_dim)) { return -1 }
+    q_total = q_len * q_dim
+    kv_total = (start_pos + q_len) * kv_dim
+    if q_total > 268435456 { return -1 }
+    if (q_total > (len(q_seq_f32) >> 2)) or (q_total > (len(out_seq_f32) >> 2)) { return -1 }
+    if (kv_total > (len(k_cache_f32) >> 2)) or (kv_total > (len(v_cache_f32) >> 2)) { return -1 }
+    row_b = q_dim << 2
+    row_out = bytes_zeroed(row_b)
+    stage_out = bytes_zeroed(q_total << 2)
+    for qi in 0..q_len {
+        q_row = bytes_view(q_seq_f32, qi * row_b, (qi + 1) * row_b)
+        cur_seq = (start_pos + qi) + 1
+        rc = infer_flash_attention_f32_into(q_row, k_cache_f32, v_cache_f32, cur_seq, num_heads, num_kv_heads, head_dim, window_size, row_out)
+        if rc != 0 { return -1 }
+        dst_base = qi * row_b
+        for b in 0..row_b {
+            bytes_set(stage_out, dst_base + b, bytes_get(row_out, b))
+        }
+    }
+    tot_b = q_total << 2
+    for b in 0..tot_b {
+        bytes_set(out_seq_f32, b, bytes_get(stage_out, b))
+    }
+    return 0
+}
+
+# =============================================================================
+# 13. Production Sampling Suite (`f32` Logits) & Deterministic Xorshift64 PRNG
+#     Supports Temperature, Top-K, Top-P (Nucleus), Min-P, and Repetition Penalty.
+# =============================================================================
+
+# Pure overflow-free deterministic Xorshift64 PRNG (0 allow, caller-owned 1-int state `[seed]`).
+# Uses strictly bit-masked logical shifts and XOR — mathematically immune to signed i64 trap[101].
+pure fn infer_prng_next_u64(state: [int]) int {
+    if len(state) < 1 { return 0 }
+    z = state[0]
+    if z == 0 { z = 0x2545F4914F6CDD1D }
+    z = z ^ (z << 13)
+    z = z ^ ((z >> 7) & 0x01FFFFFFFFFFFFFF)
+    z = z ^ (z << 17)
+    ints_set(state, 0, z)
+    return z
+}
+
+# Pure deterministic uniform float in [0.0, 1.0) from Xorshift64 state.
+pure fn infer_prng_next_f64(state: [int]) float {
+    u = (infer_prng_next_u64(state) >> 11) & 0x1FFFFFFFFFFFFF
+    return (u as float) * 1.1102230246251565e-16
+}
+
+# Pure fail-closed argmax over `f32` logits (`vocab_size` elements):
+# rejects NaN and +Inf with -1, skips -Inf (masked tokens), and returns -1 if zero finite logits exist.
+pure fn infer_argmax_f32(logits_f32: bytes, vocab_size: int) int {
+    if (vocab_size <= 0) or (vocab_size > (len(logits_f32) >> 2)) { return -1 }
+    best_i = -1
+    best_v = -1e300
+    for i in 0..vocab_size {
+        v = bytes_f32_at(logits_f32, i << 2)
+        if v != v { return -1 }
+        if (v - v) != 0.0 {
+            if v > 0.0 { return -1 }
+            continue
+        }
+        if (best_i < 0) or (v > best_v) {
+            best_v = v
+            best_i = i
+        }
+    }
+    return best_i
+}
+
+# Atomic O(R) repetition penalty on `f32` logits (exact Llama/HF convention).
+# Skips `-Inf` (SDFA-masked) logits, rejects `NaN`/`+Inf`, clamps overflow at `FLT_MAX`,
+# and deduplicates `recent_tokens` in O(R) using a bitset.
+fn infer_apply_rep_penalty_f32(logits_f32: bytes, vocab_size: int, recent_tokens: [int], penalty: float) int {
+    if (vocab_size <= 0) or (vocab_size > (len(logits_f32) >> 2)) { return -1 }
+    if (not math_is_finite(penalty)) or (penalty <= 0.0) { return -1 }
+    if penalty == 1.0 { return 0 }
+    inv_p = 1.0 / penalty
+    if not math_is_finite(inv_p) { return -1 }
+    nr = len(recent_tokens)
+    if nr <= 0 { return 0 }
+    for r in 0..nr {
+        tid = recent_tokens[r]
+        if (tid < 0) or (tid >= vocab_size) { continue }
+        v = bytes_f32_at(logits_f32, tid << 2)
+        if v != v { return -1 }
+        if ((v - v) != 0.0) and (v > 0.0) { return -1 }
+    }
+    words = (vocab_size + 62) / 63
+    seen = ints_new(words)
+    for wi in 0..words { ints_set(seen, wi, 0) }
+    flt_max = 3.4028234663852886e38
+    for r in 0..nr {
+        tid = recent_tokens[r]
+        if (tid < 0) or (tid >= vocab_size) { continue }
+        wi = tid / 63
+        bi = tid % 63
+        mask = 1 << bi
+        if (seen[wi] & mask) != 0 { continue }
+        ints_set(seen, wi, seen[wi] | mask)
+        v = bytes_f32_at(logits_f32, tid << 2)
+        if (v - v) != 0.0 { continue }
+        nv = v * penalty
+        if v > 0.0 { nv = v * inv_p }
+        if nv > flt_max { nv = flt_max }
+        elif nv < -flt_max { nv = -flt_max }
+        _ = infer_f32_set(logits_f32, tid, nv)
+    }
+    return 0
+}
+
+# Full production sampler on `f32` logits (ZERO silent 256-vocab truncation, immune to tiny-temp overflow):
+#   - `temp <= 0.0`: greedy finite argmax (skips `-Inf`, rejects `NaN`/`+Inf` -> 0 SDFA bypass!)
+#   - `top_k > 0`:   keeps top-k highest-probability tokens (arbitrary `top_k`, no artificial cap!)
+#   - `min_p > 0.0`: filters tokens with `prob < min_p * p_max`
+#   - `top_p <= 1.0`: nucleus cumulative-probability cutoff
+#   - `u_unit`:      uniform random draw in `[0.0, 1.0)` (fail-closed if out of range!)
+fn infer_sample_f32(
+    logits_f32: bytes,
+    vocab_size: int,
+    temp: float,
+    top_k: int,
+    top_p: float,
+    min_p: float,
+    u_unit: float
+) int {
+    if (vocab_size <= 0) or (vocab_size > (len(logits_f32) >> 2)) { return -1 }
+    if ((not math_is_finite(temp)) or (not math_is_finite(top_p))) or ((not math_is_finite(min_p)) or (not math_is_finite(u_unit))) {
+        return -1
+    }
+    if ((top_k < 0) or ((top_p <= 0.0) or (top_p > 1.0))) or (((min_p < 0.0) or (min_p > 1.0)) or ((u_unit < 0.0) or (u_unit >= 1.0))) {
+        return -1
+    }
+    mx_raw = -1e300
+    best_i = -1
+    for i in 0..vocab_size {
+        v = bytes_f32_at(logits_f32, i << 2)
+        if v != v { return -1 }
+        if (v - v) != 0.0 {
+            if v > 0.0 { return -1 }
+            continue
+        }
+        if (best_i < 0) or (v > mx_raw) {
+            mx_raw = v
+            best_i = i
+        }
+    }
+    if best_i < 0 { return -1 }
+    if temp <= 0.0 { return best_i }
+
+    weights: [float] = seq_new(vocab_size)
+    sum_w = 0.0
+    max_w = 0.0
+    for i in 0..vocab_size {
+        v = bytes_f32_at(logits_f32, i << 2)
+        w = 0.0
+        if (v - v) == 0.0 {
+            d = (v - mx_raw) / temp
+            if (d == d) and (d > -700.0) { w = math_exp(d) }
+        }
+        push(weights, w)
+        sum_w = sum_w + w
+        if w > max_w { max_w = w }
+    }
+    if (sum_w <= 0.0) or (not math_is_finite(sum_w)) { return -1 }
+
+    if ((top_k == 0) and (top_p >= 1.0)) and (min_p == 0.0) {
+        target0 = u_unit * sum_w
+        acc0 = 0.0
+        last_ok = best_i
+        for i in 0..vocab_size {
+            wi = weights[i]
+            if wi <= 0.0 { continue }
+            last_ok = i
+            acc0 = acc0 + wi
+            if acc0 >= target0 { return i }
+        }
+        return last_ok
+    }
+
+    min_w = min_p * max_w
+    cand_n = 0
+    for i in 0..vocab_size {
+        wi = weights[i]
+        if (wi > 0.0) and ((min_p == 0.0) or (wi >= min_w)) { cand_n += 1 }
+    }
+    if cand_n <= 0 { return best_i }
+
+    c_ids = ints_new(cand_n)
+    c_ws = infer_zeros_f64(cand_n)
+    ci = 0
+    for i in 0..vocab_size {
+        wi = weights[i]
+        if (wi > 0.0) and ((min_p == 0.0) or (wi >= min_w)) {
+            ints_set(c_ids, ci, i)
+            c_ws[ci] = wi
+            ci += 1
+        }
+    }
+    if cand_n > 1 {
+        h_s = (cand_n / 2) - 1
+        for h_s >= 0 {
+            root = h_s
+            for true {
+                child = (root * 2) + 1
+                if child >= cand_n { break }
+                if (child + 1) < cand_n {
+                    if (c_ws[child + 1] < c_ws[child]) or ((c_ws[child + 1] == c_ws[child]) and (c_ids[child + 1] > c_ids[child])) {
+                        child += 1
+                    }
+                }
+                if (c_ws[child] < c_ws[root]) or ((c_ws[child] == c_ws[root]) and (c_ids[child] > c_ids[root])) {
+                    tw = c_ws[root]
+                    ti = c_ids[root]
+                    c_ws[root] = c_ws[child]
+                    ints_set(c_ids, root, c_ids[child])
+                    c_ws[child] = tw
+                    ints_set(c_ids, child, ti)
+                    root = child
+                } else {
+                    break
+                }
+            }
+            h_s -= 1
+        }
+        h_e = cand_n - 1
+        for h_e > 0 {
+            tw = c_ws[0]
+            ti = c_ids[0]
+            c_ws[0] = c_ws[h_e]
+            ints_set(c_ids, 0, c_ids[h_e])
+            c_ws[h_e] = tw
+            ints_set(c_ids, h_e, ti)
+            root = 0
+            for true {
+                child = (root * 2) + 1
+                if child >= h_e { break }
+                if (child + 1) < h_e {
+                    if (c_ws[child + 1] < c_ws[child]) or ((c_ws[child + 1] == c_ws[child]) and (c_ids[child + 1] > c_ids[child])) {
+                        child += 1
+                    }
+                }
+                if (c_ws[child] < c_ws[root]) or ((c_ws[child] == c_ws[root]) and (c_ids[child] > c_ids[root])) {
+                    tw2 = c_ws[root]
+                    ti2 = c_ids[root]
+                    c_ws[root] = c_ws[child]
+                    ints_set(c_ids, root, c_ids[child])
+                    c_ws[child] = tw2
+                    ints_set(c_ids, child, ti2)
+                    root = child
+                } else {
+                    break
+                }
+            }
+            h_e -= 1
+        }
+    }
+
+    lim = cand_n
+    if (top_k > 0) and (top_k < lim) { lim = top_k }
+    inv_sum = 1.0 / sum_w
+    keep = 1
+    cum_w = c_ws[0]
+    cum_p = c_ws[0] * inv_sum
+    for j in 1..lim {
+        if cum_p >= top_p { break }
+        cum_w = cum_w + c_ws[j]
+        cum_p = cum_p + (c_ws[j] * inv_sum)
+        keep += 1
+    }
+    target = u_unit * cum_w
+    acc = 0.0
+    for j in 0..keep {
+        acc = acc + c_ws[j]
+        if acc >= target { return c_ids[j] }
+    }
+    return c_ids[keep - 1]
+}
+
+# =============================================================================
+# 14. Zero-C O(1)-Hashed BPE / Piece Tokenizer Encoder & Prompt-Safe Chat Templates
+# =============================================================================
+
+pure fn _ik_hex_upper(n: int) int {
+    v = n & 15
+    if v < 10 { return 48 + v }
+    return 55 + v
+}
+
+# Pure overflow-free 62-bit dual-lane keyed hash using BLAKE3-derived 31-bit odd keys (hk0, hk1, hk2).
+# Max intermediate product: (2^31 - 1)^2 + (2^31 - 1) = 2^62 - 2^31 < INT64_MAX (0 trap[101] possible!).
+pure fn _ik_keyed_hash_str62(s: str, lo: int, hi: int, hk0: int, hk1: int, hk2: int) int {
+    k0 = (hk0 & 0x7FFFFFFF) | 1
+    k1 = (hk1 & 0x7FFFFFFF) | 1
+    k2 = hk2 & 0x7FFFFFFF
+    h0 = (k2 ^ ((hi - lo) & 0x7FFFFFFF)) & 0x7FFFFFFF
+    h1 = (k0 ^ k1) & 0x7FFFFFFF
+    for idx in lo..hi {
+        b = str_byte(s, idx)
+        h0 = (((h0 ^ b) * k0) + k1) & 0x7FFFFFFF
+        h1 = (((h1 ^ ((b + 131) & 255)) * k1) + k2) & 0x7FFFFFFF
+    }
+    h0 = ((h0 ^ (h0 >> 15)) * k0) & 0x7FFFFFFF
+    h1 = ((h1 ^ (h1 >> 15)) * k1) & 0x7FFFFFFF
+    return (h0 << 31) | h1
+}
+
+pure fn _ik_keyed_hash_bytes62(data: bytes, lo: int, hi: int, hk0: int, hk1: int, hk2: int) int {
+    k0 = (hk0 & 0x7FFFFFFF) | 1
+    k1 = (hk1 & 0x7FFFFFFF) | 1
+    k2 = hk2 & 0x7FFFFFFF
+    h0 = (k2 ^ ((hi - lo) & 0x7FFFFFFF)) & 0x7FFFFFFF
+    h1 = (k0 ^ k1) & 0x7FFFFFFF
+    for idx in lo..hi {
+        b = bytes_get(data, idx)
+        h0 = (((h0 ^ b) * k0) + k1) & 0x7FFFFFFF
+        h1 = (((h1 ^ ((b + 131) & 255)) * k1) + k2) & 0x7FFFFFFF
+    }
+    h0 = ((h0 ^ (h0 >> 15)) * k0) & 0x7FFFFFFF
+    h1 = ((h1 ^ (h1 >> 15)) * k1) & 0x7FFFFFFF
+    return (h0 << 31) | h1
+}
+
+# Power-of-2 capacity for a BLAKE3-keyed vocab hash table (`load factor <= 0.5`); returns 0 on invalid size.
+pure fn infer_vocab_ht_cap(vn: int) int {
+    if (vn <= 0) or (vn > 1048576) { return 0 }
+    cap = 16
+    need = vn * 2
+    for cap < need { cap = cap * 2 }
+    return cap
+}
+
+# Derives 3 cryptographic 31-bit hash keys `[hk0, hk1, hk2]` via streaming BLAKE3 over `vocab`.
+fn infer_vocab_b3_keys(vocab: [str])[int] {
+    vn = len(vocab)
+    b3 = blake3_stream_new()
+    dig = bytes_zeroed(32)
+    chunk64 = bytes_zeroed(64)
+    dom = str_to_bytes("SPAR-TOK-B3K")
+    _ = blake3_stream_update(b3, dom, 0, len(dom))
+    bytes_set(chunk64, 0, vn & 255)
+    bytes_set(chunk64, 1, (vn >> 8) & 255)
+    bytes_set(chunk64, 2, (vn >> 16) & 255)
+    bytes_set(chunk64, 3, (vn >> 24) & 255)
+    _ = blake3_stream_update(b3, chunk64, 0, 4)
+    for vi in 0..vn {
+        tv = vocab[vi]
+        tl = len(tv)
+        bytes_set(chunk64, 0, tl & 255)
+        bytes_set(chunk64, 1, (tl >> 8) & 255)
+        bytes_set(chunk64, 2, (tl >> 16) & 255)
+        bytes_set(chunk64, 3, (tl >> 24) & 255)
+        _ = blake3_stream_update(b3, chunk64, 0, 4)
+        p = 0
+        for p < tl {
+            take = tl - p
+            if take > 64 { take = 64 }
+            for k in 0..take { bytes_set(chunk64, k, str_byte(tv, p + k)) }
+            _ = blake3_stream_update(b3, chunk64, 0, take)
+            p += take
+        }
+    }
+    _ = blake3_stream_final_into(b3, dig, 0)
+    k0 = (((bytes_get(dig, 0) | (bytes_get(dig, 1) << 8)) | ((bytes_get(dig, 2) << 16) | (bytes_get(dig, 3) << 24))) & 0x7FFFFFFF) | 1
+    k1 = (((bytes_get(dig, 4) | (bytes_get(dig, 5) << 8)) | ((bytes_get(dig, 6) << 16) | (bytes_get(dig, 7) << 24))) & 0x7FFFFFFF) | 1
+    k2 = ((bytes_get(dig, 8) | (bytes_get(dig, 9) << 8)) | ((bytes_get(dig, 10) << 16) | (bytes_get(dig, 11) << 24))) & 0x7FFFFFFF
+    out = ints_new(3)
+    ints_set(out, 0, k0)
+    ints_set(out, 1, k1)
+    ints_set(out, 2, k2)
+    return out
+}
+
+# Builds an O(1) BLAKE3-keyed open-addressing hash table over `vocab` into `ht_keys` (62-bit tags +
+# 3 trailing key slots at `cap..cap+2`) and `ht_vals` (token IDs, -1 = empty).
+# Caller allocates `len(ht_keys) >= cap + 3`, `len(ht_vals) >= cap`. Returns `max_tlen` (>= 1) or -1.
+fn infer_vocab_ht_build_b3(vocab: [str], ht_keys: [int], ht_vals: [int]) int {
+    vn = len(vocab)
+    cap = infer_vocab_ht_cap(vn)
+    if (cap <= 0) or ((len(ht_keys) < (cap + 3)) or (len(ht_vals) < cap)) { return -1 }
+    for i in 0..cap {
+        ints_set(ht_keys, i, 0)
+        ints_set(ht_vals, i, -1)
+    }
+    b3k = infer_vocab_b3_keys(vocab)
+    hk0 = b3k[0]
+    hk1 = b3k[1]
+    hk2 = b3k[2]
+    ints_set(ht_keys, cap, hk0)
+    ints_set(ht_keys, cap + 1, hk1)
+    ints_set(ht_keys, cap + 2, hk2)
+    mask = cap - 1
+    max_tlen = 1
+    for vi in 0..vn {
+        tv = vocab[vi]
+        tl = len(tv)
+        if tl == 0 { continue }
+        if tl > max_tlen { max_tlen = tl }
+        tag = _ik_keyed_hash_str62(tv, 0, tl, hk0, hk1, hk2)
+        slot = tag & mask
+        for _step in 0..cap {
+            cur = ht_vals[slot]
+            if cur < 0 {
+                ints_set(ht_keys, slot, tag)
+                ints_set(ht_vals, slot, vi)
+                break
+            }
+            if (ht_keys[slot] == tag) and (vocab[cur] == tv) { break }
+            slot = (slot + 1) & mask
+        }
+    }
+    return max_tlen
+}
+
+# Zero-allocation O(1) BLAKE3-keyed lookup of string slice `text[lo..hi)` in a pre-built vocab table.
+pure fn infer_vocab_ht_find_b3_str(
+    vocab: [str],
+    ht_keys: [int],
+    ht_vals: [int],
+    ht_mask: int,
+    text: str,
+    lo: int,
+    hi: int
+) int {
+    if (ht_mask < 15) or (ht_mask > 2097151) { return -1 }
+    cap = ht_mask + 1
+    if ((cap & ht_mask) != 0) or ((len(ht_keys) < (cap + 3)) or (len(ht_vals) < cap)) {
+        return -1
+    }
+    if (lo < 0) or ((hi <= lo) or (hi > len(text))) { return -1 }
+    slen = hi - lo
+    vn = len(vocab)
+    tag = _ik_keyed_hash_str62(text, lo, hi, ht_keys[cap], ht_keys[cap + 1], ht_keys[cap + 2])
+    slot = tag & ht_mask
+    for _step in 0..cap {
+        cur = ht_vals[slot]
+        if cur < 0 { return -1 }
+        if (ht_keys[slot] == tag) and (cur < vn) {
+            tv = vocab[cur]
+            if len(tv) == slen {
+                eq = true
+                for k in 0..slen {
+                    if str_byte(tv, k) != str_byte(text, lo + k) {
+                        eq = false
+                        break
+                    }
+                }
+                if eq { return cur }
+            }
+        }
+        slot = (slot + 1) & ht_mask
+    }
+    return -1
+}
+
+pure fn _ik_vocab_ht_find_byte_fallback_b3(
+    vocab: [str],
+    ht_keys: [int],
+    ht_vals: [int],
+    ht_mask: int,
+    fb_buf: bytes,
+    b: int
+) int {
+    if (ht_mask < 15) or (ht_mask > 2097151) { return -1 }
+    cap = ht_mask + 1
+    if ((cap & ht_mask) != 0) or ((len(ht_keys) < (cap + 3)) or (len(ht_vals) < cap)) {
+        return -1
+    }
+    bytes_set(fb_buf, 0, 60)
+    bytes_set(fb_buf, 1, 48)
+    bytes_set(fb_buf, 2, 120)
+    bytes_set(fb_buf, 3, _ik_hex_upper(b >> 4))
+    bytes_set(fb_buf, 4, _ik_hex_upper(b & 15))
+    bytes_set(fb_buf, 5, 62)
+    vn = len(vocab)
+    tag = _ik_keyed_hash_bytes62(fb_buf, 0, 6, ht_keys[cap], ht_keys[cap + 1], ht_keys[cap + 2])
+    slot = tag & ht_mask
+    for _step in 0..cap {
+        cur = ht_vals[slot]
+        if cur < 0 { return -1 }
+        if (ht_keys[slot] == tag) and (cur < vn) {
+            tv = vocab[cur]
+            if len(tv) == 6 {
+                eq = true
+                for k in 0..6 {
+                    if str_byte(tv, k) != bytes_get(fb_buf, k) {
+                        eq = false
+                        break
+                    }
+                }
+                if eq { return cur }
+            }
+        }
+        slot = (slot + 1) & ht_mask
+    }
+    return -1
+}
+
+pure fn _ik_utf8_valid_len(text: str, p: int, n: int) int {
+    if p >= n { return 0 }
+    b0 = str_byte(text, p)
+    if b0 < 0x80 { return 1 }
+    if ((b0 >= 0xC2) and (b0 <= 0xDF)) and ((p + 1) < n) {
+        if (str_byte(text, p + 1) & 0xC0) == 0x80 { return 2 }
+    } elif ((b0 >= 0xE0) and (b0 <= 0xEF)) and ((p + 2) < n) {
+        b1 = str_byte(text, p + 1)
+        b2 = str_byte(text, p + 2)
+        if ((b1 & 0xC0) == 0x80) and ((b2 & 0xC0) == 0x80) {
+            # Reject RFC 3629 overlong (E0 80..9F) and UTF-16 surrogates (ED A0..BF)
+            if (b0 == 0xE0) and (b1 < 0xA0) { return 1 }
+            if (b0 == 0xED) and (b1 >= 0xA0) { return 1 }
+            return 3
+        }
+    } elif ((b0 >= 0xF0) and (b0 <= 0xF4)) and ((p + 3) < n) {
+        b1 = str_byte(text, p + 1)
+        b2 = str_byte(text, p + 2)
+        b3 = str_byte(text, p + 3)
+        if (((b1 & 0xC0) == 0x80) and ((b2 & 0xC0) == 0x80)) and ((b3 & 0xC0) == 0x80) {
+            # Reject RFC 3629 overlong (F0 80..8F) and > U+10FFFF (F4 90..BF)
+            if (b0 == 0xF0) and (b1 < 0x90) { return 1 }
+            if (b0 == 0xF4) and (b1 >= 0x90) { return 1 }
+            return 4
+        }
+    }
+    return 1
+}
+
+# Fast O(1) BLAKE3-keyed longest-match greedy piece encoder with `<0xHH>` UTF-8 byte fallback.
+fn infer_tok_encode_greedy(vocab: [str], text: str, unk_id: int)[int] {
+    out: [int] = seq_new(len(text) + 4)
+    n = len(text)
+    vn = len(vocab)
+    if (n <= 0) or (vn <= 0) { return out }
+    cap = infer_vocab_ht_cap(vn)
+    if cap <= 0 { return out }
+    ht_keys = ints_new(cap + 3)
+    ht_vals = ints_new(cap)
+    max_tlen = infer_vocab_ht_build_b3(vocab, ht_keys, ht_vals)
+    if max_tlen <= 0 { return out }
+    if max_tlen > 128 { max_tlen = 128 }
+    ht_mask = cap - 1
+    fb_buf = bytes_zeroed(6)
+    pos = 0
+    for pos < n {
+        lim = n - pos
+        if lim > max_tlen { lim = max_tlen }
+        best_id = -1
+        best_len = 0
+        try_len = lim
+        for try_len >= 1 {
+            tid = infer_vocab_ht_find_b3_str(vocab, ht_keys, ht_vals, ht_mask, text, pos, pos + try_len)
+            if tid >= 0 {
+                best_id = tid
+                best_len = try_len
+                break
+            }
+            try_len -= 1
+        }
+        if best_id >= 0 {
+            push(out, best_id)
+            pos += best_len
+        } else {
+            fb = _ik_vocab_ht_find_byte_fallback_b3(vocab, ht_keys, ht_vals, ht_mask, fb_buf, str_byte(text, pos))
+            if fb >= 0 {
+                push(out, fb)
+            } elif unk_id >= 0 {
+                push(out, unk_id)
+            }
+            pos += 1
+        }
+    }
+    return out
+}
+
+# Cached O(1) BLAKE3-keyed priority-driven BPE merge encoder (ZERO per-call vocab table rebuild!).
+# Uses strict RFC 3629 UTF-8 validation and `<0xHH>` byte fallback.
+fn infer_bpe_encode_cached(
+    vocab: [str],
+    scores: [float],
+    has_scores: bool,
+    ht_keys: [int],
+    ht_vals: [int],
+    ht_mask: int,
+    text: str,
+    unk_id: int
+)[int] {
+    out: [int] = seq_new(len(text) + 4)
+    n = len(text)
+    vn = len(vocab)
+    if ((n <= 0) or (vn <= 0)) or ((ht_mask < 15) or (ht_mask > 2097151)) { return out }
+    cap = ht_mask + 1
+    if ((cap & ht_mask) != 0) or ((len(ht_keys) < (cap + 3)) or (len(ht_vals) < cap)) { return out }
+    fb_buf = bytes_zeroed(6)
+    sym_ids: [int] = seq_new(n + 2)
+    sym_pos: [int] = seq_new(n + 2)
+    sym_len: [int] = seq_new(n + 2)
+    sym_unk: [int] = seq_new(n + 2)
+    p = 0
+    for p < n {
+        clen = _ik_utf8_valid_len(text, p, n)
+        tid = infer_vocab_ht_find_b3_str(vocab, ht_keys, ht_vals, ht_mask, text, p, p + clen)
+        if tid >= 0 {
+            push(sym_ids, tid)
+            push(sym_pos, p)
+            push(sym_len, clen)
+            push(sym_unk, 0)
+        } else {
+            for bi in 0..clen {
+                fb = _ik_vocab_ht_find_byte_fallback_b3(vocab, ht_keys, ht_vals, ht_mask, fb_buf, str_byte(text, p + bi))
+                if fb >= 0 {
+                    push(sym_ids, fb)
+                    push(sym_unk, 0)
+                } else {
+                    push(sym_ids, unk_id)
+                    push(sym_unk, 1)
+                }
+                push(sym_pos, p + bi)
+                push(sym_len, 1)
+            }
+        }
+        p += clen
+    }
+    sc_n = len(scores)
+    nsym = len(sym_ids)
+    for _iter in 0..n {
+        if nsym < 2 { break }
+        best_idx = -1
+        best_id = -1
+        best_sc = -1e300
+        for i in 0..(nsym - 1) {
+            if ((sym_unk[i] != 0) or (sym_unk[i + 1] != 0)) or ((sym_ids[i] < 0) or (sym_ids[i + 1] < 0)) {
+                continue
+            }
+            if (sym_pos[i] + sym_len[i]) != sym_pos[i + 1] { continue }
+            mlen = sym_len[i] + sym_len[i + 1]
+            mid = infer_vocab_ht_find_b3_str(vocab, ht_keys, ht_vals, ht_mask, text, sym_pos[i], sym_pos[i] + mlen)
+            if mid >= 0 {
+                sc = -(mid as float)
+                if has_scores and (mid < sc_n) { sc = scores[mid] }
+                if not math_is_finite(sc) { continue }
+                if (best_idx < 0) or (sc > best_sc) {
+                    best_idx = i
+                    best_id = mid
+                    best_sc = sc
+                }
+            }
+        }
+        if best_idx < 0 { break }
+        ints_set(sym_ids, best_idx, best_id)
+        ints_set(sym_len, best_idx, sym_len[best_idx] + sym_len[best_idx + 1])
+        for j in (best_idx + 1)..(nsym - 1) {
+            ints_set(sym_ids, j, sym_ids[j + 1])
+            ints_set(sym_pos, j, sym_pos[j + 1])
+            ints_set(sym_len, j, sym_len[j + 1])
+            ints_set(sym_unk, j, sym_unk[j + 1])
+        }
+        nsym -= 1
+    }
+    for i in 0..nsym {
+        if sym_ids[i] >= 0 { push(out, sym_ids[i]) }
+    }
+    return out
+}
+
+# True priority-driven O(1) BLAKE3-keyed BPE merge encoder over `vocab` + merge `scores`.
+# Rejects NaN/Inf scores fail-closed and treats all-zero score arrays identically to `SparowTokenizer`.
+fn infer_bpe_encode(vocab: [str], scores: [float], text: str, unk_id: int)[int] {
+    vn = len(vocab)
+    if (len(text) <= 0) or (vn <= 0) { return seq_new(1) }
+    sn = len(scores)
+    has_nonzero = false
+    for i in 0..sn {
+        sv = scores[i]
+        if not math_is_finite(sv) { return seq_new(1) }
+        if sv != 0.0 { has_nonzero = true }
+    }
+    cap = infer_vocab_ht_cap(vn)
+    if cap <= 0 { return seq_new(1) }
+    ht_keys = ints_new(cap + 3)
+    ht_vals = ints_new(cap)
+    if infer_vocab_ht_build_b3(vocab, ht_keys, ht_vals) <= 0 { return seq_new(1) }
+    return infer_bpe_encode_cached(vocab, scores, has_nonzero, ht_keys, ht_vals, cap - 1, text, unk_id)
+}
+
+fn _ik_sanitize_chat_user(s: str) str {
+    n = len(s)
+    if n <= 0 { return "" }
+    out = bytes_new(n + 16)
+    i = 0
+    for i < n {
+        b = str_byte(s, i)
+        if (b == 60) and (((i + 1) < n) and (str_byte(s, i + 1) == 124)) {
+            bytes_push(out, 60)
+            bytes_push(out, 32)
+            i += 1
+        } elif (b == 124) and (((i + 1) < n) and (str_byte(s, i + 1) == 62)) {
+            bytes_push(out, 124)
+            bytes_push(out, 32)
+            bytes_push(out, 62)
+            i += 2
+        } elif (b == 60) and (((i + 15) <= n) and (str_slice(s, i, i + 15) == "<start_of_turn>")) {
+            bytes_push_str(out, "< start_of_turn>")
+            i += 15
+        } elif (b == 60) and (((i + 13) <= n) and (str_slice(s, i, i + 13) == "<end_of_turn>")) {
+            bytes_push_str(out, "< end_of_turn>")
+            i += 13
+        } else {
+            bytes_push(out, b)
+            i += 1
+        }
+    }
+    return str_slice(out, 0, len(out))
+}
+
+# Zero-dependency prompt-injection-hardened standard chat formatter:
+#   template_id == 0: ChatML (Qwen / OpenAI)
+#   template_id == 1: Llama-3 Instruct
+#   template_id == 2: Gemma Instruct
+# Returns "" fail-closed on unsupported `template_id` (outside 0..2).
+fn infer_chat_format(template_id: int, system_prompt: str, user_prompt: str) str {
+    if (template_id < 0) or (template_id > 2) { return "" }
+    safe_user = _ik_sanitize_chat_user(user_prompt)
+    if template_id == 1 {
+        s = "<|begin_of_text|>"
+        if len(system_prompt) > 0 {
+            s = s + "<|start_header_id|>system<|end_header_id|>\n\n" + system_prompt + "<|eot_id|>"
+        }
+        return s + "<|start_header_id|>user<|end_header_id|>\n\n" + safe_user + "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+    }
+    if template_id == 2 {
+        body = safe_user
+        if len(system_prompt) > 0 {
+            body = system_prompt + "\n\n" + safe_user
+        }
+        return "<start_of_turn>user\n" + body + "<end_of_turn>\n<start_of_turn>model\n"
+    }
+    s = ""
+    if len(system_prompt) > 0 {
+        s = "<|im_start|>system\n" + system_prompt + "<|im_end|>\n"
+    }
+    return s + "<|im_start|>user\n" + safe_user + "<|im_end|>\n<|im_start|>assistant\n"
+}

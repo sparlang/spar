@@ -1,0 +1,349 @@
+# std/path_safe.spar — Pure Cross-Platform Path Security Validators (Zero C, 0 allow)
+# Import with: `use std/path_safe` (requires ZERO `allow` capabilities)
+#
+# Exposes two distinct security boundaries (RFC #157 5/5 fleet consensus):
+#   1. `path_cli_is_safe(p)` / `path_rel_is_safe(p)` — strict CLI & archive-member guard
+#      (RFC 3629 UTF-8, NUL/C0/DEL/C1/BiDi, UNC/NT device prefixes, NTFS ADS `:`,
+#       `..` & Win32 trailing-dot/space traversal, Win32 reserved stems CON/NUL/COM1..).
+#   2. `path_child_name_is_safe(name)` — enumerated directory child-entry guard
+#      (rejects only empty, `.`, `..`, NUL, `/`, `\`, so security scanners never
+#       silently skip legal POSIX filenames like `nul.elf` or ISO-8601 `:` timestamps).
+
+pure fn _ps_is_ascii_alpha(c: int) bool {
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+}
+
+pure fn _ps_is_ascii_digit(c: int) bool {
+    return c >= 48 and c <= 57
+}
+
+pure fn _ps_to_upper(c: int) int {
+    if c >= 97 and c <= 122 { return c - 32 }
+    return c
+}
+
+pure fn _ps_is_sep(c: int) bool {
+    return c == 47 or c == 92
+}
+
+# Strict RFC 3629 UTF-8 validation (rejects overlongs, surrogates U+D800..U+DFFF, > U+10FFFF).
+pure fn path_utf8_is_valid(s: str) bool {
+    n = len(s)
+    i = 0
+    for i < n {
+        b0 = str_byte(s, i)
+        if b0 < 0x80 {
+            i += 1
+            continue
+        }
+        if b0 >= 0xC2 and b0 <= 0xDF {
+            if (i + 1) >= n { return false }
+            b1 = str_byte(s, i + 1)
+            if (b1 & 0xC0) != 0x80 { return false }
+            i += 2
+            continue
+        }
+        if b0 >= 0xE0 and b0 <= 0xEF {
+            if (i + 2) >= n { return false }
+            b1 = str_byte(s, i + 1)
+            b2 = str_byte(s, i + 2)
+            if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 { return false }
+            if b0 == 0xE0 and b1 < 0xA0 { return false }
+            if b0 == 0xED and b1 >= 0xA0 { return false }
+            i += 3
+            continue
+        }
+        if b0 >= 0xF0 and b0 <= 0xF4 {
+            if (i + 3) >= n { return false }
+            b1 = str_byte(s, i + 1)
+            b2 = str_byte(s, i + 2)
+            b3 = str_byte(s, i + 3)
+            if ((b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80) or (b3 & 0xC0) != 0x80 { return false }
+            if b0 == 0xF0 and b1 < 0x90 { return false }
+            if b0 == 0xF4 and b1 > 0x8F { return false }
+            i += 4
+            continue
+        }
+        return false
+    }
+    return true
+}
+
+# Rejects NUL (0x00), C0 (0x01..0x1F), DEL (0x7F), UTF-8 C1 controls (U+0080..U+009F),
+# and Unicode BiDi override/isolate characters (U+202A..U+202E, U+2066..U+2069).
+pure fn path_has_ctrl_or_nul(s: str) bool {
+    n = len(s)
+    i = 0
+    for i < n {
+        c = str_byte(s, i)
+        if c < 32 or c == 127 { return true }
+        # UTF-8 C1 controls: 0xC2 0x80..0x9F
+        if c == 0xC2 and (i + 1) < n {
+            b1 = str_byte(s, i + 1)
+            if b1 >= 0x80 and b1 <= 0x9F { return true }
+        }
+        # Arabic Letter Mark U+061C (D8 9C)
+        if c == 0xD8 and (i + 1) < n {
+            if str_byte(s, i + 1) == 0x9C { return true }
+        }
+        # UTF-8 BiDi controls: U+200E/U+200F (E2 80 8E..8F), U+202A..U+202E (E2 80 AA..AE), U+2066..U+2069 (E2 81 A6..A9)
+        if c == 0xE2 and (i + 2) < n {
+            b1 = str_byte(s, i + 1)
+            b2 = str_byte(s, i + 2)
+            if b1 == 0x80 and ((b2 == 0x8E or b2 == 0x8F) or (b2 >= 0xAA and b2 <= 0xAE)) { return true }
+            if b1 == 0x81 and (b2 >= 0xA6 and b2 <= 0xA9) { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+# Detects UNC (`\\host`, `//host`), Win32 device (`\\.\`, `\\?\`), and NT namespace (`/??/`, `\??\`).
+pure fn path_is_unc_or_device(p: str) bool {
+    n = len(p)
+    if n < 2 { return false }
+    c0 = str_byte(p, 0)
+    c1 = str_byte(p, 1)
+    if _ps_is_sep(c0) and _ps_is_sep(c1) { return true }
+    if n >= 4 and _ps_is_sep(c0) {
+        if (c1 == 63 and str_byte(p, 2) == 63) and _ps_is_sep(str_byte(p, 3)) {
+            return true
+        }
+    }
+    return false
+}
+
+# Detects NTFS Alternate Data Stream `:` anywhere except an optional drive prefix `^[A-Za-z]:[\\/]`.
+pure fn path_has_ads_colon(p: str) bool {
+    n = len(p)
+    start = 0
+    if n >= 3 and (_ps_is_ascii_alpha(str_byte(p, 0)) and str_byte(p, 1) == 58) {
+        if _ps_is_sep(str_byte(p, 2)) {
+            start = 2
+        }
+    }
+    for i in start..n {
+        if str_byte(p, i) == 58 { return true }
+    }
+    return false
+}
+
+pure fn _ps_seg_eq_upper(p: str, lo: int, slen: int, target: str) bool {
+    if slen != len(target) { return false }
+    for i in 0..slen {
+        if _ps_to_upper(str_byte(p, lo + i)) != str_byte(target, i) {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn _ps_seg_is_win_reserved(p: str, lo: int, hi: int) bool {
+    # Strip trailing spaces & dots (Win32 silently strips these before device matching)
+    end = hi
+    for end > lo {
+        ch = str_byte(p, end - 1)
+        if ch == 32 or ch == 46 { end -= 1 }
+        else { break }
+    }
+    # Take stem before first `.`
+    stem_end = lo
+    for stem_end < end and str_byte(p, stem_end) != 46 {
+        stem_end += 1
+    }
+    # Also strip trailing spaces before the first `.` (e.g. `CON .txt`)
+    for stem_end > lo and str_byte(p, stem_end - 1) == 32 {
+        stem_end -= 1
+    }
+    slen = stem_end - lo
+    if slen == 3 {
+        if (_ps_seg_eq_upper(p, lo, 3, "CON") or _ps_seg_eq_upper(p, lo, 3, "PRN")) or
+           (_ps_seg_eq_upper(p, lo, 3, "AUX") or _ps_seg_eq_upper(p, lo, 3, "NUL")) {
+            return true
+        }
+    } elif slen == 4 {
+        c0 = _ps_to_upper(str_byte(p, lo))
+        c1 = _ps_to_upper(str_byte(p, lo + 1))
+        c2 = _ps_to_upper(str_byte(p, lo + 2))
+        c3 = str_byte(p, lo + 3)
+        if _ps_is_ascii_digit(c3) {
+            if (c0 == 67 and c1 == 79) and c2 == 77 { return true }
+            if (c0 == 76 and c1 == 80) and c2 == 84 { return true }
+        }
+    } elif slen == 5 {
+        # Win32 RtlIsDosDeviceName_U also treats COM¹/²/³ and LPT¹/²/³ (UTF-8 C2 B9/B2/B3) as reserved devices
+        c0 = _ps_to_upper(str_byte(p, lo))
+        c1 = _ps_to_upper(str_byte(p, lo + 1))
+        c2 = _ps_to_upper(str_byte(p, lo + 2))
+        c3 = str_byte(p, lo + 3)
+        c4 = str_byte(p, lo + 4)
+        if c3 == 0xC2 and ((c4 == 0xB2 or c4 == 0xB3) or c4 == 0xB9) {
+            if (c0 == 67 and c1 == 79) and c2 == 77 { return true }
+            if (c0 == 76 and c1 == 80) and c2 == 84 { return true }
+        }
+    } elif slen == 6 {
+        if _ps_seg_eq_upper(p, lo, 6, "CONIN$") { return true }
+    } elif slen == 7 {
+        if _ps_seg_eq_upper(p, lo, 7, "CONOUT$") { return true }
+    }
+    return false
+}
+
+# Public wrapper for single path segment Win32 reserved device stem check.
+pure fn path_is_win_reserved_stem(seg: str) bool {
+    return _ps_seg_is_win_reserved(seg, 0, len(seg))
+}
+
+pure fn _ps_seg_is_traversal(p: str, lo: int, hi: int) bool {
+    # Rejects `..` and Win32 dot/space obfuscations like `.. `, `...`, `.. .` (all dots/spaces with >= 2 dots)
+    slen = hi - lo
+    if slen < 2 { return false }
+    dots = 0
+    for i in lo..hi {
+        ch = str_byte(p, i)
+        if ch == 46 { dots += 1 }
+        elif ch != 32 { return false }
+    }
+    return dots >= 2
+}
+
+# Detects `..` and Win32 dot/space traversal segments across `/` and `\` separators.
+pure fn path_has_traversal_segment(p: str) bool {
+    n = len(p)
+    seg_lo = 0
+    for i in 0..n {
+        if _ps_is_sep(str_byte(p, i)) {
+            if _ps_seg_is_traversal(p, seg_lo, i) { return true }
+            seg_lo = i + 1
+        }
+    }
+    if _ps_seg_is_traversal(p, seg_lo, n) { return true }
+    return false
+}
+
+# Blocks high-risk OS virtual/credential roots (`/proc`, `/sys`, `/dev`, `/etc/shadow`,
+# `/etc/gshadow`, and macOS `/private/etc/shadow|gshadow`), normalizing `/` & `\`,
+# collapsing repeated separators, skipping `.` segments, and ASCII case-folding.
+pure fn path_is_blocked_sys_root(p: str) bool {
+    n = len(p)
+    if n == 0 or (not _ps_is_sep(str_byte(p, 0))) { return false }
+    # Extract up to first 3 non-empty, non-`.` normalized segments
+    s0_lo = -1; s0_len = 0
+    s1_lo = -1; s1_len = 0
+    s2_lo = -1; s2_len = 0
+    found = 0
+    i = 0
+    for i < n and found < 3 {
+        for i < n and _ps_is_sep(str_byte(p, i)) { i += 1 }
+        if i >= n { break }
+        lo = i
+        for i < n and (not _ps_is_sep(str_byte(p, i))) { i += 1 }
+        slen = i - lo
+        if slen == 1 and str_byte(p, lo) == 46 { continue }
+        if found == 0 { s0_lo = lo; s0_len = slen }
+        elif found == 1 { s1_lo = lo; s1_len = slen }
+        else { s2_lo = lo; s2_len = slen }
+        found += 1
+    }
+    if found == 0 { return false }
+    if (_ps_seg_eq_upper(p, s0_lo, s0_len, "PROC") or _ps_seg_eq_upper(p, s0_lo, s0_len, "SYS")) or
+       _ps_seg_eq_upper(p, s0_lo, s0_len, "DEV") {
+        return true
+    }
+    if found >= 2 and _ps_seg_eq_upper(p, s0_lo, s0_len, "ETC") {
+        if _ps_seg_eq_upper(p, s1_lo, s1_len, "SHADOW") or _ps_seg_eq_upper(p, s1_lo, s1_len, "GSHADOW") {
+            return true
+        }
+    }
+    if found >= 3 and (_ps_seg_eq_upper(p, s0_lo, s0_len, "PRIVATE") and _ps_seg_eq_upper(p, s1_lo, s1_len, "ETC")) {
+        if _ps_seg_eq_upper(p, s2_lo, s2_len, "SHADOW") or _ps_seg_eq_upper(p, s2_lo, s2_len, "GSHADOW") {
+            return true
+        }
+    }
+    return false
+}
+
+# Strict CLI-argument boundary validator (accepts safe absolute or relative host paths).
+pure fn path_cli_is_safe(p: str) bool {
+    n = len(p)
+    if n == 0 or n > 4094 { return false }
+    if path_has_ctrl_or_nul(p) { return false }
+    if not path_utf8_is_valid(p) { return false }
+    if path_is_unc_or_device(p) { return false }
+    if path_has_ads_colon(p) { return false }
+    if path_has_traversal_segment(p) { return false }
+    # Check Win32 reserved device names in every component
+    seg_lo = 0
+    seg_idx = 0
+    for i in 0..n {
+        if _ps_is_sep(str_byte(p, i)) {
+            if i > seg_lo {
+                is_drv = (seg_idx == 0 and (i - seg_lo) == 2) and str_byte(p, seg_lo + 1) == 58
+                if (not is_drv) and _ps_seg_is_win_reserved(p, seg_lo, i) { return false }
+            }
+            seg_lo = i + 1
+            seg_idx += 1
+        }
+    }
+    if n > seg_lo {
+        is_drv_t = (seg_idx == 0 and (n - seg_lo) == 2) and str_byte(p, seg_lo + 1) == 58
+        if (not is_drv_t) and _ps_seg_is_win_reserved(p, seg_lo, n) { return false }
+    }
+    return true
+}
+
+# Strict relative path validator (for archive entries ZIP/TAR/JAR/Wheel & sandboxed subpaths).
+# Rejects absolute paths, drive letters, empty `//` segments, `.` segments, trailing dots/spaces
+# on any segment (Win32 alias/overwrite defense), trailing separators, and `path_cli_is_safe` failures.
+pure fn path_rel_is_safe(p: str) bool {
+    if not path_cli_is_safe(p) { return false }
+    n = len(p)
+    if _ps_is_sep(str_byte(p, 0)) or _ps_is_sep(str_byte(p, n - 1)) { return false }
+    if n >= 2 and str_byte(p, 1) == 58 { return false }
+    seg_lo = 0
+    for i in 0..n {
+        if _ps_is_sep(str_byte(p, i)) {
+            slen = i - seg_lo
+            if slen == 0 { return false }
+            last_c = str_byte(p, i - 1)
+            if last_c == 46 or last_c == 32 { return false }
+            seg_lo = i + 1
+        }
+    }
+    tlen = n - seg_lo
+    if tlen == 0 { return false }
+    tlast = str_byte(p, n - 1)
+    if tlast == 46 or tlast == 32 { return false }
+    return true
+}
+
+# Enumerated directory child-entry guard (RFC #157 macOS Red-Team C2 separation):
+# Rejects ONLY empty, `.`, `..`, NUL, `/` and `\` so security scanners walking a POSIX
+# directory NEVER silently skip legal attacker-planted filenames like `nul.elf` or `2026:12:24.log`.
+pure fn path_child_name_is_safe(name: str) bool {
+    n = len(name)
+    if n == 0 or n > 255 { return false }
+    if n == 1 and str_byte(name, 0) == 46 { return false }
+    if n == 2 and (str_byte(name, 0) == 46 and str_byte(name, 1) == 46) { return false }
+    for i in 0..n {
+        c = str_byte(name, i)
+        if (c == 0 or c == 47) or c == 92 { return false }
+    }
+    return true
+}
+
+# Safe join: returns `""` (fail-closed) if `root` is unsafe, `rel` is not a strict safe relative path,
+# or the joined path exceeds 4094 bytes.
+pure fn path_join_safe(root: str, rel: str) str {
+    if (not path_cli_is_safe(root)) or (not path_rel_is_safe(rel)) { return "" }
+    end = len(root)
+    for end > 1 and _ps_is_sep(str_byte(root, end - 1)) {
+        end -= 1
+    }
+    if end == 1 and _ps_is_sep(str_byte(root, 0)) {
+        if (1 + len(rel)) > 4094 { return "" }
+        return "/" + rel
+    }
+    if ((end + 1) + len(rel)) > 4094 { return "" }
+    return str_slice(root, 0, end) + "/" + rel
+}

@@ -1,0 +1,366 @@
+# std/gen_arena.spar — O(1) Generational Handle Arena & Intrusive Free-List
+# Zero C, Zero GC, Zero ambient I/O (`allow alloc` ONLY — `0 fs.*`, `0 net.*`, `0 proc`).
+#
+# Provides O(1) allocation, O(1) free-list reuse, and deterministic temporal safety
+# via 64-bit packed generational handles `(gen << 32) | idx` with monotonic generation
+# counters and overflow-safe slot retirement (never wraps generations back to 1).
+#
+# Import with: `use std/gen_arena allow alloc`
+
+allow alloc
+
+# -----------------------------------------------------------------------------
+# 1. Constants & Formally Proved Core Invariants
+# -----------------------------------------------------------------------------
+
+pure fn GEN_ARENA_MAX_CAP() int {
+    return 16777216
+}
+
+pure fn GEN_ARENA_MAX_GEN() int {
+    return 2147483647
+}
+
+pure fn _gen_slot_free_end() int {
+    return -1
+}
+
+pure fn _gen_slot_occupied() int {
+    return -2
+}
+
+pure fn _gen_slot_retired() int {
+    return -3
+}
+
+pure fn gen_arena_clamp_cap(cap: int) int {
+    ensure it >= 0 and it <= 16777216
+    if cap <= 0 { return 0 }
+    if cap > 16777216 { return 16777216 }
+    return cap
+}
+
+pure fn gen_arena_clamp_max_gen(max_gen: int) int {
+    ensure it >= 1 and it <= 2147483647
+    if max_gen <= 1 { return 1 }
+    if max_gen > 2147483647 { return 2147483647 }
+    return max_gen
+}
+
+# Returns next strictly greater generation in `1..max_gen`, or `0` (permanent slot
+# retirement sentinel) when `cur_gen >= max_gen`. Never wraps back to `1`.
+# Precondition (`given`, emits `trap 104` if violated): `cur_gen >= 1` and `1 <= max_gen <= 2147483647`.
+pure fn gen_arena_next_gen(cur_gen: int, max_gen: int) int {
+    given cur_gen >= 1 and max_gen >= 1 and max_gen <= 2147483647
+    ensure it >= 0 and it <= max_gen
+    if cur_gen >= max_gen { return 0 }
+    return cur_gen + 1
+}
+
+# Packs validated `(idx, gen)` parts into a strictly positive 64-bit `(gen << 32) | idx`.
+# Precondition (`given`, emits `trap 104` if violated): `0 <= idx <= 2147483647` and `1 <= gen <= 2147483647`.
+# For fail-closed packing without traps on untrusted inputs, use `gen_handle_pack(h)`.
+pure fn gen_handle_pack_parts(idx: int, gen: int) int {
+    given idx >= 0 and idx <= 2147483647
+    given gen >= 1 and gen <= 2147483647
+    ensure it > 0
+    return (gen << 32) | (idx & 0xFFFFFFFF)
+}
+
+# Extracts the slot index from a packed handle, or `-1` if null/negative/malformed (fail-closed).
+pure fn gen_handle_unpack_idx(packed: int) int {
+    ensure it >= -1 and it <= 2147483647
+    if packed <= 0 { return -1 }
+    g = (packed >> 32) & 0x7FFFFFFF
+    i = packed & 0xFFFFFFFF
+    if (g <= 0) or (i > 2147483647) { return -1 }
+    return i
+}
+
+# Extracts the generation from a packed handle, or `0` if null/negative/malformed (fail-closed).
+pure fn gen_handle_unpack_gen(packed: int) int {
+    ensure it >= 0 and it <= 2147483647
+    if packed <= 0 { return 0 }
+    g = (packed >> 32) & 0x7FFFFFFF
+    i = packed & 0xFFFFFFFF
+    if (g <= 0) or (i > 2147483647) { return 0 }
+    return g
+}
+
+# -----------------------------------------------------------------------------
+# 2. Generational Handle (`GenHandle`) & 64-Bit Packed Encoding
+# -----------------------------------------------------------------------------
+
+record GenHandle {
+    idx: int
+    gen: int
+    check idx >= -1
+    check gen >= 0
+}
+
+pure fn gen_handle_invalid() GenHandle {
+    return GenHandle(idx: -1, gen: 0)
+}
+
+pure fn gen_handle_is_null(h: GenHandle) bool {
+    return (h.idx < 0) or (h.gen <= 0)
+}
+
+pure fn gen_handle_eq(a: GenHandle, b: GenHandle) bool {
+    return (a.idx == b.idx) and (a.gen == b.gen)
+}
+
+# Packs `GenHandle` into `(gen << 32) | idx`, returning `0` (invalid sentinel) for null/OOB handles.
+pure fn gen_handle_pack(h: GenHandle) int {
+    if (h.idx < 0) or (h.idx > 2147483647) { return 0 }
+    if (h.gen <= 0) or (h.gen > 2147483647) { return 0 }
+    return gen_handle_pack_parts(h.idx, h.gen)
+}
+
+# Unpacks a 64-bit `(gen << 32) | idx` integer into a `GenHandle` (fail-closed to invalid handle).
+pure fn gen_handle_unpack(packed: int) GenHandle {
+    if packed <= 0 { return gen_handle_invalid() }
+    i = gen_handle_unpack_idx(packed)
+    g = gen_handle_unpack_gen(packed)
+    if (i < 0) or (g <= 0) { return gen_handle_invalid() }
+    return GenHandle(idx: i, gen: g)
+}
+
+# -----------------------------------------------------------------------------
+# 3. Generational Arena (`GenArena`) Storage & Lifecycle
+#    `meta[6]` layout:
+#      [0] = cap         (total fixed slot capacity, 0..16777216)
+#      [1] = live_len    (currently live occupied slots)
+#      [2] = free_head   (head of intrusive O(1) free-list, or -1 if empty)
+#      [3] = retired     (permanently retired generation-exhausted slots)
+#      [4] = high_water  (next never-used slot index, 0..cap)
+#      [5] = max_gen     (maximum allowed generation before retirement, 1..2^31-1)
+#    `next_free[i]` state encoding:
+#      -2        = slot is currently occupied
+#      -3        = slot is permanently retired (generation exhausted)
+#      -1        = slot is free (tail of intrusive free-list)
+#      0..cap-1  = slot is free (index of next free slot)
+# -----------------------------------------------------------------------------
+
+record GenArena {
+    meta: [int]
+    gens: [int]
+    next_free: [int]
+    vals_i64: [int]
+    vals_f64: [float]
+    check len(meta) >= 6
+}
+
+fn gen_arena_new_with_max_gen(cap: int, max_gen: int) GenArena {
+    c = gen_arena_clamp_cap(cap)
+    mg = gen_arena_clamp_max_gen(max_gen)
+    meta = ints_new(6)
+    ints_set(meta, 0, c)
+    ints_set(meta, 1, 0)
+    ints_set(meta, 2, _gen_slot_free_end())
+    ints_set(meta, 3, 0)
+    ints_set(meta, 4, 0)
+    ints_set(meta, 5, mg)
+
+    gens = ints_new(c)
+    next_free = ints_new(c)
+    vals_i64 = ints_new(c)
+    vals_f64: [float] = seq_new(c)
+    for i in 0..c {
+        ints_set(gens, i, 0)
+        ints_set(next_free, i, _gen_slot_free_end())
+        ints_set(vals_i64, i, 0)
+        push(vals_f64, 0.0)
+    }
+    return GenArena(meta: meta, gens: gens, next_free: next_free, vals_i64: vals_i64, vals_f64: vals_f64)
+}
+
+fn gen_arena_new(cap: int) GenArena {
+    return gen_arena_new_with_max_gen(cap, GEN_ARENA_MAX_GEN())
+}
+
+pure fn gen_arena_cap(a: GenArena) int {
+    return a.meta[0]
+}
+
+pure fn gen_arena_len(a: GenArena) int {
+    return a.meta[1]
+}
+
+pure fn gen_arena_retired(a: GenArena) int {
+    return a.meta[3]
+}
+
+# Checks in O(1) whether `h` refers to a currently live, matching-generation slot.
+pure fn gen_arena_is_valid(a: GenArena, h: GenHandle) bool {
+    if (h.idx < 0) or (h.gen <= 0) { return false }
+    cap = a.meta[0]
+    if (h.idx >= cap) or (h.idx >= a.meta[4]) { return false }
+    if (h.idx >= len(a.gens)) or (h.idx >= len(a.next_free)) { return false }
+    if a.next_free[h.idx] != _gen_slot_occupied() { return false }
+    return a.gens[h.idx] == h.gen
+}
+
+# Allocates a slot in O(1) from the intrusive free-list (LIFO reuse) or bump frontier.
+# Returns `gen_handle_invalid()` (idx=-1, gen=0) if capacity is exhausted.
+pure fn gen_arena_alloc(a: GenArena) GenHandle {
+    cap = a.meta[0]
+    fh = a.meta[2]
+    if (fh >= 0) and ((fh < cap) and ((fh < len(a.gens)) and ((fh < len(a.next_free)) and ((fh < len(a.vals_i64)) and (fh < len(a.vals_f64)))))) {
+        nxt = a.next_free[fh]
+        g = a.gens[fh]
+        if (g >= 1) and (g <= a.meta[5]) {
+            ints_set(a.meta, 2, nxt)
+            ints_set(a.next_free, fh, _gen_slot_occupied())
+            ints_set(a.vals_i64, fh, 0)
+            a.vals_f64[fh] = 0.0
+            ints_set(a.meta, 1, a.meta[1] + 1)
+            return GenHandle(idx: fh, gen: g)
+        }
+    }
+    hw = a.meta[4]
+    if (hw >= 0) and ((hw < cap) and ((hw < len(a.gens)) and ((hw < len(a.next_free)) and ((hw < len(a.vals_i64)) and (hw < len(a.vals_f64)))))) {
+        ints_set(a.meta, 4, hw + 1)
+        ints_set(a.gens, hw, 1)
+        ints_set(a.next_free, hw, _gen_slot_occupied())
+        ints_set(a.vals_i64, hw, 0)
+        a.vals_f64[hw] = 0.0
+        ints_set(a.meta, 1, a.meta[1] + 1)
+        return GenHandle(idx: hw, gen: 1)
+    }
+    return gen_handle_invalid()
+}
+
+# Convenience O(1) allocate + initialize `i64` payload.
+pure fn gen_arena_alloc_i64(a: GenArena, val: int) GenHandle {
+    h = gen_arena_alloc(a)
+    if gen_handle_is_null(h) { return h }
+    ints_set(a.vals_i64, h.idx, val)
+    return h
+}
+
+# Convenience O(1) allocate + initialize `f64` payload.
+pure fn gen_arena_alloc_f64(a: GenArena, val: float) GenHandle {
+    h = gen_arena_alloc(a)
+    if gen_handle_is_null(h) { return h }
+    a.vals_f64[h.idx] = val
+    return h
+}
+
+# Frees `h` in O(1): zeroes slot payloads, bumps generation, and pushes onto the free-list.
+# If generation reaches `max_gen`, permanently retires the slot (never wraps to 1).
+# Fails closed (`false`, zero mutation) on stale handles, double-free, OOB, or retired slots.
+pure fn gen_arena_free(a: GenArena, h: GenHandle) bool {
+    if not gen_arena_is_valid(a, h) { return false }
+    idx = h.idx
+    if (idx >= len(a.vals_i64)) or (idx >= len(a.vals_f64)) { return false }
+    cur_gen = a.gens[idx]
+    max_gen = gen_arena_clamp_max_gen(a.meta[5])
+
+    # Scrub payloads before release so stale slot data is never observable on reuse.
+    ints_set(a.vals_i64, idx, 0)
+    a.vals_f64[idx] = 0.0
+    ints_set(a.meta, 1, a.meta[1] - 1)
+
+    ng = 0
+    if cur_gen >= 1 {
+        ng = gen_arena_next_gen(cur_gen, max_gen)
+    }
+    if ng == 0 {
+        # Generation exhausted: permanently retire slot to prevent ABA/wraparound aliasing.
+        ints_set(a.gens, idx, 0)
+        ints_set(a.next_free, idx, _gen_slot_retired())
+        ints_set(a.meta, 3, a.meta[3] + 1)
+        return true
+    }
+
+    ints_set(a.gens, idx, ng)
+    ints_set(a.next_free, idx, a.meta[2])
+    ints_set(a.meta, 2, idx)
+    return true
+}
+
+# Reads `i64` payload for `h`, failing closed with an error on stale/invalid handles.
+pure fn gen_arena_get_i64(a: GenArena, h: GenHandle) int ! str {
+    if not gen_arena_is_valid(a, h) {
+        fail "gen_arena: stale or invalid handle"
+    }
+    if h.idx >= len(a.vals_i64) {
+        fail "gen_arena: handle index out of bounds"
+    }
+    return a.vals_i64[h.idx]
+}
+
+# Updates `i64` payload for `h`, failing closed (`false`, zero mutation) on stale/invalid handles.
+pure fn gen_arena_set_i64(a: GenArena, h: GenHandle, val: int) bool {
+    if not gen_arena_is_valid(a, h) { return false }
+    if h.idx >= len(a.vals_i64) { return false }
+    ints_set(a.vals_i64, h.idx, val)
+    return true
+}
+
+# Reads `f64` payload for `h`, failing closed with an error on stale/invalid handles.
+pure fn gen_arena_get_f64(a: GenArena, h: GenHandle) float ! str {
+    if not gen_arena_is_valid(a, h) {
+        fail "gen_arena: stale or invalid handle"
+    }
+    if h.idx >= len(a.vals_f64) {
+        fail "gen_arena: handle index out of bounds"
+    }
+    return a.vals_f64[h.idx]
+}
+
+# Updates `f64` payload for `h`, failing closed (`false`, zero mutation) on stale/invalid handles.
+pure fn gen_arena_set_f64(a: GenArena, h: GenHandle, val: float) bool {
+    if not gen_arena_is_valid(a, h) { return false }
+    if h.idx >= len(a.vals_f64) { return false }
+    a.vals_f64[h.idx] = val
+    return true
+}
+
+# Invalidates every currently live handle by bumping occupied slot generations (retiring any
+# slot at `max_gen`), scrubbing all payloads, and rebuilding the O(1) free-list.
+# Never resets generations back to 1, preserving temporal safety for pre-clear handles.
+pure fn gen_arena_clear(a: GenArena) {
+    hw = a.meta[4]
+    cap = a.meta[0]
+    max_gen = gen_arena_clamp_max_gen(a.meta[5])
+    if hw > cap { hw = cap }
+    if hw > len(a.gens) { hw = len(a.gens) }
+    if hw > len(a.next_free) { hw = len(a.next_free) }
+    if hw > len(a.vals_i64) { hw = len(a.vals_i64) }
+    if hw > len(a.vals_f64) { hw = len(a.vals_f64) }
+
+    new_head = _gen_slot_free_end()
+    i = hw - 1
+    for i >= 0 {
+        st = a.next_free[i]
+        ints_set(a.vals_i64, i, 0)
+        a.vals_f64[i] = 0.0
+        if st == _gen_slot_retired() {
+            # Permanently retired slots stay retired across clear().
+            i -= 1
+            continue
+        }
+        if st == _gen_slot_occupied() {
+            cur_g = a.gens[i]
+            ng = 0
+            if (cur_g >= 1) and (cur_g <= max_gen) {
+                ng = gen_arena_next_gen(cur_g, max_gen)
+            }
+            if ng == 0 {
+                ints_set(a.gens, i, 0)
+                ints_set(a.next_free, i, _gen_slot_retired())
+                ints_set(a.meta, 3, a.meta[3] + 1)
+                i -= 1
+                continue
+            }
+            ints_set(a.gens, i, ng)
+        }
+        ints_set(a.next_free, i, new_head)
+        new_head = i
+        i -= 1
+    }
+    ints_set(a.meta, 1, 0)
+    ints_set(a.meta, 2, new_head)
+}

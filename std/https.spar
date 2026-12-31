@@ -1,0 +1,399 @@
+# std/https.spar — High-level zero-C verified HTTPS client (DNS + TLS 1.3 + Hybrid PQC + System CA)
+# Import with: `use std/https allow net.connect, fs.read, clock, alloc`
+
+allow net.connect
+allow fs.read
+allow clock
+allow alloc
+
+use std/dns allow net.connect, fs.read, alloc
+use std/tls allow net.connect, alloc
+use std/http allow net.connect, alloc
+
+record ParsedUrl {
+    host: str
+    port: int
+    path: str
+}
+
+pure fn _https_is_host_char(c: int) bool {
+    if (c >= 65) and (c <= 90) { return true }
+    if (c >= 97) and (c <= 122) { return true }
+    if (c >= 48) and (c <= 57) { return true }
+    if ((c == 45) or (c == 46)) or (c == 95) { return true }
+    return false
+}
+
+pure fn _https_has_bad_header_val(s: str) bool {
+    n = len(s)
+    for i in 0..n {
+        c = str_byte(s, i)
+        if ((c < 32) and (c != 9)) or (c >= 127) {
+            return true
+        }
+    }
+    return false
+}
+
+pure fn _https_ascii_lower(c: int) int {
+    if (c >= 65) and (c <= 90) {
+        return c + 32
+    }
+    return c
+}
+
+pure fn _https_to_lower(s: str) str {
+    alpha = "abcdefghijklmnopqrstuvwxyz"
+    n = len(s)
+    out = ""
+    seg = 0
+    for i in 0..n {
+        c = str_byte(s, i)
+        if (c >= 65) and (c <= 90) {
+            if i > seg {
+                out = out + str_slice(s, seg, i)
+            }
+            out = out + str_slice(alpha, c - 65, c - 64)
+            seg = i + 1
+        }
+    }
+    if seg == 0 {
+        return s
+    }
+    if seg < n {
+        out = out + str_slice(s, seg, n)
+    }
+    return out
+}
+
+pure fn _https_is_all_digits_dots(s: str) bool {
+    n = len(s)
+    if n == 0 {
+        return false
+    }
+    for i in 0..n {
+        c = str_byte(s, i)
+        if ((c < 48) or (c > 57)) and (c != 46) {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn _https_safe_url_for_err(u: ParsedUrl) str {
+    p = u.path
+    q = str_index_of(p, "?")
+    safe_path = p
+    if q >= 0 {
+        safe_path = str_slice(p, 0, q)
+    }
+    if u.port != 443 {
+        return "https://" + u.host + ":" + int_to_str(u.port) + safe_path
+    }
+    return "https://" + u.host + safe_path
+}
+
+pure fn _https_has_https_scheme(url: str) bool {
+    if len(url) < 8 {
+        return false
+    }
+    if (_https_ascii_lower(str_byte(url, 0)) != 104) or (_https_ascii_lower(str_byte(url, 1)) != 116) {
+        return false
+    }
+    if (_https_ascii_lower(str_byte(url, 2)) != 116) or (_https_ascii_lower(str_byte(url, 3)) != 112) {
+        return false
+    }
+    if (_https_ascii_lower(str_byte(url, 4)) != 115) or (str_byte(url, 5) != 58) {
+        return false
+    }
+    return (str_byte(url, 6) == 47) and (str_byte(url, 7) == 47)
+}
+
+pure fn https_parse_url(url: str) ParsedUrl ! str {
+    n = len(url)
+    if (n < 9) or (not _https_has_https_scheme(url)) {
+        fail "https: URL must start with https://"
+    }
+    for i in 0..n {
+        c = str_byte(url, i)
+        if (c <= 32) or (c >= 127) {
+            fail "https: URL contains disallowed whitespace or control character"
+        }
+        if c == 35 {
+            fail "https: URL fragments (#) are not permitted"
+        }
+        if c == 92 {
+            fail "https: backslash in URL is forbidden"
+        }
+    }
+    auth_end = n
+    for i in 8..n {
+        c = str_byte(url, i)
+        if (c == 47) or (c == 63) {
+            auth_end = i
+            break
+        }
+        if c == 64 {
+            fail "https: userinfo (@) in URL authority is forbidden"
+        }
+        if (c == 91) or (c == 93) {
+            fail "https: IPv6 bracketed hosts are not supported"
+        }
+    }
+    if auth_end <= 8 {
+        fail "https: empty host in URL"
+    }
+    colon = -1
+    for i in 8..auth_end {
+        if str_byte(url, i) == 58 {
+            if colon >= 0 {
+                fail "https: multiple colons in URL authority"
+            }
+            colon = i
+        }
+    }
+    host = ""
+    port = 443
+    if colon >= 0 {
+        if colon == 8 {
+            fail "https: empty host before port in URL"
+        }
+        host = str_slice(url, 8, colon)
+        pstart = colon + 1
+        plen = auth_end - pstart
+        if plen <= 0 {
+            fail "https: empty port in URL"
+        }
+        if plen > 5 {
+            fail "https: port out of range (1..65535)"
+        }
+        if str_byte(url, pstart) == 48 {
+            fail "https: port cannot have leading zero"
+        }
+        pval = 0
+        for i in pstart..auth_end {
+            d = str_byte(url, i)
+            if (d < 48) or (d > 57) {
+                fail "https: non-digit character in URL port"
+            }
+            pval = (pval * 10) + (d - 48)
+        }
+        if (pval < 1) or (pval > 65535) {
+            fail "https: port out of range (1..65535)"
+        }
+        port = pval
+    } else {
+        host = str_slice(url, 8, auth_end)
+    }
+    host = _https_to_lower(host)
+    hlen = len(host)
+    if hlen == 0 {
+        fail "https: invalid host length in URL"
+    }
+    has_trailing_dot = str_byte(host, hlen - 1) == 46
+    if has_trailing_dot {
+        if hlen == 1 {
+            fail "https: invalid host in URL"
+        }
+        host = str_slice(host, 0, hlen - 1)
+        hlen = len(host)
+        if str_byte(host, hlen - 1) == 46 {
+            fail "https: empty label in URL host"
+        }
+        if _tls_is_ipv4_literal(host) or _https_is_all_digits_dots(host) {
+            fail "https: IPv4 literal host cannot have trailing dot"
+        }
+    }
+    if not _tls_is_ipv4_literal(host) {
+        if (hlen == 0) or (hlen > 253) {
+            fail "https: invalid host length in URL"
+        }
+        lab_start = 0
+        for i in 0..(hlen + 1) {
+            is_end = (i == hlen)
+            hc = 46
+            if not is_end {
+                hc = str_byte(host, i)
+                if not _https_is_host_char(hc) {
+                    fail "https: invalid character in URL host"
+                }
+            }
+            if hc == 46 {
+                lab_len = i - lab_start
+                if lab_len == 0 {
+                    fail "https: empty label in URL host"
+                }
+                if lab_len > 63 {
+                    fail "https: DNS label exceeds 63 bytes"
+                }
+                if str_byte(host, lab_start) == 45 {
+                    fail "https: DNS label cannot start with hyphen"
+                }
+                if str_byte(host, i - 1) == 45 {
+                    fail "https: DNS label cannot end with hyphen"
+                }
+                lab_start = i + 1
+            }
+        }
+    }
+    path = "/"
+    if auth_end < n {
+        if str_byte(url, auth_end) == 63 {
+            path = "/" + str_slice(url, auth_end, n)
+        } else {
+            path = str_slice(url, auth_end, n)
+        }
+    }
+    return ParsedUrl(host: host, port: port, path: path)
+}
+
+fn _https_try_ca_file(path: str) str {
+    raw = fs_read(path)
+    n = len(raw)
+    if n <= 0 {
+        return ""
+    }
+    pem = str_slice(raw, 0, n)
+    if str_index_of(pem, "-----BEGIN CERTIFICATE-----") < 0 {
+        return ""
+    }
+    return sanitize(pem)
+}
+
+fn https_load_system_ca() str ! str {
+    if host_is_windows() == 1 {
+        win_pem = sys_ca_certs_pem()
+        if (len(win_pem) > 0) and (str_index_of(win_pem, "-----BEGIN CERTIFICATE-----") >= 0) {
+            return win_pem
+        }
+        fail "https: failed to load Windows ROOT certificate store"
+    }
+    p1 = _https_try_ca_file("/etc/ssl/certs/ca-certificates.crt")
+    if len(p1) > 0 { return p1 }
+    p2 = _https_try_ca_file("/etc/pki/tls/certs/ca-bundle.crt")
+    if len(p2) > 0 { return p2 }
+    p3 = _https_try_ca_file("/etc/ssl/ca-bundle.pem")
+    if len(p3) > 0 { return p3 }
+    p4 = _https_try_ca_file("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem")
+    if len(p4) > 0 { return p4 }
+    p5 = _https_try_ca_file("/etc/ssl/cert.pem")
+    if len(p5) > 0 { return p5 }
+    fail "https: failed to locate readable system CA PEM bundle"
+}
+
+fn https_fetch_raw(url: str, auth: str, timeout_ms: int, require_pqc: bool) TlsResult ! str {
+    if timeout_ms <= 0 {
+        fail "https: timeout_ms must be > 0"
+    }
+    if _https_has_bad_header_val(auth) {
+        fail "https: invalid control character in Authorization header"
+    }
+    u = try https_parse_url(url) with "parsing HTTPS URL"
+    ip = try dns_resolve_timeout(u.host, timeout_ms) with "resolving HTTPS host"
+    ca_pem = try https_load_system_ca() with "loading system CA bundle"
+    now = clock_unix_sec()
+    if now <= 0 {
+        fail "https: system clock returned invalid Unix timestamp"
+    }
+    cfg = TlsConfig(
+        port: u.port,
+        sni: u.host,
+        ca_pem: ca_pem,
+        cert_pin_sha256: "",
+        now_unix_s: now,
+        timeout_ms: timeout_ms,
+        hybrid_pqc: true,
+        require_pqc: require_pqc,
+        require_close_notify: false
+    )
+    host_hdr = u.host
+    if u.port != 443 {
+        host_hdr = u.host + ":" + int_to_str(u.port)
+    }
+    req = http_build_request_ua("GET", host_hdr, u.path, auth, "")
+    return try https_request_config(ip, cfg, req) with "fetching verified HTTPS response"
+}
+
+fn https_fetch_get(url: str, auth: str, timeout_ms: int) str ! str {
+    u = try https_parse_url(url) with "parsing HTTPS URL"
+    res = try https_fetch_raw(url, auth, timeout_ms, false) with "fetching HTTPS GET"
+    raw = str_slice(res.data, 0, len(res.data))
+    status = try http_parse_status(raw) with "parsing HTTPS GET status"
+    body = try http_extract_decoded_body_tls(raw, res.got_close_notify) with "decoding HTTPS GET body"
+    if (status < 200) or (status >= 300) {
+        safe_u = _https_safe_url_for_err(u)
+        fail "HTTPS GET {safe_u} failed with status {status}"
+    }
+    return body
+}
+
+fn https_fetch_get_pqc(url: str, auth: str, timeout_ms: int) str ! str {
+    u = try https_parse_url(url) with "parsing HTTPS URL"
+    res = try https_fetch_raw(url, auth, timeout_ms, true) with "fetching PQC HTTPS GET"
+    raw = str_slice(res.data, 0, len(res.data))
+    status = try http_parse_status(raw) with "parsing PQC HTTPS GET status"
+    body = try http_extract_decoded_body_tls(raw, res.got_close_notify) with "decoding PQC HTTPS GET body"
+    if (status < 200) or (status >= 300) {
+        safe_u = _https_safe_url_for_err(u)
+        fail "HTTPS GET {safe_u} failed with status {status}"
+    }
+    return body
+}
+
+fn https_fetch_post_json(url: str, auth: str, body_json: str, timeout_ms: int) str ! str {
+    if timeout_ms <= 0 {
+        fail "https: timeout_ms must be > 0"
+    }
+    if _https_has_bad_header_val(auth) {
+        fail "https: invalid control character in Authorization header"
+    }
+    u = try https_parse_url(url) with "parsing HTTPS URL"
+    ip = try dns_resolve_timeout(u.host, timeout_ms) with "resolving HTTPS host"
+    ca_pem = try https_load_system_ca() with "loading system CA bundle"
+    now = clock_unix_sec()
+    if now <= 0 {
+        fail "https: system clock returned invalid Unix timestamp"
+    }
+    cfg = TlsConfig(
+        port: u.port,
+        sni: u.host,
+        ca_pem: ca_pem,
+        cert_pin_sha256: "",
+        now_unix_s: now,
+        timeout_ms: timeout_ms,
+        hybrid_pqc: true,
+        require_pqc: false,
+        require_close_notify: false
+    )
+    return try https_post_json_config(ip, cfg, u.path, auth, body_json) with "sending verified HTTPS POST JSON"
+}
+
+fn https_fetch_with_ca(url: str, ca_pem: str, auth: str, timeout_ms: int, require_pqc: bool) str ! str {
+    if timeout_ms <= 0 {
+        fail "https: timeout_ms must be > 0"
+    }
+    if len(ca_pem) == 0 {
+        fail "https: ca_pem must be non-empty"
+    }
+    if _https_has_bad_header_val(auth) {
+        fail "https: invalid control character in Authorization header"
+    }
+    u = try https_parse_url(url) with "parsing HTTPS URL"
+    ip = try dns_resolve_timeout(u.host, timeout_ms) with "resolving HTTPS host"
+    now = clock_unix_sec()
+    if now <= 0 {
+        fail "https: system clock returned invalid Unix timestamp"
+    }
+    cfg = TlsConfig(
+        port: u.port,
+        sni: u.host,
+        ca_pem: ca_pem,
+        cert_pin_sha256: "",
+        now_unix_s: now,
+        timeout_ms: timeout_ms,
+        hybrid_pqc: true,
+        require_pqc: require_pqc,
+        require_close_notify: false
+    )
+    return try https_get_config(ip, cfg, u.path, auth) with "fetching HTTPS GET with custom CA"
+}

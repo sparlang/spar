@@ -1,0 +1,651 @@
+# tests/test_firm3_crypto_proto_fixes.spar
+# Comprehensive Security Firm #3 Regression Suite (F3-01, F3-04..F3-10, F3-12..F3-17)
+# Runs standalone under `--sandbox` (100% pure-memory / loopback-safe, zero external network).
+
+allow stdout
+allow alloc
+allow net.connect
+
+use std/crypto allow alloc
+use std/x509 allow alloc
+use std/tls allow net.connect, alloc
+use std/http allow net.connect, alloc
+use std/quic allow alloc
+
+fn _assert(cond: bool, msg: str) {
+    if not cond {
+        print("FAIL: {msg}")
+        exit(1)
+    }
+}
+
+fn _seq_bytes(start: int, n: int) bytes {
+    out = bytes_new(n + 8)
+    for i in 0..n {
+        bytes_push(out, (start + i) & 255)
+    }
+    return out
+}
+
+fn _push_be16(b: bytes, v: int) {
+    bytes_push(b, (v >> 8) & 255)
+    bytes_push(b, v & 255)
+}
+
+fn _push_be32(b: bytes, v: int) {
+    bytes_push(b, (v >> 24) & 255)
+    bytes_push(b, (v >> 16) & 255)
+    bytes_push(b, (v >> 8) & 255)
+    bytes_push(b, v & 255)
+}
+
+fn _clone_bytes(src: bytes) bytes {
+    n = len(src)
+    out = bytes_new(n + 8)
+    for i in 0..n { bytes_push(out, bytes_get(src, i)) }
+    return out
+}
+
+# Helper: wrap DER TLV (tag + short/1-byte/2-byte length + body)
+fn _der_tlv(tag: int, body: bytes) bytes {
+    blen = len(body)
+    out = bytes_new(blen + 8)
+    bytes_push(out, tag & 255)
+    if blen < 128 {
+        bytes_push(out, blen)
+    } elif blen < 256 {
+        bytes_push(out, 0x81)
+        bytes_push(out, blen)
+    } else {
+        bytes_push(out, 0x82)
+        bytes_push(out, (blen >> 8) & 255)
+        bytes_push(out, blen & 255)
+    }
+    for i in 0..blen { bytes_push(out, bytes_get(body, i)) }
+    return out
+}
+
+# Build a minimal syntactically valid DER X.509 v3 cert with a single SAN dNSName for hostname testing
+fn _build_test_cert_with_dns_san(dns_name: str) bytes {
+    # version [0] EXPLICIT INTEGER 2 (v3)
+    ver = _der_tlv(0xA0, _der_tlv(0x02, hex_to_bytes("02")))
+    # serialNumber INTEGER 1
+    serial = _der_tlv(0x02, hex_to_bytes("01"))
+    # signature AlgorithmIdentifier (Ed25519 OID 1.3.101.112)
+    alg_ed = _der_tlv(0x30, _der_tlv(0x06, hex_to_bytes("2b6570")))
+    # issuer & subject: CN=test
+    cn_attr = _der_tlv(0x30, bytes_concat(_der_tlv(0x06, hex_to_bytes("550403")), _der_tlv(0x0C, str_to_bytes("test"))))
+    name = _der_tlv(0x30, _der_tlv(0x31, cn_attr))
+    # validity: 250101000000Z .. 350101000000Z
+    val = _der_tlv(0x30, bytes_concat(_der_tlv(0x17, str_to_bytes("250101000000Z")), _der_tlv(0x17, str_to_bytes("350101000000Z"))))
+    # subjectPublicKeyInfo: Ed25519 with 32-byte key
+    pk32 = ed25519_public_key(_seq_bytes(0x11, 32))
+    spki_bs = bytes_new(40)
+    bytes_push(spki_bs, 0)
+    for i in 0..32 { bytes_push(spki_bs, bytes_get(pk32, i)) }
+    spki = _der_tlv(0x30, bytes_concat(alg_ed, _der_tlv(0x03, spki_bs)))
+    # SAN extension (OID 2.5.29.17 = 55 1d 11) with dNSName [2]
+    san_seq = _der_tlv(0x30, _der_tlv(0x82, str_to_bytes(dns_name)))
+    san_ext = _der_tlv(0x30, bytes_concat(_der_tlv(0x06, hex_to_bytes("551d11")), _der_tlv(0x04, san_seq)))
+    exts = _der_tlv(0xA3, _der_tlv(0x30, san_ext))
+
+    tbs_body = bytes_concat(bytes_concat(bytes_concat(ver, serial), bytes_concat(alg_ed, name)), bytes_concat(bytes_concat(val, name), bytes_concat(spki, exts)))
+    tbs = _der_tlv(0x30, tbs_body)
+    sig_bs = bytes_new(70)
+    bytes_push(sig_bs, 0)
+    for i in 0..64 { bytes_push(sig_bs, (i + 1) & 255) }
+    cert_body = bytes_concat(bytes_concat(tbs, alg_ed), _der_tlv(0x03, sig_bs))
+    return _der_tlv(0x30, cert_body)
+}
+
+# =============================================================================
+# F3-01: No silent insecure_skip_verify: true when cert_pin is empty
+# =============================================================================
+fn test_f3_01_no_silent_skip_verify() {
+    err1 = ""
+    _ = tls_exchange_bytes("127.0.0.1", 1, "example.com", "", str_to_bytes("PING")) catch e {
+        err1 = e
+        bytes_new(0)
+    }
+    _assert(str_index_of(err1, "authentication required") >= 0, "F3-01: tls_exchange_bytes rejects empty cert_pin fail-closed")
+
+    err2 = ""
+    _ = tls_exchange_str("127.0.0.1", 1, "example.com", "", "PING") catch e {
+        err2 = e
+        ""
+    }
+    _assert(str_index_of(err2, "authentication required") >= 0, "F3-01: tls_exchange_str rejects empty cert_pin fail-closed")
+
+    err3 = ""
+    _ = https_get("127.0.0.1", 1, "example.com", "", "/secret", "Bearer tok") catch e {
+        err3 = e
+        ""
+    }
+    _assert(str_index_of(err3, "authentication required") >= 0, "F3-01: https_get rejects empty cert_pin fail-closed")
+
+    err4 = ""
+    _ = https_post_json("127.0.0.1", 1, "example.com", "", "/api", "\{\}") catch e {
+        err4 = e
+        ""
+    }
+    _assert(str_index_of(err4, "authentication required") >= 0, "F3-01: https_post_json rejects empty cert_pin fail-closed")
+
+    err5 = ""
+    _ = https_post_json_auth("127.0.0.1", 1, "example.com", "/api", "Bearer tok", "\{\}") catch e {
+        err5 = e
+        ""
+    }
+    _assert(str_index_of(err5, "refuses unverified TLS") >= 0, "F3-01: https_post_json_auth fails closed without CA/pin")
+
+    print("PASS: F3-01 (no silent insecure_skip_verify)")
+}
+
+# =============================================================================
+# F3-04: TLS 1.3 & HTTPS close-delimited truncation protection (RFC 8446 §6.1)
+# =============================================================================
+fn test_f3_04_close_delimited_truncation() {
+    close_resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n\{\"truncated\":1"
+    trunc_err = ""
+    _ = http_extract_decoded_body_tls(close_resp, false) catch e {
+        trunc_err = e
+        ""
+    }
+    _assert(str_index_of(trunc_err, "close_notify") >= 0, "F3-04: close-delimited HTTPS without close_notify rejected")
+
+    ok_close = http_extract_decoded_body_tls(close_resp, true) catch _e { "FAIL" }
+    _assert(ok_close == "\{\"truncated\":1", "F3-04: close-delimited HTTPS WITH close_notify accepted")
+
+    cl_ok = http_extract_decoded_body_tls("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", false) catch _e { "FAIL" }
+    _assert(cl_ok == "hello", "F3-04: exact Content-Length HTTPS accepted without close_notify")
+
+    cl_trunc_rej = false
+    _ = http_extract_decoded_body_tls("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello", false) catch _e {
+        cl_trunc_rej = true
+        ""
+    }
+    _assert(cl_trunc_rej, "F3-04: truncated Content-Length HTTPS rejected")
+
+    ch_trunc_rej = false
+    _ = http_extract_decoded_body_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n", false) catch _e {
+        ch_trunc_rej = true
+        ""
+    }
+    _assert(ch_trunc_rej, "F3-04: truncated chunked HTTPS rejected")
+
+    ch_ok = http_extract_decoded_body_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", false) catch _e { "FAIL" }
+    _assert(ch_ok == "hello", "F3-04: complete chunked HTTPS accepted")
+
+    # R2-F3-04: TlsConfig MUST default to require_close_notify == true!
+    def_cfg = TlsConfig(port: 443, sni: "example.com")
+    _assert(def_cfg.require_close_notify, "R2-F3-04: TlsConfig.require_close_notify defaults to true")
+
+    print("PASS: F3-04 & R2-F3-04 (close-delimited HTTPS truncation guard + TlsConfig default)")
+}
+
+# =============================================================================
+# F3-05 & F3-06: ChaCha20/XChaCha20 exact key/nonce lengths & 32-bit ctr wrap
+# =============================================================================
+fn test_f3_05_06_chacha_lengths_and_counter() {
+    k32 = _seq_bytes(1, 32)
+    k16 = _seq_bytes(1, 16)
+    n12 = _seq_bytes(0x10, 12)
+    n16 = _seq_bytes(0x10, 16)
+    n24 = _seq_bytes(0x10, 24)
+    n32 = _seq_bytes(0x10, 32)
+    aad = str_to_bytes("aad")
+    pt = str_to_bytes("secret message")
+
+    # F3-05: Wrong key/nonce lengths MUST fail closed (never silently truncate 16B->12B!)
+    _assert(len(chacha20_block(k32, 1, n16)) == 0, "F3-05: chacha20_block rejects 16B nonce")
+    _assert(len(chacha20_block(k16, 1, n12)) == 0, "F3-05: chacha20_block rejects 16B key")
+    _assert(len(chacha20_xor(k32, 1, n16, pt)) == 0, "F3-05: chacha20_xor rejects 16B nonce")
+    _assert(len(chacha20_xor(k16, 1, n12, pt)) == 0, "F3-05: chacha20_xor rejects 16B key")
+    _assert(len(aead_chacha20_poly1305_seal(k32, n16, aad, pt)) == 0, "F3-05: chacha20 seal rejects 16B nonce")
+    _assert(len(aead_chacha20_poly1305_seal(k16, n12, aad, pt)) == 0, "F3-05: chacha20 seal rejects 16B key")
+    _assert(len(aead_xchacha20_poly1305_seal(k32, n12, aad, pt)) == 0, "F3-05: xchacha20 seal rejects 12B nonce")
+    _assert(len(aead_xchacha20_poly1305_seal(k32, n32, aad, pt)) == 0, "F3-05: xchacha20 seal rejects 32B nonce")
+    _assert(len(aead_xchacha20_poly1305_seal(k16, n24, aad, pt)) == 0, "F3-05: xchacha20 seal rejects 16B key")
+
+    # Valid seal then attempt open with 16B nonce sharing the same 12B prefix -> MUST fail!
+    ct = aead_chacha20_poly1305_seal(k32, n12, aad, pt)
+    _assert(len(ct) == (len(pt) + 16), "F3-05: valid chacha20 seal succeeds")
+    open_ok = aead_chacha20_poly1305_open(k32, n12, aad, ct) catch _e { bytes_new(0) }
+    _assert(ct_eq_bytes(open_ok, pt), "F3-05: valid chacha20 open succeeds")
+
+    open_bad_n = false
+    _ = aead_chacha20_poly1305_open(k32, n16, aad, ct) catch _e {
+        open_bad_n = true
+        bytes_new(0)
+    }
+    _assert(open_bad_n, "F3-05: chacha20 open rejects 16B nonce with matching 12B prefix")
+
+    xct = aead_xchacha20_poly1305_seal(k32, n24, aad, pt)
+    _assert(len(xct) == (len(pt) + 16), "F3-05: valid xchacha20 seal succeeds")
+    xopen_ok = aead_xchacha20_poly1305_open(k32, n24, aad, xct) catch _e { bytes_new(0) }
+    _assert(ct_eq_bytes(xopen_ok, pt), "F3-05: valid xchacha20 open succeeds")
+
+    xopen_bad = false
+    _ = aead_xchacha20_poly1305_open(k32, n32, aad, xct) catch _e {
+        xopen_bad = true
+        bytes_new(0)
+    }
+    _assert(xopen_bad, "F3-05: xchacha20 open rejects 32B nonce")
+
+    # F3-06: 32-bit block counter wraparound protection (RFC 8439 §2.4)
+    d64 = _seq_bytes(0, 64)
+    d65 = _seq_bytes(0, 65)
+    d129 = _seq_bytes(0, 129)
+    _assert(len(chacha20_xor(k32, 4294967295, n12, d64)) == 64, "F3-06: ctr=0xFFFFFFFF with 64B (1 block) allowed")
+    _assert(len(chacha20_xor(k32, 4294967295, n12, d65)) == 0, "F3-06: ctr=0xFFFFFFFF with 65B (wraps to 0) rejected")
+    _assert(len(chacha20_xor(k32, 4294967294, n12, d129)) == 0, "F3-06: ctr=0xFFFFFFFE with 129B (wraps to 0) rejected")
+    _assert(len(chacha20_xor(k32, -1, n12, d64)) == 0, "F3-06: negative counter rejected")
+    _assert(len(chacha20_xor(k32, 4294967296, n12, d64)) == 0, "F3-06: counter >= 2^32 rejected")
+    _assert(len(chacha20_block(k32, -1, n12)) == 0, "F3-06: chacha20_block negative counter rejected")
+    _assert(len(chacha20_block(k32, 4294967296, n12)) == 0, "F3-06: chacha20_block counter >= 2^32 rejected")
+
+    print("PASS: F3-05 & F3-06 (ChaCha20/XChaCha20 length & counter wraparound guards)")
+}
+
+# =============================================================================
+# F3-07, F3-12, F3-13: Hybrid KEM IND-CCA2, Keygen Aliasing, Ed25519/X25519
+# =============================================================================
+fn test_f3_07_12_13_kem_aliasing_ed_x25519() {
+    d32 = _seq_bytes(1, 32)
+    z32 = _seq_bytes(33, 32)
+    x_priv = _seq_bytes(65, 32)
+    m32 = _seq_bytes(97, 32)
+    x_eph = _seq_bytes(129, 32)
+
+    # F3-12: Output buffer aliasing guard in ml_kem_768_keygen & hybrid_kem_keygen
+    alias1 = bytes_new(4096)
+    _assert(ml_kem_768_keygen(d32, z32, alias1, alias1) == -1, "F3-12: ml_kem_768_keygen rejects aliased out_ek==out_dk")
+    _assert(len(alias1) == 0, "F3-12: ml_kem_768_keygen clears aliased buffer")
+
+    alias2 = bytes_new(4096)
+    _assert(hybrid_kem_keygen(d32, z32, x_priv, alias2, alias2) == -1, "F3-12: hybrid_kem_keygen rejects aliased out_pk==out_sk")
+    _assert(len(alias2) == 0, "F3-12: hybrid_kem_keygen clears aliased buffer")
+
+    # F3-07: IND-CCA2 non-malleability in standalone hybrid_kem_encaps / decaps
+    pk = bytes_new(1248)
+    sk = bytes_new(2464)
+    _assert(hybrid_kem_keygen(d32, z32, x_priv, pk, sk) == 0, "F3-07: hybrid_kem_keygen succeeds")
+    ct = bytes_new(1152)
+    ss_enc = hybrid_kem_encaps(pk, m32, x_eph, ct) catch _e { bytes_new(0) }
+    ss_dec = hybrid_kem_decaps(sk, ct) catch _e { bytes_new(0) }
+    _assert((len(ss_enc) == 32) and ct_eq_bytes(ss_enc, ss_dec), "F3-07: valid hybrid_kem round-trip matches")
+
+    # Flip bit 7 of ct[1119] (X25519 masked MSB!) -> MUST produce a DIFFERENT shared secret!
+    ct_b7 = _clone_bytes(ct)
+    bytes_set(ct_b7, 1119, bytes_get(ct_b7, 1119) ^ 0x80)
+    ss_b7 = hybrid_kem_decaps(sk, ct_b7) catch _e { bytes_new(0) }
+    _assert((len(ss_b7) == 32) and (not ct_eq_bytes(ss_enc, ss_b7)), "F3-07: bit-7 flip on ct[1119] changes shared secret (IND-CCA2)")
+
+    # Flip bit 0 of ct[0] (ML-KEM ciphertext) -> MUST produce a DIFFERENT shared secret!
+    ct_ml = _clone_bytes(ct)
+    bytes_set(ct_ml, 0, bytes_get(ct_ml, 0) ^ 0x01)
+    ss_ml = hybrid_kem_decaps(sk, ct_ml) catch _e { bytes_new(0) }
+    _assert((len(ss_ml) == 32) and (not ct_eq_bytes(ss_enc, ss_ml)), "F3-07: bit-0 flip on ct[0] changes shared secret")
+
+    # Wrong lengths rejected
+    bad_len_rej = false
+    _ = hybrid_kem_decaps(sk, bytes_slice(ct, 0, 1119)) catch _e { bad_len_rej = true; bytes_new(0) }
+    _assert(bad_len_rej, "F3-07: 1119B ct rejected")
+
+    # R2-F3-07: Level-5 CNSA 2.0 hybrid_kem_p384_1024 IND-CCA2 (y -> p - y on-curve point negation!)
+    p384_a = _seq_bytes(0x11, 48); bytes_set(p384_a, 0, 0x25)
+    p384_b = _seq_bytes(0x51, 48); bytes_set(p384_b, 0, 0x35)
+    h5_pk = bytes_new(1680); h5_sk = bytes_new(3232)
+    _assert(hybrid_kem_p384_1024_keygen(d32, z32, p384_a, h5_pk, h5_sk) == 0, "R2-F3-07: P384+MLKEM1024 keygen")
+    h5_ct = bytes_new(1680)
+    h5_ss_enc = hybrid_kem_p384_1024_encaps(h5_pk, m32, p384_b, h5_ct) catch _e { bytes_new(0) }
+    h5_ss_dec = hybrid_kem_p384_1024_decaps(h5_sk, h5_ct) catch _e { bytes_new(0) }
+    _assert((len(h5_ss_enc) == 48) and ct_eq_bytes(h5_ss_enc, h5_ss_dec), "R2-F3-07: P384+MLKEM1024 IND-CCA2 48B round-trip")
+    # Negate y -> p - y on P-384 ephemeral point in ct[49..97] (stays strictly on-curve!)
+    p384_p = hex_to_bytes("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff")
+    h5_ct_neg = _clone_bytes(h5_ct)
+    brw = 0
+    bi = 47
+    for bi >= 0 {
+        dv = (bytes_get(p384_p, bi) - bytes_get(h5_ct, 49 + bi)) - brw
+        if dv < 0 {
+            dv += 256
+            brw = 1
+        } else {
+            brw = 0
+        }
+        bytes_set(h5_ct_neg, 49 + bi, dv & 255)
+        bi -= 1
+    }
+    h5_ss_neg = hybrid_kem_p384_1024_decaps(h5_sk, h5_ct_neg) catch _e { bytes_new(0) }
+    _assert((len(h5_ss_neg) == 48) and (not ct_eq_bytes(h5_ss_enc, h5_ss_neg)), "R2-F3-07: on-curve y -> p-y negation changes IND-CCA2 shared secret")
+    # Raw _raw variant still returns 80B for TLS 1.3 0x11ED / QUIC
+    h5_ct_raw = bytes_new(1680)
+    h5_raw_enc = hybrid_kem_p384_1024_encaps_raw(h5_pk, m32, p384_b, h5_ct_raw) catch _e { bytes_new(0) }
+    h5_raw_dec = hybrid_kem_p384_1024_decaps_raw(h5_sk, h5_ct_raw) catch _e { bytes_new(0) }
+    _assert((len(h5_raw_enc) == 80) and ct_eq_bytes(h5_raw_enc, h5_raw_dec), "R2-F3-07: _raw returns 80B for TLS 1.3 0x11ED")
+
+    # F3-13: Ed25519 32B seed validation & X25519 low-order/length rejection
+    _assert(len(ed25519_public_key(bytes_new(0))) == 0, "F3-13: ed25519_public_key rejects 0B seed")
+    _assert(len(ed25519_public_key(_seq_bytes(1, 64))) == 0, "F3-13: ed25519_public_key rejects 64B seed")
+    _assert(len(ed25519_sign(bytes_new(0), str_to_bytes("hi"))) == 0, "F3-13: ed25519_sign rejects 0B seed")
+    _assert(len(ed25519_sign(_seq_bytes(1, 64), str_to_bytes("hi"))) == 0, "F3-13: ed25519_sign rejects 64B seed")
+    ed_pk = ed25519_public_key(d32)
+    ed_sig = ed25519_sign(d32, str_to_bytes("hi"))
+    _assert((len(ed_pk) == 32) and ((len(ed_sig) == 64) and ed25519_verify(ed_pk, str_to_bytes("hi"), ed_sig)), "F3-13: valid ed25519 round-trip")
+    _assert(not ed25519_verify(bytes_slice(ed_pk, 0, 31), str_to_bytes("hi"), ed_sig), "F3-13: ed25519_verify rejects 31B pk")
+    _assert(not ed25519_verify(ed_pk, str_to_bytes("hi"), bytes_slice(ed_sig, 0, 63)), "F3-13: ed25519_verify rejects 63B sig")
+
+    u_zero = bytes_zeroed(32)
+    u_low8 = hex_to_bytes("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800")
+    _assert(len(x25519(x_priv, u_zero)) == 0, "F3-13: x25519 rejects u=0 low-order point")
+    _assert(len(x25519(x_priv, u_low8)) == 0, "F3-13: x25519 rejects order-8 low-order point")
+    _assert(len(x25519(_seq_bytes(1, 16), u_zero)) == 0, "F3-13: x25519 rejects 16B scalar")
+    _assert(len(x25519_public_key(_seq_bytes(1, 16))) == 0, "F3-13: x25519_public_key rejects 16B scalar")
+    _assert(len(x25519_public_key(x_priv)) == 32, "F3-13: valid x25519_public_key succeeds")
+
+    print("PASS: F3-07, F3-12, F3-13 (Hybrid KEM IND-CCA2, keygen aliasing, Ed25519/X25519)")
+}
+
+# =============================================================================
+# F3-10: Trailing-dot IPv4 X.509 wildcard dNSName & TLS SNI bypass
+# =============================================================================
+fn test_f3_10_trailing_dot_ipv4() {
+    _assert(_tls_wire_sni("192.0.2.1.") == "", "F3-10: _tls_wire_sni strips dot before IPv4 check")
+    _assert(_tls_wire_sni("192.0.2.1") == "", "F3-10: _tls_wire_sni returns empty for IPv4")
+    _assert(_tls_wire_sni("127.1.") == "", "F3-10: _tls_wire_sni returns empty for all-digits-dots")
+    _assert(_tls_wire_sni("example.com.") == "example.com", "F3-10: _tls_wire_sni strips trailing dot on valid DNS")
+
+    cert_wild = _build_test_cert_with_dns_san("*.0.2.1")
+    wild_td_err = false
+    wild_td_res = x509_match_hostname(cert_wild, "192.0.2.1.") catch _e {
+        wild_td_err = true
+        false
+    }
+    _assert(wild_td_err and (not wild_td_res), "F3-10: 192.0.2.1. MUST NOT match wildcard dNSName *.0.2.1")
+
+    wild_ip_res = x509_match_hostname(cert_wild, "192.0.2.1") catch _e { false }
+    _assert(not wild_ip_res, "F3-10: 192.0.2.1 MUST NOT match wildcard dNSName *.0.2.1")
+
+    wild_num_err = false
+    wild_num_res = x509_match_hostname(cert_wild, "01.0.2.1") catch _e {
+        wild_num_err = true
+        false
+    }
+    _assert(wild_num_err and (not wild_num_res), "F3-10: all-digits-dots 01.0.2.1 MUST NOT match wildcard dNSName")
+
+    wild_dns_ok = x509_match_hostname(cert_wild, "sub.0.2.1") catch _e { false }
+    _assert(wild_dns_ok, "F3-10: genuine DNS sub.0.2.1 matches *.0.2.1")
+
+    print("PASS: F3-10 (trailing-dot IPv4 SNI & X.509 wildcard dNSName bypass blocked)")
+}
+
+# =============================================================================
+# F3-08, F3-09, F3-15, F3-16, F3-17: QUIC Protocol Security Fixes
+# =============================================================================
+fn test_f3_08_09_15_16_17_quic() {
+    dcid = _seq_bytes(0x11, 8)
+    scid = _seq_bytes(0x22, 8)
+    sscid = _seq_bytes(0x33, 8)
+    real_seed = _seq_bytes(0x41, 32)
+    evil_seed = _seq_bytes(0x71, 32)
+    real_pk = ed25519_public_key(real_seed)
+
+    # --- F3-09: Anonymous QUIC_AUTH_NONE rejected fail-closed (default & CNSA 2.0) ---
+    cli_anon = quic_client_new(dcid, scid, 65536, 16384) catch _e { exit(90) }
+    anon_def_rej = false
+    _ = quic_client_start_handshake(cli_anon) catch _e { anon_def_rej = true; bytes_new(0) }
+    _assert(anon_def_rej, "F3-09: default QUIC client rejects anonymous QUIC_AUTH_NONE")
+    quic_close(cli_anon)
+
+    cli_cnsa_anon = quic_client_new(dcid, scid, 65536, 16384) catch _e { exit(90) }
+    _ = quic_set_cnsa20_profile(cli_cnsa_anon) catch _e { exit(90) }
+    anon_cnsa_rej = false
+    _ = quic_client_start_handshake(cli_cnsa_anon) catch _e { anon_cnsa_rej = true; bytes_new(0) }
+    _assert(anon_cnsa_rej, "F3-09: CNSA 2.0 QUIC client rejects anonymous QUIC_AUTH_NONE")
+    quic_close(cli_cnsa_anon)
+
+    # Unpinned client (explicit opt-in) MUST STILL reject a server that sends an unpinned non-zero signature!
+    cli_unpin = quic_client_new(dcid, scid, 65536, 16384) catch _e { exit(90) }
+    srv_signed = quic_server_new(sscid, 65536, 16384) catch _e { exit(90) }
+    _ = quic_allow_external_auth_insecure(cli_unpin) catch _e { exit(90) }
+    _ = quic_server_set_auth_seed(srv_signed, real_seed) catch _e { exit(90) }
+    u_f1 = quic_client_start_handshake(cli_unpin) catch _e { exit(90) }
+    u_f2 = quic_process_packet(srv_signed, u_f1) catch _e { exit(90) }
+    unpin_sig_rej = false
+    _ = quic_process_packet(cli_unpin, u_f2) catch _e { unpin_sig_rej = true; bytes_new(0) }
+    _assert(unpin_sig_rej and (quic_state(cli_unpin) == QUIC_STATE_INITIAL_SENT), "F3-09: unpinned client rejects unverified server signature on length alone")
+    quic_close(cli_unpin)
+    quic_close(srv_signed)
+
+    # --- F3-08: Standalone Server Initial, unauthenticated Initial CONNECTION_CLOSE, and forged Handshake ---
+    cli = quic_client_new(dcid, scid, 65536, 16384) catch _e { exit(91) }
+    srv_real = quic_server_new(sscid, 65536, 16384) catch _e { exit(91) }
+    srv_evil = quic_server_new(sscid, 65536, 16384) catch _e { exit(91) }
+    _ = quic_server_set_auth_seed(srv_real, real_seed) catch _e { exit(91) }
+    _ = quic_server_set_auth_seed(srv_evil, evil_seed) catch _e { exit(91) }
+    _ = quic_client_pin_server_pk(cli, real_pk) catch _e { exit(91) }
+
+    f1 = quic_client_start_handshake(cli) catch _e { exit(91) }
+    f2_evil = quic_process_packet(srv_evil, f1) catch _e { exit(91) }
+
+    # Extract ONLY the first Long Header packet (standalone Server Initial without Handshake!)
+    hdr = [0, 0, 0, 0, 0, 0, 0, 0]
+    _ = quic_parse_header(f2_evil, 0, hdr)
+    vl = [0, 0]
+    p = hdr[7]
+    tn = quic_varint_decode(f2_evil, p, vl)
+    p = p + tn
+    ln = quic_varint_decode(f2_evil, p, vl)
+    init_only_end = (p + ln) + vl[0]
+    evil_init_only = bytes_slice(f2_evil, 0, init_only_end)
+
+    # Attack 1: Standalone Server Initial MUST roll back & fail closed!
+    standalone_rej = false
+    _ = quic_process_packet(cli, evil_init_only) catch _e { standalone_rej = true; bytes_new(0) }
+    _assert(standalone_rej and ((quic_state(cli) == QUIC_STATE_INITIAL_SENT) and (quic_unacked(cli) == 1)), "F3-08: standalone Server Initial rolled back cleanly without committing state or ACK")
+
+    # Attack 2: Unauthenticated Initial CONNECTION_CLOSE crafted with public dcid MUST NOT kill client!
+    q_salt = hex_to_bytes("38762cf7f55934b34d179ae6a4c80cadccbb7f0a")
+    init_sec = hkdf_extract(q_salt, dcid)
+    empty_b = bytes_new(0)
+    lbl_si = bytes_new(32)
+    _push_be16(lbl_si, 32); bytes_push(lbl_si, 15); bytes_push_str(lbl_si, "tls13 server in"); bytes_push(lbl_si, 0)
+    s_in_sec = hkdf_expand(init_sec, lbl_si, 32)
+    lbl_qk = bytes_new(32)
+    _push_be16(lbl_qk, 32); bytes_push(lbl_qk, 14); bytes_push_str(lbl_qk, "tls13 quic key"); bytes_push(lbl_qk, 0)
+    lbl_qi = bytes_new(32)
+    _push_be16(lbl_qi, 12); bytes_push(lbl_qi, 13); bytes_push_str(lbl_qi, "tls13 quic iv"); bytes_push(lbl_qi, 0)
+    lbl_qh = bytes_new(32)
+    _push_be16(lbl_qh, 32); bytes_push(lbl_qh, 13); bytes_push_str(lbl_qh, "tls13 quic hp"); bytes_push(lbl_qh, 0)
+    s_ik = hkdf_expand(s_in_sec, lbl_qk, 32)
+    s_iiv = hkdf_expand(s_in_sec, lbl_qi, 12)
+    s_ihp = hkdf_expand(s_in_sec, lbl_qh, 32)
+    # Plaintext: CONNECTION_CLOSE (0x1C), err=0, frame_type=0, reason_len=0
+    cc_plain = bytes_new(8)
+    bytes_push(cc_plain, 0x1C); bytes_push(cc_plain, 0); bytes_push(cc_plain, 0); bytes_push(cc_plain, 0)
+    cc_hdr = bytes_new(48)
+    bytes_push(cc_hdr, 0xC3)
+    _push_be32(cc_hdr, 1)
+    bytes_push(cc_hdr, len(scid))
+    bytes_copy_slice(cc_hdr, scid, 0, len(scid))
+    bytes_push(cc_hdr, len(sscid))
+    bytes_copy_slice(cc_hdr, sscid, 0, len(sscid))
+    quic_varint_encode(cc_hdr, 0)
+    quic_varint_encode(cc_hdr, (4 + len(cc_plain)) + 16)
+    cc_pn_off = len(cc_hdr)
+    _push_be32(cc_hdr, 0)
+    cc_ct = aead_chacha20_poly1305_seal(s_ik, s_iiv, cc_hdr, cc_plain)
+    forged_cc_pkt = bytes_concat(cc_hdr, cc_ct)
+    # Apply RFC 9001 §5.4.4 ChaCha20 Header Protection so forged Initial reaches CONNECTION_CLOSE gate!
+    cc_samp = bytes_slice(forged_cc_pkt, cc_pn_off + 4, cc_pn_off + 20)
+    cc_ctr = ((bytes_get(cc_samp, 0) | (bytes_get(cc_samp, 1) << 8)) | (bytes_get(cc_samp, 2) << 16)) | (bytes_get(cc_samp, 3) << 24)
+    cc_mask = chacha20_block(s_ihp, cc_ctr, bytes_slice(cc_samp, 4, 16))
+    bytes_set(forged_cc_pkt, 0, bytes_get(forged_cc_pkt, 0) ^ (bytes_get(cc_mask, 0) & 0x0F))
+    for mi in 0..4 {
+        bytes_set(forged_cc_pkt, cc_pn_off + mi, bytes_get(forged_cc_pkt, cc_pn_off + mi) ^ bytes_get(cc_mask, 1 + mi))
+    }
+
+    cc_err = ""
+    _ = quic_process_packet(cli, forged_cc_pkt) catch e { cc_err = e; bytes_new(0) }
+    _assert((str_index_of(cc_err, "CONNECTION_CLOSE") >= 0) and (quic_state(cli) == QUIC_STATE_INITIAL_SENT), "F3-08: unauthenticated Initial CONNECTION_CLOSE rejected (no DoS to DRAINING)")
+
+    # Recovery: Real server now completes handshake with the SAME uncorrupted client!
+    f2_real = quic_process_packet(srv_real, f1) catch _e { exit(92) }
+    f3_real = quic_process_packet(cli, f2_real) catch _e { exit(92) }
+    _ = quic_process_packet(srv_real, f3_real) catch _e { exit(92) }
+    _assert((quic_state(cli) == QUIC_STATE_ESTABLISHED) and (quic_state(srv_real) == QUIC_STATE_ESTABLISHED), "F3-08: real server handshake succeeds after spoofed Initial + CONNECTION_CLOSE")
+
+    # --- F3-16: Stale prev_rx_key zeroized after first authenticated next-phase packet ---
+    sid = quic_open_stream(cli) catch _e { exit(93) }
+    p_hi = quic_send_stream(cli, sid, str_to_bytes("HI"), false) catch _e { exit(93) }
+    _ = quic_process_packet(srv_real, p_hi) catch _e { exit(93) }
+    _ = quic_recv_stream(srv_real, sid)
+
+    # Server sends two gen-0 packets before seeing client's key update
+    p_old_1 = quic_send_stream(srv_real, sid, str_to_bytes("OLD1"), false) catch _e { exit(93) }
+    p_old_2 = quic_send_stream(srv_real, sid, str_to_bytes("OLD2"), false) catch _e { exit(93) }
+
+    # Client initiates local key update (0 -> 1)
+    _ = quic_initiate_key_update(cli) catch _e { exit(93) }
+    # In-flight p_old_1 arrives BEFORE server rotates -> allowed via prev_rx_key
+    _ = quic_process_packet(cli, p_old_1) catch _e { exit(93) }
+    _assert(len(quic_recv_stream(cli, sid)) == 4, "F3-16: in-flight gen-0 packet before peer rotation accepted")
+
+    # Client sends gen-1 packet -> server rotates -> server replies with gen-1 ACK -> client receives gen-1!
+    p_g1_c = quic_send_stream(cli, sid, str_to_bytes("G1C"), false) catch _e { exit(93) }
+    _ = quic_process_packet(srv_real, p_g1_c) catch _e { exit(93) }
+    _ = quic_recv_stream(srv_real, sid)
+    p_g1_s = quic_send_ack(srv_real) catch _e { exit(93) }
+    _ = quic_process_packet(cli, p_g1_s) catch _e { exit(93) }
+
+    # Now stale gen-0 p_old_2 (valid stream offset 4!) arrives AFTER peer confirmed gen-1 -> MUST be rejected!
+    stale_rej = false
+    _ = quic_process_packet(cli, p_old_2) catch _e { stale_rej = true; bytes_new(0) }
+    _assert(stale_rej, "F3-16: stale gen-0 packet rejected after first authenticated next-phase packet")
+
+    # --- F3-17: Cross-epoch ACK isolation (1-RTT ACK retires ONLY 1-RTT packet, NEVER HANDSHAKE ClientFinished!) ---
+    # ClientFinished (PN=1, QUIC_EPOCH_HANDSHAKE) is still unacked (unack_before == 1);
+    # sending p_1rtt (QUIC_EPOCH_APP_1RTT) brings unacked to 2; a 1-RTT ACK retires ONLY p_1rtt (back to 1, NOT 0)!
+    unack_before = quic_unacked(cli)
+    p_1rtt = quic_send_stream(cli, sid, str_to_bytes("EPOCH"), false) catch _e { exit(94) }
+    _assert(quic_unacked(cli) == (unack_before + 1), "F3-17: 1-RTT packet tracked as unacked")
+    _ = quic_process_packet(srv_real, p_1rtt) catch _e { exit(94) }
+    ack_1rtt = quic_send_ack(srv_real) catch _e { exit(94) }
+    _ = quic_process_packet(cli, ack_1rtt) catch _e { exit(94) }
+    _assert((unack_before == 1) and (quic_unacked(cli) == unack_before), "F3-17: 1-RTT ACK retires ONLY 1-RTT packet and refuses cross-epoch retirement of HANDSHAKE packet")
+
+    # --- F3-15: Server 3x anti-amplification budget on unvalidated CNSA 2.0 ML-DSA-87 peer ---
+    pk87 = bytes_new(2608); sk87 = bytes_new(4912)
+    _assert(ml_dsa_87_keygen(_seq_bytes(0x55, 32), pk87, sk87) == 0, "F3-15: ML-DSA-87 keygen")
+    srv_amp = quic_server_new(sscid, 65536, 16384) catch _e { exit(95) }
+    _ = quic_set_cnsa20_profile(srv_amp) catch _e { exit(95) }
+    _ = quic_server_set_auth_mldsa87(srv_amp, sk87) catch _e { exit(95) }
+
+    # Craft a valid-crypto UN-PADDED CNSA 2.0 Client Initial (~1750B, where Flight 2 is ~6480B > 3 * 1750B!)
+    hyb_pk = bytes_new(1680); hyb_sk = bytes_new(3232)
+    p384_sk = _seq_bytes(0x31, 48)
+    bytes_set(p384_sk, 0, bytes_get(p384_sk, 0) & 0x7F)
+    _assert(hybrid_kem_p384_1024_keygen(_seq_bytes(0x11, 32), _seq_bytes(0x22, 32), p384_sk, hyb_pk, hyb_sk) == 0, "F3-15: 0x11ED keygen")
+    ch_amp = bytes_new(1720)
+    bytes_push(ch_amp, 0x01)
+    _push_be16(ch_amp, 2)
+    bytes_push(ch_amp, QUIC_KEM_P384_MLKEM1024)
+    bytes_push(ch_amp, QUIC_AEAD_AES256_GCM)
+    bytes_copy_slice(ch_amp, _seq_bytes(0x66, 32), 0, 32)
+    _push_be16(ch_amp, len(hyb_pk))
+    bytes_copy_slice(ch_amp, hyb_pk, 0, len(hyb_pk))
+    tp_amp = hex_to_bytes("040120050120060120")
+    _push_be16(ch_amp, len(tp_amp))
+    bytes_copy_slice(ch_amp, tp_amp, 0, len(tp_amp))
+    amp_frames = bytes_new(len(ch_amp) + 16)
+    quic_encode_crypto_frame(amp_frames, 0, ch_amp)
+    amp_init_sec = tls_hkdf_sha384_extract(q_salt, dcid)
+    amp_c_in = tls_hkdf_sha384_expand_label(amp_init_sec, "client in", empty_b, 48)
+    amp_k = tls_hkdf_sha384_expand_label(amp_c_in, "quic key", empty_b, 32)
+    amp_iv = tls_hkdf_sha384_expand_label(amp_c_in, "quic iv", empty_b, 12)
+    amp_hp = tls_hkdf_sha384_expand_label(amp_c_in, "quic hp", empty_b, 32)
+    amp_hdr = bytes_new(64)
+    bytes_push(amp_hdr, 0xC3); _push_be32(amp_hdr, 1)
+    bytes_push(amp_hdr, len(dcid)); bytes_copy_slice(amp_hdr, dcid, 0, len(dcid))
+    bytes_push(amp_hdr, len(scid)); bytes_copy_slice(amp_hdr, scid, 0, len(scid))
+    quic_varint_encode(amp_hdr, 0)
+    quic_varint_encode(amp_hdr, (4 + len(amp_frames)) + 16)
+    amp_pn_off = len(amp_hdr)
+    _push_be32(amp_hdr, 0)
+    amp_ct = aes256_gcm_encrypt(amp_k, amp_iv, amp_hdr, amp_frames) catch _e { exit(95) }
+    amp_pkt = bytes_concat(amp_hdr, amp_ct)
+    amp_mask = aes256_encrypt_block(amp_hp, bytes_slice(amp_pkt, amp_pn_off + 4, amp_pn_off + 20))
+    bytes_set(amp_pkt, 0, bytes_get(amp_pkt, 0) ^ (bytes_get(amp_mask, 0) & 0x0F))
+    for mi in 0..4 {
+        bytes_set(amp_pkt, amp_pn_off + mi, bytes_get(amp_pkt, amp_pn_off + mi) ^ bytes_get(amp_mask, 1 + mi))
+    }
+
+    amp_err = ""
+    _ = quic_process_packet(srv_amp, amp_pkt) catch e { amp_err = e; bytes_new(0) }
+    _assert((str_index_of(amp_err, "3x anti-amplification") >= 0) and (quic_state(srv_amp) == QUIC_STATE_INIT), "F3-15: unpadded Client Initial rejected by 3x anti-amplification budget without mutating server")
+
+    # Padded CNSA 2.0 client from quic_client_start_handshake succeeds cleanly against the SAME server!
+    cli_ok87 = quic_client_new(dcid, scid, 65536, 16384) catch _e { exit(96) }
+    _ = quic_set_cnsa20_profile(cli_ok87) catch _e { exit(96) }
+    _ = quic_client_pin_server_mldsa87(cli_ok87, pk87) catch _e { exit(96) }
+    f1_87 = quic_client_start_handshake(cli_ok87) catch _e { exit(96) }
+    f2_87 = quic_process_packet(srv_amp, f1_87) catch _e { exit(96) }
+    f3_87 = quic_process_packet(cli_ok87, f2_87) catch _e { exit(96) }
+    _ = quic_process_packet(srv_amp, f3_87) catch _e { exit(96) }
+    _assert((quic_state(cli_ok87) == QUIC_STATE_ESTABLISHED) and (quic_state(srv_amp) == QUIC_STATE_ESTABLISHED), "F3-15: padded CNSA 2.0 ML-DSA-87 handshake succeeds cleanly")
+
+    # --- R2-F3-15: Verify RFC 9001 §5.4 wire header protection on Initial, Handshake & 1-RTT (ChaCha20 & AES-256-GCM) ---
+    # For PN=0..3, plaintext PN bytes start with 0x00,0x00,0x00; HP MUST obfuscate PN bytes on wire!
+    hp_init_hdr = [0, 0, 0, 0, 0, 0, 0, 0]
+    _ = quic_parse_header(f1, 0, hp_init_hdr)
+    hp_p = hp_init_hdr[7]
+    hp_vl = [0, 0]
+    hp_p = hp_p + quic_varint_decode(f1, hp_p, hp_vl)
+    hp_p = hp_p + quic_varint_decode(f1, hp_p, hp_vl)
+    f1_wire_pn = (((bytes_get(f1, hp_p) << 24) | (bytes_get(f1, hp_p + 1) << 16)) | (bytes_get(f1, hp_p + 2) << 8)) | bytes_get(f1, hp_p + 3)
+    _assert(f1_wire_pn != 0, "R2-F3-15: ChaCha20 Client Initial wire PN is header-protected (not plaintext 0)")
+
+    _ = quic_parse_header(f1_87, 0, hp_init_hdr)
+    hp_p87 = hp_init_hdr[7]
+    hp_p87 = hp_p87 + quic_varint_decode(f1_87, hp_p87, hp_vl)
+    hp_p87 = hp_p87 + quic_varint_decode(f1_87, hp_p87, hp_vl)
+    f1_87_wire_pn = (((bytes_get(f1_87, hp_p87) << 24) | (bytes_get(f1_87, hp_p87 + 1) << 16)) | (bytes_get(f1_87, hp_p87 + 2) << 8)) | bytes_get(f1_87, hp_p87 + 3)
+    _assert(f1_87_wire_pn != 0, "R2-F3-15: AES-256-GCM CNSA 2.0 Client Initial wire PN is header-protected (not plaintext 0)")
+
+    # Handshake packet (f3_real, PN=1): wire PN MUST NOT equal plaintext 1!
+    _ = quic_parse_header(f3_real, 0, hp_init_hdr)
+    hp_p3 = hp_init_hdr[7]
+    hp_p3 = hp_p3 + quic_varint_decode(f3_real, hp_p3, hp_vl)
+    f3_wire_pn = (((bytes_get(f3_real, hp_p3) << 24) | (bytes_get(f3_real, hp_p3 + 1) << 16)) | (bytes_get(f3_real, hp_p3 + 2) << 8)) | bytes_get(f3_real, hp_p3 + 3)
+    _assert(f3_wire_pn != 1, "R2-F3-15: Handshake packet wire PN is header-protected (not plaintext 1)")
+
+    # 1-RTT packet (p_1rtt, PN < 16): wire PN MUST NOT equal small plaintext PN (< 1024), AND 1-RTT AES-256-GCM round-trip + HP!
+    p1_off = 1 + len(sscid)
+    p1_wire_pn = (((bytes_get(p_1rtt, p1_off) << 24) | (bytes_get(p_1rtt, p1_off + 1) << 16)) | (bytes_get(p_1rtt, p1_off + 2) << 8)) | bytes_get(p_1rtt, p1_off + 3)
+    _assert(p1_wire_pn > 1024, "R2-F3-15: ChaCha20 1-RTT wire PN is header-protected")
+
+    s87 = quic_open_stream(cli_ok87) catch _e { exit(97) }
+    p87_1rtt = quic_send_stream(cli_ok87, s87, str_to_bytes("CNSA20_HP_1RTT"), false) catch _e { exit(97) }
+    p87_wire_pn = (((bytes_get(p87_1rtt, p1_off) << 24) | (bytes_get(p87_1rtt, p1_off + 1) << 16)) | (bytes_get(p87_1rtt, p1_off + 2) << 8)) | bytes_get(p87_1rtt, p1_off + 3)
+    _assert(p87_wire_pn > 1024, "R2-F3-15: AES-256-GCM 1-RTT wire PN is header-protected")
+    _ = quic_process_packet(srv_amp, p87_1rtt) catch _e { exit(97) }
+    _assert(len(quic_recv_stream(srv_amp, s87)) == 14, "R2-F3-15: AES-256-GCM HP-protected 1-RTT stream payload decrypted cleanly")
+
+    quic_close(cli)
+    quic_close(srv_real)
+    quic_close(srv_evil)
+    quic_close(cli_ok87)
+    quic_close(srv_amp)
+
+    print("PASS: F3-08, F3-09, F3-15, R2-F3-15, F3-16, F3-17 (QUIC hijack/auth/3x-amp/RFC9001-HP/prev_rx_key/epoch-ACK)")
+}
+
+run {
+    test_f3_01_no_silent_skip_verify()
+    test_f3_04_close_delimited_truncation()
+    test_f3_05_06_chacha_lengths_and_counter()
+    test_f3_07_12_13_kem_aliasing_ed_x25519()
+    test_f3_10_trailing_dot_ipv4()
+    test_f3_08_09_15_16_17_quic()
+    print("ALL_FIRM3_CRYPTO_PROTO_FIXES_PASSED")
+}

@@ -1,0 +1,3064 @@
+# std/infer_quant.spar — Zero-C Multi-Layer Quantized Transformer Runtime (Q8_0 / Q4_K / F32),
+# Compact Q8_0 KV Cache (3.76x RAM Reduction), Bit-Exact Deterministic Mode & `.sparow` v2.1 Quantizer
+#
+# Zero-C, Zero-FFI, `--sandbox` safe (`allow alloc` ONLY — 0 fs.*, 0 net, 0 proc).
+# Opt-in stdlib module: adds 0 B to binaries that do not import it.
+#
+# Import with: `use std/infer_quant allow alloc`
+
+allow alloc
+
+use std/math
+use std/crypto allow alloc
+use std/sparow_ro allow alloc
+use std/sparow_pack allow alloc
+use std/infer_kernels as ik allow alloc
+
+# =============================================================================
+# 1. Pure Helpers: Little-Endian, Overflow-Safe Math, Tanh Softcap & F16 Guards
+# =============================================================================
+
+pure fn _iq_le16(b: bytes, off: int) int {
+    return bytes_get(b, off) | (bytes_get(b, off + 1) << 8)
+}
+
+pure fn _iq_le16_signed(b: bytes, off: int) int {
+    v = _iq_le16(b, off)
+    if v >= 32768 { return v - 65536 }
+    return v
+}
+
+pure fn _iq_le32(b: bytes, off: int) int {
+    lo = bytes_get(b, off) | (bytes_get(b, off + 1) << 8)
+    hi = (bytes_get(b, off + 2) << 16) | (bytes_get(b, off + 3) << 24)
+    return lo | hi
+}
+
+pure fn _iq_le64(b: bytes, off: int) int {
+    lo = _iq_le32(b, off) & 0xFFFFFFFF
+    hi = _iq_le32(b, off + 4) & 0xFFFFFFFF
+    return (hi << 32) | lo
+}
+
+pure fn _iq_put_le16(b: bytes, off: int, v: int) {
+    bytes_set(b, off, v & 255)
+    bytes_set(b, off + 1, (v >> 8) & 255)
+}
+
+pure fn _iq_put_le32(b: bytes, off: int, v: int) {
+    bytes_set(b, off, v & 255)
+    bytes_set(b, off + 1, (v >> 8) & 255)
+    bytes_set(b, off + 2, (v >> 16) & 255)
+    bytes_set(b, off + 3, (v >> 24) & 255)
+}
+
+pure fn _iq_put_le64(b: bytes, off: int, v: int) {
+    _iq_put_le32(b, off, v & 0xFFFFFFFF)
+    _iq_put_le32(b, off + 4, (v >> 32) & 0xFFFFFFFF)
+}
+
+pure fn _iq_round_clamp(v: float, lo: int, hi: int) int {
+    if not math_is_finite(v) { return 0 }
+    lo_f = lo as float
+    hi_f = hi as float
+    if v <= lo_f { return lo }
+    if v >= hi_f { return hi }
+    r = 0
+    if v >= 0.0 {
+        r = (v + 0.5) as int
+    } else {
+        r = (v - 0.5) as int
+    }
+    if r < lo { return lo }
+    if r > hi { return hi }
+    return r
+}
+
+pure fn _iq_tanh(x: float) float {
+    if not math_is_finite(x) { return math_nan() }
+    if x > 20.0 { return 1.0 }
+    if x < -20.0 { return -1.0 }
+    e2 = math_exp(2.0 * x)
+    return (e2 - 1.0) / (e2 + 1.0)
+}
+
+pure fn _iq_dtype_supported(dtype: int) bool {
+    return (dtype == SPAROW_DTYPE_F32()) or ((dtype == SPAROW_DTYPE_Q8_0()) or (dtype == SPAROW_DTYPE_Q4_K()))
+}
+
+pure fn _iq_dtype_aligned(dtype: int, cols: int) bool {
+    if cols <= 0 { return false }
+    if dtype == SPAROW_DTYPE_F32() { return true }
+    if dtype == SPAROW_DTYPE_Q8_0() { return (cols & 31) == 0 }
+    if dtype == SPAROW_DTYPE_Q4_K() { return (cols & 255) == 0 }
+    return false
+}
+
+# Validate all f16 block scales in a Q8_0 weight buffer [off .. off + rows * (cols>>5) * 34) are finite.
+pure fn _iq_validate_q8_0_scales(w_q8: bytes, off: int, rows: int, cols: int) bool {
+    if ((rows <= 0) or (cols <= 0)) or (((cols & 31) != 0) or (off < 0)) { return false }
+    nblocks = cols >> 5
+    max_i64 = 9223372036854775807
+    if nblocks > (max_i64 / 34) { return false }
+    row_bytes = nblocks * 34
+    if rows > (max_i64 / row_bytes) { return false }
+    need = rows * row_bytes
+    if (off > len(w_q8)) or (need > (len(w_q8) - off)) { return false }
+    for r in 0..rows {
+        rbase = off + (r * row_bytes)
+        for b in 0..nblocks {
+            h = _iq_le16(w_q8, rbase + (b * 34))
+            if (h & 0x7C00) == 0x7C00 { return false }
+        }
+    }
+    return true
+}
+
+# Validate all f16 superblock scales (d, dmin) in a Q4_K buffer [off .. off + rows * (cols>>8) * 144) are finite.
+pure fn _iq_validate_q4_k_scales(w_q4k: bytes, off: int, rows: int, cols: int) bool {
+    if ((rows <= 0) or (cols <= 0)) or (((cols & 255) != 0) or (off < 0)) { return false }
+    nblocks = cols >> 8
+    max_i64 = 9223372036854775807
+    if nblocks > (max_i64 / 144) { return false }
+    row_bytes = nblocks * 144
+    if rows > (max_i64 / row_bytes) { return false }
+    need = rows * row_bytes
+    if (off > len(w_q4k)) or (need > (len(w_q4k) - off)) { return false }
+    for r in 0..rows {
+        rbase = off + (r * row_bytes)
+        for b in 0..nblocks {
+            boff = rbase + (b * 144)
+            h_d = _iq_le16(w_q4k, boff)
+            h_dm = _iq_le16(w_q4k, boff + 2)
+            if ((h_d & 0x7C00) == 0x7C00) or ((h_dm & 0x7C00) == 0x7C00) { return false }
+        }
+    }
+    return true
+}
+
+pure fn _iq_f32_at(b: bytes, boff: int) float {
+    return sparow_bits_to_f32(_iq_le32(b, boff))
+}
+
+# Fixed-order scalar IEEE-754 f64 dot product over contiguous f32 byte buffers (0 FMA contraction,
+# 0 SIMD lane-width divergence -> 100% bit-exact parity across Linux ARM64, macOS ARM64, x86_64, Windows).
+pure fn _iq_dot_f32_exact_f64(a: bytes, a_off: int, b: bytes, b_off: int, n: int) float {
+    acc = 0.0
+    for i in 0..n {
+        va = _iq_f32_at(a, a_off + (i << 2))
+        vb = _iq_f32_at(b, b_off + (i << 2))
+        prod = va * vb
+        acc = acc + prod
+    }
+    return acc
+}
+
+pure fn _iq_all_f32_finite_at(buf: bytes, off: int, n: int) bool {
+    if n <= 0 { return true }
+    if (off < 0) or ((off > len(buf)) or (n > ((len(buf) - off) >> 2))) { return false }
+    if math_is_finite(bytes_dot_f32(buf, off, buf, off, n)) { return true }
+    for i in 0..n {
+        if not math_is_finite(_iq_f32_at(buf, off + (i << 2))) { return false }
+    }
+    return true
+}
+
+pure fn _iq_rmsnorm_f32_cabi(x: bytes, w: bytes, n: int, eps: float, out: bytes) int {
+    if (n <= 0) or ((not math_is_finite(eps)) or (eps < 0.0)) { return -1 }
+    if ((n > (len(x) >> 2)) or (n > (len(w) >> 2))) or (n > (len(out) >> 2)) { return -1 }
+    amax = 0.0
+    for i in 0..n {
+        xi = _iq_f32_at(x, i << 2)
+        wi = _iq_f32_at(w, i << 2)
+        if (not math_is_finite(xi)) or (not math_is_finite(wi)) { return -1 }
+        ax = xi
+        if ax < 0.0 { ax = -ax }
+        if ax > amax { amax = ax }
+    }
+    if amax == 0.0 {
+        for i in 0..n { _ = ik.infer_f32_set(out, i, 0.0) }
+        return 0
+    }
+    f32_max = 3.4028235677973366e38
+    ss0 = _iq_dot_f32_exact_f64(x, 0, x, 0, n)
+    if math_is_finite(ss0) and (ss0 > 1e-18) {
+        ms = (ss0 / (n as float)) + eps
+        if math_is_finite(ms) and (ms > 0.0) {
+            inv_rms = 1.0 / math_sqrt(ms)
+            if math_is_finite(inv_rms) {
+                for i in 0..n {
+                    yv = (_iq_f32_at(x, i << 2) * inv_rms) * _iq_f32_at(w, i << 2)
+                    ay = yv
+                    if ay < 0.0 { ay = -ay }
+                    if (not math_is_finite(yv)) or (ay >= f32_max) { return -1 }
+                }
+                for i in 0..n {
+                    yv = (_iq_f32_at(x, i << 2) * inv_rms) * _iq_f32_at(w, i << 2)
+                    _ = ik.infer_f32_set(out, i, yv)
+                }
+                return 0
+            }
+        }
+    }
+    m = amax
+    sq_eps = math_sqrt(eps)
+    if sq_eps > m { m = sq_eps }
+    ss = 0.0
+    for i in 0..n {
+        sv = _iq_f32_at(x, i << 2) / m
+        ss = ss + (sv * sv)
+    }
+    es = sq_eps / m
+    denom = math_sqrt((ss / (n as float)) + (es * es))
+    if (denom <= 0.0) or (not math_is_finite(denom)) { return -1 }
+    for i in 0..n {
+        yv = ((_iq_f32_at(x, i << 2) / m) / denom) * _iq_f32_at(w, i << 2)
+        ay = yv
+        if ay < 0.0 { ay = -ay }
+        if (not math_is_finite(yv)) or (ay >= f32_max) { return -1 }
+    }
+    for i in 0..n {
+        yv = ((_iq_f32_at(x, i << 2) / m) / denom) * _iq_f32_at(w, i << 2)
+        _ = ik.infer_f32_set(out, i, yv)
+    }
+    return 0
+}
+
+pure fn _iq_swiglu_f32_cabi(gate: bytes, up: bytes, n: int, out: bytes) int {
+    if n <= 0 { return -1 }
+    if ((n > (len(gate) >> 2)) or (n > (len(up) >> 2))) or (n > (len(out) >> 2)) { return -1 }
+    f32_max = 3.4028235677973366e38
+    for i in 0..n {
+        g = _iq_f32_at(gate, i << 2)
+        u = _iq_f32_at(up, i << 2)
+        if (not math_is_finite(g)) or (not math_is_finite(u)) { return -1 }
+        yv = ik.infer_silu(g) * u
+        ay = yv
+        if ay < 0.0 { ay = -ay }
+        if (not math_is_finite(yv)) or (ay >= f32_max) { return -1 }
+    }
+    for i in 0..n {
+        g = _iq_f32_at(gate, i << 2)
+        u = _iq_f32_at(up, i << 2)
+        _ = ik.infer_f32_set(out, i, ik.infer_silu(g) * u)
+    }
+    return 0
+}
+
+pure fn _iq_rope_f32_cabi(
+    x: bytes,
+    pos: int,
+    num_heads: int,
+    head_dim: int,
+    rot_dim: int,
+    theta: float,
+    scale: float,
+    neox_style: bool
+) int {
+    if ((num_heads <= 0) or (head_dim < 2)) or ((rot_dim < 2) or (rot_dim > head_dim)) { return -1 }
+    if (rot_dim & 1) != 0 { return -1 }
+    if ((not math_is_finite(theta)) or (theta <= 0.0)) or ((not math_is_finite(scale)) or (scale <= 0.0)) { return -1 }
+    max_i64 = 9223372036854775807
+    if num_heads > (max_i64 / head_dim) { return -1 }
+    total = num_heads * head_dim
+    if total > (len(x) >> 2) { return -1 }
+    half = rot_dim >> 1
+    eff_pos = (pos as float) / scale
+    if not math_is_finite(eff_pos) { return -1 }
+    ln_theta = math_ln(theta)
+    if not math_is_finite(ln_theta) { return -1 }
+    frot = rot_dim as float
+    f32_max = 3.4028235677973366e38
+    for i in 0..half {
+        freq = math_exp((-((2 * i) as float) / frot) * ln_theta)
+        ang = eff_pos * freq
+        if (not math_is_finite(freq)) or (not math_is_finite(ang)) { return -1 }
+        cv = math_cos(ang)
+        sv = math_sin(ang)
+        if (not math_is_finite(cv)) or (not math_is_finite(sv)) { return -1 }
+        for h in 0..num_heads {
+            hbase = h * head_dim
+            i0 = hbase + (2 * i)
+            i1 = i0 + 1
+            if neox_style {
+                i0 = hbase + i
+                i1 = (hbase + i) + half
+            }
+            x0 = _iq_f32_at(x, i0 << 2)
+            x1 = _iq_f32_at(x, i1 << 2)
+            if (not math_is_finite(x0)) or (not math_is_finite(x1)) { return -1 }
+            y0 = (x0 * cv) - (x1 * sv)
+            y1 = (x0 * sv) + (x1 * cv)
+            ay0 = y0
+            if ay0 < 0.0 { ay0 = -ay0 }
+            ay1 = y1
+            if ay1 < 0.0 { ay1 = -ay1 }
+            if ((not math_is_finite(y0)) or (ay0 >= f32_max)) or ((not math_is_finite(y1)) or (ay1 >= f32_max)) { return -1 }
+        }
+    }
+    for i in 0..half {
+        freq = math_exp((-((2 * i) as float) / frot) * ln_theta)
+        ang = eff_pos * freq
+        cv = math_cos(ang)
+        sv = math_sin(ang)
+        for h in 0..num_heads {
+            hbase = h * head_dim
+            i0 = hbase + (2 * i)
+            i1 = i0 + 1
+            if neox_style {
+                i0 = hbase + i
+                i1 = (hbase + i) + half
+            }
+            x0 = _iq_f32_at(x, i0 << 2)
+            x1 = _iq_f32_at(x, i1 << 2)
+            _ = ik.infer_f32_set(x, i0, (x0 * cv) - (x1 * sv))
+            _ = ik.infer_f32_set(x, i1, (x0 * sv) + (x1 * cv))
+        }
+    }
+    return 0
+}
+
+pure fn infer_quant_argmax_f32_cabi(logits_f32: bytes, vocab_size: int) int {
+    if (vocab_size <= 0) or (vocab_size > (len(logits_f32) >> 2)) { return -1 }
+    best_i = -1
+    best_v = -1e300
+    for i in 0..vocab_size {
+        v = _iq_f32_at(logits_f32, i << 2)
+        if v != v { return -1 }
+        if (v - v) != 0.0 {
+            if v > 0.0 { return -1 }
+            continue
+        }
+        if (best_i < 0) or (v > best_v) {
+            best_v = v
+            best_i = i
+        }
+    }
+    return best_i
+}
+
+pure fn _iq_validate_weight_at(buf: bytes, off: int, dtype: int, rows: int, cols: int) bool {
+    if (not _iq_dtype_supported(dtype)) or (not _iq_dtype_aligned(dtype, cols)) { return false }
+    need = sparow_tensor_expected_bytes(dtype, rows, cols)
+    if (need <= 0) or ((off < 0) or ((off > len(buf)) or (need > (len(buf) - off)))) { return false }
+    if dtype == SPAROW_DTYPE_Q8_0() {
+        return _iq_validate_q8_0_scales(buf, off, rows, cols)
+    }
+    if dtype == SPAROW_DTYPE_Q4_K() {
+        return _iq_validate_q4_k_scales(buf, off, rows, cols)
+    }
+    return _iq_all_f32_finite_at(buf, off, rows * cols)
+}
+
+# =============================================================================
+# 2. Direct F32 -> Q8_0 & Q4_K Quantizers + Quantized `.sparow` v2.1 Packer
+# =============================================================================
+
+# Quantize a contiguous little-endian IEEE-754 F32 matrix `[rows, cols]` (`cols % 32 == 0`)
+# directly into GGML Q8_0 (`34 B / 32 weights`: 2B f16 scale + 32B signed int8).
+# Atomic pre-validation rejects NaN/Inf or f16 scale overflow before writing output.
+fn infer_quant_pack_q8_0_from_f32(w_f32: bytes, rows: int, cols: int) bytes ! str {
+    if ((rows <= 0) or (cols <= 0)) or ((cols & 31) != 0) {
+        fail "infer_quant_pack_q8_0_from_f32: rows/cols must be positive and cols divisible by 32"
+    }
+    max_i64 = 9223372036854775807
+    if rows > (max_i64 / cols) {
+        fail "infer_quant_pack_q8_0_from_f32: element count overflow"
+    }
+    elems = rows * cols
+    if (elems > (max_i64 >> 2)) or (len(w_f32) != (elems << 2)) {
+        fail "infer_quant_pack_q8_0_from_f32: input f32 byte length mismatch"
+    }
+    bpr = cols >> 5
+    row_bytes = bpr * 34
+    if rows > (max_i64 / row_bytes) {
+        fail "infer_quant_pack_q8_0_from_f32: output byte size overflow"
+    }
+    # Pass 1: atomic finiteness and f16 scale overflow validation
+    for r in 0..rows {
+        r_elem = r * cols
+        for b in 0..bpr {
+            cbase = r_elem + (b << 5)
+            amax0 = 0.0
+            for j in 0..32 {
+                v0 = bytes_f32_at(w_f32, (cbase + j) << 2)
+                if not math_is_finite(v0) {
+                    fail "infer_quant_pack_q8_0_from_f32: non-finite input weight"
+                }
+                av0 = v0
+                if av0 < 0.0 { av0 = -av0 }
+                if av0 > amax0 { amax0 = av0 }
+            }
+            if (ik.infer_f64_to_f16_bits(amax0 / 127.0) & 0x7C00) == 0x7C00 {
+                fail "infer_quant_pack_q8_0_from_f32: f16 scale overflow"
+            }
+        }
+    }
+    # Pass 2: pack GGML Q8_0 blocks
+    out = bytes_new(rows * row_bytes)
+    for r in 0..rows {
+        r_elem = r * cols
+        for b in 0..bpr {
+            cbase = r_elem + (b << 5)
+            amax = 0.0
+            for j in 0..32 {
+                av = bytes_f32_at(w_f32, (cbase + j) << 2)
+                if av < 0.0 { av = -av }
+                if av > amax { amax = av }
+            }
+            d_bits = ik.infer_f64_to_f16_bits(amax / 127.0)
+            d_act = ik.infer_f16_to_f64(d_bits)
+            inv_s = 0.0
+            if d_act > 0.0 { inv_s = 1.0 / d_act }
+            bytes_push(out, d_bits & 255)
+            bytes_push(out, (d_bits >> 8) & 255)
+            for j in 0..32 {
+                q = _iq_round_clamp(bytes_f32_at(w_f32, (cbase + j) << 2) * inv_s, -127, 127)
+                bytes_push(out, q & 255)
+            }
+        }
+    }
+    return out
+}
+
+# Quantize a contiguous little-endian IEEE-754 F32 matrix `[rows, cols]` (`cols % 256 == 0`)
+# directly into GGML Q4_K (`144 B / 256 weights`: 2B f16 d + 2B f16 dmin + 12B scales + 128B nibbles).
+# Atomic pre-validation rejects NaN/Inf or f16 scale/min overflow before writing output.
+fn infer_quant_pack_q4_k_from_f32(w_f32: bytes, rows: int, cols: int) bytes ! str {
+    if ((rows <= 0) or (cols <= 0)) or ((cols & 255) != 0) {
+        fail "infer_quant_pack_q4_k_from_f32: rows/cols must be positive and cols divisible by 256"
+    }
+    max_i64 = 9223372036854775807
+    if rows > (max_i64 / cols) {
+        fail "infer_quant_pack_q4_k_from_f32: element count overflow"
+    }
+    elems = rows * cols
+    if (elems > (max_i64 >> 2)) or (len(w_f32) != (elems << 2)) {
+        fail "infer_quant_pack_q4_k_from_f32: input f32 byte length mismatch"
+    }
+    bpr = cols >> 8
+    row_bytes = bpr * 144
+    if rows > (max_i64 / row_bytes) {
+        fail "infer_quant_pack_q4_k_from_f32: output byte size overflow"
+    }
+    # Pass 1: atomic finiteness and f16 superblock scale/min overflow validation
+    for r in 0..rows {
+        r_elem = r * cols
+        for b in 0..bpr {
+            max_sc0 = 0.0
+            max_mn0 = 0.0
+            for sb in 0..8 {
+                min_v0 = 0.0
+                max_v0 = 0.0
+                cbase = r_elem + ((b << 8) + (sb << 5))
+                for l in 0..32 {
+                    v0 = bytes_f32_at(w_f32, (cbase + l) << 2)
+                    if not math_is_finite(v0) {
+                        fail "infer_quant_pack_q4_k_from_f32: non-finite input weight"
+                    }
+                    if v0 < min_v0 { min_v0 = v0 }
+                    if v0 > max_v0 { max_v0 = v0 }
+                }
+                mn_v0 = 0.0 - min_v0
+                rng0 = max_v0 - min_v0
+                if not math_is_finite(rng0) {
+                    fail "infer_quant_pack_q4_k_from_f32: sub-block range overflow"
+                }
+                sc_v0 = rng0 / 15.0
+                if sc_v0 > max_sc0 { max_sc0 = sc_v0 }
+                if mn_v0 > max_mn0 { max_mn0 = mn_v0 }
+            }
+            if ((ik.infer_f64_to_f16_bits(max_sc0 / 63.0) & 0x7C00) == 0x7C00) or ((ik.infer_f64_to_f16_bits(max_mn0 / 63.0) & 0x7C00) == 0x7C00) {
+                fail "infer_quant_pack_q4_k_from_f32: f16 superblock scale/min overflow"
+            }
+        }
+    }
+    # Pass 2: pack GGML Q4_K superblocks
+    out = bytes_new(rows * row_bytes)
+    sub_sc = ik.infer_zeros_f64(8)
+    sub_mn = ik.infer_zeros_f64(8)
+    sc_q = ints_new(8)
+    mn_q = ints_new(8)
+    for k in 0..8 {
+        ints_set(sc_q, k, 0)
+        ints_set(mn_q, k, 0)
+    }
+    for r in 0..rows {
+        r_elem = r * cols
+        for b in 0..bpr {
+            max_sc = 0.0
+            max_mn = 0.0
+            for sb in 0..8 {
+                min_v = 0.0
+                max_v = 0.0
+                cbase = r_elem + ((b << 8) + (sb << 5))
+                for l in 0..32 {
+                    v = bytes_f32_at(w_f32, (cbase + l) << 2)
+                    if v < min_v { min_v = v }
+                    if v > max_v { max_v = v }
+                }
+                mn_val = 0.0 - min_v
+                sc_val = (max_v - min_v) / 15.0
+                sub_sc[sb] = sc_val
+                sub_mn[sb] = mn_val
+                if sc_val > max_sc { max_sc = sc_val }
+                if mn_val > max_mn { max_mn = mn_val }
+            }
+            d_bits = ik.infer_f64_to_f16_bits(max_sc / 63.0)
+            dmin_bits = ik.infer_f64_to_f16_bits(max_mn / 63.0)
+            d = ik.infer_f16_to_f64(d_bits)
+            dmin = ik.infer_f16_to_f64(dmin_bits)
+            inv_d = 0.0
+            inv_dm = 0.0
+            if d > 0.0 { inv_d = 1.0 / d }
+            if dmin > 0.0 { inv_dm = 1.0 / dmin }
+            for sb in 0..8 {
+                ints_set(sc_q, sb, _iq_round_clamp(sub_sc[sb] * inv_d, 0, 63))
+                ints_set(mn_q, sb, _iq_round_clamp(sub_mn[sb] * inv_dm, 0, 63))
+            }
+            bytes_push(out, d_bits & 255)
+            bytes_push(out, (d_bits >> 8) & 255)
+            bytes_push(out, dmin_bits & 255)
+            bytes_push(out, (dmin_bits >> 8) & 255)
+            for j in 0..4 {
+                bytes_push(out, (sc_q[j] & 63) | ((sc_q[j + 4] >> 4) << 6))
+            }
+            for j in 0..4 {
+                bytes_push(out, (mn_q[j] & 63) | ((mn_q[j + 4] >> 4) << 6))
+            }
+            for j in 0..4 {
+                bytes_push(out, (sc_q[j + 4] & 15) | ((mn_q[j + 4] & 15) << 4))
+            }
+            for g in 0..4 {
+                s0 = d * (sc_q[2 * g] as float)
+                m0 = dmin * (mn_q[2 * g] as float)
+                s1 = d * (sc_q[(2 * g) + 1] as float)
+                m1 = dmin * (mn_q[(2 * g) + 1] as float)
+                inv0 = 0.0
+                inv1 = 0.0
+                if s0 > 0.0 { inv0 = 1.0 / s0 }
+                if s1 > 0.0 { inv1 = 1.0 / s1 }
+                gbase = r_elem + ((b << 8) + (g << 6))
+                for l in 0..32 {
+                    v0 = bytes_f32_at(w_f32, (gbase + l) << 2)
+                    v1 = bytes_f32_at(w_f32, ((gbase + l) + 32) << 2)
+                    q0 = _iq_round_clamp((v0 + m0) * inv0, 0, 15)
+                    q1 = _iq_round_clamp((v1 + m1) * inv1, 0, 15)
+                    bytes_push(out, (q0 & 15) | ((q1 & 15) << 4))
+                }
+            }
+        }
+    }
+    return out
+}
+
+pure fn _iq_is_quantizable_role(role_id: int, quantize_lm_head: bool) bool {
+    if ((role_id == SPAROW_ROLE_ATTN_Q()) or (role_id == SPAROW_ROLE_ATTN_K())) or ((role_id == SPAROW_ROLE_ATTN_V()) or (role_id == SPAROW_ROLE_ATTN_O())) {
+        return true
+    }
+    if ((role_id == SPAROW_ROLE_FFN_GATE()) or (role_id == SPAROW_ROLE_FFN_UP())) or (role_id == SPAROW_ROLE_FFN_DOWN()) {
+        return true
+    }
+    if quantize_lm_head and (role_id == SPAROW_ROLE_LM_HEAD()) {
+        return true
+    }
+    return false
+}
+
+fn _iq_build_quant_writer(
+    lv: SparowLazyVerifier,
+    target_dtype: int,
+    quantize_lm_head: bool
+) SparowWriter ! str {
+    if (not lv.header_verified) or (not lv.sf.valid) {
+        fail "infer_quant_pack_from_f32_sparow: SparowLazyVerifier header not verified"
+    }
+    if not _iq_dtype_supported(target_dtype) {
+        fail "infer_quant_pack_from_f32_sparow: target_dtype must be F32(0), Q8_0(4), or Q4_K(6)"
+    }
+    sf = lv.sf
+    cur_lv = lv
+    w = sparow_writer_new(sf.file_kind, sf.arch_id, sf.alignment)
+    w.set_dims(sf.vocab_size, sf.hidden_dim, sf.ffn_dim, sf.max_seq_len)
+    w.set_layers(sf.num_layers, sf.num_heads, sf.num_kv_heads, sf.head_dim)
+    w.set_rope_norm(sf.rope_theta, sf.norm_eps, sf.rope_scale)
+    w.act_norm_flags = sf.act_norm_flags
+    w.num_experts = sf.num_experts
+    w.experts_per_tok = sf.experts_per_tok
+    if sf.file_kind == SPAROW_KIND_LORA() {
+        w.set_lora(sf.lora_rank, sf.lora_alpha, sf.base_model_hash)
+    } elif (sf.file_kind == SPAROW_KIND_DRAFT()) or (sf.file_kind == SPAROW_KIND_ASR_LANG_PACK()) {
+        _ = w.set_base_pin(sf.base_model_hash)
+    }
+    w.set_domain(sf.domain_kind, sf.domain_flags)
+
+    # Preserve Tokenizer Slab (including tok_kind, bos_id, eos_id, vocab tokens)
+    if sf.tokenizer_offset > 0 {
+        vocab = sf.vocab_list()
+        if (len(vocab) > 0) and ((sf.tokenizer_offset + 40) <= len(sf.buf)) {
+            tkind = _iq_le16(sf.buf, sf.tokenizer_offset)
+            bos_id = _iq_le32(sf.buf, sf.tokenizer_offset + 8)
+            eos_id = _iq_le32(sf.buf, sf.tokenizer_offset + 12)
+            w.set_tokenizer(tkind, vocab, bos_id, eos_id)
+        }
+    }
+    # Preserve Domain Contract & SDFA Grammar Slabs verbatim
+    if sf.has_contract() {
+        w.set_contract(sf.contract_bytes())
+    }
+    if sf.has_dfa() {
+        if (sf.dfa_offset > 0) and ((sf.dfa_len >= 24) and ((sf.dfa_offset + sf.dfa_len) <= sf.data_offset)) {
+            w.set_dfa(bytes_slice(sf.buf, sf.dfa_offset, sf.dfa_offset + sf.dfa_len))
+        }
+    }
+
+    # Verify and convert every tensor in the source `.sparow`
+    for idx in 0..sf.tensor_count {
+        p = sf.tensor_dir_offset + (idx * 64)
+        lid = _iq_le16_signed(sf.buf, p)
+        rid = _iq_le16(sf.buf, p + 2)
+        eid = _iq_le16(sf.buf, p + 4)
+        src_dt = bytes_get(sf.buf, p + 6)
+        ndim = bytes_get(sf.buf, p + 7)
+        s0 = _iq_le32(sf.buf, p + 8)
+        s1 = _iq_le32(sf.buf, p + 12)
+        s2 = _iq_le32(sf.buf, p + 16)
+        s3 = _iq_le32(sf.buf, p + 20)
+        rows = sf.tensor_rows(idx)
+        cols = sf.tensor_cols(idx)
+
+        if rid == SPAROW_ROLE_CUSTOM() {
+            tname = sf.tensor_name(idx)
+            if len(tname) <= 0 {
+                fail "infer_quant_pack_from_f32_sparow: unnamed SPAROW_ROLE_CUSTOM tensor"
+            }
+            raw_c = try cur_lv.read_tensor_raw_verified(idx) with "verifying custom tensor"
+            if w.add_custom_tensor_nd_raw(tname, src_dt, ndim, s0, s1, s2, s3, raw_c) < 0 {
+                fail "infer_quant_pack_from_f32_sparow: failed to preserve custom tensor"
+            }
+            continue
+        }
+
+        want_quant = _iq_is_quantizable_role(rid, quantize_lm_head)
+        out_dt = SPAROW_DTYPE_F32()
+        if want_quant and (target_dtype != SPAROW_DTYPE_F32()) {
+            if _iq_dtype_aligned(target_dtype, cols) {
+                out_dt = target_dtype
+            }
+        }
+
+        t_f32 = try cur_lv.read_tensor_f32_verified(idx) with "verifying source tensor"
+        if len(t_f32) <= 0 {
+            fail "infer_quant_pack_from_f32_sparow: failed to decode source tensor as f32"
+        }
+        payload = t_f32
+        if out_dt == SPAROW_DTYPE_Q8_0() {
+            payload = try infer_quant_pack_q8_0_from_f32(t_f32, rows, cols) with "quantizing tensor to Q8_0"
+        } elif out_dt == SPAROW_DTYPE_Q4_K() {
+            payload = try infer_quant_pack_q4_k_from_f32(t_f32, rows, cols) with "quantizing tensor to Q4_K"
+        }
+        ti = w.add_tensor_raw(lid, rid, eid, out_dt, rows, cols, payload)
+        if ti < 0 {
+            fail "infer_quant_pack_from_f32_sparow: failed to append tensor"
+        }
+        ext_n = sf.tensor_name(idx)
+        if len(ext_n) > 0 {
+            _ = w.set_tensor_name(ti, ext_n)
+        }
+    }
+    return w
+}
+
+# Quantizes an existing verified `.sparow` v2.1 model into a fresh ML-DSA-65 signed
+# quantized `.sparow` v2.1 cartridge (`Q8_0` ~3.8x smaller, `Q4_K` ~7.1x smaller).
+# Keeps 1D norms & `tok_embed` clean (`F32`), preserves all `SPAROW_ROLE_CUSTOM` tensors
+# (`layer_{l}_q_norm`, `layer_{l}_k_norm`, `sparloop_alpha`, `sparloop_w_halt`,
+# `__strn_lineage`, `__scnf_cert`), tokenizer slab, contract slab, and SDFA slab.
+# Gracefully falls back to `F32` for any tensor whose `cols` is not block-aligned.
+fn infer_quant_pack_from_f32_sparow(
+    lv: SparowLazyVerifier,
+    target_dtype: int,
+    quantize_lm_head: bool,
+    sk4032: bytes,
+    pk1952: bytes,
+    rnd32: bytes
+) bytes ! str {
+    w = try _iq_build_quant_writer(lv, target_dtype, quantize_lm_head) with "building quantized .sparow"
+    return try sparow_sign_mldsa65(w, sk4032, pk1952, rnd32) with "signing quantized .sparow"
+}
+
+# Unsigned variant for local dev workflows (fail-closed if domain requires signature).
+fn infer_quant_pack_from_f32_sparow_unsigned(
+    lv: SparowLazyVerifier,
+    target_dtype: int,
+    quantize_lm_head: bool
+) bytes ! str {
+    w = try _iq_build_quant_writer(lv, target_dtype, quantize_lm_head) with "building quantized .sparow"
+    return try sparow_pack_unsigned(w) with "packing unsigned quantized .sparow"
+}
+
+# =============================================================================
+# 3. Compact Quantized Q8_0 Multi-Slot KV Cache (`InferModelKvQ8`)
+#    34 bytes per 32 dims -> 3.76x smaller KV RAM than F32 + atomic rollback!
+# =============================================================================
+
+record InferModelKvQ8 {
+    k_caches: [bytes]
+    v_caches: [bytes]
+    seq_lens: [int]
+    num_slots: int
+    max_seq: int
+    num_kv_heads: int
+    head_dim: int
+    kv_dim: int
+    head_blocks: int
+    row_bytes: int
+
+    fn slot_count() int {
+        return num_slots
+    }
+
+    fn slot_seq_len(slot_idx: int) int {
+        if (slot_idx < 0) or (slot_idx >= len(seq_lens)) { return 0 }
+        return seq_lens[slot_idx]
+    }
+
+    # Exact live KV cache backing RAM footprint in bytes across all slots (K + V).
+    fn total_bytes() int {
+        if ((num_slots <= 0) or (max_seq <= 0)) or (row_bytes <= 0) { return 0 }
+        max_i64 = 9223372036854775807
+        if max_seq > (max_i64 / row_bytes) { return -1 }
+        slot_b = max_seq * row_bytes
+        if num_slots > (max_i64 / slot_b) { return -1 }
+        half_b = num_slots * slot_b
+        if half_b > (max_i64 / 2) { return -1 }
+        return half_b * 2
+    }
+
+    fn reset() {
+        for i in 0..len(seq_lens) { ints_set(seq_lens, i, 0) }
+        for si in 0..len(k_caches) {
+            kb = k_caches[si]
+            for bi in 0..len(kb) { bytes_set(kb, bi, 0) }
+        }
+        for si in 0..len(v_caches) {
+            vb = v_caches[si]
+            for bi in 0..len(vb) { bytes_set(vb, bi, 0) }
+        }
+    }
+}
+
+fn infer_model_kv_q8_empty() InferModelKvQ8 {
+    return InferModelKvQ8(
+        k_caches: seq_new(1),
+        v_caches: seq_new(1),
+        seq_lens: ints_new(1),
+        num_slots: 0,
+        max_seq: 0,
+        num_kv_heads: 0,
+        head_dim: 0,
+        kv_dim: 0,
+        head_blocks: 0,
+        row_bytes: 0
+    )
+}
+
+# Pure overflow-safe per-token Q8_0 row byte size for `(num_kv_heads, head_dim)`:
+# `num_kv_heads * ((head_dim + 31) / 32) * 34` (34 B per 32 dims -> 3.76x smaller than F32!).
+pure fn infer_kv_q8_row_bytes(num_kv_heads: int, head_dim: int) int {
+    if (num_kv_heads <= 0) or (head_dim < 2) { return -1 }
+    max_i64 = 9223372036854775807
+    if head_dim > (max_i64 - 31) { return -1 }
+    hb = (head_dim + 31) >> 5
+    if num_kv_heads > (max_i64 / hb) { return -1 }
+    tot_blk = num_kv_heads * hb
+    if tot_blk > (max_i64 / 34) { return -1 }
+    return tot_blk * 34
+}
+
+# Quantize one token's `f32` K and V vectors (`kv_dim = num_kv_heads * head_dim`) into
+# `k_buf[k_base + pos * row_bytes ..]` and `v_buf[v_base + pos * row_bytes ..]` in GGML Q8_0.
+# Atomic pre-validation rejects NaN/Inf or f16 scale overflow before mutating KV buffers!
+pure fn _iq_kv_q8_store_at(
+    k_buf: bytes,
+    k_base: int,
+    v_buf: bytes,
+    v_base: int,
+    max_seq: int,
+    num_kv_heads: int,
+    head_dim: int,
+    head_blocks: int,
+    row_bytes: int,
+    pos: int,
+    k_f32: bytes,
+    v_f32: bytes
+) bool {
+    if ((pos < 0) or (pos >= max_seq)) or (((num_kv_heads <= 0) or (head_dim < 2)) or ((head_blocks <= 0) or (row_bytes <= 0))) {
+        return false
+    }
+    max_i64 = 9223372036854775807
+    if (head_dim > (max_i64 - 31)) or (num_kv_heads > (max_i64 / head_dim)) { return false }
+    exp_hb = (head_dim + 31) >> 5
+    if (head_blocks != exp_hb) or ((head_blocks > (max_i64 / 34)) or (head_blocks > (max_i64 >> 5))) { return false }
+    exp_rb = infer_kv_q8_row_bytes(num_kv_heads, head_dim)
+    if (exp_rb <= 0) or (row_bytes < exp_rb) { return false }
+    kv_dim = num_kv_heads * head_dim
+    if (kv_dim > (len(k_f32) >> 2)) or (kv_dim > (len(v_f32) >> 2)) { return false }
+    if (pos > 0) and (pos > (max_i64 / row_bytes)) { return false }
+    rel = pos * row_bytes
+    if (k_base < 0) or ((v_base < 0) or ((k_base > (len(k_buf) - row_bytes)) or (v_base > (len(v_buf) - row_bytes)))) {
+        return false
+    }
+    if (rel > ((len(k_buf) - k_base) - row_bytes)) or (rel > ((len(v_buf) - v_base) - row_bytes)) {
+        return false
+    }
+    # Pass 1: atomic finiteness and f16 scale validation before mutating KV cache
+    for kh in 0..num_kv_heads {
+        h_elem = kh * head_dim
+        for b in 0..head_blocks {
+            k_amax0 = 0.0
+            v_amax0 = 0.0
+            for j in 0..32 {
+                d = (b << 5) + j
+                if d >= head_dim { break }
+                kv0 = _iq_f32_at(k_f32, (h_elem + d) << 2)
+                vv0 = _iq_f32_at(v_f32, (h_elem + d) << 2)
+                if (not math_is_finite(kv0)) or (not math_is_finite(vv0)) { return false }
+                ka0 = kv0
+                if ka0 < 0.0 { ka0 = -ka0 }
+                if ka0 > k_amax0 { k_amax0 = ka0 }
+                va0 = vv0
+                if va0 < 0.0 { va0 = -va0 }
+                if va0 > v_amax0 { v_amax0 = va0 }
+            }
+            if ((ik.infer_f64_to_f16_bits(k_amax0 / 127.0) & 0x7C00) == 0x7C00) or ((ik.infer_f64_to_f16_bits(v_amax0 / 127.0) & 0x7C00) == 0x7C00) {
+                return false
+            }
+        }
+    }
+    # Pass 2: quantize and write Q8_0 blocks (34 B per 32 dims)
+    k_dst0 = k_base + rel
+    v_dst0 = v_base + rel
+    head_bytes = head_blocks * 34
+    for kh in 0..num_kv_heads {
+        h_elem = kh * head_dim
+        k_hdst = k_dst0 + (kh * head_bytes)
+        v_hdst = v_dst0 + (kh * head_bytes)
+        for b in 0..head_blocks {
+            k_boff = k_hdst + (b * 34)
+            v_boff = v_hdst + (b * 34)
+            k_amax = 0.0
+            v_amax = 0.0
+            for j in 0..32 {
+                d = (b << 5) + j
+                if d >= head_dim { break }
+                ka = _iq_f32_at(k_f32, (h_elem + d) << 2)
+                if ka < 0.0 { ka = -ka }
+                if ka > k_amax { k_amax = ka }
+                va = _iq_f32_at(v_f32, (h_elem + d) << 2)
+                if va < 0.0 { va = -va }
+                if va > v_amax { v_amax = va }
+            }
+            kd_bits = ik.infer_f64_to_f16_bits(k_amax / 127.0)
+            kd_act = ik.infer_f16_to_f64(kd_bits)
+            k_inv = 0.0
+            if kd_act > 0.0 { k_inv = 1.0 / kd_act }
+            _iq_put_le16(k_buf, k_boff, kd_bits)
+            for j in 0..32 {
+                d = (b << 5) + j
+                if d < head_dim {
+                    kq = _iq_round_clamp(_iq_f32_at(k_f32, (h_elem + d) << 2) * k_inv, -127, 127)
+                    bytes_set(k_buf, (k_boff + 2) + j, kq & 255)
+                } else {
+                    bytes_set(k_buf, (k_boff + 2) + j, 0)
+                }
+            }
+
+            vd_bits = ik.infer_f64_to_f16_bits(v_amax / 127.0)
+            vd_act = ik.infer_f16_to_f64(vd_bits)
+            v_inv = 0.0
+            if vd_act > 0.0 { v_inv = 1.0 / vd_act }
+            _iq_put_le16(v_buf, v_boff, vd_bits)
+            for j in 0..32 {
+                d = (b << 5) + j
+                if d < head_dim {
+                    vq = _iq_round_clamp(_iq_f32_at(v_f32, (h_elem + d) << 2) * v_inv, -127, 127)
+                    bytes_set(v_buf, (v_boff + 2) + j, vq & 255)
+                } else {
+                    bytes_set(v_buf, (v_boff + 2) + j, 0)
+                }
+            }
+        }
+    }
+    return true
+}
+
+# Zero-allocation scratch-reusing Q8_0 FlashAttention core (used by both standalone and C-ABI).
+pure fn _iq_flash_attn_q8_scratch(
+    q_f32: bytes,
+    k_buf: bytes,
+    k_base: int,
+    v_buf: bytes,
+    v_base: int,
+    seq_len: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    head_blocks: int,
+    row_bytes: int,
+    window_size: int,
+    softcap: float,
+    out_f32: bytes,
+    q_q8: bytes,
+    q_sc: [float],
+    acc_h: [float],
+    out_stage: [float]
+) int {
+    if ((seq_len <= 0) or (num_heads <= 0)) or (((num_kv_heads <= 0) or (head_dim < 2)) or ((window_size < 0) or ((head_blocks <= 0) or (row_bytes <= 0)))) {
+        return -1
+    }
+    if (num_heads % num_kv_heads) != 0 { return -1 }
+    if (not math_is_finite(softcap)) or (softcap < 0.0) { return -1 }
+    max_i64 = 9223372036854775807
+    if (head_dim > (max_i64 - 31)) or ((num_heads > (max_i64 / head_dim)) or (num_kv_heads > (max_i64 / head_dim))) {
+        return -1
+    }
+    exp_hb = (head_dim + 31) >> 5
+    if (head_blocks != exp_hb) or ((head_blocks > (max_i64 / 34)) or (head_blocks > (max_i64 >> 5))) { return -1 }
+    exp_rb = infer_kv_q8_row_bytes(num_kv_heads, head_dim)
+    if (exp_rb <= 0) or (row_bytes < exp_rb) { return -1 }
+    q_dim = num_heads * head_dim
+    if (q_dim > (len(q_f32) >> 2)) or (q_dim > (len(out_f32) >> 2)) { return -1 }
+    if ((len(q_q8) < (head_blocks << 5)) or (len(q_sc) < head_blocks)) or ((len(acc_h) < head_dim) or (len(out_stage) < q_dim)) {
+        return -1
+    }
+    if seq_len > (max_i64 / row_bytes) { return -1 }
+    need_kv = seq_len * row_bytes
+    if ((k_base < 0) or (v_base < 0)) or ((k_base > len(k_buf)) or (v_base > len(v_buf))) { return -1 }
+    if (need_kv > (len(k_buf) - k_base)) or (need_kv > (len(v_buf) - v_base)) { return -1 }
+
+    heads_per_kv = num_heads / num_kv_heads
+    inv_sqrt_d = 1.0 / math_sqrt(head_dim as float)
+    t_start = 0
+    if (window_size > 0) and (seq_len > window_size) {
+        t_start = seq_len - window_size
+    }
+    head_bytes = head_blocks * 34
+    f32_max = 3.4028235677973366e38
+
+    for h in 0..num_heads {
+        kv_h = h / heads_per_kv
+        q_elem = h * head_dim
+        kv_h_off = kv_h * head_bytes
+        # Quantize query head h into Q8_0 blocks (32-aligned)
+        for b in 0..head_blocks {
+            q_amax = 0.0
+            for j in 0..32 {
+                d = (b << 5) + j
+                if d >= head_dim { break }
+                qv = _iq_f32_at(q_f32, (q_elem + d) << 2)
+                if not math_is_finite(qv) { return -1 }
+                qa = qv
+                if qa < 0.0 { qa = -qa }
+                if qa > q_amax { q_amax = qa }
+            }
+            sc_q = q_amax / 127.0
+            inv_q = 0.0
+            if q_amax > 0.0 { inv_q = 127.0 / q_amax }
+            q_base_b = b << 5
+            if ((q_amax == 0.0) or (sc_q == 0.0)) or (not math_is_finite(inv_q)) {
+                q_sc[b] = 0.0
+                for j in 0..32 { bytes_set(q_q8, q_base_b + j, 0) }
+            } else {
+                q_sc[b] = sc_q
+                for j in 0..32 {
+                    d = (b << 5) + j
+                    if d < head_dim {
+                        qq = _iq_round_clamp(_iq_f32_at(q_f32, (q_elem + d) << 2) * inv_q, -127, 127)
+                        bytes_set(q_q8, q_base_b + j, qq & 255)
+                    } else {
+                        bytes_set(q_q8, q_base_b + j, 0)
+                    }
+                }
+            }
+        }
+
+        for d in 0..head_dim { acc_h[d] = 0.0 }
+        m_max = -1e300
+        l_sum = 0.0
+        for t in t_start..seq_len {
+            t_off = (t * row_bytes) + kv_h_off
+            k_toff = k_base + t_off
+            v_toff = v_base + t_off
+            dot = 0.0
+            for b in 0..head_blocks {
+                k_boff = k_toff + (b * 34)
+                k_h16 = _iq_le16(k_buf, k_boff)
+                if (k_h16 & 0x7C00) == 0x7C00 { return -1 }
+                k_sc = ik.infer_f16_to_f64(k_h16)
+                dot_i = bytes_dot_i8(q_q8, b << 5, k_buf, k_boff + 2, 32)
+                dot = dot + ((q_sc[b] * k_sc) * (dot_i as float))
+            }
+            if not math_is_finite(dot) { return -1 }
+            sc = dot * inv_sqrt_d
+            if softcap > 0.0 {
+                sc = softcap * _iq_tanh(sc / softcap)
+            }
+            if not math_is_finite(sc) { return -1 }
+
+            if t == t_start {
+                m_max = sc
+                l_sum = 1.0
+                for b in 0..head_blocks {
+                    v_boff = v_toff + (b * 34)
+                    v_h16 = _iq_le16(v_buf, v_boff)
+                    if (v_h16 & 0x7C00) == 0x7C00 { return -1 }
+                    v_sc = ik.infer_f16_to_f64(v_h16)
+                    for j in 0..32 {
+                        d = (b << 5) + j
+                        if d >= head_dim { break }
+                        vb = (bytes_get(v_buf, (v_boff + 2) + j) ^ 128) - 128
+                        acc_h[d] = (vb as float) * v_sc
+                    }
+                }
+            } elif sc > m_max {
+                alpha = math_exp(m_max - sc)
+                l_sum = (l_sum * alpha) + 1.0
+                m_max = sc
+                for b in 0..head_blocks {
+                    v_boff = v_toff + (b * 34)
+                    v_h16 = _iq_le16(v_buf, v_boff)
+                    if (v_h16 & 0x7C00) == 0x7C00 { return -1 }
+                    v_sc = ik.infer_f16_to_f64(v_h16)
+                    for j in 0..32 {
+                        d = (b << 5) + j
+                        if d >= head_dim { break }
+                        vb = (bytes_get(v_buf, (v_boff + 2) + j) ^ 128) - 128
+                        acc_h[d] = (acc_h[d] * alpha) + ((vb as float) * v_sc)
+                    }
+                }
+            } else {
+                diff = sc - m_max
+                beta = 0.0
+                if diff > -700.0 { beta = math_exp(diff) }
+                l_sum = l_sum + beta
+                for b in 0..head_blocks {
+                    v_boff = v_toff + (b * 34)
+                    v_h16 = _iq_le16(v_buf, v_boff)
+                    if (v_h16 & 0x7C00) == 0x7C00 { return -1 }
+                    bv_sc = beta * ik.infer_f16_to_f64(v_h16)
+                    for j in 0..32 {
+                        d = (b << 5) + j
+                        if d >= head_dim { break }
+                        vb = (bytes_get(v_buf, (v_boff + 2) + j) ^ 128) - 128
+                        acc_h[d] = acc_h[d] + ((vb as float) * bv_sc)
+                    }
+                }
+            }
+        }
+        if (l_sum <= 0.0) or (not math_is_finite(l_sum)) { return -1 }
+        inv_l = 1.0 / l_sum
+        out_base = h * head_dim
+        for d in 0..head_dim {
+            yv = acc_h[d] * inv_l
+            ay = yv
+            if ay < 0.0 { ay = -ay }
+            if (not math_is_finite(yv)) or (ay >= f32_max) { return -1 }
+            out_stage[out_base + d] = yv
+        }
+    }
+    for i in 0..q_dim {
+        _ = ik.infer_f32_set(out_f32, i, out_stage[i])
+    }
+    return 0
+}
+
+# Hardware NEON `SDOT`/SSE2 FlashAttention decode directly over compact Q8_0 KV buffers!
+# Supports GQA, sliding window (`window_size`), and optional logit softcap (`softcap > 0.0`).
+# Uses ZERO O(seq_len) memory and is 100% single-threaded cross-ISA bit-deterministic!
+fn infer_quant_flash_attn_q8_at(
+    q_f32: bytes,
+    k_buf: bytes,
+    k_base: int,
+    v_buf: bytes,
+    v_base: int,
+    seq_len: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    head_blocks: int,
+    row_bytes: int,
+    window_size: int,
+    softcap: float,
+    out_f32: bytes
+) int {
+    if ((seq_len <= 0) or (num_heads <= 0)) or (((num_kv_heads <= 0) or (head_dim < 2)) or ((head_blocks <= 0) or (row_bytes <= 0))) {
+        return -1
+    }
+    max_i64 = 9223372036854775807
+    if (head_dim > (max_i64 - 31)) or (num_heads > (max_i64 / head_dim)) { return -1 }
+    if (head_blocks != ((head_dim + 31) >> 5)) or ((head_blocks > (max_i64 / 34)) or (head_blocks > (max_i64 >> 5))) { return -1 }
+    q_q8 = bytes_zeroed(head_blocks << 5)
+    q_sc = ik.infer_zeros_f64(head_blocks)
+    acc_h = ik.infer_zeros_f64(head_dim)
+    out_stage = ik.infer_zeros_f64(num_heads * head_dim)
+    return _iq_flash_attn_q8_scratch(q_f32, k_buf, k_base, v_buf, v_base, seq_len, num_heads, num_kv_heads, head_dim, head_blocks, row_bytes, window_size, softcap, out_f32, q_q8, q_sc, acc_h, out_stage)
+}
+
+# =============================================================================
+# 4. Deterministic Single-Threaded & Multi-Core Quantized MatVec Dispatch
+#    Note: `_iq_matvec_*_det` NEVER references `par for` or `bytes_view` so
+#    `--shared` C-ABI libraries can DCE all worker-pool code (`st[685] == 0`)!
+# =============================================================================
+
+fn _iq_matvec_f32_det(w_f32: bytes, w_off: int, x_f32: bytes, rows: int, cols: int, out_f32: bytes) int {
+    if ((rows <= 0) or (cols <= 0)) or (w_off < 0) { return -1 }
+    if (cols > (len(x_f32) >> 2)) or (rows > (len(out_f32) >> 2)) { return -1 }
+    max_i64 = 9223372036854775807
+    row_bytes = cols << 2
+    if rows > (max_i64 / row_bytes) { return -1 }
+    need_w = rows * row_bytes
+    if (w_off > len(w_f32)) or (need_w > (len(w_f32) - w_off)) { return -1 }
+    tmp = ik.infer_zeros_f64(rows)
+    f32_max = 3.4028235677973366e38
+    for r in 0..rows {
+        v = _iq_dot_f32_exact_f64(w_f32, w_off + (r * row_bytes), x_f32, 0, cols)
+        av = v
+        if av < 0.0 { av = -av }
+        if (not math_is_finite(v)) or (av >= f32_max) { return -1 }
+        tmp[r] = v
+    }
+    for r in 0..rows {
+        _ = ik.infer_f32_set(out_f32, r, tmp[r])
+    }
+    return 0
+}
+
+fn _iq_matvec_q8_0_f32_det(w_q8: bytes, w_off: int, x_f32: bytes, rows: int, cols: int, out_f32: bytes) int {
+    if ((rows <= 0) or (cols <= 0)) or (((cols & 31) != 0) or (w_off < 0)) { return -1 }
+    if (cols > (len(x_f32) >> 2)) or (rows > (len(out_f32) >> 2)) { return -1 }
+    nblocks = cols >> 5
+    row_bytes = nblocks * 34
+    max_i64 = 9223372036854775807
+    if rows > (max_i64 / row_bytes) { return -1 }
+    if (w_off > len(w_q8)) or ((rows * row_bytes) > (len(w_q8) - w_off)) { return -1 }
+    x_q8 = bytes_zeroed(cols)
+    x_sc = ik.infer_zeros_f64(nblocks)
+    for b in 0..nblocks {
+        base = b << 5
+        amax = 0.0
+        for i in 0..32 {
+            v = _iq_f32_at(x_f32, (base + i) << 2)
+            if not math_is_finite(v) { return -1 }
+            av = v
+            if av < 0.0 { av = -av }
+            if av > amax { amax = av }
+        }
+        sc = amax / 127.0
+        inv = 0.0
+        if amax > 0.0 { inv = 127.0 / amax }
+        if ((amax == 0.0) or (sc == 0.0)) or (not math_is_finite(inv)) {
+            x_sc[b] = 0.0
+            for i in 0..32 { bytes_set(x_q8, base + i, 0) }
+        } else {
+            x_sc[b] = sc
+            for i in 0..32 {
+                qi = _iq_round_clamp(_iq_f32_at(x_f32, (base + i) << 2) * inv, -127, 127)
+                bytes_set(x_q8, base + i, qi & 255)
+            }
+        }
+    }
+    tmp = ik.infer_zeros_f64(rows)
+    rc = ik.infer_matvec_q8_0_into(w_q8, w_off, x_q8, x_sc, rows, cols, tmp)
+    if rc != 0 { return -1 }
+    f32_max = 3.4028235677973366e38
+    for r in 0..rows {
+        tr = tmp[r]
+        atr = tr
+        if atr < 0.0 { atr = -atr }
+        if (not math_is_finite(tr)) or (atr >= f32_max) { return -1 }
+    }
+    for r in 0..rows {
+        _ = ik.infer_f32_set(out_f32, r, tmp[r])
+    }
+    return 0
+}
+
+fn _iq_matvec_q4_k_f32_det(w_q4k: bytes, w_off: int, x_f32: bytes, rows: int, cols: int, out_f32: bytes) int {
+    if ((rows <= 0) or (cols <= 0)) or (((cols & 255) != 0) or (w_off < 0)) { return -1 }
+    if (cols > (len(x_f32) >> 2)) or (rows > (len(out_f32) >> 2)) { return -1 }
+    x_f64: [float] = seq_new(cols)
+    for c in 0..cols {
+        xc = _iq_f32_at(x_f32, c << 2)
+        if not math_is_finite(xc) { return -1 }
+        push(x_f64, xc)
+    }
+    tmp = ik.infer_zeros_f64(rows)
+    rc = ik.infer_matvec_q4_k_into(w_q4k, w_off, x_f64, rows, cols, tmp)
+    if rc != 0 { return -1 }
+    f32_max = 3.4028235677973366e38
+    for r in 0..rows {
+        tr = tmp[r]
+        atr = tr
+        if atr < 0.0 { atr = -atr }
+        if (not math_is_finite(tr)) or (atr >= f32_max) { return -1 }
+    }
+    for r in 0..rows {
+        _ = ik.infer_f32_set(out_f32, r, tmp[r])
+    }
+    return 0
+}
+
+# Pure deterministic matvec dispatcher (0 `par for`, 0 `bytes_view` — safe for `--shared` C-ABI!).
+fn infer_quant_matvec_det(w: bytes, w_off: int, dtype: int, x_f32: bytes, rows: int, cols: int, out_f32: bytes) int {
+    if dtype == SPAROW_DTYPE_F32() {
+        return _iq_matvec_f32_det(w, w_off, x_f32, rows, cols, out_f32)
+    }
+    if dtype == SPAROW_DTYPE_Q8_0() {
+        return _iq_matvec_q8_0_f32_det(w, w_off, x_f32, rows, cols, out_f32)
+    }
+    if dtype == SPAROW_DTYPE_Q4_K() {
+        return _iq_matvec_q4_k_f32_det(w, w_off, x_f32, rows, cols, out_f32)
+    }
+    return -1
+}
+
+# Multi-core / deterministic matvec dispatcher (standalone `--sandbox` & CLI binaries).
+fn infer_quant_matvec(w: bytes, w_off: int, dtype: int, x_f32: bytes, rows: int, cols: int, out_f32: bytes, det_mode: bool) int {
+    if det_mode {
+        return infer_quant_matvec_det(w, w_off, dtype, x_f32, rows, cols, out_f32)
+    }
+    if dtype == SPAROW_DTYPE_F32() {
+        return ik.infer_matvec_f32_par(w, w_off, x_f32, rows, cols, out_f32)
+    }
+    if dtype == SPAROW_DTYPE_Q8_0() {
+        return ik.infer_matvec_q8_0_f32_par(w, w_off, x_f32, rows, cols, out_f32)
+    }
+    if dtype == SPAROW_DTYPE_Q4_K() {
+        return ik.infer_matvec_q4_k_f32_par(w, w_off, x_f32, rows, cols, out_f32)
+    }
+    return -1
+}
+
+# Per-head RMSNorm in-place on `vec_f32` (`num_heads * head_dim` f32s) using shared weight `w_f32[0..head_dim)`.
+# Does NOT use `bytes_view` so it is 100% safe inside `--shared` C-ABI libraries!
+fn _iq_apply_qk_norm_f32(vec_f32: bytes, w_f32: bytes, num_heads: int, head_dim: int, eps: float) int {
+    if ((num_heads <= 0) or (head_dim < 2)) or ((not math_is_finite(eps)) or (eps < 0.0)) { return -1 }
+    max_i64 = 9223372036854775807
+    if num_heads > (max_i64 / head_dim) { return -1 }
+    tot = num_heads * head_dim
+    if (tot > (len(vec_f32) >> 2)) or (head_dim > (len(w_f32) >> 2)) { return -1 }
+    row_b = head_dim << 2
+    h_in = bytes_zeroed(row_b)
+    h_out = bytes_zeroed(row_b)
+    for h in 0..num_heads {
+        base_b = (h * head_dim) << 2
+        for b in 0..row_b { bytes_set(h_in, b, bytes_get(vec_f32, base_b + b)) }
+        if _iq_rmsnorm_f32_cabi(h_in, w_f32, head_dim, eps, h_out) != 0 { return -1 }
+        for b in 0..row_b { bytes_set(vec_f32, base_b + b, bytes_get(h_out, b)) }
+    }
+    return 0
+}
+
+# =============================================================================
+# 5. Zero-Copy Multi-Layer Quantized Transformer Model (`InferModelQuant`)
+#    Supports Mixed F32/Q8_0/Q4_K, Optional QK-Norm & Softcap, and `SparLoop-k`!
+# =============================================================================
+
+record InferModelQuant {
+    lv: SparowLazyVerifier
+    tok_embed: bytes
+    layer_attn_norm: [bytes]
+    layer_wq: [bytes]
+    layer_wk: [bytes]
+    layer_wv: [bytes]
+    layer_wo: [bytes]
+    layer_ffn_norm: [bytes]
+    layer_w_gate: [bytes]
+    layer_w_up: [bytes]
+    layer_w_down: [bytes]
+    layer_q_norm: [bytes]
+    layer_k_norm: [bytes]
+    has_qk_norm: bool
+    # Flat [num_layers * 7]: 0=wq, 1=wk, 2=wv, 3=wo, 4=w_gate, 5=w_up, 6=w_down
+    layer_dtypes: [int]
+    final_norm: bytes
+    lm_head: bytes
+    lm_head_dtype: int
+    tied_lm_head: bool
+
+    vocab_size: int
+    hidden_dim: int
+    ffn_dim: int
+    num_layers: int
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    rot_dim: int
+    window_size: int
+    norm_eps: float
+    rope_theta: float
+    rope_scale: float
+    attn_softcap: float
+    neox_rope: bool
+
+    # First-class SparLoop-k recursive execution parameters (default: 0, 0, 1, 0.0 -> dense)
+    loop_start: int
+    loop_end: int
+    loop_k: int
+    loop_alpha: float
+    primary_dtype: int
+}
+
+fn infer_model_quant_empty() InferModelQuant {
+    return InferModelQuant(
+        lv: sparow_lazy_empty(),
+        tok_embed: bytes_new(0),
+        layer_attn_norm: seq_new(1),
+        layer_wq: seq_new(1),
+        layer_wk: seq_new(1),
+        layer_wv: seq_new(1),
+        layer_wo: seq_new(1),
+        layer_ffn_norm: seq_new(1),
+        layer_w_gate: seq_new(1),
+        layer_w_up: seq_new(1),
+        layer_w_down: seq_new(1),
+        layer_q_norm: seq_new(1),
+        layer_k_norm: seq_new(1),
+        has_qk_norm: false,
+        layer_dtypes: ints_new(1),
+        final_norm: bytes_new(0),
+        lm_head: bytes_new(0),
+        lm_head_dtype: 0,
+        tied_lm_head: false,
+        vocab_size: 0,
+        hidden_dim: 0,
+        ffn_dim: 0,
+        num_layers: 0,
+        num_heads: 0,
+        num_kv_heads: 0,
+        head_dim: 0,
+        rot_dim: 0,
+        window_size: 0,
+        norm_eps: 0.00001,
+        rope_theta: 10000.0,
+        rope_scale: 1.0,
+        attn_softcap: 0.0,
+        neox_rope: true,
+        loop_start: 0,
+        loop_end: 0,
+        loop_k: 1,
+        loop_alpha: 0.0,
+        primary_dtype: 0
+    )
+}
+
+pure fn infer_model_quant_kv_slot_count(m: InferModelQuant) int {
+    if ((m.num_layers <= 0) or (m.num_layers > 4096)) or ((m.loop_k < 1) or (m.loop_k > 64)) { return -1 }
+    if m.loop_k == 1 {
+        if ((m.loop_start < 0) or (m.loop_end < m.loop_start)) or (m.loop_end > m.num_layers) { return -1 }
+        return m.num_layers
+    }
+    if ((m.loop_start < 0) or (m.loop_end <= m.loop_start)) or (m.loop_end > m.num_layers) { return -1 }
+    loop_len = m.loop_end - m.loop_start
+    return m.num_layers + ((m.loop_k - 1) * loop_len)
+}
+
+# Loads & cryptographically BLAKE3-verifies a full multi-layer quantized `InferModelQuant`
+# (supporting mixed `F32`, `Q8_0`, `Q4_K` tensors, optional `layer_{l}_q_norm`/`k_norm`, and
+# weight-tied `lm_head`) from a header/ML-DSA-65-verified `SparowLazyVerifier`.
+fn infer_model_quant_load_lazy(lv: SparowLazyVerifier) InferModelQuant ! str {
+    if (not lv.header_verified) or (not lv.sf.valid) {
+        fail "infer_model_quant_load_lazy: SparowLazyVerifier header not verified"
+    }
+    sf = lv.sf
+    no_exp = SPAROW_NO_EXPERT()
+    i_emb = sf.find_tensor(-1, SPAROW_ROLE_TOKEN_EMB(), no_exp)
+    i_fn = sf.find_tensor(-1, SPAROW_ROLE_FINAL_NORM(), no_exp)
+    i_lm = sf.find_tensor(-1, SPAROW_ROLE_LM_HEAD(), no_exp)
+    if i_emb < 0 { fail "infer_model_quant_load_lazy: missing token embedding tensor" }
+    if i_fn < 0 { fail "infer_model_quant_load_lazy: missing final norm tensor" }
+
+    nl = sf.num_layers
+    if (nl <= 0) or (nl > 4096) { fail "infer_model_quant_load_lazy: invalid num_layers" }
+    vs = sf.vocab_size
+    if vs <= 0 { vs = sf.tensor_rows(i_emb) }
+    hdim = sf.hidden_dim
+    if hdim <= 0 { hdim = sf.tensor_cols(i_emb) }
+    fdim = sf.ffn_dim
+    nh = sf.num_heads
+    nkvh = sf.num_kv_heads
+    hd = sf.head_dim
+    if ((vs <= 0) or (hdim <= 0)) or (((nh <= 0) or (nkvh <= 0)) or (hd < 2)) {
+        fail "infer_model_quant_load_lazy: invalid model hyperparameters"
+    }
+    if ((nh % nkvh) != 0) or ((hd & 1) != 0) {
+        fail "infer_model_quant_load_lazy: invalid GQA ratio or odd head_dim"
+    }
+    max_i64 = 9223372036854775807
+    if ((vs > (max_i64 / hdim)) or (nh > (max_i64 / hd))) or (nkvh > (max_i64 / hd)) {
+        fail "infer_model_quant_load_lazy: dimension multiplication overflow"
+    }
+    q_dim = nh * hd
+    kv_dim = nkvh * hd
+    if (q_dim > (max_i64 / hdim)) or (kv_dim > (max_i64 / hdim)) {
+        fail "infer_model_quant_load_lazy: attention dimension overflow"
+    }
+    emb_elems = vs * hdim
+    if emb_elems > (max_i64 >> 2) {
+        fail "infer_model_quant_load_lazy: embedding byte size overflow"
+    }
+    if (sf.tensor_rows(i_emb) != vs) or (sf.tensor_cols(i_emb) != hdim) {
+        fail "infer_model_quant_load_lazy: tok_embed 2D shape mismatch"
+    }
+    if (sf.tensor_rows(i_fn) != 1) or (sf.tensor_cols(i_fn) != hdim) {
+        fail "infer_model_quant_load_lazy: final_norm shape mismatch"
+    }
+    if i_lm >= 0 {
+        if (sf.tensor_rows(i_lm) != vs) or (sf.tensor_cols(i_lm) != hdim) {
+            fail "infer_model_quant_load_lazy: lm_head 2D shape mismatch"
+        }
+    }
+    l_theta = sf.rope_theta
+    if (not math_is_finite(l_theta)) or (l_theta <= 0.0) {
+        fail "infer_model_quant_load_lazy: invalid rope_theta"
+    }
+    l_scale = sf.rope_scale
+    if (not math_is_finite(l_scale)) or (l_scale < 0.0) {
+        fail "infer_model_quant_load_lazy: invalid rope_scale"
+    }
+    if l_scale == 0.0 { l_scale = 1.0 }
+    l_eps = sf.norm_eps
+    if (not math_is_finite(l_eps)) or (l_eps < 0.0) {
+        fail "infer_model_quant_load_lazy: invalid norm_eps"
+    }
+
+    cur_lv = lv
+    l_emb = try cur_lv.read_tensor_f32_verified(i_emb) with "verifying tok_embed"
+    if ((len(l_emb) >> 2) != emb_elems) or (not ik.infer_all_f32_finite(l_emb, emb_elems)) {
+        fail "infer_model_quant_load_lazy: tok_embed size mismatch or non-finite"
+    }
+    l_fn = try cur_lv.read_tensor_f32_verified(i_fn) with "verifying final_norm"
+    if ((len(l_fn) >> 2) != hdim) or (not ik.infer_all_f32_finite(l_fn, hdim)) {
+        fail "infer_model_quant_load_lazy: final_norm size mismatch or non-finite"
+    }
+
+    l_lm = l_emb
+    l_lm_dt = SPAROW_DTYPE_F32()
+    tied = true
+    if i_lm >= 0 {
+        l_lm_dt = sf.tensor_dtype(i_lm)
+        if not _iq_dtype_supported(l_lm_dt) {
+            fail "infer_model_quant_load_lazy: unsupported lm_head dtype"
+        }
+        l_lm = try cur_lv.read_tensor_view_verified(i_lm) with "verifying lm_head"
+        if not _iq_validate_weight_at(l_lm, 0, l_lm_dt, vs, hdim) {
+            fail "infer_model_quant_load_lazy: invalid lm_head payload or non-finite scales"
+        }
+        tied = false
+    }
+
+    lan: [bytes] = seq_new(nl)
+    lwq: [bytes] = seq_new(nl)
+    lwk: [bytes] = seq_new(nl)
+    lwv: [bytes] = seq_new(nl)
+    lwo: [bytes] = seq_new(nl)
+    lfn: [bytes] = seq_new(nl)
+    lwg: [bytes] = seq_new(nl)
+    lwu: [bytes] = seq_new(nl)
+    lwd: [bytes] = seq_new(nl)
+    lqn: [bytes] = seq_new(nl)
+    lkn: [bytes] = seq_new(nl)
+    empty_b = bytes_new(0)
+    ldts = ints_new(nl * 7)
+    saw_qk = 0
+    prim_dt = SPAROW_DTYPE_F32()
+
+    for li in 0..nl {
+        i_an = sf.find_tensor(li, SPAROW_ROLE_ATTN_NORM(), no_exp)
+        i_q = sf.find_tensor(li, SPAROW_ROLE_ATTN_Q(), no_exp)
+        i_k = sf.find_tensor(li, SPAROW_ROLE_ATTN_K(), no_exp)
+        i_v = sf.find_tensor(li, SPAROW_ROLE_ATTN_V(), no_exp)
+        i_o = sf.find_tensor(li, SPAROW_ROLE_ATTN_O(), no_exp)
+        i_fnl = sf.find_tensor(li, SPAROW_ROLE_FFN_NORM(), no_exp)
+        i_g = sf.find_tensor(li, SPAROW_ROLE_FFN_GATE(), no_exp)
+        i_u = sf.find_tensor(li, SPAROW_ROLE_FFN_UP(), no_exp)
+        i_d = sf.find_tensor(li, SPAROW_ROLE_FFN_DOWN(), no_exp)
+        if ((i_an < 0) or (i_q < 0)) or ((i_k < 0) or (i_v < 0)) {
+            fail "infer_model_quant_load_lazy: missing attention tensor in layer"
+        }
+        if ((i_o < 0) or (i_fnl < 0)) or ((i_g < 0) or ((i_u < 0) or (i_d < 0))) {
+            fail "infer_model_quant_load_lazy: missing FFN tensor in layer"
+        }
+        lf_row = sf.tensor_rows(i_g)
+        if fdim <= 0 {
+            fdim = lf_row
+        } elif lf_row != fdim {
+            fail "infer_model_quant_load_lazy: inconsistent layer ffn_dim"
+        }
+        if (fdim <= 0) or (fdim > (max_i64 / hdim)) {
+            fail "infer_model_quant_load_lazy: invalid or overflowing ffn_dim"
+        }
+        if ((sf.tensor_rows(i_an) != 1) or (sf.tensor_cols(i_an) != hdim)) or ((sf.tensor_rows(i_fnl) != 1) or (sf.tensor_cols(i_fnl) != hdim)) {
+            fail "infer_model_quant_load_lazy: norm shape mismatch"
+        }
+        if (((sf.tensor_rows(i_q) != q_dim) or (sf.tensor_cols(i_q) != hdim)) or ((sf.tensor_rows(i_k) != kv_dim) or (sf.tensor_cols(i_k) != hdim))) or (((sf.tensor_rows(i_v) != kv_dim) or (sf.tensor_cols(i_v) != hdim)) or ((sf.tensor_rows(i_o) != hdim) or (sf.tensor_cols(i_o) != q_dim))) {
+            fail "infer_model_quant_load_lazy: attention weight 2D shape mismatch"
+        }
+        if (((sf.tensor_rows(i_g) != fdim) or (sf.tensor_cols(i_g) != hdim)) or ((sf.tensor_rows(i_u) != fdim) or (sf.tensor_cols(i_u) != hdim))) or ((sf.tensor_rows(i_d) != hdim) or (sf.tensor_cols(i_d) != fdim)) {
+            fail "infer_model_quant_load_lazy: FFN weight 2D shape mismatch"
+        }
+
+        b_an = try cur_lv.read_tensor_f32_verified(i_an) with "verifying attn_norm"
+        b_fn = try cur_lv.read_tensor_f32_verified(i_fnl) with "verifying ffn_norm"
+        if (((len(b_an) >> 2) != hdim) or ((len(b_fn) >> 2) != hdim)) or ((not ik.infer_all_f32_finite(b_an, hdim)) or (not ik.infer_all_f32_finite(b_fn, hdim))) {
+            fail "infer_model_quant_load_lazy: layer norm size mismatch or non-finite"
+        }
+
+        dt_q = sf.tensor_dtype(i_q)
+        dt_k = sf.tensor_dtype(i_k)
+        dt_v = sf.tensor_dtype(i_v)
+        dt_o = sf.tensor_dtype(i_o)
+        dt_g = sf.tensor_dtype(i_g)
+        dt_u = sf.tensor_dtype(i_u)
+        dt_d = sf.tensor_dtype(i_d)
+
+        b_q = try cur_lv.read_tensor_view_verified(i_q) with "verifying wq"
+        b_k = try cur_lv.read_tensor_view_verified(i_k) with "verifying wk"
+        b_v = try cur_lv.read_tensor_view_verified(i_v) with "verifying wv"
+        b_o = try cur_lv.read_tensor_view_verified(i_o) with "verifying wo"
+        b_g = try cur_lv.read_tensor_view_verified(i_g) with "verifying w_gate"
+        b_u = try cur_lv.read_tensor_view_verified(i_u) with "verifying w_up"
+        b_d = try cur_lv.read_tensor_view_verified(i_d) with "verifying w_down"
+
+        if (not _iq_validate_weight_at(b_q, 0, dt_q, q_dim, hdim)) or (not _iq_validate_weight_at(b_k, 0, dt_k, kv_dim, hdim)) {
+            fail "infer_model_quant_load_lazy: invalid wq/wk payload or non-finite scales"
+        }
+        if (not _iq_validate_weight_at(b_v, 0, dt_v, kv_dim, hdim)) or (not _iq_validate_weight_at(b_o, 0, dt_o, hdim, q_dim)) {
+            fail "infer_model_quant_load_lazy: invalid wv/wo payload or non-finite scales"
+        }
+        if ((not _iq_validate_weight_at(b_g, 0, dt_g, fdim, hdim)) or (not _iq_validate_weight_at(b_u, 0, dt_u, fdim, hdim))) or (not _iq_validate_weight_at(b_d, 0, dt_d, hdim, fdim)) {
+            fail "infer_model_quant_load_lazy: invalid FFN payload or non-finite scales"
+        }
+
+        if li == 0 { prim_dt = dt_q }
+        base_dt = li * 7
+        ints_set(ldts, base_dt, dt_q)
+        ints_set(ldts, base_dt + 1, dt_k)
+        ints_set(ldts, base_dt + 2, dt_v)
+        ints_set(ldts, base_dt + 3, dt_o)
+        ints_set(ldts, base_dt + 4, dt_g)
+        ints_set(ldts, base_dt + 5, dt_u)
+        ints_set(ldts, base_dt + 6, dt_d)
+
+        # Optional per-layer QK-RMSNorm (`layer_{li}_q_norm`, `layer_{li}_k_norm`)
+        i_qn = sf.find_tensor_by_name("layer_{li}_q_norm")
+        i_kn = sf.find_tensor_by_name("layer_{li}_k_norm")
+        if (i_qn >= 0) and (i_kn >= 0) {
+            if ((sf.tensor_rows(i_qn) != 1) or (sf.tensor_cols(i_qn) != hd)) or ((sf.tensor_rows(i_kn) != 1) or (sf.tensor_cols(i_kn) != hd)) {
+                fail "infer_model_quant_load_lazy: q_norm/k_norm shape mismatch"
+            }
+            b_qn = try cur_lv.read_tensor_f32_verified(i_qn) with "verifying q_norm"
+            b_kn = try cur_lv.read_tensor_f32_verified(i_kn) with "verifying k_norm"
+            if (((len(b_qn) >> 2) != hd) or ((len(b_kn) >> 2) != hd)) or ((not ik.infer_all_f32_finite(b_qn, hd)) or (not ik.infer_all_f32_finite(b_kn, hd))) {
+                fail "infer_model_quant_load_lazy: q_norm/k_norm size mismatch or non-finite"
+            }
+            push(lqn, b_qn)
+            push(lkn, b_kn)
+            saw_qk += 1
+        } elif (i_qn >= 0) or (i_kn >= 0) {
+            fail "infer_model_quant_load_lazy: partial q_norm/k_norm pair in layer"
+        } else {
+            push(lqn, empty_b)
+            push(lkn, empty_b)
+        }
+
+        push(lan, b_an)
+        push(lwq, b_q)
+        push(lwk, b_k)
+        push(lwv, b_v)
+        push(lwo, b_o)
+        push(lfn, b_fn)
+        push(lwg, b_g)
+        push(lwu, b_u)
+        push(lwd, b_d)
+    }
+
+    if (saw_qk != 0) and (saw_qk != nl) {
+        fail "infer_model_quant_load_lazy: q_norm/k_norm must be present on all layers or none"
+    }
+    if not cur_lv.verify_remaining_all() {
+        fail "infer_model_quant_load_lazy: custom/remaining tensor BLAKE3 verification failed"
+    }
+
+    return InferModelQuant(
+        lv: cur_lv,
+        tok_embed: l_emb,
+        layer_attn_norm: lan,
+        layer_wq: lwq,
+        layer_wk: lwk,
+        layer_wv: lwv,
+        layer_wo: lwo,
+        layer_ffn_norm: lfn,
+        layer_w_gate: lwg,
+        layer_w_up: lwu,
+        layer_w_down: lwd,
+        layer_q_norm: lqn,
+        layer_k_norm: lkn,
+        has_qk_norm: saw_qk == nl,
+        layer_dtypes: ldts,
+        final_norm: l_fn,
+        lm_head: l_lm,
+        lm_head_dtype: l_lm_dt,
+        tied_lm_head: tied,
+        vocab_size: vs,
+        hidden_dim: hdim,
+        ffn_dim: fdim,
+        num_layers: nl,
+        num_heads: nh,
+        num_kv_heads: nkvh,
+        head_dim: hd,
+        rot_dim: hd,
+        window_size: 0,
+        norm_eps: l_eps,
+        rope_theta: l_theta,
+        rope_scale: l_scale,
+        attn_softcap: 0.0,
+        neox_rope: (sf.act_norm_flags & 1) != 0,
+        loop_start: 0,
+        loop_end: 0,
+        loop_k: 1,
+        loop_alpha: 0.0,
+        primary_dtype: prim_dt
+    )
+}
+
+# Configures `SparLoop-k` weight-tied recursive execution over `[loop_start..loop_end)` for `loop_k` passes.
+fn infer_model_quant_configure_loop(
+    m: InferModelQuant,
+    loop_start: int,
+    loop_end: int,
+    loop_k: int,
+    loop_alpha: float
+) InferModelQuant ! str {
+    if (m.num_layers <= 0) or (len(m.layer_wq) != m.num_layers) {
+        fail "infer_model_quant_configure_loop: uninitialized model"
+    }
+    if (loop_k < 1) or (loop_k > 64) {
+        fail "infer_model_quant_configure_loop: loop_k must be in 1..64"
+    }
+    if not math_is_finite(loop_alpha) {
+        fail "infer_model_quant_configure_loop: loop_alpha must be finite"
+    }
+    al_abs = loop_alpha
+    if al_abs < 0.0 { al_abs = -al_abs }
+    if al_abs >= 3.4028234663852886e38 {
+        fail "infer_model_quant_configure_loop: loop_alpha exceeds f32 range"
+    }
+    if loop_k == 1 {
+        if ((loop_start < 0) or (loop_end < loop_start)) or (loop_end > m.num_layers) {
+            fail "infer_model_quant_configure_loop: invalid layer range"
+        }
+    } else {
+        if ((loop_start < 0) or (loop_end <= loop_start)) or (loop_end > m.num_layers) {
+            fail "infer_model_quant_configure_loop: loop_k > 1 requires 0 <= loop_start < loop_end <= num_layers"
+        }
+    }
+    return InferModelQuant(
+        lv: m.lv,
+        tok_embed: m.tok_embed,
+        layer_attn_norm: m.layer_attn_norm,
+        layer_wq: m.layer_wq,
+        layer_wk: m.layer_wk,
+        layer_wv: m.layer_wv,
+        layer_wo: m.layer_wo,
+        layer_ffn_norm: m.layer_ffn_norm,
+        layer_w_gate: m.layer_w_gate,
+        layer_w_up: m.layer_w_up,
+        layer_w_down: m.layer_w_down,
+        layer_q_norm: m.layer_q_norm,
+        layer_k_norm: m.layer_k_norm,
+        has_qk_norm: m.has_qk_norm,
+        layer_dtypes: m.layer_dtypes,
+        final_norm: m.final_norm,
+        lm_head: m.lm_head,
+        lm_head_dtype: m.lm_head_dtype,
+        tied_lm_head: m.tied_lm_head,
+        vocab_size: m.vocab_size,
+        hidden_dim: m.hidden_dim,
+        ffn_dim: m.ffn_dim,
+        num_layers: m.num_layers,
+        num_heads: m.num_heads,
+        num_kv_heads: m.num_kv_heads,
+        head_dim: m.head_dim,
+        rot_dim: m.rot_dim,
+        window_size: m.window_size,
+        norm_eps: m.norm_eps,
+        rope_theta: m.rope_theta,
+        rope_scale: m.rope_scale,
+        attn_softcap: m.attn_softcap,
+        neox_rope: m.neox_rope,
+        loop_start: loop_start,
+        loop_end: loop_end,
+        loop_k: loop_k,
+        loop_alpha: loop_alpha,
+        primary_dtype: m.primary_dtype
+    )
+}
+
+# Configures optional Gemma/SparFormer attention logit softcapping (`0.0` disables).
+fn infer_model_quant_set_softcap(m: InferModelQuant, softcap: float) InferModelQuant ! str {
+    if (not math_is_finite(softcap)) or (softcap < 0.0) {
+        fail "infer_model_quant_set_softcap: softcap must be finite and >= 0.0"
+    }
+    return InferModelQuant(
+        lv: m.lv,
+        tok_embed: m.tok_embed,
+        layer_attn_norm: m.layer_attn_norm,
+        layer_wq: m.layer_wq,
+        layer_wk: m.layer_wk,
+        layer_wv: m.layer_wv,
+        layer_wo: m.layer_wo,
+        layer_ffn_norm: m.layer_ffn_norm,
+        layer_w_gate: m.layer_w_gate,
+        layer_w_up: m.layer_w_up,
+        layer_w_down: m.layer_w_down,
+        layer_q_norm: m.layer_q_norm,
+        layer_k_norm: m.layer_k_norm,
+        has_qk_norm: m.has_qk_norm,
+        layer_dtypes: m.layer_dtypes,
+        final_norm: m.final_norm,
+        lm_head: m.lm_head,
+        lm_head_dtype: m.lm_head_dtype,
+        tied_lm_head: m.tied_lm_head,
+        vocab_size: m.vocab_size,
+        hidden_dim: m.hidden_dim,
+        ffn_dim: m.ffn_dim,
+        num_layers: m.num_layers,
+        num_heads: m.num_heads,
+        num_kv_heads: m.num_kv_heads,
+        head_dim: m.head_dim,
+        rot_dim: m.rot_dim,
+        window_size: m.window_size,
+        norm_eps: m.norm_eps,
+        rope_theta: m.rope_theta,
+        rope_scale: m.rope_scale,
+        attn_softcap: softcap,
+        neox_rope: m.neox_rope,
+        loop_start: m.loop_start,
+        loop_end: m.loop_end,
+        loop_k: m.loop_k,
+        loop_alpha: m.loop_alpha,
+        primary_dtype: m.primary_dtype
+    )
+}
+
+fn _iq_alloc_zero_slot(n: int) bytes {
+    return bytes_zeroed(n)
+}
+
+# Allocates the compact Q8_0 multi-slot KV cache for `m` (`34 B` per 32 dims -> `3.76x` smaller than F32!)
+# with strict `max_seq * kv_dim` overflow and memory-cap guards.
+fn infer_model_quant_alloc_kv_q8(m: InferModelQuant, max_seq: int) InferModelKvQ8 ! str {
+    if ((m.num_layers <= 0) or (m.num_kv_heads <= 0)) or ((m.head_dim < 2) or (max_seq <= 0)) {
+        fail "infer_model_quant_alloc_kv_q8: invalid model or max_seq"
+    }
+    slots = infer_model_quant_kv_slot_count(m)
+    if slots <= 0 {
+        fail "infer_model_quant_alloc_kv_q8: invalid model loop configuration"
+    }
+    max_i64 = 9223372036854775807
+    if m.num_kv_heads > (max_i64 / m.head_dim) {
+        fail "infer_model_quant_alloc_kv_q8: kv_dim overflow"
+    }
+    kv_dim = m.num_kv_heads * m.head_dim
+    if max_seq > (268435456 / kv_dim) {
+        fail "infer_model_quant_alloc_kv_q8: max_seq * kv_dim exceeds 256M elements per slot"
+    }
+    row_b = infer_kv_q8_row_bytes(m.num_kv_heads, m.head_dim)
+    if row_b <= 0 {
+        fail "infer_model_quant_alloc_kv_q8: Q8_0 row byte size overflow"
+    }
+    if max_seq > (max_i64 / row_b) {
+        fail "infer_model_quant_alloc_kv_q8: slot byte size overflow"
+    }
+    slot_bytes = max_seq * row_b
+    hb = (m.head_dim + 31) >> 5
+    ks: [bytes] = seq_new(slots)
+    vs: [bytes] = seq_new(slots)
+    slens = ints_new(slots)
+    for si in 0..slots {
+        kb = _iq_alloc_zero_slot(slot_bytes)
+        vb = _iq_alloc_zero_slot(slot_bytes)
+        if (len(kb) != slot_bytes) or (len(vb) != slot_bytes) {
+            fail "infer_model_quant_alloc_kv_q8: failed to allocate Q8_0 KV slot"
+        }
+        push(ks, kb)
+        push(vs, vb)
+        ints_set(slens, si, 0)
+    }
+    return InferModelKvQ8(
+        k_caches: ks,
+        v_caches: vs,
+        seq_lens: slens,
+        num_slots: slots,
+        max_seq: max_seq,
+        num_kv_heads: m.num_kv_heads,
+        head_dim: m.head_dim,
+        kv_dim: kv_dim,
+        head_blocks: hb,
+        row_bytes: row_b
+    )
+}
+
+pure fn _iq_model_check_base(m: InferModelQuant) bool {
+    if ((m.vocab_size <= 0) or (m.hidden_dim <= 0)) or ((m.ffn_dim <= 0) or ((m.num_layers <= 0) or (m.num_layers > 4096))) {
+        return false
+    }
+    if ((len(m.layer_attn_norm) != m.num_layers) or (len(m.layer_wq) != m.num_layers)) or ((len(m.layer_wk) != m.num_layers) or (len(m.layer_wv) != m.num_layers)) {
+        return false
+    }
+    if ((len(m.layer_wo) != m.num_layers) or (len(m.layer_ffn_norm) != m.num_layers)) or (((len(m.layer_w_gate) != m.num_layers) or (len(m.layer_w_up) != m.num_layers)) or (len(m.layer_w_down) != m.num_layers)) {
+        return false
+    }
+    if len(m.layer_dtypes) < (m.num_layers * 7) { return false }
+    if m.has_qk_norm {
+        if (len(m.layer_q_norm) != m.num_layers) or (len(m.layer_k_norm) != m.num_layers) { return false }
+    }
+    if ((m.num_heads <= 0) or (m.num_kv_heads <= 0)) or ((m.head_dim < 2) or ((m.num_heads % m.num_kv_heads) != 0)) {
+        return false
+    }
+    if ((m.head_dim & 1) != 0) or ((m.window_size < 0) or (((m.rot_dim < 2) or (m.rot_dim > m.head_dim)) or ((m.rot_dim & 1) != 0))) {
+        return false
+    }
+    if ((not math_is_finite(m.norm_eps)) or (m.norm_eps < 0.0)) or (((not math_is_finite(m.rope_theta)) or (m.rope_theta <= 0.0)) or ((not math_is_finite(m.rope_scale)) or (m.rope_scale <= 0.0))) {
+        return false
+    }
+    if (not math_is_finite(m.attn_softcap)) or (m.attn_softcap < 0.0) { return false }
+    if not math_is_finite(m.loop_alpha) { return false }
+    al_abs = m.loop_alpha
+    if al_abs < 0.0 { al_abs = -al_abs }
+    if al_abs >= 3.4028234663852886e38 { return false }
+    max_i64 = 9223372036854775807
+    if ((m.vocab_size > (max_i64 / m.hidden_dim)) or (m.num_heads > (max_i64 / m.head_dim))) or (m.num_kv_heads > (max_i64 / m.head_dim)) {
+        return false
+    }
+    emb_elems = m.vocab_size * m.hidden_dim
+    if emb_elems > (len(m.tok_embed) >> 2) { return false }
+    if m.hidden_dim > (len(m.final_norm) >> 2) { return false }
+    lm_need = sparow_tensor_expected_bytes(m.lm_head_dtype, m.vocab_size, m.hidden_dim)
+    if (lm_need <= 0) or (len(m.lm_head) < lm_need) { return false }
+    return infer_model_quant_kv_slot_count(m) > 0
+}
+
+pure fn _iq_kv_check(kvs: InferModelKvQ8, slots: int, num_kv_heads: int, head_dim: int, start_pos: int, seq_len: int) bool {
+    if ((slots <= 0) or (kvs.num_slots < slots)) or ((len(kvs.k_caches) < slots) or ((len(kvs.v_caches) < slots) or (len(kvs.seq_lens) < slots))) {
+        return false
+    }
+    if ((kvs.num_kv_heads != num_kv_heads) or (kvs.head_dim != head_dim)) or (kvs.kv_dim != (num_kv_heads * head_dim)) {
+        return false
+    }
+    exp_rb = infer_kv_q8_row_bytes(num_kv_heads, head_dim)
+    exp_hb = (head_dim + 31) >> 5
+    if (kvs.row_bytes != exp_rb) or (kvs.head_blocks != exp_hb) { return false }
+    if ((kvs.max_seq <= 0) or (seq_len <= 0)) or ((seq_len > kvs.max_seq) or ((start_pos < 0) or (start_pos > (kvs.max_seq - seq_len)))) {
+        return false
+    }
+    if kvs.max_seq > (268435456 / kvs.kv_dim) { return false }
+    cap_bytes = kvs.max_seq * exp_rb
+    for si in 0..slots {
+        if (len(kvs.k_caches[si]) < cap_bytes) or (len(kvs.v_caches[si]) < cap_bytes) {
+            return false
+        }
+    }
+    return true
+}
+
+fn _iq_kv_restore_range(
+    kvs: InferModelKvQ8,
+    slots: int,
+    boff: int,
+    blen: int,
+    old_lens: [int],
+    snap_k: [bytes],
+    snap_v: [bytes]
+) {
+    for si in 0..slots {
+        ints_set(kvs.seq_lens, si, old_lens[si])
+        dst_k = kvs.k_caches[si]
+        dst_v = kvs.v_caches[si]
+        sk = snap_k[si]
+        sv = snap_v[si]
+        for b in 0..blen {
+            bytes_set(dst_k, boff + b, bytes_get(sk, b))
+            bytes_set(dst_v, boff + b, bytes_get(sv, b))
+        }
+    }
+}
+
+fn _iq_step_layer_quant(
+    m: InferModelQuant,
+    kvs: InferModelKvQ8,
+    x_f32: bytes,
+    li: int,
+    kv_idx: int,
+    pos: int,
+    det_mode: bool
+) bytes ! str {
+    hdim = m.hidden_dim
+    fdim = m.ffn_dim
+    q_dim = m.num_heads * m.head_dim
+    kv_dim = m.num_kv_heads * m.head_dim
+    base_dt = li * 7
+
+    h_norm = ik.infer_f32_zeros(hdim)
+    if det_mode {
+        if _iq_rmsnorm_f32_cabi(x_f32, m.layer_attn_norm[li], hdim, m.norm_eps, h_norm) != 0 {
+            fail "infer_model_quant: attn rmsnorm failed"
+        }
+    } else {
+        if ik.infer_rmsnorm_f32_into(x_f32, m.layer_attn_norm[li], hdim, m.norm_eps, h_norm) != 0 {
+            fail "infer_model_quant: attn rmsnorm failed"
+        }
+    }
+    q = ik.infer_f32_zeros(q_dim)
+    k = ik.infer_f32_zeros(kv_dim)
+    v = ik.infer_f32_zeros(kv_dim)
+    if infer_quant_matvec(m.layer_wq[li], 0, m.layer_dtypes[base_dt], h_norm, q_dim, hdim, q, det_mode) != 0 {
+        fail "infer_model_quant: wq matvec failed"
+    }
+    if infer_quant_matvec(m.layer_wk[li], 0, m.layer_dtypes[base_dt + 1], h_norm, kv_dim, hdim, k, det_mode) != 0 {
+        fail "infer_model_quant: wk matvec failed"
+    }
+    if infer_quant_matvec(m.layer_wv[li], 0, m.layer_dtypes[base_dt + 2], h_norm, kv_dim, hdim, v, det_mode) != 0 {
+        fail "infer_model_quant: wv matvec failed"
+    }
+    if m.has_qk_norm {
+        if _iq_apply_qk_norm_f32(q, m.layer_q_norm[li], m.num_heads, m.head_dim, m.norm_eps) != 0 {
+            fail "infer_model_quant: q_norm failed"
+        }
+        if _iq_apply_qk_norm_f32(k, m.layer_k_norm[li], m.num_kv_heads, m.head_dim, m.norm_eps) != 0 {
+            fail "infer_model_quant: k_norm failed"
+        }
+    }
+    if ik.infer_rope_f32_into(q, pos, m.num_heads, m.head_dim, m.rot_dim, m.rope_theta, m.rope_scale, m.neox_rope) != 0 {
+        fail "infer_model_quant: RoPE on Q failed"
+    }
+    if ik.infer_rope_f32_into(k, pos, m.num_kv_heads, m.head_dim, m.rot_dim, m.rope_theta, m.rope_scale, m.neox_rope) != 0 {
+        fail "infer_model_quant: RoPE on K failed"
+    }
+    if not _iq_kv_q8_store_at(kvs.k_caches[kv_idx], 0, kvs.v_caches[kv_idx], 0, kvs.max_seq, kvs.num_kv_heads, kvs.head_dim, kvs.head_blocks, kvs.row_bytes, pos, k, v) {
+        fail "infer_model_quant: Q8_0 KV store failed"
+    }
+    if (pos + 1) > kvs.seq_lens[kv_idx] {
+        ints_set(kvs.seq_lens, kv_idx, pos + 1)
+    }
+    attn_out = ik.infer_f32_zeros(q_dim)
+    if infer_quant_flash_attn_q8_at(q, kvs.k_caches[kv_idx], 0, kvs.v_caches[kv_idx], 0, pos + 1, m.num_heads, m.num_kv_heads, m.head_dim, kvs.head_blocks, kvs.row_bytes, m.window_size, m.attn_softcap, attn_out) != 0 {
+        fail "infer_model_quant: Q8_0 FlashAttention failed"
+    }
+    o_proj = ik.infer_f32_zeros(hdim)
+    if infer_quant_matvec(m.layer_wo[li], 0, m.layer_dtypes[base_dt + 3], attn_out, hdim, q_dim, o_proj, det_mode) != 0 {
+        fail "infer_model_quant: wo matvec failed"
+    }
+    h1 = bytes_slice(x_f32, 0, hdim << 2)
+    _ = bytes_axpy_f32(h1, 0, o_proj, 0, 1.0, hdim)
+    if not ik.infer_all_f32_finite(h1, hdim) {
+        fail "infer_model_quant: residual 1 overflow/NaN"
+    }
+
+    f_norm = ik.infer_f32_zeros(hdim)
+    if det_mode {
+        if _iq_rmsnorm_f32_cabi(h1, m.layer_ffn_norm[li], hdim, m.norm_eps, f_norm) != 0 {
+            fail "infer_model_quant: ffn rmsnorm failed"
+        }
+    } else {
+        if ik.infer_rmsnorm_f32_into(h1, m.layer_ffn_norm[li], hdim, m.norm_eps, f_norm) != 0 {
+            fail "infer_model_quant: ffn rmsnorm failed"
+        }
+    }
+    gate = ik.infer_f32_zeros(fdim)
+    up = ik.infer_f32_zeros(fdim)
+    swiglu = ik.infer_f32_zeros(fdim)
+    down = ik.infer_f32_zeros(hdim)
+    if infer_quant_matvec(m.layer_w_gate[li], 0, m.layer_dtypes[base_dt + 4], f_norm, fdim, hdim, gate, det_mode) != 0 {
+        fail "infer_model_quant: w_gate matvec failed"
+    }
+    if infer_quant_matvec(m.layer_w_up[li], 0, m.layer_dtypes[base_dt + 5], f_norm, fdim, hdim, up, det_mode) != 0 {
+        fail "infer_model_quant: w_up matvec failed"
+    }
+    if ik.infer_swiglu_f32_into(gate, up, fdim, swiglu) != 0 {
+        fail "infer_model_quant: swiglu failed"
+    }
+    if infer_quant_matvec(m.layer_w_down[li], 0, m.layer_dtypes[base_dt + 6], swiglu, hdim, fdim, down, det_mode) != 0 {
+        fail "infer_model_quant: w_down matvec failed"
+    }
+    _ = bytes_axpy_f32(h1, 0, down, 0, 1.0, hdim)
+    if not ik.infer_all_f32_finite(h1, hdim) {
+        fail "infer_model_quant: residual 2 overflow/NaN"
+    }
+    return h1
+}
+
+fn _iq_forward_token_inner(
+    m: InferModelQuant,
+    kvs: InferModelKvQ8,
+    h_in: bytes,
+    pos: int,
+    det_mode: bool
+) bytes ! str {
+    hdim = m.hidden_dim
+    h = h_in
+    if m.loop_k == 1 {
+        for li in 0..m.num_layers {
+            h = try _iq_step_layer_quant(m, kvs, h, li, li, pos, det_mode) with "quantized dense layer"
+        }
+    } else {
+        loop_len = m.loop_end - m.loop_start
+        for li in 0..m.loop_start {
+            h = try _iq_step_layer_quant(m, kvs, h, li, li, pos, det_mode) with "quantized prelude layer"
+        }
+        h0 = bytes_slice(h, 0, hdim << 2)
+        for s in 0..m.loop_k {
+            if (s > 0) and (m.loop_alpha != 0.0) {
+                if det_mode {
+                    for ai in 0..hdim {
+                        av_h = _iq_f32_at(h, ai << 2)
+                        av_0 = _iq_f32_at(h0, ai << 2)
+                        ap_0 = m.loop_alpha * av_0
+                        _ = ik.infer_f32_set(h, ai, av_h + ap_0)
+                    }
+                } else {
+                    _ = bytes_axpy_f32(h, 0, h0, 0, m.loop_alpha, hdim)
+                }
+                if not ik.infer_all_f32_finite(h, hdim) {
+                    fail "infer_model_quant_forward_token: SparLoop-k anchor overflow/NaN"
+                }
+            }
+            for li in m.loop_start..m.loop_end {
+                kv_idx = (m.loop_start + (s * loop_len)) + (li - m.loop_start)
+                h = try _iq_step_layer_quant(m, kvs, h, li, kv_idx, pos, det_mode) with "quantized SparLoop-k core"
+            }
+        }
+        coda_kv_base = m.loop_start + (m.loop_k * loop_len)
+        for li in m.loop_end..m.num_layers {
+            kv_idx = coda_kv_base + (li - m.loop_end)
+            h = try _iq_step_layer_quant(m, kvs, h, li, kv_idx, pos, det_mode) with "quantized coda layer"
+        }
+    }
+    normed = ik.infer_f32_zeros(hdim)
+    if det_mode {
+        if _iq_rmsnorm_f32_cabi(h, m.final_norm, hdim, m.norm_eps, normed) != 0 {
+            fail "infer_model_quant_forward_token: final rmsnorm failed"
+        }
+    } else {
+        if ik.infer_rmsnorm_f32_into(h, m.final_norm, hdim, m.norm_eps, normed) != 0 {
+            fail "infer_model_quant_forward_token: final rmsnorm failed"
+        }
+    }
+    logits = ik.infer_f32_zeros(m.vocab_size)
+    if infer_quant_matvec(m.lm_head, 0, m.lm_head_dtype, normed, m.vocab_size, hdim, logits, det_mode) != 0 {
+        fail "infer_model_quant_forward_token: lm_head matvec failed"
+    }
+    return logits
+}
+
+# Single-token end-to-end quantized forward pass through `InferModelQuant` (Dense or `SparLoop-k`)
+# with compact Q8_0 KV cache, optional `det_mode` (bit-identical across all 5 native ISAs!),
+# and atomic KV rollback on any mid-pass error.
+fn infer_model_quant_forward_token(
+    m: InferModelQuant,
+    kvs: InferModelKvQ8,
+    token_id: int,
+    pos: int,
+    det_mode: bool
+) bytes ! str {
+    if not _iq_model_check_base(m) {
+        fail "infer_model_quant_forward_token: invalid or uninitialized model"
+    }
+    if (token_id < 0) or (token_id >= m.vocab_size) {
+        fail "infer_model_quant_forward_token: token_id out of vocab range"
+    }
+    slots = infer_model_quant_kv_slot_count(m)
+    if not _iq_kv_check(kvs, slots, m.num_kv_heads, m.head_dim, pos, 1) {
+        fail "infer_model_quant_forward_token: Q8_0 KV cache slots, dim, or pos out of bounds"
+    }
+    for si in 0..slots {
+        if pos > kvs.seq_lens[si] {
+            fail "infer_model_quant_forward_token: pos exceeds current KV seq_len (position gap disallowed)"
+        }
+    }
+
+    hdim = m.hidden_dim
+    emb_off = (token_id * hdim) << 2
+    h = bytes_slice(m.tok_embed, emb_off, emb_off + (hdim << 2))
+    if not ik.infer_all_f32_finite(h, hdim) {
+        fail "infer_model_quant_forward_token: non-finite token embedding"
+    }
+
+    # Atomic KV snapshot for byte range [pos * row_bytes .. (pos + 1) * row_bytes) across all slots
+    kv_rb = kvs.row_bytes
+    kv_boff = pos * kv_rb
+    old_lens = ints_new(slots)
+    snap_k: [bytes] = seq_new(slots)
+    snap_v: [bytes] = seq_new(slots)
+    for si in 0..slots {
+        ints_set(old_lens, si, kvs.seq_lens[si])
+        push(snap_k, bytes_slice(kvs.k_caches[si], kv_boff, kv_boff + kv_rb))
+        push(snap_v, bytes_slice(kvs.v_caches[si], kv_boff, kv_boff + kv_rb))
+    }
+
+    failed = false
+    err_msg = ""
+    logits = _iq_forward_token_inner(m, kvs, h, pos, det_mode) catch e {
+        failed = true
+        err_msg = e
+        bytes_new(0)
+    }
+    if failed {
+        _iq_kv_restore_range(kvs, slots, kv_boff, kv_rb, old_lens, snap_k, snap_v)
+        fail err_msg
+    }
+    return logits
+}
+
+fn _iq_mask_dfa_logits_f32(logits_f32: bytes, vocab_size: int, sf: SparowFile, state: int) int {
+    if (vocab_size <= 0) or (vocab_size > (len(logits_f32) >> 2)) { return 0 }
+    allowed = 0
+    for tid in 0..vocab_size {
+        if sf.dfa_allows(state, tid) {
+            allowed += 1
+        } else {
+            boff = tid << 2
+            bytes_set(logits_f32, boff, 0x00)
+            bytes_set(logits_f32, boff + 1, 0x00)
+            bytes_set(logits_f32, boff + 2, 0x80)
+            bytes_set(logits_f32, boff + 3, 0xFF)
+        }
+    }
+    return allowed
+}
+
+fn _iq_generate_inner(
+    m: InferModelQuant,
+    kvs: InferModelKvQ8,
+    prompt_ids: [int],
+    plen: int,
+    eff_new: int,
+    max_seq: int,
+    temp: float,
+    top_k: int,
+    top_p: float,
+    min_p: float,
+    rep_penalty: float,
+    eos_id: int,
+    use_dfa: bool,
+    dfa_state_in: int,
+    det_mode: bool,
+    seed: int
+)[int] ! str {
+    kvs.reset()
+    logits = bytes_new(0)
+    for t in 0..plen {
+        logits = try infer_model_quant_forward_token(m, kvs, prompt_ids[t], t, det_mode) with "prompt prefill step"
+    }
+    generated: [int] = seq_new(eff_new + 1)
+    if eff_new == 0 { return generated }
+
+    hist: [int] = seq_new((plen + eff_new) + 1)
+    for i in 0..plen { push(hist, prompt_ids[i]) }
+    rng = ints_new(1)
+    ints_set(rng, 0, seed)
+    cur_pos = plen
+    dfa_state = dfa_state_in
+
+    for step in 0..eff_new {
+        if rep_penalty != 1.0 {
+            if ik.infer_apply_rep_penalty_f32(logits, m.vocab_size, hist, rep_penalty) != 0 {
+                fail "infer_model_quant_generate: repetition penalty failed"
+            }
+        }
+        u = ik.infer_prng_next_f64(rng)
+        next_tok = -1
+        if use_dfa {
+            masked = bytes_slice(logits, 0, m.vocab_size << 2)
+            allowed = _iq_mask_dfa_logits_f32(masked, m.vocab_size, m.lv.sf, dfa_state)
+            if allowed <= 0 {
+                fail "infer_model_quant_generate: SDFA disallowed all tokens"
+            }
+            next_tok = ik.infer_sample_f32(masked, m.vocab_size, temp, top_k, top_p, min_p, u)
+            if next_tok < 0 {
+                fail "infer_model_quant_generate: SDFA-constrained sampling failed"
+            }
+            next_st = m.lv.sf.dfa_next(dfa_state, next_tok)
+            if next_st < 0 {
+                fail "infer_model_quant_generate: SDFA transition entered invalid state"
+            }
+            dfa_state = next_st
+        } else {
+            next_tok = ik.infer_sample_f32(logits, m.vocab_size, temp, top_k, top_p, min_p, u)
+            if next_tok < 0 {
+                fail "infer_model_quant_generate: token sampling failed"
+            }
+        }
+        push(generated, next_tok)
+        push(hist, next_tok)
+        if (eos_id >= 0) and (next_tok == eos_id) { break }
+        if (step + 1) < eff_new {
+            if cur_pos >= max_seq { break }
+            logits = try infer_model_quant_forward_token(m, kvs, next_tok, cur_pos, det_mode) with "decode step"
+            cur_pos += 1
+        }
+    }
+    return generated
+}
+
+# End-to-end quantized autoregressive generation over `InferModelQuant` + `InferModelKvQ8`:
+#   1. Prompt prefill token-by-token from `pos = 0` (exact same path for `det_mode == true`!)
+#   2. Autoregressive decode with repetition penalty, optional `.sparow` SDFA grammar masking,
+#      Temperature / Top-K / Top-P / Min-P sampling (deterministic Xorshift64 PRNG `seed`),
+#      and immediate EOS stopping (inclusive; set `eos_id = -1` to disable).
+#   3. Atomic KV rollback: any mid-prefill or mid-decode failure restores `kvs` cleanly!
+fn infer_model_quant_generate(
+    m: InferModelQuant,
+    kvs: InferModelKvQ8,
+    prompt_ids: [int],
+    max_new_tokens: int,
+    temp: float,
+    top_k: int,
+    top_p: float,
+    min_p: float,
+    rep_penalty: float,
+    eos_id: int,
+    use_dfa: bool,
+    det_mode: bool,
+    seed: int
+)[int] ! str {
+    if not _iq_model_check_base(m) {
+        fail "infer_model_quant_generate: invalid or uninitialized model"
+    }
+    plen = len(prompt_ids)
+    if (plen <= 0) or (max_new_tokens < 0) {
+        fail "infer_model_quant_generate: prompt_ids must be non-empty and max_new_tokens >= 0"
+    }
+    for i in 0..plen {
+        tid = prompt_ids[i]
+        if (tid < 0) or (tid >= m.vocab_size) {
+            fail "infer_model_quant_generate: prompt token_id out of vocab range"
+        }
+    }
+    if ((not math_is_finite(temp)) or (not math_is_finite(top_p))) or ((not math_is_finite(min_p)) or (not math_is_finite(rep_penalty))) {
+        fail "infer_model_quant_generate: non-finite sampling or penalty parameter"
+    }
+    if ((top_k < 0) or ((top_p <= 0.0) or (top_p > 1.0))) or (((min_p < 0.0) or (min_p > 1.0)) or (rep_penalty <= 0.0)) {
+        fail "infer_model_quant_generate: sampling or rep_penalty parameter out of range"
+    }
+    dfa_state = 0
+    if use_dfa {
+        if ((not m.lv.header_verified) or (not m.lv.sf.valid)) or (not m.lv.sf.has_dfa()) {
+            fail "infer_model_quant_generate: use_dfa requested but .sparow lacks valid SDFA"
+        }
+        if m.lv.sf.dfa_vocab_size != m.vocab_size {
+            fail "infer_model_quant_generate: SDFA vocab_size does not match model vocab_size"
+        }
+        dfa_state = m.lv.sf.dfa_start_state
+    }
+    slots = infer_model_quant_kv_slot_count(m)
+    if not _iq_kv_check(kvs, slots, m.num_kv_heads, m.head_dim, 0, plen) {
+        fail "infer_model_quant_generate: Q8_0 KV cache slots, dim, or capacity exceeded"
+    }
+    max_seq = kvs.max_seq
+    max_possible = (max_seq - plen) + 1
+    eff_new = max_new_tokens
+    if eff_new > max_possible { eff_new = max_possible }
+
+    # Snapshot full pre-call KV state for atomic rollback on mid-prefill / mid-decode failure
+    cap_bytes = max_seq * kvs.row_bytes
+    old_lens = ints_new(slots)
+    snap_k: [bytes] = seq_new(slots)
+    snap_v: [bytes] = seq_new(slots)
+    for si in 0..slots {
+        ints_set(old_lens, si, kvs.seq_lens[si])
+        push(snap_k, bytes_slice(kvs.k_caches[si], 0, cap_bytes))
+        push(snap_v, bytes_slice(kvs.v_caches[si], 0, cap_bytes))
+    }
+
+    failed = false
+    err_msg = ""
+    out = _iq_generate_inner(m, kvs, prompt_ids, plen, eff_new, max_seq, temp, top_k, top_p, min_p, rep_penalty, eos_id, use_dfa, dfa_state, det_mode, seed) catch e {
+        failed = true
+        err_msg = e
+        seq_new(1)
+    }
+    if failed {
+        _iq_kv_restore_range(kvs, slots, 0, cap_bytes, old_lens, snap_k, snap_v)
+        fail err_msg
+    }
+    return out
+}
+
+# =============================================================================
+# 6. Zero-`bytes_view`, Zero-`par for`, Zero-`bytes_f32_at` Flat-Buffer C-ABI Engine
+#    Used by mobile/embedded C-ABI wrappers so `--shared` builds
+#    cleanly across Linux ARM64, Android ARM64, Linux x64, macOS ARM64, iOS ARM64,
+#    Windows x64, and Windows ARM64 with 0 `bytes_view` (`st[679]==0`), 0 `par for`
+#    (`st[685]==0`), 0 `bytes_f32_at` (`st[263]==0`), and ZERO per-layer heap allocs!
+# =============================================================================
+
+# Pure zero-allocation pre-arena `.sparow` v2.0/v2.1 header & SNAM sanity validator.
+# Runs BEFORE entering `arena` / `sparow_open_bytes` so untrusted headers can NEVER
+# exhaust the C-ABI arena (`trap[104]`)! Returns 0 if safe to parse, or -2 fail-closed.
+pure fn infer_quant_cabi_precheck_header(raw: bytes) int {
+    n = len(raw)
+    if (n < 256) or (n > 134217728) { return -2 }
+    if _iq_le32(raw, 0) != 0x57525053 { return -2 }
+    if _iq_le16(raw, 4) != 2 { return -2 }
+    hdr_flags = _iq_le32(raw, 0x10)
+    tcnt = _iq_le32(raw, 0x14)
+    if (tcnt < 1) or (tcnt > 4096) { return -2 }
+    hp_off = _iq_le32(raw, 0x1C)
+    dir_off = _iq_le32(raw, 0x20)
+    meta_off = _iq_le32(raw, 0x3C)
+    data_off = _iq_le64(raw, 0x40)
+    integ_off = _iq_le64(raw, 0x48)
+    total_sz = _iq_le64(raw, 0x50)
+    if (hp_off != 128) or (dir_off != 256) { return -2 }
+    if ((data_off < 256) or (data_off > 16777216)) or (data_off > n) { return -2 }
+    if ((integ_off < data_off) or (integ_off > n)) or (total_sz != n) { return -2 }
+    dir_bytes = tcnt * 64
+    if (dir_off + dir_bytes) > data_off { return -2 }
+    # Pre-check HyperParams geometry bounds before arena allocation
+    vs = _iq_le32(raw, 0x80)
+    hdim = _iq_le32(raw, 0x84)
+    fdim = _iq_le32(raw, 0x88)
+    nl = _iq_le16(raw, 0x90)
+    nh = _iq_le16(raw, 0x92)
+    nkvh = _iq_le16(raw, 0x94)
+    hd = _iq_le16(raw, 0x96)
+    if ((vs > 262144) or (hdim > 4096)) or (fdim > 16384) { return -3 }
+    if ((nl < 1) or (nl > 128)) or ((nh > 256) or ((nkvh > 256) or (hd > 512))) { return -3 }
+    # Pre-check optional v2.1 SNAM slab bounds before sparow_open_bytes
+    if (hdr_flags & 16) != 0 {
+        if (meta_off < 256) or ((meta_off + 16) > data_off) { return -2 }
+        if _iq_le32(raw, meta_off) != 0x4D414E53 { return -2 }
+        sn_cnt = _iq_le32(raw, meta_off + 8)
+        sn_str = _iq_le32(raw, meta_off + 12)
+        if ((sn_cnt != tcnt) or (sn_cnt > 4096)) or (sn_str > 1048576) { return -2 }
+        if ((meta_off + 16) + (((sn_cnt + 1) * 4) + sn_str)) > data_off { return -2 }
+    }
+    return 0
+}
+
+# Streaming BLAKE3 per-tensor integrity check reusing caller's `Blake3Stream` & 32B scratch (0 allocs!).
+pure fn _iq_verify_tensor_with_stream(sf: SparowFile, idx: int, b3: Blake3Stream, got32: bytes) bool {
+    if ((not sf.valid) or (len(got32) < 32)) or ((idx < 0) or (idx >= sf.tensor_count)) { return false }
+    abs_off = sf.tensor_abs_offset(idx)
+    blen = sf.tensor_byte_length(idx)
+    if (abs_off < sf.data_offset) or (blen < 0) { return false }
+    if (abs_off > sf.integrity_offset) or (blen > (sf.integrity_offset - abs_off)) { return false }
+    tdig_off = (sf.integrity_offset + 32) + (idx * 32)
+    if (tdig_off < sf.integrity_offset) or ((tdig_off > len(sf.buf)) or (32 > (len(sf.buf) - tdig_off))) { return false }
+    blake3_stream_reset(b3)
+    if blake3_stream_update(b3, sf.buf, abs_off, blen) != blen { return false }
+    if blake3_stream_final_into(b3, got32, 0) != 32 { return false }
+    diff = 0
+    for k in 0..32 {
+        diff = diff | (bytes_get(got32, k) ^ bytes_get(sf.buf, tdig_off + k))
+    }
+    return diff == 0
+}
+
+# Streaming BLAKE3 per-tensor integrity check (0 `bytes_view`, 0 heap copy of tensor weights!).
+fn infer_quant_verify_tensor_stream(sf: SparowFile, idx: int) bool {
+    b3 = blake3_stream_new()
+    got = bytes_zeroed(32)
+    return _iq_verify_tensor_with_stream(sf, idx, b3, got)
+}
+
+# Cryptographic 32-byte session binding tag: BLAKE3("SPAR-KV-BIND-V2\0" || pk1952 || content_hash32).
+# Binds `kv_buf` to BOTH the exact `.sparow` cartridge AND the exact ML-DSA-65 public key!
+fn infer_quant_cabi_session_tag(pk1952: bytes, chash32: bytes, out32: bytes) bool {
+    if ((len(pk1952) != 1952) or (len(chash32) != 32)) or (len(out32) < 32) { return false }
+    b3 = blake3_stream_new()
+    dom = str_to_bytes("SPAR-KV-BIND-V2")
+    if blake3_stream_update(b3, dom, 0, len(dom)) != len(dom) { return false }
+    z1 = bytes_zeroed(1)
+    if blake3_stream_update(b3, z1, 0, 1) != 1 { return false }
+    if blake3_stream_update(b3, pk1952, 0, 1952) != 1952 { return false }
+    if blake3_stream_update(b3, chash32, 0, 32) != 32 { return false }
+    return blake3_stream_final_into(b3, out32, 0) == 32
+}
+
+# Pure 2D folded shape helpers reading TensorDesc directly (avoids `tensor_rows`/`tensor_cols`
+# builtin-name prescan collision in `--shared` C-ABI builds!).
+pure fn _iq_desc_rows(sf: SparowFile, idx: int) int {
+    if (not sf.valid) or ((idx < 0) or (idx >= sf.tensor_count)) { return 0 }
+    p = sf.tensor_dir_offset + (idx * 64)
+    if (p < 0) or ((p + 24) > len(sf.buf)) { return 0 }
+    ndim = bytes_get(sf.buf, p + 7)
+    s0 = _iq_le32(sf.buf, p + 8)
+    s1 = _iq_le32(sf.buf, p + 12)
+    s2 = _iq_le32(sf.buf, p + 16)
+    s3 = _iq_le32(sf.buf, p + 20)
+    if (ndim < 1) or ((ndim > 4) or (s0 <= 0)) { return 0 }
+    if ndim == 1 {
+        if ((s1 != 1) or (s2 != 1)) or (s3 != 1) { return 0 }
+        return 1
+    }
+    if ndim == 2 {
+        if (s1 <= 0) or ((s2 != 1) or (s3 != 1)) { return 0 }
+        return s0
+    }
+    max_i64 = 9223372036854775807
+    if ndim == 3 {
+        if ((s1 <= 0) or (s2 <= 0)) or ((s3 != 1) or (s0 > (max_i64 / s1))) { return 0 }
+        return s0 * s1
+    }
+    if ((s1 <= 0) or (s2 <= 0)) or ((s3 <= 0) or (s0 > (max_i64 / s1))) { return 0 }
+    r01 = s0 * s1
+    if r01 > (max_i64 / s2) { return 0 }
+    return r01 * s2
+}
+
+pure fn _iq_desc_cols(sf: SparowFile, idx: int) int {
+    if (not sf.valid) or ((idx < 0) or (idx >= sf.tensor_count)) { return 0 }
+    p = sf.tensor_dir_offset + (idx * 64)
+    if (p < 0) or ((p + 24) > len(sf.buf)) { return 0 }
+    ndim = bytes_get(sf.buf, p + 7)
+    s0 = _iq_le32(sf.buf, p + 8)
+    s1 = _iq_le32(sf.buf, p + 12)
+    s2 = _iq_le32(sf.buf, p + 16)
+    s3 = _iq_le32(sf.buf, p + 20)
+    if (ndim < 1) or ((ndim > 4) or (s0 <= 0)) { return 0 }
+    if ndim == 1 {
+        if ((s1 != 1) or (s2 != 1)) or (s3 != 1) { return 0 }
+        return s0
+    }
+    if ndim == 2 {
+        if (s1 <= 0) or ((s2 != 1) or (s3 != 1)) { return 0 }
+        return s1
+    }
+    if ndim == 3 {
+        if ((s1 <= 0) or (s2 <= 0)) or (s3 != 1) { return 0 }
+        return s2
+    }
+    if ((s1 <= 0) or (s2 <= 0)) or (s3 <= 0) { return 0 }
+    return s3
+}
+
+# Unconditional TensorDesc shape, dtype, alignment, and exact byte-length check for C-ABI.
+pure fn _iq_check_desc_exact(sf: SparowFile, idx: int, want_rows: int, want_cols: int, require_f32: bool) int {
+    if (_iq_desc_rows(sf, idx) != want_rows) or (_iq_desc_cols(sf, idx) != want_cols) { return -3 }
+    dt = sf.tensor_dtype(idx)
+    if require_f32 {
+        if dt != SPAROW_DTYPE_F32() { return -4 }
+    } else {
+        if (not _iq_dtype_supported(dt)) or (not _iq_dtype_aligned(dt, want_cols)) { return -4 }
+    }
+    exp_b = sparow_tensor_expected_bytes(dt, want_rows, want_cols)
+    if (exp_b <= 0) or (sf.tensor_byte_length(idx) != exp_b) { return -3 }
+    return 0
+}
+
+# Validate ALL standard transformer tensors UNCONDITIONALLY (shapes, dtypes, exact byte lengths,
+# rope/norm hyperparams, all-or-none QK-Norm) and when `verify_digests == true` also verify
+# EVERY tensor's BLAKE3 digest (0..sf.tensor_count, including custom tensors!) & finiteness.
+# Writes `[num_layers, hidden_dim, vocab_size, primary_dtype, kv_slots, num_heads, num_kv_heads, head_dim, ffn_dim]`
+# into `out_info` (len >= 9). Returns 0 on success or negative error code.
+fn infer_quant_inspect_cabi(sf: SparowFile, verify_digests: bool, out_info: [int]) int {
+    if (not sf.valid) or (len(out_info) < 9) { return -2 }
+    if (((not math_is_finite(sf.rope_theta)) or (sf.rope_theta <= 0.0)) or ((not math_is_finite(sf.rope_scale)) or (sf.rope_scale < 0.0))) or ((not math_is_finite(sf.norm_eps)) or (sf.norm_eps < 0.0)) {
+        return -3
+    }
+    no_exp = SPAROW_NO_EXPERT()
+    i_emb = sf.find_tensor(-1, SPAROW_ROLE_TOKEN_EMB(), no_exp)
+    i_fn = sf.find_tensor(-1, SPAROW_ROLE_FINAL_NORM(), no_exp)
+    i_lm = sf.find_tensor(-1, SPAROW_ROLE_LM_HEAD(), no_exp)
+    if (i_emb < 0) or (i_fn < 0) { return -3 }
+    nl = sf.num_layers
+    if (nl <= 0) or (nl > 128) { return -3 }
+    vs = sf.vocab_size
+    if vs <= 0 { vs = _iq_desc_rows(sf, i_emb) }
+    hdim = sf.hidden_dim
+    if hdim <= 0 { hdim = _iq_desc_cols(sf, i_emb) }
+    nh = sf.num_heads
+    nkvh = sf.num_kv_heads
+    hd = sf.head_dim
+    if ((vs <= 0) or (vs > 262144)) or ((hdim <= 0) or (hdim > 4096)) { return -3 }
+    if ((nh <= 0) or (nh > 256)) or (((nkvh <= 0) or (nkvh > 256)) or ((hd < 2) or (hd > 512))) { return -3 }
+    if ((nh % nkvh) != 0) or ((hd & 1) != 0) { return -3 }
+    max_i64 = 9223372036854775807
+    if ((vs > (max_i64 / hdim)) or (nh > (max_i64 / hd))) or (nkvh > (max_i64 / hd)) { return -3 }
+    q_dim = nh * hd
+    kv_dim = nkvh * hd
+    if (q_dim > (max_i64 / hdim)) or (kv_dim > (max_i64 / hdim)) { return -3 }
+
+    rc_e = _iq_check_desc_exact(sf, i_emb, vs, hdim, true)
+    if rc_e != 0 { return rc_e }
+    rc_fn = _iq_check_desc_exact(sf, i_fn, 1, hdim, true)
+    if rc_fn != 0 { return rc_fn }
+    if i_lm >= 0 {
+        rc_lm = _iq_check_desc_exact(sf, i_lm, vs, hdim, false)
+        if rc_lm != 0 { return rc_lm }
+    }
+
+    b3 = blake3_stream_new()
+    got32 = bytes_zeroed(32)
+    if verify_digests {
+        # Verify EVERY tensor in the cartridge (including custom tensors like __strn_lineage / sparloop_alpha!)
+        for idx in 0..sf.tensor_count {
+            if not _iq_verify_tensor_with_stream(sf, idx, b3, got32) { return -5 }
+        }
+        if not _iq_validate_weight_at(sf.buf, sf.tensor_abs_offset(i_emb), SPAROW_DTYPE_F32(), vs, hdim) { return -6 }
+        if not _iq_validate_weight_at(sf.buf, sf.tensor_abs_offset(i_fn), SPAROW_DTYPE_F32(), 1, hdim) { return -6 }
+        if i_lm >= 0 {
+            if not _iq_validate_weight_at(sf.buf, sf.tensor_abs_offset(i_lm), sf.tensor_dtype(i_lm), vs, hdim) { return -6 }
+        }
+    }
+
+    fdim = sf.ffn_dim
+    prim_dt = SPAROW_DTYPE_F32()
+    saw_qk = 0
+    for li in 0..nl {
+        i_an = sf.find_tensor(li, SPAROW_ROLE_ATTN_NORM(), no_exp)
+        i_q = sf.find_tensor(li, SPAROW_ROLE_ATTN_Q(), no_exp)
+        i_k = sf.find_tensor(li, SPAROW_ROLE_ATTN_K(), no_exp)
+        i_v = sf.find_tensor(li, SPAROW_ROLE_ATTN_V(), no_exp)
+        i_o = sf.find_tensor(li, SPAROW_ROLE_ATTN_O(), no_exp)
+        i_fnl = sf.find_tensor(li, SPAROW_ROLE_FFN_NORM(), no_exp)
+        i_g = sf.find_tensor(li, SPAROW_ROLE_FFN_GATE(), no_exp)
+        i_u = sf.find_tensor(li, SPAROW_ROLE_FFN_UP(), no_exp)
+        i_d = sf.find_tensor(li, SPAROW_ROLE_FFN_DOWN(), no_exp)
+        if (((i_an < 0) or (i_q < 0)) or ((i_k < 0) or (i_v < 0))) or (((i_o < 0) or (i_fnl < 0)) or ((i_g < 0) or ((i_u < 0) or (i_d < 0)))) {
+            return -3
+        }
+        lf = _iq_desc_rows(sf, i_g)
+        if fdim <= 0 { fdim = lf }
+        elif lf != fdim { return -3 }
+        if ((fdim <= 0) or (fdim > 16384)) or (fdim > (max_i64 / hdim)) { return -3 }
+        if li == 0 { prim_dt = sf.tensor_dtype(i_q) }
+
+        # Unconditional shape, dtype, alignment & exact byte-length validation for every layer tensor
+        c0 = _iq_check_desc_exact(sf, i_an, 1, hdim, true)
+        if c0 != 0 { return c0 }
+        c1 = _iq_check_desc_exact(sf, i_fnl, 1, hdim, true)
+        if c1 != 0 { return c1 }
+        c2 = _iq_check_desc_exact(sf, i_q, q_dim, hdim, false)
+        if c2 != 0 { return c2 }
+        c3 = _iq_check_desc_exact(sf, i_k, kv_dim, hdim, false)
+        if c3 != 0 { return c3 }
+        c4 = _iq_check_desc_exact(sf, i_v, kv_dim, hdim, false)
+        if c4 != 0 { return c4 }
+        c5 = _iq_check_desc_exact(sf, i_o, hdim, q_dim, false)
+        if c5 != 0 { return c5 }
+        c6 = _iq_check_desc_exact(sf, i_g, fdim, hdim, false)
+        if c6 != 0 { return c6 }
+        c7 = _iq_check_desc_exact(sf, i_u, fdim, hdim, false)
+        if c7 != 0 { return c7 }
+        c8 = _iq_check_desc_exact(sf, i_d, hdim, fdim, false)
+        if c8 != 0 { return c8 }
+
+        i_qn = sf.find_tensor_by_name("layer_{li}_q_norm")
+        i_kn = sf.find_tensor_by_name("layer_{li}_k_norm")
+        if (i_qn >= 0) and (i_kn >= 0) {
+            cqn = _iq_check_desc_exact(sf, i_qn, 1, hd, true)
+            if cqn != 0 { return cqn }
+            ckn = _iq_check_desc_exact(sf, i_kn, 1, hd, true)
+            if ckn != 0 { return ckn }
+            saw_qk += 1
+        } elif (i_qn >= 0) or (i_kn >= 0) {
+            return -3
+        }
+
+        if verify_digests {
+            if (not _iq_validate_weight_at(sf.buf, sf.tensor_abs_offset(i_an), SPAROW_DTYPE_F32(), 1, hdim)) or (not _iq_validate_weight_at(sf.buf, sf.tensor_abs_offset(i_fnl), SPAROW_DTYPE_F32(), 1, hdim)) {
+                return -6
+            }
+            if ((not _iq_validate_weight_at(sf.buf, sf.tensor_abs_offset(i_q), sf.tensor_dtype(i_q), q_dim, hdim)) or (not _iq_validate_weight_at(sf.buf, sf.tensor_abs_offset(i_k), sf.tensor_dtype(i_k), kv_dim, hdim))) or ((not _iq_validate_weight_at(sf.buf, sf.tensor_abs_offset(i_v), sf.tensor_dtype(i_v), kv_dim, hdim)) or (not _iq_validate_weight_at(sf.buf, sf.tensor_abs_offset(i_o), sf.tensor_dtype(i_o), hdim, q_dim))) {
+                return -6
+            }
+            if ((not _iq_validate_weight_at(sf.buf, sf.tensor_abs_offset(i_g), sf.tensor_dtype(i_g), fdim, hdim)) or (not _iq_validate_weight_at(sf.buf, sf.tensor_abs_offset(i_u), sf.tensor_dtype(i_u), fdim, hdim))) or (not _iq_validate_weight_at(sf.buf, sf.tensor_abs_offset(i_d), sf.tensor_dtype(i_d), hdim, fdim)) {
+                return -6
+            }
+            if (i_qn >= 0) and (i_kn >= 0) {
+                if (not _iq_validate_weight_at(sf.buf, sf.tensor_abs_offset(i_qn), SPAROW_DTYPE_F32(), 1, hd)) or (not _iq_validate_weight_at(sf.buf, sf.tensor_abs_offset(i_kn), SPAROW_DTYPE_F32(), 1, hd)) {
+                    return -6
+                }
+            }
+        }
+    }
+    if (saw_qk != 0) and (saw_qk != nl) { return -3 }
+
+    ints_set(out_info, 0, nl)
+    ints_set(out_info, 1, hdim)
+    ints_set(out_info, 2, vs)
+    ints_set(out_info, 3, prim_dt)
+    ints_set(out_info, 4, nl)
+    ints_set(out_info, 5, nh)
+    ints_set(out_info, 6, nkvh)
+    ints_set(out_info, 7, hd)
+    ints_set(out_info, 8, fdim)
+    return 0
+}
+
+# Flat caller-owned Q8_0 KV session layout for Zero-C C-ABI (0 globals, 0 heap leaks):
+#   0x00..0x03 : magic "SPKV" (0x564B5053)
+#   0x04..0x07 : version = 2
+#   0x08..0x0F : handle_id (> 0)
+#   0x10..0x17 : num_slots
+#   0x18..0x1F : max_seq
+#   0x20..0x27 : num_kv_heads
+#   0x28..0x2F : head_dim
+#   0x30..0x37 : row_bytes
+#   0x38..0x3F : vocab_size
+#   0x40..0x5F : 32B BLAKE3 session binding tag BLAKE3("SPAR-KV-BIND-V2\0" || pk1952 || content_hash)
+#   0x60..     : seq_lens[num_slots] (8B each), then K_data (slots * max_seq * row_bytes),
+#                then V_data (slots * max_seq * row_bytes)
+pure fn infer_quant_cabi_kv_bytes(slots: int, max_seq: int, num_kv_heads: int, head_dim: int) int {
+    if ((slots <= 0) or (slots > 4096)) or ((max_seq <= 0) or ((num_kv_heads <= 0) or (head_dim < 2))) {
+        return -1
+    }
+    max_i64 = 9223372036854775807
+    if num_kv_heads > (max_i64 / head_dim) { return -1 }
+    kv_dim = num_kv_heads * head_dim
+    if max_seq > (268435456 / kv_dim) { return -1 }
+    rb = infer_kv_q8_row_bytes(num_kv_heads, head_dim)
+    if rb <= 0 { return -1 }
+    if max_seq > (max_i64 / rb) { return -1 }
+    slot_b = max_seq * rb
+    if slots > (max_i64 / slot_b) { return -1 }
+    half_b = slots * slot_b
+    if half_b > (max_i64 / 2) { return -1 }
+    hdr_b = 96 + (slots * 8)
+    tot_kv = half_b * 2
+    if hdr_b > (max_i64 - tot_kv) { return -1 }
+    return hdr_b + tot_kv
+}
+
+# Zero-alloc scratch-reusing deterministic matvec helper for C-ABI (`0` heap allocs inside layer loop!).
+pure fn _iq_matvec_det_scratch(
+    w: bytes,
+    w_off: int,
+    dtype: int,
+    x_f32: bytes,
+    rows: int,
+    cols: int,
+    out_f32: bytes,
+    mv_xq8: bytes,
+    mv_xsc: [float],
+    mv_xf64: [float],
+    mv_tmp: [float]
+) int {
+    if ((rows <= 0) or (cols <= 0)) or (w_off < 0) { return -1 }
+    if ((cols > (len(x_f32) >> 2)) or (rows > (len(out_f32) >> 2))) or (len(mv_tmp) < rows) { return -1 }
+    f32_max = 3.4028235677973366e38
+    max_i64 = 9223372036854775807
+    if dtype == SPAROW_DTYPE_F32() {
+        if cols > (max_i64 >> 2) { return -1 }
+        row_bytes = cols << 2
+        if rows > (max_i64 / row_bytes) { return -1 }
+        need_w = rows * row_bytes
+        if (w_off > len(w)) or (need_w > (len(w) - w_off)) { return -1 }
+        for r in 0..rows {
+            v = _iq_dot_f32_exact_f64(w, w_off + (r * row_bytes), x_f32, 0, cols)
+            av = v
+            if av < 0.0 { av = -av }
+            if (not math_is_finite(v)) or (av >= f32_max) { return -1 }
+            mv_tmp[r] = v
+        }
+        for r in 0..rows { _ = ik.infer_f32_set(out_f32, r, mv_tmp[r]) }
+        return 0
+    }
+    if dtype == SPAROW_DTYPE_Q8_0() {
+        if (cols & 31) != 0 { return -1 }
+        nblocks = cols >> 5
+        if (len(mv_xq8) < cols) or (len(mv_xsc) < nblocks) { return -1 }
+        for b in 0..nblocks {
+            base = b << 5
+            amax = 0.0
+            for i in 0..32 {
+                v = _iq_f32_at(x_f32, (base + i) << 2)
+                if not math_is_finite(v) { return -1 }
+                av = v
+                if av < 0.0 { av = -av }
+                if av > amax { amax = av }
+            }
+            sc = amax / 127.0
+            inv = 0.0
+            if amax > 0.0 { inv = 127.0 / amax }
+            if ((amax == 0.0) or (sc == 0.0)) or (not math_is_finite(inv)) {
+                mv_xsc[b] = 0.0
+                for i in 0..32 { bytes_set(mv_xq8, base + i, 0) }
+            } else {
+                mv_xsc[b] = sc
+                for i in 0..32 {
+                    qi = _iq_round_clamp(_iq_f32_at(x_f32, (base + i) << 2) * inv, -127, 127)
+                    bytes_set(mv_xq8, base + i, qi & 255)
+                }
+            }
+        }
+        if ik.infer_matvec_q8_0_into(w, w_off, mv_xq8, mv_xsc, rows, cols, mv_tmp) != 0 { return -1 }
+        for r in 0..rows {
+            tr = mv_tmp[r]
+            atr = tr
+            if atr < 0.0 { atr = -atr }
+            if (not math_is_finite(tr)) or (atr >= f32_max) { return -1 }
+        }
+        for r in 0..rows { _ = ik.infer_f32_set(out_f32, r, mv_tmp[r]) }
+        return 0
+    }
+    if dtype == SPAROW_DTYPE_Q4_K() {
+        if ((cols & 255) != 0) or (len(mv_xf64) < cols) { return -1 }
+        for c in 0..cols {
+            xc = _iq_f32_at(x_f32, c << 2)
+            if not math_is_finite(xc) { return -1 }
+            mv_xf64[c] = xc
+        }
+        if ik.infer_matvec_q4_k_into(w, w_off, mv_xf64, rows, cols, mv_tmp) != 0 { return -1 }
+        for r in 0..rows {
+            tr = mv_tmp[r]
+            atr = tr
+            if atr < 0.0 { atr = -atr }
+            if (not math_is_finite(tr)) or (atr >= f32_max) { return -1 }
+        }
+        for r in 0..rows { _ = ik.infer_f32_set(out_f32, r, mv_tmp[r]) }
+        return 0
+    }
+    return -1
+}
+
+pure fn _iq_apply_qk_norm_scratch(
+    vec_f32: bytes,
+    w_f32: bytes,
+    num_heads: int,
+    head_dim: int,
+    eps: float,
+    h_in: bytes,
+    h_out: bytes
+) int {
+    if ((num_heads <= 0) or (head_dim < 2)) or ((not math_is_finite(eps)) or (eps < 0.0)) { return -1 }
+    max_i64 = 9223372036854775807
+    if (num_heads > (max_i64 / head_dim)) or (head_dim > (max_i64 >> 2)) { return -1 }
+    tot = num_heads * head_dim
+    row_b = head_dim << 2
+    if ((tot > (len(vec_f32) >> 2)) or (head_dim > (len(w_f32) >> 2))) or ((len(h_in) < row_b) or (len(h_out) < row_b)) {
+        return -1
+    }
+    for h in 0..num_heads {
+        base_b = (h * head_dim) << 2
+        for b in 0..row_b { bytes_set(h_in, b, bytes_get(vec_f32, base_b + b)) }
+        if _iq_rmsnorm_f32_cabi(h_in, w_f32, head_dim, eps, h_out) != 0 { return -1 }
+        for b in 0..row_b { bytes_set(vec_f32, base_b + b, bytes_get(h_out, b)) }
+    }
+    return 0
+}
+
+pure fn _iq_copy_bytes_into(dst: bytes, src: bytes, src_off: int, n_bytes: int) bool {
+    if ((n_bytes < 0) or (src_off < 0)) or ((n_bytes > len(dst)) or ((src_off > len(src)) or (n_bytes > (len(src) - src_off)))) {
+        return false
+    }
+    for i in 0..n_bytes {
+        bytes_set(dst, i, bytes_get(src, src_off + i))
+    }
+    return true
+}
+
+# Zero-copy, zero-per-layer-alloc, ML-DSA-65-authenticated deterministic forward token directly
+# against immutable `sf.buf` + flat `kv_buf`!
+# Verifies FIPS 204 ML-DSA-65 signature + session binding tag + exact `rb` + `pos <= cur_sl` +
+# per-tensor streaming BLAKE3 digests on every call (zero global state, 100% thread-safe,
+# atomic rollback of `kv_buf` on error!).
+fn infer_quant_cabi_forward_token(
+    sf: SparowFile,
+    pk1952: bytes,
+    kv_buf: bytes,
+    token_id: int,
+    pos: int,
+    out_logits_f32: bytes
+) int {
+    if ((not sf.valid) or (len(pk1952) != 1952)) or (len(kv_buf) < 96) { return -2 }
+    if (_iq_le32(kv_buf, 0) != 0x564B5053) or (_iq_le32(kv_buf, 4) != 2) { return -7 }
+    if _iq_le64(kv_buf, 8) <= 0 { return -7 }
+
+    slots = _iq_le64(kv_buf, 16)
+    max_seq = _iq_le64(kv_buf, 24)
+    nkvh = _iq_le64(kv_buf, 32)
+    hd = _iq_le64(kv_buf, 40)
+    rb = _iq_le64(kv_buf, 48)
+    kv_vs = _iq_le64(kv_buf, 56)
+
+    exp_rb = infer_kv_q8_row_bytes(nkvh, hd)
+    if (exp_rb <= 0) or (rb != exp_rb) { return -7 }
+    need_kv_buf = infer_quant_cabi_kv_bytes(slots, max_seq, nkvh, hd)
+    if (need_kv_buf <= 0) or (len(kv_buf) < need_kv_buf) { return -7 }
+    if (pos < 0) or (pos >= max_seq) { return -8 }
+
+    # Unforgeable stateless ML-DSA-65 signature + header BLAKE3 verification on every step!
+    if not sf.verify_mldsa65(pk1952) { return -5 }
+
+    # Verify constant-time session binding tag BLAKE3("SPAR-KV-BIND-V2\0" || pk1952 || content_hash)
+    chash = sf.content_hash()
+    if len(chash) != 32 { return -5 }
+    exp_tag = bytes_zeroed(32)
+    if not infer_quant_cabi_session_tag(pk1952, chash, exp_tag) { return -5 }
+    diff_b = 0
+    for k in 0..32 {
+        diff_b = diff_b | (bytes_get(exp_tag, k) ^ bytes_get(kv_buf, 64 + k))
+    }
+    if diff_b != 0 { return -9 }
+
+    info = ints_new(9)
+    irc = infer_quant_inspect_cabi(sf, false, info)
+    if irc != 0 { return irc }
+    nl = info[0]
+    hdim = info[1]
+    vs = info[2]
+    nh = info[5]
+    fdim = info[8]
+    if (((nl != slots) or (nkvh != info[6])) or ((hd != info[7]) or (vs != kv_vs))) { return -9 }
+    if (token_id < 0) or (token_id >= vs) { return -8 }
+    if (len(out_logits_f32) >> 2) < vs { return -10 }
+
+    # Enforce sequential KV progression (reject position gaps fail-closed!)
+    for si in 0..slots {
+        cur_s = _iq_le64(kv_buf, 96 + (si * 8))
+        if (cur_s < 0) or ((cur_s > max_seq) or (pos > cur_s)) { return -8 }
+    }
+
+    l_theta = sf.rope_theta
+    l_scale = sf.rope_scale
+    if l_scale == 0.0 { l_scale = 1.0 }
+    l_eps = sf.norm_eps
+    if (((not math_is_finite(l_theta)) or (l_theta <= 0.0)) or ((not math_is_finite(l_scale)) or (l_scale <= 0.0))) or ((not math_is_finite(l_eps)) or (l_eps < 0.0)) {
+        return -3
+    }
+    neox_r = (sf.act_norm_flags & 1) != 0
+    no_exp = SPAROW_NO_EXPERT()
+    i_emb = sf.find_tensor(-1, SPAROW_ROLE_TOKEN_EMB(), no_exp)
+    i_fn = sf.find_tensor(-1, SPAROW_ROLE_FINAL_NORM(), no_exp)
+    i_lm = sf.find_tensor(-1, SPAROW_ROLE_LM_HEAD(), no_exp)
+
+    b3 = blake3_stream_new()
+    got32 = bytes_zeroed(32)
+    if (not _iq_verify_tensor_with_stream(sf, i_emb, b3, got32)) or (not _iq_verify_tensor_with_stream(sf, i_fn, b3, got32)) {
+        return -5
+    }
+    hdim_b = hdim << 2
+    hd_b = hd << 2
+    emb_base = sf.tensor_abs_offset(i_emb) + ((token_id * hdim) << 2)
+    h = bytes_zeroed(hdim_b)
+    if not _iq_copy_bytes_into(h, sf.buf, emb_base, hdim_b) { return -3 }
+    if not _iq_all_f32_finite_at(h, 0, hdim) { return -6 }
+
+    hb = (hd + 31) >> 5
+    slot_b = max_seq * rb
+    k_region_off = 96 + (slots * 8)
+    v_region_off = k_region_off + (slots * slot_b)
+
+    # Pre-check total scratch workspace fits well inside C-ABI arena (<= 32 MiB)
+    q_dim = nh * hd
+    kv_dim = nkvh * hd
+    max_in = hdim
+    if q_dim > max_in { max_in = q_dim }
+    if fdim > max_in { max_in = fdim }
+    max_out = vs
+    if hdim > max_out { max_out = hdim }
+    if q_dim > max_out { max_out = q_dim }
+    if kv_dim > max_out { max_out = kv_dim }
+    if fdim > max_out { max_out = fdim }
+    est_ws = ((max_in * 10) + (max_out * 12)) + ((slots * rb) * 2)
+    if est_ws > 33554432 { return -3 }
+
+    # Atomic snapshot of affected pos slice across all slots in kv_buf
+    old_lens = ints_new(slots)
+    snap_k: [bytes] = seq_new(slots)
+    snap_v: [bytes] = seq_new(slots)
+    pos_rel = pos * rb
+    for si in 0..slots {
+        ints_set(old_lens, si, _iq_le64(kv_buf, 96 + (si * 8)))
+        ko = (k_region_off + (si * slot_b)) + pos_rel
+        vo = (v_region_off + (si * slot_b)) + pos_rel
+        push(snap_k, bytes_slice(kv_buf, ko, ko + rb))
+        push(snap_v, bytes_slice(kv_buf, vo, vo + rb))
+    }
+
+    # Hoist ALL per-layer scratch buffers ONCE outside `for li in 0..nl` (0 heap allocs per layer!)
+    h_norm = ik.infer_f32_zeros(hdim)
+    f_norm = ik.infer_f32_zeros(hdim)
+    q = ik.infer_f32_zeros(q_dim)
+    k = ik.infer_f32_zeros(kv_dim)
+    v = ik.infer_f32_zeros(kv_dim)
+    attn_out = ik.infer_f32_zeros(q_dim)
+    o_proj = ik.infer_f32_zeros(hdim)
+    gate = ik.infer_f32_zeros(fdim)
+    up = ik.infer_f32_zeros(fdim)
+    swiglu = ik.infer_f32_zeros(fdim)
+    down = ik.infer_f32_zeros(hdim)
+    norm_b = bytes_zeroed(hdim_b)
+    qn_b = bytes_zeroed(hd_b)
+    kn_b = bytes_zeroed(hd_b)
+    qk_h_in = bytes_zeroed(hd_b)
+    qk_h_out = bytes_zeroed(hd_b)
+    mv_xq8 = bytes_zeroed(((max_in + 31) >> 5) << 5)
+    mv_xsc = ik.infer_zeros_f64((max_in + 31) >> 5)
+    mv_xf64 = ik.infer_zeros_f64(max_in)
+    mv_tmp = ik.infer_zeros_f64(max_out)
+    att_q_q8 = bytes_zeroed(hb << 5)
+    att_q_sc = ik.infer_zeros_f64(hb)
+    att_acc_h = ik.infer_zeros_f64(hd)
+    att_out_stage = ik.infer_zeros_f64(q_dim)
+    stage_logits = ik.infer_f32_zeros(vs)
+
+    err = 0
+    for li in 0..nl {
+        i_an = sf.find_tensor(li, SPAROW_ROLE_ATTN_NORM(), no_exp)
+        i_q = sf.find_tensor(li, SPAROW_ROLE_ATTN_Q(), no_exp)
+        i_k = sf.find_tensor(li, SPAROW_ROLE_ATTN_K(), no_exp)
+        i_v = sf.find_tensor(li, SPAROW_ROLE_ATTN_V(), no_exp)
+        i_o = sf.find_tensor(li, SPAROW_ROLE_ATTN_O(), no_exp)
+        i_fnl = sf.find_tensor(li, SPAROW_ROLE_FFN_NORM(), no_exp)
+        i_g = sf.find_tensor(li, SPAROW_ROLE_FFN_GATE(), no_exp)
+        i_u = sf.find_tensor(li, SPAROW_ROLE_FFN_UP(), no_exp)
+        i_d = sf.find_tensor(li, SPAROW_ROLE_FFN_DOWN(), no_exp)
+        if (((not _iq_verify_tensor_with_stream(sf, i_an, b3, got32)) or (not _iq_verify_tensor_with_stream(sf, i_q, b3, got32))) or ((not _iq_verify_tensor_with_stream(sf, i_k, b3, got32)) or (not _iq_verify_tensor_with_stream(sf, i_v, b3, got32)))) or (((not _iq_verify_tensor_with_stream(sf, i_o, b3, got32)) or (not _iq_verify_tensor_with_stream(sf, i_fnl, b3, got32))) or ((not _iq_verify_tensor_with_stream(sf, i_g, b3, got32)) or ((not _iq_verify_tensor_with_stream(sf, i_u, b3, got32)) or (not _iq_verify_tensor_with_stream(sf, i_d, b3, got32))))) {
+            err = -5
+            break
+        }
+        if not _iq_copy_bytes_into(norm_b, sf.buf, sf.tensor_abs_offset(i_an), hdim_b) {
+            err = -3
+            break
+        }
+        if _iq_rmsnorm_f32_cabi(h, norm_b, hdim, l_eps, h_norm) != 0 {
+            err = -11
+            break
+        }
+        if _iq_matvec_det_scratch(sf.buf, sf.tensor_abs_offset(i_q), sf.tensor_dtype(i_q), h_norm, q_dim, hdim, q, mv_xq8, mv_xsc, mv_xf64, mv_tmp) != 0 {
+            err = -11
+            break
+        }
+        if _iq_matvec_det_scratch(sf.buf, sf.tensor_abs_offset(i_k), sf.tensor_dtype(i_k), h_norm, kv_dim, hdim, k, mv_xq8, mv_xsc, mv_xf64, mv_tmp) != 0 {
+            err = -11
+            break
+        }
+        if _iq_matvec_det_scratch(sf.buf, sf.tensor_abs_offset(i_v), sf.tensor_dtype(i_v), h_norm, kv_dim, hdim, v, mv_xq8, mv_xsc, mv_xf64, mv_tmp) != 0 {
+            err = -11
+            break
+        }
+        i_qn = sf.find_tensor_by_name("layer_{li}_q_norm")
+        i_kn = sf.find_tensor_by_name("layer_{li}_k_norm")
+        if (i_qn >= 0) and (i_kn >= 0) {
+            if (not _iq_verify_tensor_with_stream(sf, i_qn, b3, got32)) or (not _iq_verify_tensor_with_stream(sf, i_kn, b3, got32)) {
+                err = -5
+                break
+            }
+            if (not _iq_copy_bytes_into(qn_b, sf.buf, sf.tensor_abs_offset(i_qn), hd_b)) or (not _iq_copy_bytes_into(kn_b, sf.buf, sf.tensor_abs_offset(i_kn), hd_b)) {
+                err = -3
+                break
+            }
+            if (_iq_apply_qk_norm_scratch(q, qn_b, nh, hd, l_eps, qk_h_in, qk_h_out) != 0) or (_iq_apply_qk_norm_scratch(k, kn_b, nkvh, hd, l_eps, qk_h_in, qk_h_out) != 0) {
+                err = -11
+                break
+            }
+        }
+        if (_iq_rope_f32_cabi(q, pos, nh, hd, hd, l_theta, l_scale, neox_r) != 0) or (_iq_rope_f32_cabi(k, pos, nkvh, hd, hd, l_theta, l_scale, neox_r) != 0) {
+            err = -11
+            break
+        }
+        k_sbase = k_region_off + (li * slot_b)
+        v_sbase = v_region_off + (li * slot_b)
+        if not _iq_kv_q8_store_at(kv_buf, k_sbase, kv_buf, v_sbase, max_seq, nkvh, hd, hb, rb, pos, k, v) {
+            err = -11
+            break
+        }
+        cur_sl = _iq_le64(kv_buf, 96 + (li * 8))
+        if (pos + 1) > cur_sl {
+            _iq_put_le64(kv_buf, 96 + (li * 8), pos + 1)
+        }
+        if _iq_flash_attn_q8_scratch(q, kv_buf, k_sbase, kv_buf, v_sbase, pos + 1, nh, nkvh, hd, hb, rb, 0, 0.0, attn_out, att_q_q8, att_q_sc, att_acc_h, att_out_stage) != 0 {
+            err = -11
+            break
+        }
+        if _iq_matvec_det_scratch(sf.buf, sf.tensor_abs_offset(i_o), sf.tensor_dtype(i_o), attn_out, hdim, q_dim, o_proj, mv_xq8, mv_xsc, mv_xf64, mv_tmp) != 0 {
+            err = -11
+            break
+        }
+        _ = bytes_axpy_f32(h, 0, o_proj, 0, 1.0, hdim)
+        if not _iq_all_f32_finite_at(h, 0, hdim) {
+            err = -11
+            break
+        }
+        if not _iq_copy_bytes_into(norm_b, sf.buf, sf.tensor_abs_offset(i_fnl), hdim_b) {
+            err = -3
+            break
+        }
+        if _iq_rmsnorm_f32_cabi(h, norm_b, hdim, l_eps, f_norm) != 0 {
+            err = -11
+            break
+        }
+        if _iq_matvec_det_scratch(sf.buf, sf.tensor_abs_offset(i_g), sf.tensor_dtype(i_g), f_norm, fdim, hdim, gate, mv_xq8, mv_xsc, mv_xf64, mv_tmp) != 0 {
+            err = -11
+            break
+        }
+        if _iq_matvec_det_scratch(sf.buf, sf.tensor_abs_offset(i_u), sf.tensor_dtype(i_u), f_norm, fdim, hdim, up, mv_xq8, mv_xsc, mv_xf64, mv_tmp) != 0 {
+            err = -11
+            break
+        }
+        if _iq_swiglu_f32_cabi(gate, up, fdim, swiglu) != 0 {
+            err = -11
+            break
+        }
+        if _iq_matvec_det_scratch(sf.buf, sf.tensor_abs_offset(i_d), sf.tensor_dtype(i_d), swiglu, hdim, fdim, down, mv_xq8, mv_xsc, mv_xf64, mv_tmp) != 0 {
+            err = -11
+            break
+        }
+        _ = bytes_axpy_f32(h, 0, down, 0, 1.0, hdim)
+        if not _iq_all_f32_finite_at(h, 0, hdim) {
+            err = -11
+            break
+        }
+    }
+
+    if err == 0 {
+        if not _iq_copy_bytes_into(norm_b, sf.buf, sf.tensor_abs_offset(i_fn), hdim_b) {
+            err = -3
+        } elif _iq_rmsnorm_f32_cabi(h, norm_b, hdim, l_eps, h_norm) != 0 {
+            err = -11
+        }
+    }
+    if err == 0 {
+        lm_idx = i_emb
+        if i_lm >= 0 {
+            if not _iq_verify_tensor_with_stream(sf, i_lm, b3, got32) {
+                err = -5
+            } else {
+                lm_idx = i_lm
+            }
+        }
+        if err == 0 {
+            if _iq_matvec_det_scratch(sf.buf, sf.tensor_abs_offset(lm_idx), sf.tensor_dtype(lm_idx), h_norm, vs, hdim, stage_logits, mv_xq8, mv_xsc, mv_xf64, mv_tmp) != 0 {
+                err = -11
+            } else {
+                out_b = vs << 2
+                for bi in 0..out_b {
+                    bytes_set(out_logits_f32, bi, bytes_get(stage_logits, bi))
+                }
+            }
+        }
+    }
+
+    if err != 0 {
+        for si in 0..slots {
+            _iq_put_le64(kv_buf, 96 + (si * 8), old_lens[si])
+            ko = (k_region_off + (si * slot_b)) + pos_rel
+            vo = (v_region_off + (si * slot_b)) + pos_rel
+            sk = snap_k[si]
+            sv = snap_v[si]
+            for bi in 0..rb {
+                bytes_set(kv_buf, ko + bi, bytes_get(sk, bi))
+                bytes_set(kv_buf, vo + bi, bytes_get(sv, bi))
+            }
+        }
+        return err
+    }
+    return 0
+}

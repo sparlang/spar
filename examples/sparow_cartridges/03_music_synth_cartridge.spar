@@ -1,0 +1,251 @@
+# SparLang `.sparow` Fun Showcase #3: Generative Lo-Fi & Cyberpunk `.wav` Synth Cartridges
+# Demonstrates:
+#   - ONE zero-C audio synth binary (0 FFmpeg, 0 PortAudio, 0 libc!) + TWO swappable `.sparow` music cartridges:
+#       1. `lofi_jazz.sparow`      (warm sine+harmonic Rhodes chords, 84 BPM, D-minor pentatonic scale lock)
+#       2. `cyberpunk_arp.sparow`  (punchy saw+sub arpeggio, 132 BPM, A-minor harmonic scale lock)
+#   - Neural transition weights (8x8 note affinity matrix) + `"SCNT"` BPM/waveform contract
+#     + `"SDFA"` harmonic scale-lock grammar guaranteeing ZERO sour notes!
+#   - Synthesizes REAL playable 44.1 kHz 16-bit PCM `.wav` audio files directly to `/tmp/*.wav`!
+#
+# Run with: `./bin/spar run --sandbox examples/sparow_cartridges/03_music_synth_cartridge.spar`
+
+allow stdout
+allow alloc
+allow env
+allow fs.read
+allow fs.write
+
+use std/math
+use std/crypto allow alloc
+use std/sparow allow fs.read, fs.write, alloc
+
+fn demo_tmp_path(name: str) str {
+    dir = env_get("TEMP") or ""
+    if len(dir) == 0 { dir = env_get("TMPDIR") or "" }
+    if len(dir) == 0 { dir = "/tmp" }
+    last = str_byte(dir, len(dir) - 1)
+    if last == 47 or last == 92 { return "{dir}{name}" }
+    return "{dir}/{name}"
+}
+
+pure fn push_u16_le(b: bytes, v: int) {
+    bytes_push(b, v & 255)
+    bytes_push(b, (v >> 8) & 255)
+}
+
+pure fn push_u32_le(b: bytes, v: int) {
+    bytes_push(b, v & 255)
+    bytes_push(b, (v >> 8) & 255)
+    bytes_push(b, (v >> 16) & 255)
+    bytes_push(b, (v >> 24) & 255)
+}
+
+pure fn push_ascii(b: bytes, s: str) {
+    for i in 0..len(s) { bytes_push(b, str_byte(s, i)) }
+}
+
+pure fn note_freq_hz(style_id: int, note_idx: int) float {
+    if style_id == 1 {
+        # Warm D-minor 9 / pentatonic frequencies (Hz)
+        if note_idx == 0 { return 293.66 }  # D4
+        if note_idx == 1 { return 349.23 }  # F4
+        if note_idx == 2 { return 392.00 }  # G4
+        if note_idx == 3 { return 440.00 }  # A4
+        if note_idx == 4 { return 523.25 }  # C5
+        if note_idx == 5 { return 587.33 }  # D5
+        if note_idx == 6 { return 659.25 }  # E5
+        return 698.46                       # F5
+    }
+    # Punchy A-minor / cyberpunk synthwave frequencies (Hz)
+    if note_idx == 0 { return 220.00 }      # A3
+    if note_idx == 1 { return 261.63 }      # C4
+    if note_idx == 2 { return 329.63 }      # E4
+    if note_idx == 3 { return 349.23 }      # F4
+    if note_idx == 4 { return 415.30 }      # G#4
+    if note_idx == 5 { return 440.00 }      # A4
+    if note_idx == 6 { return 523.25 }      # C5
+    return 659.25                           # E5
+}
+
+fn pack_music_cartridge(out_path: str, pk: bytes, sk: bytes, style_id: int, bpm: int, wave_kind: int, allowed_mask: int, w_trans: Tensor) int {
+    # Vocab: 8 scale degrees (0..7) + token 8 = "SOUR_OUT_OF_KEY" (mathematically blocked by SDFA!)
+    vocab: [str] = ["N0", "N1", "N2", "N3", "N4", "N5", "N6", "N7", "SOUR_OUT_OF_KEY"]
+    w = sparow_writer_new(SPAROW_KIND_BASE(), SPAROW_ARCH_POLICY_MLP(), 4096)
+    w.set_dims(len(vocab), 8, 8, 16)
+    w.set_layers(1, 1, 1, 8)
+    w.set_rope_norm(10000.0, 0.00001, 1.0)
+    w.set_tokenizer(1, vocab, 0, 7)
+    w.set_domain(SPAROW_DOMAIN_GENERIC(), SPAROW_DFLAG_FAIL_CLOSED() | (SPAROW_DFLAG_HAS_DFA() | SPAROW_DFLAG_HAS_CONTRACT()))
+
+    # Embed F32 8x8 neural note-transition weights
+    _ = w.add_tensor(0, SPAROW_ROLE_ATTN_Q(), SPAROW_NO_EXPERT(), SPAROW_DTYPE_F32(), w_trans)
+
+    # Embed `"SCNT"` synth contract: [style_id, bpm, wave_kind (0=warm_sine_rhodes, 1=cyberpunk_saw)]
+    cpay = bytes_new(4)
+    bytes_push(cpay, style_id & 255)
+    bytes_push(cpay, bpm & 255)
+    bytes_push(cpay, wave_kind & 255)
+    scnt = sparow_build_contract(SPAROW_DOMAIN_GENERIC(), 1, 65536, cpay) catch _e { bytes_new(0) }
+    w.set_contract(scnt)
+
+    # Embed `"SDFA"` scale-lock grammar: strictly masks out token 8 (SOUR_OUT_OF_KEY) & disallowed scale degrees!
+    masks = ints_new(1)
+    ints_set(masks, 0, allowed_mask & 255)
+    sdfa = sparow_build_dfa_masks(1, 9, 0, masks) catch _e { bytes_new(0) }
+    w.set_dfa(sdfa)
+
+    rnd0 = bytes_zeroed(32)
+    packed = sparow_sign_mldsa65(w, sk, pk, rnd0) catch _e { bytes_new(0) }
+    n = sparow_pack_file(out_path, packed) catch _e { 0 }
+    return n
+}
+
+# Pure Zero-C Audio Synthesizer: loads ANY signed `.sparow` music cartridge & renders a playable 16-bit 44.1 kHz WAV!
+fn render_cartridge_wav(cart_path: str, wav_path: str, pk: bytes) int {
+    mapped = mmap_readonly(cart_path)
+    sf = sparow_open_bytes(mapped)
+    if (not sf.valid) or (not sf.verify_mldsa65(pk)) or (not sf.verify_all_tensors()) {
+        print("  [REJECTED] Music cartridge failed ML-DSA-65 verification: {cart_path}")
+        return -1
+    }
+
+    cb = sf.contract_bytes()
+    if len(cb) < 27 {
+        print("  [REJECTED] Invalid synth contract length: {cart_path}")
+        return -1
+    }
+    style_id = bytes_get(cb, 24)
+    bpm = bytes_get(cb, 25)
+    wave_kind = bytes_get(cb, 26)
+    if bpm < 60 { bpm = 90 }
+    sour_blocked = not sf.dfa_allows(0, 8)
+
+    w_tr = sf.read_tensor_f64(0)
+    # Generate 16-step melody strictly constrained by the embedded SDFA scale lock
+    notes = ints_new(16)
+    cur = 0
+    for step in 0..16 {
+        ints_set(notes, step, cur)
+        best_nxt = 0
+        best_s = -1000000.0
+        for cand in 0..8 {
+            if sf.dfa_allows(0, cand) {
+                # Blend learned transition weight with deterministic rhythmic accent
+                sc = tensor_get(w_tr, cur, cand) + ((((step * 3) + cand) % 5) as float) * 0.12
+                if cand == cur { sc = sc - 0.35 }
+                if sc > best_s {
+                    best_s = sc
+                    best_nxt = cand
+                }
+            }
+        }
+        cur = best_nxt
+    }
+
+    # Synthesize 44,100 Hz 16-bit mono PCM WAV (16 eighth-notes)
+    sr = 44100
+    step_samples = (sr * 30) / bpm
+    total_samples = step_samples * 16
+    data_bytes = total_samples * 2
+    wav = bytes_new(44 + data_bytes)
+
+    # Standard 44-byte RIFF WAVE PCM header
+    push_ascii(wav, "RIFF")
+    push_u32_le(wav, 36 + data_bytes)
+    push_ascii(wav, "WAVE")
+    push_ascii(wav, "fmt ")
+    push_u32_le(wav, 16)
+    push_u16_le(wav, 1)              # PCM
+    push_u16_le(wav, 1)              # mono
+    push_u32_le(wav, sr)
+    push_u32_le(wav, sr * 2)
+    push_u16_le(wav, 2)
+    push_u16_le(wav, 16)
+    push_ascii(wav, "data")
+    push_u32_le(wav, data_bytes)
+
+    two_pi = 6.283185307179586
+    sr_f = sr as float
+    step_f = step_samples as float
+    for step in 0..16 {
+        freq = note_freq_hz(style_id, notes[step])
+        bass_freq = note_freq_hz(style_id, 0) * 0.5
+        for i in 0..step_samples {
+            t = (i as float) / sr_f
+            # Smooth attack/decay envelope
+            env = 1.0 - ((i as float) / step_f)
+            if i < 400 { env = env * ((i as float) / 400.0) }
+            sig = 0.0
+            if wave_kind == 0 {
+                # Warm Lo-Fi electric piano (fundamental + soft 2nd harmonic + gentle sub)
+                sig = (0.65 * math_sin(two_pi * freq * t)) + (0.22 * math_sin(two_pi * freq * 2.0 * t)) + (0.18 * math_sin(two_pi * bass_freq * t))
+            } else {
+                # Punchy Cyberpunk synthwave (odd+even harmonics approximating band-limited saw + bass)
+                sig = (0.52 * math_sin(two_pi * freq * t)) + (0.26 * math_sin(two_pi * freq * 2.0 * t)) + (0.17 * math_sin(two_pi * freq * 3.0 * t)) + (0.25 * math_sin(two_pi * bass_freq * t))
+            }
+            sample = (sig * env * 22000.0) as int
+            if sample > 32767 { sample = 32767 }
+            if sample < -32768 { sample = -32768 }
+            push_u16_le(wav, sample & 65535)
+        }
+    }
+
+    wrc = fs_write_nofollow(wav_path, wav)
+    if wrc < 0 {
+        print("  ERROR writing wav: {wrc}")
+        return -1
+    }
+    sname = "Lo-Fi Jazz (D-minor)"
+    if style_id == 2 { sname = "Cyberpunk Arp (A-minor)" }
+    print("  [{sname}] ML-DSA-65=OK | SDFA_sour_blocked={sour_blocked} | {bpm} BPM | rendered {len(wav)} B playable WAV -> {wav_path}")
+    return len(wav)
+}
+
+run {
+    print("=== .sparow Fun Cartridge #3: Generative Lo-Fi & Cyberpunk Synth ===")
+    xi = hex_to_bytes("3344556677889900aabbccddeeff11223344556677889900aabbccddeeff1122")
+    pk = bytes_new(1952)
+    sk = bytes_new(4032)
+    if ml_dsa_65_keygen(xi, pk, sk) != 0 { exit(1) }
+
+    # Lo-Fi Jazz transition weights (smooth stepwise motion)
+    w_lofi = tensor_zeros(8, 8)
+    for r in 0..8 {
+        for c in 0..8 {
+            d = r - c
+            if d < 0 { d = 0 - d }
+            val = 1.0 - ((d as float) * 0.25)
+            tensor_set(w_lofi, r, c, val)
+        }
+    }
+
+    # Cyberpunk Arp transition weights (energetic arpeggio leaps)
+    w_cyber = tensor_zeros(8, 8)
+    for r in 0..8 {
+        for c in 0..8 {
+            v = 0.2
+            if c == ((r + 2) % 8) { v = 1.4 }
+            elif c == ((r + 3) % 8) { v = 1.1 }
+            tensor_set(w_cyber, r, c, v)
+        }
+    }
+
+    p_lofi = demo_tmp_path("lofi_jazz.sparow")
+    p_cyber = demo_tmp_path("cyberpunk_arp.sparow")
+    sz_l = pack_music_cartridge(p_lofi, pk, sk, 1, 84, 0, 255, w_lofi)
+    sz_c = pack_music_cartridge(p_cyber, pk, sk, 2, 132, 1, 255, w_cyber)
+    print("Packed cartridges: lofi_jazz.sparow ({sz_l} B), cyberpunk_arp.sparow ({sz_c} B)")
+
+    _ = render_cartridge_wav(p_lofi, demo_tmp_path("lofi_jazz.wav"), pk)
+    print("Hot-swapping cartridge -> cyberpunk_arp.sparow (ZERO recompile!):")
+    _ = render_cartridge_wav(p_cyber, demo_tmp_path("cyberpunk_arp.wav"), pk)
+
+    # Anti-tamper check: flip 1 bit in lofi_jazz.sparow
+    raw_l = mmap_readonly(p_lofi)
+    bad_l = bytes_slice(raw_l, 0, len(raw_l))
+    bytes_set(bad_l, 260, bytes_get(bad_l, 260) ^ 1)
+    p_bad = demo_tmp_path("lofi_jazz_tampered.sparow")
+    _ = sparow_pack_file(p_bad, bad_l) catch _e { 0 }
+    print("Tampering 1 bit in lofi_jazz.sparow:")
+    _ = render_cartridge_wav(p_bad, demo_tmp_path("lofi_jazz_bad.wav"), pk)
+}

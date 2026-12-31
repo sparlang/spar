@@ -1,0 +1,40 @@
+allow stdout
+
+record ServerConfig {
+    port: 1024..65535 = 8080
+    retries: 0..10 = 3
+    timeout: float = 2.5
+    active: bool = true
+    check retries <= 10
+
+    fn bump_retries() {
+        if retries < 10 {
+            retries += 1
+        }
+    }
+}
+
+pure fn clamp_sum(nums: [int], limit: int) int {
+    given len(nums) > 0 and limit > 0
+    ensure it <= limit
+
+    total = 0
+    for n in nums {
+        total += n
+        if total >= limit { return limit }
+    }
+    return total
+}
+
+example clamp_sum {
+    clamp_sum([10, 20, 30], 25) == 25
+    clamp_sum([10, 20, 30], 100) == 60
+    clamp_sum([7], 10) == 7
+}
+
+run {
+    cfg = ServerConfig()
+    cfg.bump_retries()
+    ans = clamp_sum([10, 20, 30], 45)
+    print("Port={cfg.port} retries={cfg.retries} timeout={cfg.timeout} active={cfg.active} sum={ans}")
+}

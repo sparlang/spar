@@ -1,0 +1,46 @@
+allow stdout
+allow alloc
+
+use math_utils
+
+choice Route {
+    Health
+    Compute(int)
+    NotFound(str)
+}
+
+pure fn route_request(raw: str) Route {
+    clean = str_trim(raw)
+    if clean == "/health" { return Health }
+    if str_starts_with(clean, "/calc/") {
+        arg = clean[6..len(clean)]
+        n = math_utils.parse_positive(arg) or -1
+        if n > 0 { return Compute(math_utils.clamp(n, 1, 1000)) }
+    }
+    return NotFound(clean)
+}
+
+run {
+    reqs = str_split("/health, /calc/42 , /unknown", ",")
+    counts: {str: int} = {}
+    for req in reqs {
+        rt = route_request(req)
+        match rt {
+            Health {
+                counts["ok"] = (counts["ok"] or 0) + 1
+                print("status=200 body=healthy")
+            }
+            Compute(n) {
+                counts["ok"] = (counts["ok"] or 0) + 1
+                print("status=200 body={n * n}")
+            }
+            NotFound(p) {
+                counts["err"] = (counts["err"] or 0) + 1
+                print("status=404 path={p}")
+            }
+        }
+    }
+    ok_n = counts["ok"] or 0
+    err_n = counts["err"] or 0
+    print("summary ok={ok_n} err={err_n}")
+}

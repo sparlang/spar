@@ -1,0 +1,334 @@
+# std/view.spar — Zero-Pixel Declarative Visual Notebook API over `.spartrace` v1.0
+# Zero C, zero GUI/pixel dependencies — emits structured ViewFrame (0x10) and
+# InferTrace (0x20) frames into a `TraceRecorder` for inspection by `spar view`.
+# All public functions are prefixed with `view_` for clean `--strip-view` elision.
+#
+# Import with: `use std/view allow clock, alloc, fs.read, fs.write`
+
+allow clock
+allow alloc
+allow fs.read
+allow fs.write
+
+use std/trace allow clock, alloc, fs.read, fs.write
+
+# -----------------------------------------------------------------------------
+# 1. ViewFrame Subkind Constants (frame_kind = 16 / 0x10)
+# -----------------------------------------------------------------------------
+
+pure fn VIEW_SUB_MD() int { return 1 }
+pure fn VIEW_SUB_TENSOR() int { return 2 }
+pure fn VIEW_SUB_TABLE() int { return 3 }
+pure fn VIEW_SUB_DIFF_TENSOR() int { return 4 }
+pure fn VIEW_SUB_DAG() int { return 5 }
+
+# -----------------------------------------------------------------------------
+# 2. Pure-Spar Helpers (Newton-Raphson sqrt & Wire Encoding)
+# -----------------------------------------------------------------------------
+
+pure fn _v_sqrt(x: float) float {
+    if x != x { return x }
+    if x <= 0.0 { return 0.0 }
+    if (x - x) != 0.0 { return x }
+    v = x
+    scale = 1.0
+    it = 0
+    for (v >= 4.0) and (it < 550) {
+        v = v * 0.25
+        scale = scale * 2.0
+        it += 1
+    }
+    it = 0
+    for (v < 0.25) and (it < 550) {
+        v = v * 4.0
+        scale = scale * 0.5
+        it += 1
+    }
+    g = 0.5 * (v + 1.0)
+    for i in 0..8 {
+        g = 0.5 * (g + (v / g))
+    }
+    return g * scale
+}
+
+fn _v_push_u16(out: bytes, v: int) {
+    bytes_push(out, v & 255)
+    bytes_push(out, (v >> 8) & 255)
+}
+
+fn _v_push_u32(out: bytes, v: int) {
+    bytes_push(out, v & 255)
+    bytes_push(out, (v >> 8) & 255)
+    bytes_push(out, (v >> 16) & 255)
+    bytes_push(out, (v >> 24) & 255)
+}
+
+fn _v_push_str_n(out: bytes, s: str, n: int) {
+    lim = n
+    if lim > len(s) { lim = len(s) }
+    for i in 0..lim {
+        bytes_push(out, str_byte(s, i))
+    }
+}
+
+# -----------------------------------------------------------------------------
+# 3. Declarative Visual Notebook Primitives (`view_*`)
+# -----------------------------------------------------------------------------
+
+fn view_section_begin(tr: TraceRecorder, title: str) int {
+    return tr.span_enter(title)
+}
+
+fn view_section_end(tr: TraceRecorder, sid: int, start_ns: int, title: str) {
+    tr.span_exit(sid, start_ns, title)
+}
+
+fn view_md(tr: TraceRecorder, text: str) {
+    n = len(text)
+    p = bytes_new(n + 8)
+    bytes_push(p, VIEW_SUB_MD())
+    _v_push_str_n(p, text, n)
+    tr.emit_frame(TRACE_KIND_VIEW(), TRACE_LVL_INFO(), p)
+}
+
+fn view_metric(tr: TraceRecorder, name: str, val: float) {
+    tr.metric(name, val)
+}
+
+fn view_tensor(tr: TraceRecorder, title: str, t: Tensor) {
+    rows = tensor_rows(t)
+    cols = tensor_cols(t)
+    if rows < 0 { rows = 0 }
+    if cols < 0 { cols = 0 }
+    total = rows * cols
+
+    nan_cnt = 0
+    valid_cnt = 0
+    min_v = 0.0
+    max_v = 0.0
+    sum_v = 0.0
+
+    for r in 0..rows {
+        for c in 0..cols {
+            v = tensor_get(t, r, c)
+            if v != v {
+                nan_cnt += 1
+            } else {
+                if valid_cnt == 0 {
+                    min_v = v
+                    max_v = v
+                } else {
+                    if v < min_v { min_v = v }
+                    if v > max_v { max_v = v }
+                }
+                sum_v = sum_v + v
+                valid_cnt += 1
+            }
+        }
+    }
+
+    mean_v = 0.0
+    std_v = 0.0
+    if valid_cnt > 0 {
+        mean_v = sum_v / (valid_cnt as float)
+        if (mean_v - mean_v) != 0.0 {
+            z = 0.0
+            std_v = z / z
+        } else {
+            var_sum = 0.0
+            for r in 0..rows {
+                for c in 0..cols {
+                    v = tensor_get(t, r, c)
+                    if v == v {
+                        d = v - mean_v
+                        var_sum = var_sum + (d * d)
+                    }
+                }
+            }
+            std_v = _v_sqrt(var_sum / (valid_cnt as float))
+        }
+    }
+
+    sample_cnt = total
+    if sample_cnt > 64 { sample_cnt = 64 }
+
+    tlen = len(title)
+    if tlen > 65535 { tlen = 65535 }
+
+    # Payload: [1B=2][4B rows][4B cols][4B nan_cnt][4*8B stats][2B title_len][title][2B sample_cnt][sample_cnt*8B]
+    p = bytes_new((64 + tlen) + (sample_cnt * 8))
+    bytes_push(p, VIEW_SUB_TENSOR())
+    _v_push_u32(p, rows)
+    _v_push_u32(p, cols)
+    _v_push_u32(p, nan_cnt)
+    bytes_push_f64(p, min_v)
+    bytes_push_f64(p, max_v)
+    bytes_push_f64(p, mean_v)
+    bytes_push_f64(p, std_v)
+    _v_push_u16(p, tlen)
+    _v_push_str_n(p, title, tlen)
+    _v_push_u16(p, sample_cnt)
+
+    if sample_cnt > 0 {
+        if total <= 64 {
+            for idx in 0..total {
+                sr = idx / cols
+                sc = idx % cols
+                bytes_push_f64(p, tensor_get(t, sr, sc))
+            }
+        } else {
+            for k in 0..64 {
+                idx = (k * (total - 1)) / 63
+                sr = idx / cols
+                sc = idx % cols
+                bytes_push_f64(p, tensor_get(t, sr, sc))
+            }
+        }
+    }
+
+    tr.emit_frame(TRACE_KIND_VIEW(), TRACE_LVL_INFO(), p)
+}
+
+fn view_diff_tensor(tr: TraceRecorder, title: str, expected: Tensor, actual: Tensor) {
+    r1 = tensor_rows(expected)
+    c1 = tensor_cols(expected)
+    r2 = tensor_rows(actual)
+    c2 = tensor_cols(actual)
+    rows = r1
+    cols = c1
+    if r2 < rows { rows = r2 }
+    if c2 < cols { cols = c2 }
+    if rows < 0 { rows = 0 }
+    if cols < 0 { cols = 0 }
+
+    max_err = 0.0
+    sq_sum = 0.0
+    cnt = 0
+    has_nan = ((r1 != r2) or (c1 != c2)) or ((r1 <= 0) or (c1 <= 0))
+
+    if not has_nan {
+        for r in 0..rows {
+            for c in 0..cols {
+                a = tensor_get(expected, r, c)
+                b = tensor_get(actual, r, c)
+                if (a != a) or (b != b) {
+                    has_nan = true
+                } else {
+                    d = 0.0
+                    if a != b {
+                        d = a - b
+                    }
+                    if d != d {
+                        has_nan = true
+                    } else {
+                        ad = d
+                        if ad < 0.0 { ad = 0.0 - ad }
+                        if ad > max_err { max_err = ad }
+                        sq_sum = sq_sum + (d * d)
+                        cnt += 1
+                    }
+                }
+            }
+        }
+    }
+
+    rmse = 0.0
+    if has_nan {
+        z = 0.0
+        nan_v = z / z
+        max_err = nan_v
+        rmse = nan_v
+    } elif cnt > 0 {
+        rmse = _v_sqrt(sq_sum / (cnt as float))
+    }
+
+    tlen = len(title)
+    if tlen > 65535 { tlen = 65535 }
+
+    # Payload: [1B=4][4B rows][4B cols][8B f64 max_err][8B f64 rmse][2B title_len][title]
+    p = bytes_new(40 + tlen)
+    bytes_push(p, VIEW_SUB_DIFF_TENSOR())
+    _v_push_u32(p, rows)
+    _v_push_u32(p, cols)
+    bytes_push_f64(p, max_err)
+    bytes_push_f64(p, rmse)
+    _v_push_u16(p, tlen)
+    _v_push_str_n(p, title, tlen)
+
+    tr.emit_frame(TRACE_KIND_VIEW(), TRACE_LVL_INFO(), p)
+}
+
+fn view_table(tr: TraceRecorder, title: str, total_rows: int, clean_rows: int, null_cells: int, bad_rows: int) {
+    tlen = len(title)
+    if tlen > 65535 { tlen = 65535 }
+
+    # Payload: [1B=3][4B total_rows][4B clean_rows][4B null_cells][4B bad_rows][2B title_len][title]
+    p = bytes_new(32 + tlen)
+    bytes_push(p, VIEW_SUB_TABLE())
+    _v_push_u32(p, total_rows)
+    _v_push_u32(p, clean_rows)
+    _v_push_u32(p, null_cells)
+    _v_push_u32(p, bad_rows)
+    _v_push_u16(p, tlen)
+    _v_push_str_n(p, title, tlen)
+
+    tr.emit_frame(TRACE_KIND_VIEW(), TRACE_LVL_INFO(), p)
+}
+
+fn view_table_preview(tr: TraceRecorder, title: str, stats4: [int], preview_tsv: str) {
+    total_rows = 0
+    clean_rows = 0
+    null_cells = 0
+    bad_rows = 0
+    if len(stats4) >= 4 {
+        total_rows = stats4[0]
+        clean_rows = stats4[1]
+        null_cells = stats4[2]
+        bad_rows = stats4[3]
+    }
+
+    tlen = len(title)
+    if tlen > 65535 { tlen = 65535 }
+    plen = len(preview_tsv)
+
+    # Payload: [1B=3][4B total][4B clean][4B nulls][4B bad][2B title_len][title][preview_tsv]
+    p = bytes_new((32 + tlen) + plen)
+    bytes_push(p, VIEW_SUB_TABLE())
+    _v_push_u32(p, total_rows)
+    _v_push_u32(p, clean_rows)
+    _v_push_u32(p, null_cells)
+    _v_push_u32(p, bad_rows)
+    _v_push_u16(p, tlen)
+    _v_push_str_n(p, title, tlen)
+    _v_push_str_n(p, preview_tsv, plen)
+
+    tr.emit_frame(TRACE_KIND_VIEW(), TRACE_LVL_INFO(), p)
+}
+
+fn view_dag(tr: TraceRecorder, title: str, edges_nl: str) {
+    tlen = len(title)
+    if tlen > 65535 { tlen = 65535 }
+    elen = len(edges_nl)
+
+    # Payload: [1B=5][2B title_len][title][UTF-8 edges_nl]
+    p = bytes_new((16 + tlen) + elen)
+    bytes_push(p, VIEW_SUB_DAG())
+    _v_push_u16(p, tlen)
+    _v_push_str_n(p, title, tlen)
+    _v_push_str_n(p, edges_nl, elen)
+
+    tr.emit_frame(TRACE_KIND_VIEW(), TRACE_LVL_INFO(), p)
+}
+
+fn view_infer_token(tr: TraceRecorder, tok_str: str, logit: float, valid_cnt: int, vocab_sz: int) {
+    tlen = len(tok_str)
+
+    # FrameKind = 32 (0x20 InferTrace): [8B f64 LE logit][4B u32 LE valid_mask_cnt][4B u32 LE vocab_size][UTF-8 token_str]
+    p = bytes_new(24 + tlen)
+    bytes_push_f64(p, logit)
+    _v_push_u32(p, valid_cnt)
+    _v_push_u32(p, vocab_sz)
+    _v_push_str_n(p, tok_str, tlen)
+
+    tr.emit_frame(TRACE_KIND_INFER(), TRACE_LVL_INFO(), p)
+}

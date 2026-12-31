@@ -1,0 +1,1032 @@
+# std/router.spar — Pure HTTP/1.1 Server Request Parser, URL/Query Decoder,
+# Parameterized Route Matcher & Response Builder.
+# Zero C, Zero network authority — `allow alloc` ONLY.
+# Import with: `use std/router allow alloc`
+# (Importing without explicit `allow alloc` is rejected with E0406.)
+
+allow alloc
+
+# -----------------------------------------------------------------------------
+# 1. Public Records
+# -----------------------------------------------------------------------------
+
+record StrKV {
+    keys: [str]
+    vals: [str]
+    count: int
+}
+
+record HttpServerReq {
+    method: str
+    raw_target: str
+    path: str
+    query: str
+    version: str
+    header_names: [str]
+    header_vals: [str]
+    body: str
+}
+
+record RouteMatch {
+    matched: bool
+    handler_id: int
+    param_names: [str]
+    param_vals: [str]
+}
+
+record HttpRouter {
+    methods: [str]
+    patterns: [str]
+    handler_ids: [int]
+}
+
+# -----------------------------------------------------------------------------
+# 2. Internal ASCII / RFC 9110 Helpers (_rtr_*)
+# -----------------------------------------------------------------------------
+
+pure fn _rtr_is_digit(c: int) bool {
+    return (c >= 48) and (c <= 57)
+}
+
+pure fn _rtr_is_ows(c: int) bool {
+    return (c == 32) or (c == 9)
+}
+
+pure fn _rtr_hex_val(c: int) int {
+    if (c >= 48) and (c <= 57) { return c - 48 }
+    if (c >= 65) and (c <= 70) { return (c - 65) + 10 }
+    if (c >= 97) and (c <= 102) { return (c - 97) + 10 }
+    return -1
+}
+
+pure fn _rtr_hex_byte(v: int) int {
+    d = v & 15
+    if d < 10 { return 48 + d }
+    return 87 + d
+}
+
+pure fn _rtr_ascii_lower(c: int) int {
+    if (c >= 65) and (c <= 90) { return c + 32 }
+    return c
+}
+
+# RFC 9110 token character (`tchar`)
+pure fn _rtr_is_tchar(c: int) bool {
+    if (c >= 97) and (c <= 122) { return true }
+    if (c >= 65) and (c <= 90) { return true }
+    if c == 45 { return true }
+    if (c >= 48) and (c <= 57) { return true }
+    if (c == 33) or ((c == 35) or ((c == 36) or (c == 37))) { return true }
+    if (c == 38) or ((c == 39) or ((c == 42) or (c == 43))) { return true }
+    if (c == 46) or ((c == 94) or (c == 95)) { return true }
+    if (c == 96) or ((c == 124) or (c == 126)) { return true }
+    return false
+}
+
+pure fn _rtr_eq_ignore_ascii_case(a: str, b: str) bool {
+    na = len(a)
+    if na != len(b) { return false }
+    for i in 0..na {
+        if _rtr_ascii_lower(str_byte(a, i)) != _rtr_ascii_lower(str_byte(b, i)) {
+            return false
+        }
+    }
+    return true
+}
+
+pure fn _rtr_is_valid_token(s: str) bool {
+    n = len(s)
+    if n == 0 { return false }
+    for i in 0..n {
+        if not _rtr_is_tchar(str_byte(s, i)) { return false }
+    }
+    return true
+}
+
+pure fn _rtr_parse_cl(s: str) int {
+    # Strict non-negative Content-Length parser capped at 16 MiB (16777216).
+    # Rejects empty, non-digits, leading zeros (`"05"`), and overflow.
+    n = len(s)
+    if n == 0 { return -1 }
+    if (n > 1) and (str_byte(s, 0) == 48) { return -1 }
+    acc = 0
+    for i in 0..n {
+        c = str_byte(s, i)
+        if not _rtr_is_digit(c) { return -1 }
+        acc = (acc * 10) + (c - 48)
+        if acc > 16777216 { return -1 }
+    }
+    return acc
+}
+
+fn _rtr_json_escape(s: str) str {
+    n = len(s)
+    need_any = false
+    for i in 0..n {
+        c = str_byte(s, i)
+        if (c == 34) or ((c == 92) or (c < 32)) {
+            need_any = true
+            break
+        }
+    }
+    if not need_any { return s }
+    buf = bytes_new((n * 6) + 16)
+    for i in 0..n {
+        c = str_byte(s, i)
+        if c == 34 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 34)
+        } elif c == 92 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 92)
+        } elif c == 10 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 110)
+        } elif c == 13 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 114)
+        } elif c == 9 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 116)
+        } elif c == 8 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 98)
+        } elif c == 12 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 102)
+        } elif c < 32 {
+            bytes_push(buf, 92)
+            bytes_push(buf, 117)
+            bytes_push(buf, 48)
+            bytes_push(buf, 48)
+            bytes_push(buf, _rtr_hex_byte(c >> 4))
+            bytes_push(buf, _rtr_hex_byte(c))
+        } else {
+            bytes_push(buf, c)
+        }
+    }
+    return str_slice(buf, 0, len(buf))
+}
+
+pure fn _rtr_trim_ows_bounds(s: str, lo: int, hi: int) str {
+    a = lo
+    b = hi
+    for (a < b) and _rtr_is_ows(str_byte(s, a)) {
+        a += 1
+    }
+    for (b > a) and _rtr_is_ows(str_byte(s, b - 1)) {
+        b -= 1
+    }
+    return str_slice(s, a, b)
+}
+
+pure fn _rtr_is_valid_port(s: str, lo: int, hi: int) bool {
+    plen = hi - lo
+    if (plen < 1) or (plen > 5) { return false }
+    acc = 0
+    for i in lo..hi {
+        c = str_byte(s, i)
+        if not _rtr_is_digit(c) { return false }
+        acc = (acc * 10) + (c - 48)
+    }
+    return acc <= 65535
+}
+
+pure fn _rtr_is_valid_host(h: str) bool {
+    n = len(h)
+    if n == 0 { return false }
+    if str_byte(h, 0) == 91 {
+        # Bracketed IPv6 literal: `[...]` or `[...]:port`
+        close_i = -1
+        for i in 1..n {
+            c = str_byte(h, i)
+            if c == 93 {
+                close_i = i
+                break
+            }
+            if c == 91 { return false }
+            is_hex = _rtr_hex_val(c) >= 0
+            if (not is_hex) and ((c != 58) and (c != 46)) {
+                return false
+            }
+        }
+        if close_i <= 1 { return false }
+        if (close_i + 1) == n { return true }
+        if str_byte(h, close_i + 1) != 58 { return false }
+        return _rtr_is_valid_port(h, close_i + 2, n)
+    }
+    colon = -1
+    for i in 0..n {
+        c = str_byte(h, i)
+        if (c >= 97) and (c <= 122) { continue }
+        if (c == 46) or ((c == 45) or ((c >= 48) and (c <= 57))) { continue }
+        if (c >= 65) and (c <= 90) { continue }
+        if (c < 33) or (c >= 127) { return false }
+        if (c == 47) or ((c == 63) or ((c == 35) or ((c == 64) or (c == 92)))) {
+            return false
+        }
+        if (c == 91) or (c == 93) { return false }
+        if c == 58 {
+            if colon >= 0 { return false }
+            colon = i
+        }
+    }
+    if colon == 0 { return false }
+    if colon > 0 {
+        return _rtr_is_valid_port(h, colon + 1, n)
+    }
+    return true
+}
+
+pure fn _rtr_normalize_path(p: str) str {
+    # Strip at most one trailing `/` when preceded by a non-slash byte
+    # so `//` and `/admin///` do not collapse into `/` or `/admin`.
+    n = len(p)
+    if n <= 1 { return p }
+    if (str_byte(p, n - 1) == 47) and (str_byte(p, n - 2) != 47) {
+        return str_slice(p, 0, n - 1)
+    }
+    return p
+}
+
+# -----------------------------------------------------------------------------
+# 3. URL Decoding & Query String Parsing
+# -----------------------------------------------------------------------------
+
+fn _rtr_percent_decode(s: str, plus_as_space: bool) str ! str {
+    n = len(s)
+    first_sp = -1
+    for i in 0..n {
+        c = str_byte(s, i)
+        if c == 0 {
+            fail "http: NUL byte rejected in URL"
+        }
+        if (c == 37) or (plus_as_space and (c == 43)) {
+            first_sp = i
+            break
+        }
+    }
+    if first_sp < 0 {
+        return s
+    }
+    buf = bytes_new(n + 16)
+    for k in 0..first_sp {
+        bytes_push(buf, str_byte(s, k))
+    }
+    i = first_sp
+    for i < n {
+        c = str_byte(s, i)
+        if c == 0 {
+            fail "http: NUL byte rejected in URL"
+        }
+        if plus_as_space and (c == 43) {
+            # `+` -> space (application/x-www-form-urlencoded queries only)
+            bytes_push(buf, 32)
+            i += 1
+        } elif c == 37 {
+            # `%XX` hex escape
+            if (i + 2) >= n {
+                fail "http: truncated percent-escape in URL"
+            }
+            hi = _rtr_hex_val(str_byte(s, i + 1))
+            lo = _rtr_hex_val(str_byte(s, i + 2))
+            if (hi < 0) or (lo < 0) {
+                fail "http: invalid hex escape in URL"
+            }
+            decoded = (hi << 4) | lo
+            if decoded == 0 {
+                fail "http: NUL percent-escape (%00) rejected in URL"
+            }
+            bytes_push(buf, decoded)
+            i += 3
+        } else {
+            bytes_push(buf, c)
+            i += 1
+        }
+    }
+    return str_slice(buf, 0, len(buf))
+}
+
+# Decode application/x-www-form-urlencoded strings (`+` -> space, `%XX` -> byte).
+fn http_url_decode(s: str) str ! str {
+    return try _rtr_percent_decode(s, true)
+}
+
+# Decode URI path segments (`%XX` -> byte, preserving literal `+` per RFC 3986).
+fn http_path_decode(s: str) str ! str {
+    return try _rtr_percent_decode(s, false)
+}
+
+fn http_parse_query(qs: str) StrKV ! str {
+    n = len(qs)
+    pos = 0
+    if (n > 0) and (str_byte(qs, 0) == 63) {
+        pos = 1
+    }
+    out_k: [str] = seq_new(8)
+    out_v: [str] = seq_new(8)
+
+    for pos < n {
+        amp = pos
+        eq = -1
+        k_need = false
+        v_need = false
+        for amp < n {
+            c = str_byte(qs, amp)
+            if c == 38 { break }
+            if c == 0 {
+                fail "http: NUL byte rejected in URL"
+            }
+            if (eq < 0) and (c == 61) {
+                eq = amp
+            } elif (c == 37) or (c == 43) {
+                if eq < 0 {
+                    k_need = true
+                } else {
+                    v_need = true
+                }
+            }
+            amp += 1
+        }
+        if amp > pos {
+            dk = ""
+            dv = ""
+            if eq < 0 {
+                dk = str_slice(qs, pos, amp)
+                if k_need {
+                    dk = try _rtr_percent_decode(dk, true)
+                }
+            } else {
+                dk = str_slice(qs, pos, eq)
+                if k_need {
+                    dk = try _rtr_percent_decode(dk, true)
+                }
+                dv = str_slice(qs, eq + 1, amp)
+                if v_need {
+                    dv = try _rtr_percent_decode(dv, true)
+                }
+            }
+            found = -1
+            nk = len(out_k)
+            for j in 0..nk {
+                if out_k[j] == dk {
+                    found = j
+                    break
+                }
+            }
+            if found >= 0 {
+                out_v[found] = dv
+            } else {
+                push(out_k, dk)
+                push(out_v, dv)
+            }
+        }
+        pos = amp + 1
+    }
+    return StrKV(keys: out_k, vals: out_v, count: len(out_k))
+}
+
+pure fn query_get(q: StrKV, name: str) str {
+    for i in 0..q.count {
+        if q.keys[i] == name { return q.vals[i] }
+    }
+    return ""
+}
+
+pure fn query_has(q: StrKV, name: str) bool {
+    for i in 0..q.count {
+        if q.keys[i] == name { return true }
+    }
+    return false
+}
+
+# -----------------------------------------------------------------------------
+# 4. Hardened HTTP/1.1 Server Request Parser (Anti-Smuggling)
+# -----------------------------------------------------------------------------
+
+fn http_parse_server_request(raw: str) HttpServerReq ! str {
+    n = len(raw)
+    if n == 0 {
+        fail "http: empty request"
+    }
+    hdr_end = str_index_of(raw, "\r\n\r\n")
+    if hdr_end < 0 {
+        fail "http: missing CRLF header terminator"
+    }
+
+    # Single-pass request line validation & parsing:
+    # Reject NUL, bare LF, bare CR, control characters, and find SP1 / SP2 / CRLF.
+    rl_end = hdr_end
+    sp1 = -1
+    sp2 = -1
+    qpos = -1
+    for i in 0..hdr_end {
+        c = str_byte(raw, i)
+        if c > 32 {
+            if c == 127 {
+                fail "http: control character rejected in request line"
+            }
+            if sp1 < 0 {
+                if not _rtr_is_tchar(c) {
+                    fail "http: invalid HTTP method token"
+                }
+            } elif sp2 < 0 {
+                if (c >= 127) or (c == 35) {
+                    fail "http: invalid character in request target"
+                }
+                if (qpos < 0) and (c == 63) {
+                    qpos = i - (sp1 + 1)
+                }
+            }
+        } elif c == 32 {
+            if sp1 < 0 {
+                sp1 = i
+            } elif sp2 < 0 {
+                sp2 = i
+            } else {
+                fail "http: unexpected extra space in request line"
+            }
+        } elif c == 13 {
+            if ((i + 1) >= hdr_end) or (str_byte(raw, i + 1) != 10) {
+                fail "http: bare CR smuggling rejected in request headers"
+            }
+            rl_end = i
+            break
+        } elif c == 10 {
+            fail "http: bare LF smuggling rejected in request headers"
+        } elif c == 0 {
+            fail "http: NUL byte rejected in request headers"
+        } else {
+            fail "http: control character rejected in request line"
+        }
+    }
+    if (sp1 <= 0) or ((sp2 <= (sp1 + 1)) or ((sp2 + 1) >= rl_end)) {
+        fail "http: malformed request line"
+    }
+
+    method = str_slice(raw, 0, sp1)
+    raw_target = str_slice(raw, sp1 + 1, sp2)
+    version = str_slice(raw, sp2 + 1, rl_end)
+    if (version != "HTTP/1.1") and (version != "HTTP/1.0") {
+        fail "http: unsupported HTTP version: " + version
+    }
+
+    # Enforce RFC 9112 §3.2.1 origin-form target (`/...`) or `OPTIONS *`.
+    tlen = len(raw_target)
+    is_asterisk_opt = (method == "OPTIONS") and (raw_target == "*")
+    if (tlen == 0) or ((str_byte(raw_target, 0) != 47) and (not is_asterisk_opt)) {
+        fail "http: request target must be origin-form starting with '/' (or '*' for OPTIONS)"
+    }
+
+    path = raw_target
+    query = ""
+    if qpos >= 0 {
+        path = str_slice(raw_target, 0, qpos)
+        query = str_slice(raw_target, qpos + 1, tlen)
+    }
+
+    # Parse header lines in a single pass (lowercased header names, strict tchar & CRLF validation).
+    hnames: [str] = seq_new(8)
+    hvals: [str] = seq_new(8)
+    # Single reusable buffer for lowercased header names (O(N), zero P2002).
+    lbuf = bytes_new(hdr_end + 16)
+    has_cl = false
+    cl_val = 0
+    has_te = false
+    host_cnt = 0
+
+    pos = rl_end
+    if pos < hdr_end {
+        pos = rl_end + 2
+    }
+    for pos < hdr_end {
+        first = str_byte(raw, pos)
+        if first == 0 {
+            fail "http: NUL byte rejected in request headers"
+        }
+        if first == 10 {
+            fail "http: bare LF smuggling rejected in request headers"
+        }
+        if first == 13 {
+            if ((pos + 1) >= hdr_end) or (str_byte(raw, pos + 1) != 10) {
+                fail "http: bare CR smuggling rejected in request headers"
+            }
+            fail "http: empty header line"
+        }
+        if _rtr_is_ows(first) {
+            fail "http: obsolete header line folding rejected"
+        }
+
+        # Scan & lowercase header name directly until ':' (58)
+        nb_start = len(lbuf)
+        i = pos
+        colon = -1
+        for i < hdr_end {
+            hc = str_byte(raw, i)
+            if hc == 58 {
+                colon = i
+                break
+            }
+            if (hc >= 97) and (hc <= 122) {
+                bytes_push(lbuf, hc)
+            } elif (hc >= 65) and (hc <= 90) {
+                bytes_push(lbuf, hc + 32)
+            } elif hc == 45 {
+                bytes_push(lbuf, 45)
+            } elif _rtr_is_tchar(hc) {
+                bytes_push(lbuf, hc)
+            } elif hc == 0 {
+                fail "http: NUL byte rejected in request headers"
+            } elif hc == 10 {
+                fail "http: bare LF smuggling rejected in request headers"
+            } elif hc == 13 {
+                if ((i + 1) >= hdr_end) or (str_byte(raw, i + 1) != 10) {
+                    fail "http: bare CR smuggling rejected in request headers"
+                }
+                fail "http: malformed header missing colon"
+            } else {
+                fail "http: invalid character in header name"
+            }
+            i += 1
+        }
+        if colon <= pos {
+            fail "http: malformed header missing colon"
+        }
+        hname = str_slice(lbuf, nb_start, len(lbuf))
+
+        # Scan header value to CRLF, validating bytes and tracking OWS-trimmed bounds in one pass.
+        le = hdr_end
+        v_lo = -1
+        v_hi = 0
+        j = colon + 1
+        for j < hdr_end {
+            vc = str_byte(raw, j)
+            if vc > 32 {
+                if vc == 127 {
+                    fail "http: control character rejected in header value"
+                }
+                if v_lo < 0 {
+                    v_lo = j
+                }
+                v_hi = j + 1
+            } elif vc == 32 {
+                # OWS space
+                v_hi = v_hi
+            } elif vc == 13 {
+                if ((j + 1) >= hdr_end) or (str_byte(raw, j + 1) != 10) {
+                    fail "http: bare CR smuggling rejected in request headers"
+                }
+                le = j
+                break
+            } elif vc == 9 {
+                # OWS HTAB
+                v_hi = v_hi
+            } elif vc == 10 {
+                fail "http: bare LF smuggling rejected in request headers"
+            } elif vc == 0 {
+                fail "http: NUL byte rejected in request headers"
+            } else {
+                fail "http: control character rejected in header value"
+            }
+            j += 1
+        }
+        hval = ""
+        if v_lo >= 0 {
+            hval = str_slice(raw, v_lo, v_hi)
+        }
+
+        hlen = len(hname)
+        if hlen == 4 {
+            if hname == "host" {
+                if not _rtr_is_valid_host(hval) {
+                    fail "http: invalid Host header"
+                }
+                host_cnt += 1
+            }
+        } elif hlen == 14 {
+            if hname == "content-length" {
+                if has_cl {
+                    fail "http: duplicate Content-Length headers rejected"
+                }
+                parsed_cl = _rtr_parse_cl(hval)
+                if parsed_cl < 0 {
+                    fail "http: invalid Content-Length header"
+                }
+                has_cl = true
+                cl_val = parsed_cl
+            }
+        } elif hlen == 17 {
+            if hname == "transfer-encoding" {
+                has_te = true
+            }
+        }
+
+        push(hnames, hname)
+        push(hvals, hval)
+        pos = le + 2
+    }
+
+    if host_cnt > 1 {
+        fail "http: duplicate Host headers rejected"
+    }
+    if (version == "HTTP/1.1") and (host_cnt == 0) {
+        fail "http: missing Host header in HTTP/1.1 request"
+    }
+    if has_te and has_cl {
+        fail "http: Transfer-Encoding and Content-Length smuggling rejected"
+    }
+    if has_te {
+        fail "http: Transfer-Encoding not supported in buffered parser"
+    }
+
+    body_start = hdr_end + 4
+    rem = n - body_start
+    body = ""
+    if has_cl {
+        if rem < cl_val {
+            fail "http: truncated request body"
+        }
+        if rem > cl_val {
+            fail "http: trailing bytes exceed Content-Length"
+        }
+        body = str_slice(raw, body_start, body_start + cl_val)
+    } else {
+        if rem > 0 {
+            fail "http: unexpected trailing bytes without Content-Length"
+        }
+    }
+
+    return HttpServerReq(
+        method: method,
+        raw_target: raw_target,
+        path: path,
+        query: query,
+        version: version,
+        header_names: hnames,
+        header_vals: hvals,
+        body: body
+    )
+}
+
+pure fn http_req_header(req: HttpServerReq, name: str) str {
+    nh = len(req.header_names)
+    for i in 0..nh {
+        if _rtr_eq_ignore_ascii_case(req.header_names[i], name) {
+            return req.header_vals[i]
+        }
+    }
+    return ""
+}
+
+pure fn http_req_has_header(req: HttpServerReq, name: str) bool {
+    nh = len(req.header_names)
+    for i in 0..nh {
+        if _rtr_eq_ignore_ascii_case(req.header_names[i], name) {
+            return true
+        }
+    }
+    return false
+}
+
+# -----------------------------------------------------------------------------
+# 5. Parameterized & Wildcard HTTP Route Matcher
+# -----------------------------------------------------------------------------
+
+fn http_router_new() HttpRouter {
+    ms: [str] = seq_new(8)
+    ps: [str] = seq_new(8)
+    hs: [int] = seq_new(8)
+    return HttpRouter(methods: ms, patterns: ps, handler_ids: hs)
+}
+
+pure fn _rtr_has_str(xs: [str], s: str) bool {
+    n = len(xs)
+    for i in 0..n {
+        if xs[i] == s { return true }
+    }
+    return false
+}
+
+fn http_route_add(r: HttpRouter, method: str, pattern: str, handler_id: int) bool {
+    if (method != "ANY") and (method != "*") {
+        if not _rtr_is_valid_token(method) { return false }
+    }
+    plen = len(pattern)
+    if (plen == 0) or (str_byte(pattern, 0) != 47) { return false }
+    for i in 0..plen {
+        c = str_byte(pattern, i)
+        if (c <= 32) or ((c == 127) or ((c == 63) or (c == 35))) {
+            return false
+        }
+    }
+
+    norm = _rtr_normalize_path(pattern)
+    nlen = len(norm)
+    # Validate route segments (no empty `:`, empty `*`, mid-path `*`, or duplicate param names).
+    seen_params: [str] = seq_new(4)
+    if nlen > 1 {
+        pos = 1
+        for pos < nlen {
+            sl = pos
+            for (sl < nlen) and (str_byte(norm, sl) != 47) {
+                sl += 1
+            }
+            if sl == pos {
+                # Reject empty interior segment like `/a//b`
+                return false
+            }
+            c0 = str_byte(norm, pos)
+            if c0 == 58 {
+                # `:param`
+                if (sl - pos) <= 1 { return false }
+                pname = str_slice(norm, pos + 1, sl)
+                if _rtr_has_str(seen_params, pname) { return false }
+                push(seen_params, pname)
+            } elif c0 == 42 {
+                # `*wildcard` must be the FINAL segment
+                if (sl - pos) <= 1 { return false }
+                if sl != nlen { return false }
+                wname = str_slice(norm, pos + 1, sl)
+                if _rtr_has_str(seen_params, wname) { return false }
+                push(seen_params, wname)
+            }
+            pos = sl + 1
+        }
+    }
+
+    push(r.methods, method)
+    push(r.patterns, norm)
+    push(r.handler_ids, handler_id)
+    return true
+}
+
+pure fn _rtr_pattern_has_wild(pattern: str) bool {
+    plen = len(pattern)
+    ppos = 1
+    for ppos < plen {
+        if str_byte(pattern, ppos) == 42 {
+            return true
+        }
+        sl = ppos
+        for (sl < plen) and (str_byte(pattern, sl) != 47) {
+            sl += 1
+        }
+        ppos = sl + 1
+    }
+    return false
+}
+
+pure fn _rtr_pattern_matches(pattern: str, raw_path: str, norm_path: str) bool {
+    plen = len(pattern)
+    tlen = len(raw_path)
+    if (tlen == 0) or (str_byte(raw_path, 0) != 47) {
+        return false
+    }
+    if plen == 1 {
+        return norm_path == "/"
+    }
+
+    path = norm_path
+    if len(norm_path) != tlen {
+        if _rtr_pattern_has_wild(pattern) {
+            path = raw_path
+        }
+    }
+    path_len = len(path)
+
+    pi = 1
+    ti = 1
+    for pi < plen {
+        pc0 = str_byte(pattern, pi)
+        if pc0 == 42 {
+            return ti <= path_len
+        }
+        if ti >= path_len {
+            return false
+        }
+        if pc0 == 58 {
+            psl = pi + 1
+            for (psl < plen) and (str_byte(pattern, psl) != 47) {
+                psl += 1
+            }
+            tsl = ti
+            for (tsl < path_len) and (str_byte(path, tsl) != 47) {
+                tsl += 1
+            }
+            if tsl == ti {
+                return false
+            }
+            pi = psl + 1
+            ti = tsl + 1
+            if (pi < plen) and (tsl == path_len) {
+                return false
+            }
+        } else {
+            if str_byte(path, ti) == 47 {
+                return false
+            }
+            hit_slash = false
+            for (pi < plen) and (ti < path_len) {
+                pc = str_byte(pattern, pi)
+                tc = str_byte(path, ti)
+                if pc != tc {
+                    return false
+                }
+                if pc == 47 {
+                    hit_slash = true
+                    break
+                }
+                pi += 1
+                ti += 1
+            }
+            if hit_slash {
+                pi += 1
+                ti += 1
+            } else {
+                if (pi < plen) or (ti < path_len) {
+                    return false
+                }
+                return true
+            }
+        }
+    }
+    return ti > path_len
+}
+
+fn _rtr_extract_match(pattern: str, raw_path: str, norm_path: str, handler_id: int) RouteMatch {
+    pnames: [str] = seq_new(4)
+    pvals: [str] = seq_new(4)
+    plen = len(pattern)
+    if plen == 1 {
+        return RouteMatch(matched: true, handler_id: handler_id, param_names: pnames, param_vals: pvals)
+    }
+
+    path = norm_path
+    if len(norm_path) != len(raw_path) {
+        if _rtr_pattern_has_wild(pattern) {
+            path = raw_path
+        }
+    }
+    path_len = len(path)
+
+    pi = 1
+    ti = 1
+    for pi < plen {
+        psl = pi
+        for (psl < plen) and (str_byte(pattern, psl) != 47) {
+            psl += 1
+        }
+        pc0 = str_byte(pattern, pi)
+        if pc0 == 42 {
+            wname = str_slice(pattern, pi + 1, psl)
+            wval = str_slice(path, ti, path_len)
+            push(pnames, wname)
+            push(pvals, wval)
+            return RouteMatch(matched: true, handler_id: handler_id, param_names: pnames, param_vals: pvals)
+        }
+        tsl = ti
+        for (tsl < path_len) and (str_byte(path, tsl) != 47) {
+            tsl += 1
+        }
+        if pc0 == 58 {
+            pname = str_slice(pattern, pi + 1, psl)
+            pval = str_slice(path, ti, tsl)
+            push(pnames, pname)
+            push(pvals, pval)
+        }
+        pi = psl + 1
+        ti = tsl + 1
+    }
+    return RouteMatch(matched: true, handler_id: handler_id, param_names: pnames, param_vals: pvals)
+}
+
+fn http_route_match(r: HttpRouter, method: str, path: str) RouteMatch {
+    if (len(method) == 0) or (len(path) == 0) {
+        empty_n: [str] = seq_new(2)
+        empty_v: [str] = seq_new(2)
+        return RouteMatch(matched: false, handler_id: -1, param_names: empty_n, param_vals: empty_v)
+    }
+    # Reject NUL / CR / LF in path
+    plen_raw = len(path)
+    for i in 0..plen_raw {
+        c = str_byte(path, i)
+        if (c <= 13) and ((c == 0) or ((c == 10) or (c == 13))) {
+            empty_n: [str] = seq_new(2)
+            empty_v: [str] = seq_new(2)
+            return RouteMatch(matched: false, handler_id: -1, param_names: empty_n, param_vals: empty_v)
+        }
+    }
+
+    norm_path = _rtr_normalize_path(path)
+    nroutes = len(r.patterns)
+    for i in 0..nroutes {
+        rm = r.methods[i]
+        if (rm != method) and ((rm != "ANY") and (rm != "*")) {
+            continue
+        }
+        pat = r.patterns[i]
+        if _rtr_pattern_matches(pat, path, norm_path) {
+            return _rtr_extract_match(pat, path, norm_path, r.handler_ids[i])
+        }
+    }
+    empty_n: [str] = seq_new(2)
+    empty_v: [str] = seq_new(2)
+    return RouteMatch(matched: false, handler_id: -1, param_names: empty_n, param_vals: empty_v)
+}
+
+pure fn route_param(m: RouteMatch, name: str) str {
+    n = len(m.param_names)
+    for i in 0..n {
+        if m.param_names[i] == name { return m.param_vals[i] }
+    }
+    return ""
+}
+
+pure fn route_has_param(m: RouteMatch, name: str) bool {
+    n = len(m.param_names)
+    for i in 0..n {
+        if m.param_names[i] == name { return true }
+    }
+    return false
+}
+
+# -----------------------------------------------------------------------------
+# 6. HTTP/1.1 Response Builders (CRLF Response-Splitting Immune)
+# -----------------------------------------------------------------------------
+
+pure fn http_status_text(status: int) str {
+    if status == 200 { return "OK" }
+    if status == 201 { return "Created" }
+    if status == 204 { return "No Content" }
+    if status == 400 { return "Bad Request" }
+    if status == 401 { return "Unauthorized" }
+    if status == 403 { return "Forbidden" }
+    if status == 404 { return "Not Found" }
+    if status == 405 { return "Method Not Allowed" }
+    if status == 409 { return "Conflict" }
+    if status == 422 { return "Unprocessable Entity" }
+    if status == 429 { return "Too Many Requests" }
+    if status == 500 { return "Internal Server Error" }
+    if status == 502 { return "Bad Gateway" }
+    if status == 503 { return "Service Unavailable" }
+    return "Unknown"
+}
+
+pure fn _rtr_sanitize_content_type(ct: str) str {
+    t = _rtr_trim_ows_bounds(ct, 0, len(ct))
+    n = len(t)
+    if n == 0 { return "application/octet-stream" }
+    for i in 0..n {
+        c = str_byte(t, i)
+        if (c < 32) or (c >= 127) {
+            return "application/octet-stream"
+        }
+    }
+    return t
+}
+
+pure fn _rtr_status_ct_prefix(code: int) str {
+    if code == 200 { return "HTTP/1.1 200 OK\r\nContent-Type: " }
+    if code == 201 { return "HTTP/1.1 201 Created\r\nContent-Type: " }
+    if code == 400 { return "HTTP/1.1 400 Bad Request\r\nContent-Type: " }
+    if code == 404 { return "HTTP/1.1 404 Not Found\r\nContent-Type: " }
+    if code == 500 { return "HTTP/1.1 500 Internal Server Error\r\nContent-Type: " }
+    return (("HTTP/1.1 " + int_to_str(code)) + (" " + http_status_text(code))) + "\r\nContent-Type: "
+}
+
+pure fn http_res_build(status: int, content_type: str, body: str) str {
+    code = status
+    if (code < 100) or (code > 599) {
+        code = 500
+    }
+    # RFC 9112 §6.3: 1xx, 204, and 304 responses MUST NOT include a body or Content-Length.
+    if ((code >= 100) and (code <= 199)) or ((code == 204) or (code == 304)) {
+        return (("HTTP/1.1 " + int_to_str(code)) + (" " + http_status_text(code))) +
+            "\r\nConnection: close\r\n\r\n"
+    }
+    safe_ct = _rtr_sanitize_content_type(content_type)
+    head = (_rtr_status_ct_prefix(code) + safe_ct) + ("\r\nContent-Length: " + int_to_str(len(body)))
+    return head + ("\r\nConnection: close\r\n\r\n" + body)
+}
+
+pure fn http_res_json(status: int, json_body: str) str {
+    if status == 200 {
+        return ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + int_to_str(len(json_body))) +
+            ("\r\nConnection: close\r\n\r\n" + json_body)
+    }
+    return http_res_build(status, "application/json", json_body)
+}
+
+pure fn http_res_text(status: int, text_body: str) str {
+    if status == 200 {
+        return ("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " + int_to_str(len(text_body))) +
+            ("\r\nConnection: close\r\n\r\n" + text_body)
+    }
+    return http_res_build(status, "text/plain; charset=utf-8", text_body)
+}
+
+fn http_res_error_json(status: int, msg: str) str {
+    escaped = _rtr_json_escape(msg)
+    body = "\{\"error\":\"" + escaped + "\"\}"
+    return http_res_json(status, body)
+}

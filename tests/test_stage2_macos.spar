@@ -1,0 +1,113 @@
+# Darwin counterpart to the Linux Stage 2 prototype runner.
+# Run from the repository root with a native spar path and a fresh scratch directory.
+allow stdout
+allow fs.read
+allow fs.write
+allow alloc
+allow proc
+allow rand
+allow clock
+
+use std/harness allow stdout, fs.read, fs.write, alloc, proc, rand, clock
+use tools/spar_principles_core
+
+fn invoke(s: [int], label: str, args: [str], want: int) bytes {
+    out = bytes_new(65536)
+    err = bytes_new(16384)
+    rc = h_exec_io(args[0], args, [], "", "", out, err)
+    h_assert_eq(s, label, rc, want)
+    if rc != want {
+        print(h_bytes_copy_str(out) + h_bytes_copy_str(err))
+        exit(h_finish(s, "stage2_macos"))
+    }
+    return out
+}
+
+fn check_elf(s: [int], compiler: str, src: str, target: str, machine: int, limit: int) {
+    exe = src + "." + target
+    _ = invoke(s, "emit " + target, [compiler, "build", "--target=" + target, src, "-o", exe], 0)
+    raw = sanitize(fs_read_nofollow(exe, 65536))
+    h_assert_eq(s, target + " static ELF64, machine and W^X", pr_verify_elf64(raw, machine), 0)
+    h_check(s, target + " hello floor", len(raw) > 0 and len(raw) <= limit, int_to_str(len(raw)))
+}
+
+fn check_native(s: [int], exe: str, want_rc: int, want_out: str) {
+    raw = sanitize(fs_read_nofollow(exe, 1048576))
+    status = pr_verify_macho_arm64(raw, 0, 1)
+    h_assert_eq(s, exe + " Mach-O, libSystem, W^X and signature", status, 0)
+    if status != 0 { return }
+    _ = invoke(s, exe + " codesign", ["/usr/bin/codesign", "--verify", "--strict", exe], 0)
+    out = invoke(s, exe + " exit", [exe], want_rc)
+    h_assert_str_eq(s, exe + " stdout", h_bytes_copy_str(out), want_out)
+}
+
+run {
+    if arg_count() != 3 { exit(2) }
+    spar = sanitize(arg_at(1))
+    td = sanitize(arg_at(2))
+    s = h_new_suite()
+    compiler = td + "/spar2"
+    _ = invoke(s, "build spar2", [spar, "build", "stage2_proto/spar2.spar", "-o", compiler], 0)
+    modules = ["ir", "frontend", "opt", "regalloc", "emit_a64", "emit_x64",
+        "emit_wasm32", "emit_macho", "pce", "cic_emit"]
+    for i in 0..len(modules) {
+        path = "stage2_proto/" + modules[i] + ".spar"
+        info = invoke(s, "inspect " + path, [spar, "inspect", "--json", path], 0)
+        h_assert_eq(s, path + " pure", pr_check_inspect_pure(info), 0)
+    }
+
+    hello = td + "/hello.spar"
+    h_assert_eq(s, "write hello", h_write_excl(hello, "allow stdout\nrun \{ print(\"hello\") \}\n"), 0)
+    check_elf(s, compiler, hello, "aarch64", 183, 680)
+    check_elf(s, compiler, hello, "x86_64", 62, 568)
+    target = "--target=macos-arm64"
+    exe = td + "/hello"
+    dump = invoke(s, "build hello", [compiler, "build", target, "--dump-ssa", hello, "-o", exe], 0)
+    h_assert_contains(s, "before optimization", h_bytes_copy_str(dump), "SSA DUMP: BEFORE OPT")
+    h_assert_contains(s, "after optimization", h_bytes_copy_str(dump), "SSA DUMP: AFTER OPT")
+    size = fs_stat_size(exe)
+    h_check(s, "Mach-O hello floor", size > 0 and size <= 33300, int_to_str(size))
+    check_native(s, exe, 0, "hello\n")
+
+    proof = td + "/hello_proof"
+    _ = invoke(s, "embed proof", [compiler, "build", target, "--embed-proof", hello, "-o", proof], 0)
+    signed = sanitize(fs_read_nofollow(proof, 1048576))
+    h_assert_eq(s, "embedded proof note", pr_contains_str(signed, "spar.proof"), 1)
+    check_native(s, proof, 0, "hello\n")
+
+    # Exercise the Wave 22A allocation, calls and loop fixture on Apple Silicon.
+    loop = td + "/loop.spar"
+    source = "allow stdout\nallow alloc\npure fn sum_sq(n: int) int \{\n" +
+        "    acc = 0\n    for i in 0..n \{ acc = acc + (i * i) \}\n    return acc\n\}\n" +
+        "run \{\n    buf = bytes_new(128)\n    arr = ints_new(16)\n" +
+        "    for i in 0..16 \{\n        bytes_set(buf, i, i + 1)\n" +
+        "        ints_set(arr, i, sum_sq(i))\n    \}\n" +
+        "    print(ints_get(arr, 15) + bytes_get(buf, 15))\n    print(-0.25)\n\}\n"
+    h_assert_eq(s, "write loop", h_write_excl(loop, source), 0)
+    opt = td + "/optimized"
+    plain = td + "/unoptimized"
+    _ = invoke(s, "optimize", [compiler, "build", target, loop, "-o", opt], 0)
+    _ = invoke(s, "disable optimization", [compiler, "build", target, "--no-opt", loop, "-o", plain], 0)
+    check_native(s, opt, 0, "1031\n-0.2500\n")
+    check_native(s, plain, 0, "1031\n-0.2500\n")
+
+    # Match the Linux prototype's bounds, allocation and arithmetic trap vectors.
+    traps = [
+        "b = bytes_zeroed(16)\n    print(bytes_get(b, len(b)))",
+        "b = bytes_zeroed(16)\n    k = -1\n    print(bytes_get(b, k))",
+        "b = bytes_zeroed(16)\n    i = 1 << 32\n    if (i * i) < len(b) \{ print(bytes_get(b, i)) \}",
+        "n = -5\n    b = bytes_zeroed(n)\n    print(len(b))",
+        "n = 1 << 61\n    a = ints_new(n)\n    print(len(a))",
+        "a = 42\n    z = 0\n    print(a / z)",
+        "a = 42\n    z = 0\n    print(a % z)"
+    ]
+    codes = [102, 102, 102, 104, 104, 102, 102]
+    for j in 0..len(traps) {
+        trap = td + "/trap_" + int_to_str(j)
+        bad = "allow stdout\nallow alloc\nrun \{\n    " + traps[j] + "\n\}\n"
+        h_assert_eq(s, "write " + trap, h_write_excl(trap + ".spar", bad), 0)
+        _ = invoke(s, "build " + trap, [compiler, "build", target, trap + ".spar", "-o", trap], 0)
+        check_native(s, trap, codes[j], "")
+    }
+    exit(h_finish(s, "stage2_macos"))
+}

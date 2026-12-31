@@ -1,0 +1,3437 @@
+# stage2_proto/opt.spar — 6-Pass Flat-Arena Typed SSA Optimizer
+# 100% PURE (0 allow): imports only `stage2_proto/ir` and `std/mem`.
+#
+# Passes:
+#   1. Cost-Model Function Inlining (exposes cross-function records to SROA)
+#   2. SROA (Scalar Replacement of Aggregates: eliminates local records & record phis)
+#   3. Algebraic Simplification, Constant Folding, Strength Reduction & FMADD Fusion
+#   4. Dominator Tree + Natural Loops + Bounds-Check Elimination (BCE) + LICM
+#   5. Global Value Numbering (GVN)
+#   6. Dead Code Elimination (DCE)
+
+use stage2_proto/ir
+use std/mem
+
+# ---- Dominator & CFG Utilities ----
+pure fn opt_compute_rpo(ir: SSA, fid: int) int {
+    nblks = ir.meta[1]
+    for b in 0..nblks {
+        if ir.blk_fn[b] == fid {
+            ints_set(ir.blk_rpo, b, -1)
+            ints_set(ir.bwork1, b, 0)
+        }
+    }
+    entry = ir.fn_entry_blk[fid]
+    if entry < 0 { return 0 }
+    # Iterative DFS postorder using work1 (blk stack) and work2 (child state)
+    # and bwork2 (postorder output)
+    sp = 0
+    post_cnt = 0
+    ints_set(ir.work1, 0, entry)
+    ints_set(ir.work2, 0, 0)
+    ints_set(ir.bwork1, entry, 1)
+    sp = 1
+    for sp > 0 {
+        b = ir.work1[sp - 1]
+        st = ir.work2[sp - 1]
+        top = ir.blk_term_op[b]
+        pushed = 0
+        if st == 0 {
+            ints_set(ir.work2, sp - 1, 1)
+            # Visit FALSE branch (e.g. loop exit) first in DFS so postorder puts exit first
+            # and REVERSE postorder puts TRUE branch (loop body!) immediately after header (hot fallthrough)
+            # and loop exit strictly AFTER the entire loop (no false crosses_call)!
+            if top == 2 {
+                f = ir.blk_term_f[b]
+                if f >= 0 and ir.bwork1[f] == 0 {
+                    ints_set(ir.bwork1, f, 1)
+                    ints_set(ir.work1, sp, f)
+                    ints_set(ir.work2, sp, 0)
+                    sp += 1
+                    pushed = 1
+                }
+            }
+        } elif st == 1 {
+            ints_set(ir.work2, sp - 1, 2)
+            if top == 1 or top == 2 {
+                t = ir.blk_term_t[b]
+                if t >= 0 and ir.bwork1[t] == 0 {
+                    ints_set(ir.bwork1, t, 1)
+                    ints_set(ir.work1, sp, t)
+                    ints_set(ir.work2, sp, 0)
+                    sp += 1
+                    pushed = 1
+                }
+            }
+        }
+        if pushed == 0 and ir.work2[sp - 1] >= 2 {
+            ints_set(ir.bwork2, post_cnt, b)
+            post_cnt += 1
+            sp -= 1
+        }
+    }
+    # Reverse postorder -> bwork1[rpo_idx] = blk, blk_rpo[blk] = rpo_idx
+    for i in 0..post_cnt {
+        b = ir.bwork2[(post_cnt - 1) - i]
+        ints_set(ir.bwork1, i, b)
+        ints_set(ir.blk_rpo, b, i)
+    }
+    return post_cnt
+}
+
+pure fn dom_intersect(ir: SSA, b1_in: int, b2_in: int) int {
+    f1 = b1_in
+    f2 = b2_in
+    guard = 0
+    for f1 != f2 and guard < (MAX_BLKS() * 2) {
+        for ir.blk_rpo[f1] > ir.blk_rpo[f2] and guard < (MAX_BLKS() * 2) {
+            f1 = ir.blk_idom[f1]
+            guard += 1
+        }
+        for ir.blk_rpo[f2] > ir.blk_rpo[f1] and guard < (MAX_BLKS() * 2) {
+            f2 = ir.blk_idom[f2]
+            guard += 1
+        }
+    }
+    return f1
+}
+
+# Cooper-Harvey-Kennedy iterative dominators; returns RPO block count (RPO list in bwork1[0..cnt-1])
+pure fn opt_compute_doms(ir: SSA, fid: int) int {
+    ssa_rebuild_preds(ir, fid)
+    cnt = opt_compute_rpo(ir, fid)
+    if cnt <= 0 { return 0 }
+    entry = ir.bwork1[0]
+    for i in 0..cnt {
+        ints_set(ir.blk_idom, ir.bwork1[i], -1)
+    }
+    ints_set(ir.blk_idom, entry, entry)
+
+    changed = 1
+    iters = 0
+    for changed == 1 and iters < 64 {
+        changed = 0
+        iters += 1
+        for i in 1..cnt {
+            b = ir.bwork1[i]
+            pbase = ir.blk_pred_base[b]
+            pcnt = ir.blk_pred_cnt[b]
+            new_idom = -1
+            for k in 0..pcnt {
+                pr = ir.arg_pool[pbase + k]
+                if ir.blk_rpo[pr] >= 0 and ir.blk_idom[pr] >= 0 {
+                    if new_idom < 0 { new_idom = pr }
+                    else { new_idom = dom_intersect(ir, pr, new_idom) }
+                }
+            }
+            if new_idom >= 0 and new_idom != ir.blk_idom[b] {
+                ints_set(ir.blk_idom, b, new_idom)
+                changed = 1
+            }
+        }
+    }
+    return cnt
+}
+
+pure fn opt_dominates(ir: SSA, a: int, b: int) int {
+    if a < 0 or b < 0 { return 0 }
+    if a == b { return 1 }
+    cur = b
+    guard = 0
+    for cur >= 0 and guard < MAX_BLKS() {
+        if cur == a { return 1 }
+        p = ir.blk_idom[cur]
+        if p == cur or p < 0 { return 0 }
+        cur = p
+        guard += 1
+    }
+    return 0
+}
+
+# ---- Pass 1: Cost-Model Function Inlining ----
+pure fn count_fn_ins(ir: SSA, fid: int) int {
+    nblks = ir.meta[1]
+    cnt = 0
+    for b in 0..nblks {
+        if ir.blk_fn[b] != fid { continue }
+        v = ir.blk_head[b]
+        for v >= 0 {
+            cnt += 1
+            v = ir.ins_next[v]
+        }
+    }
+    return cnt
+}
+
+pure fn fn_is_recursive(ir: SSA, fid: int) int {
+    nblks = ir.meta[1]
+    for b in 0..nblks {
+        if ir.blk_fn[b] != fid { continue }
+        v = ir.blk_head[b]
+        for v >= 0 {
+            if ir.ins_op[v] == OP_CALL() and ir.ins_imm[v] == fid { return 1 }
+            v = ir.ins_next[v]
+        }
+    }
+    return 0
+}
+
+pure fn rewrite_phi_pred_blk(ir: SSA, fid: int, old_blk: int, new_blk: int) {
+    nblks = ir.meta[1]
+    for b in 0..nblks {
+        if ir.blk_fn[b] != fid { continue }
+        v = ir.blk_head[b]
+        for v >= 0 {
+            if ir.ins_op[v] == OP_PHI() {
+                pbase = ir.ins_a[v]
+                pcnt = ir.ins_b[v]
+                for k in 0..pcnt {
+                    if ir.arg_pool[pbase + (k * 2)] == old_blk {
+                        ints_set(ir.arg_pool, pbase + (k * 2), new_blk)
+                    }
+                }
+            }
+            v = ir.ins_next[v]
+        }
+    }
+}
+
+pure fn fn_has_rec_sig(ir: SSA, fid: int) int {
+    if ty_is_rec(ir.fn_ret_ty[fid]) == 1 { return 1 }
+    np = ir.fn_nparams[fid]
+    pbase = ir.fn_param_base[fid]
+    for pi in 0..np {
+        if ty_is_rec(ir.param_ty[pbase + pi]) == 1 { return 1 }
+    }
+    return 0
+}
+
+pure fn opt_inline_one_call(ir: SSA, caller_fid: int, call_v: int, only_rec_sig: int) int {
+    if ir.meta[9] != 0 { return 0 }
+    callee_fid = ir.ins_imm[call_v]
+    if callee_fid == caller_fid { return 0 }
+    if fn_is_recursive(ir, callee_fid) == 1 { return 0 }
+    is_rec_sig = fn_has_rec_sig(ir, callee_fid)
+    if only_rec_sig == 1 and is_rec_sig == 0 { return 0 }
+    callee_cnt = count_fn_ins(ir, callee_fid)
+    max_ins = 180
+    if is_rec_sig == 1 { max_ins = 2048 }
+    if callee_cnt > max_ins { return 0 }
+
+    # M2 + Wave 26H fix: count callee blocks & TERM_RET blocks and verify arena headroom BEFORE mutating caller!
+    callee_rets = 0
+    callee_blks = 0
+    nblks_chk = ir.meta[1]
+    for bc in 0..nblks_chk {
+        if ir.blk_fn[bc] == callee_fid {
+            callee_blks += 1
+            if ir.blk_term_op[bc] == TERM_RET() { callee_rets += 1 }
+        }
+    }
+    if callee_rets == 0 or callee_rets > 32 { return 0 }
+    if is_rec_sig == 0 {
+        if (ir.meta[1] + callee_blks + 64) >= MAX_BLKS() { return 0 }
+        if (ir.meta[0] + callee_cnt + 256) >= MAX_INS() { return 0 }
+        if (ir.meta[5] + (callee_cnt * 6) + 512) >= MAX_ARGS() { return 0 }
+    } else {
+        if (ir.meta[1] + callee_blks + 4) >= MAX_BLKS() or (ir.meta[0] + callee_cnt + 16) >= MAX_INS() or (ir.meta[5] + (callee_cnt * 6) + 64) >= MAX_ARGS() {
+            ints_set(ir.meta, 9, 9001)
+            return 0
+        }
+    }
+
+    call_blk = ir.ins_blk[call_v]
+    if call_blk < 0 { return 0 }
+
+    # 1. Split `call_blk` right after `call_v` into `cont_blk`
+    cont_blk = ssa_new_blk(ir, caller_fid)
+    if ir.meta[9] != 0 { return 0 }
+    ssa_set_term(ir, cont_blk, ir.blk_term_op[call_blk], ir.blk_term_cond[call_blk], ir.blk_term_t[call_blk], ir.blk_term_f[call_blk])
+    rewrite_phi_pred_blk(ir, caller_fid, call_blk, cont_blk)
+
+    nxt = ir.ins_next[call_v]
+    for nxt >= 0 {
+        nn = ir.ins_next[nxt]
+        ssa_move_to_tail(ir, nxt, cont_blk)
+        nxt = nn
+    }
+
+    # 2. Clone callee blocks -> map in bwork1[old_b] = new_b
+    nblks_before = ir.meta[1]
+    for b in 0..nblks_before {
+        ints_set(ir.bwork1, b, -1)
+    }
+    for b in 0..nblks_before {
+        if ir.blk_fn[b] == callee_fid {
+            nb = ssa_new_blk(ir, caller_fid)
+            ints_set(ir.bwork1, b, nb)
+        }
+    }
+
+    # 3. Clone callee instructions -> map in work1[old_v] = new_v
+    nins_before = ir.meta[0]
+    for i in 0..nins_before {
+        ints_set(ir.work1, i, -1)
+    }
+    call_arg_base = ir.ins_a[call_v]
+    call_argc = ir.ins_b[call_v]
+
+    for b in 0..nblks_before {
+        if ir.blk_fn[b] != callee_fid { continue }
+        nb = ir.bwork1[b]
+        v = ir.blk_head[b]
+        for v >= 0 {
+            op = ir.ins_op[v]
+            if op == OP_PARAM() {
+                pidx = ir.ins_imm[v]
+                if pidx < call_argc {
+                    ints_set(ir.work1, v, ir.arg_pool[call_arg_base + pidx])
+                } else {
+                    ints_set(ir.work1, v, -1)
+                }
+            } else {
+                nv = ssa_append_ins(ir, nb, op, ir.ins_ty[v], ir.ins_a[v], ir.ins_b[v], ir.ins_c[v], ir.ins_imm[v])
+                ints_set(ir.ins_flags, nv, ir.ins_flags[v])
+                ints_set(ir.work1, v, nv)
+            }
+            v = ir.ins_next[v]
+        }
+    }
+
+    # 4. Remap operands inside cloned instructions and wire terminators
+    ret_cnt = 0
+    # Store up to 16 (ret_blk, ret_val) pairs in work2
+    for b in 0..nblks_before {
+        if ir.blk_fn[b] != callee_fid { continue }
+        nb = ir.bwork1[b]
+        v = ir.blk_head[nb]
+        for v >= 0 {
+            op = ir.ins_op[v]
+            if op == OP_PHI() {
+                old_base = ir.ins_a[v]
+                pcnt = ir.ins_b[v]
+                nbase = ssa_alloc_args(ir, pcnt * 2)
+                if ir.meta[9] != 0 or (nbase + (pcnt * 2)) > MAX_ARGS() { return 0 }
+                for k in 0..pcnt {
+                    ob = ir.arg_pool[old_base + (k * 2)]
+                    ov = ir.arg_pool[old_base + (k * 2) + 1]
+                    mv = ov
+                    if ov >= 0 and ov < nins_before and ir.work1[ov] >= 0 { mv = ir.work1[ov] }
+                    nb_p = ob
+                    if ob >= 0 and ob < nblks_before { nb_p = ir.bwork1[ob] }
+                    ints_set(ir.arg_pool, nbase + (k * 2), nb_p)
+                    ints_set(ir.arg_pool, nbase + (k * 2) + 1, mv)
+                }
+                ints_set(ir.ins_a, v, nbase)
+            } elif op_uses_arg_pool(op) == 1 {
+                old_base = ir.ins_a[v]
+                acnt = ir.ins_b[v]
+                nbase = ssa_alloc_args(ir, acnt)
+                if ir.meta[9] != 0 or (nbase + acnt) > MAX_ARGS() { return 0 }
+                for k in 0..acnt {
+                    ov = ir.arg_pool[old_base + k]
+                    mv = ov
+                    if ov >= 0 and ov < nins_before and ir.work1[ov] >= 0 { mv = ir.work1[ov] }
+                    ints_set(ir.arg_pool, nbase + k, mv)
+                }
+                ints_set(ir.ins_a, v, nbase)
+            } else {
+                a = ir.ins_a[v]
+                bb = ir.ins_b[v]
+                c = ir.ins_c[v]
+                if a >= 0 and ir.work1[a] >= 0 { ints_set(ir.ins_a, v, ir.work1[a]) }
+                if bb >= 0 and ir.work1[bb] >= 0 { ints_set(ir.ins_b, v, ir.work1[bb]) }
+                if c >= 0 and ir.work1[c] >= 0 { ints_set(ir.ins_c, v, ir.work1[c]) }
+            }
+            v = ir.ins_next[v]
+        }
+
+        top = ir.blk_term_op[b]
+        if top == TERM_JMP() {
+            ssa_set_term(ir, nb, TERM_JMP(), -1, ir.bwork1[ir.blk_term_t[b]], -1)
+        } elif top == TERM_BR() {
+            cc = ir.blk_term_cond[b]
+            if cc >= 0 and ir.work1[cc] >= 0 { cc = ir.work1[cc] }
+            ssa_set_term(ir, nb, TERM_BR(), cc, ir.bwork1[ir.blk_term_t[b]], ir.bwork1[ir.blk_term_f[b]])
+        } elif top == TERM_RET() {
+            rv = ir.blk_term_cond[b]
+            if rv >= 0 and ir.work1[rv] >= 0 { rv = ir.work1[rv] }
+            if ret_cnt < 32 {
+                ints_set(ir.work2, ret_cnt * 2, nb)
+                ints_set(ir.work2, (ret_cnt * 2) + 1, rv)
+                ret_cnt += 1
+            }
+            ssa_set_term(ir, nb, TERM_JMP(), -1, cont_blk, -1)
+        } elif top == TERM_TRAP() {
+            ssa_set_term(ir, nb, TERM_TRAP(), ir.blk_term_cond[b], -1, ir.blk_term_f[b])
+        }
+    }
+
+    # 5. Wire `call_blk` -> cloned entry, unlink `call_v`, and hook up return value!
+    callee_entry = ir.bwork1[ir.fn_entry_blk[callee_fid]]
+    ssa_set_term(ir, call_blk, TERM_JMP(), -1, callee_entry, -1)
+    call_ty = ir.ins_ty[call_v]
+    ssa_unlink(ir, call_v)
+
+    if call_ty != TY_VOID() and ret_cnt == 1 {
+        ssa_replace_uses_in_fn(ir, caller_fid, call_v, ir.work2[1])
+    } elif call_ty != TY_VOID() and ret_cnt > 1 {
+        pbase = ssa_alloc_args(ir, ret_cnt * 2)
+        if ir.meta[9] != 0 or (pbase + (ret_cnt * 2)) > MAX_ARGS() { return 0 }
+        for k in 0..ret_cnt {
+            ints_set(ir.arg_pool, pbase + (k * 2), ir.work2[k * 2])
+            ints_set(ir.arg_pool, pbase + (k * 2) + 1, ir.work2[(k * 2) + 1])
+        }
+        rphi = ssa_prepend_ins(ir, cont_blk, OP_PHI(), call_ty, pbase, ret_cnt, -1, 0)
+        ssa_replace_uses_in_fn(ir, caller_fid, call_v, rphi)
+    }
+    return 1
+}
+
+pure fn opt_inline_fn(ir: SSA, fid: int, only_rec_sig: int) int {
+    did = 0
+    rounds = 0
+    max_rounds = 16
+    if only_rec_sig == 1 { max_rounds = 64 }
+    for rounds < max_rounds and ir.meta[9] == 0 {
+        found = 0
+        nblks = ir.meta[1]
+        for b in 0..nblks {
+            if ir.blk_fn[b] != fid { continue }
+            v = ir.blk_head[b]
+            for v >= 0 {
+                nxt = ir.ins_next[v]
+                if ir.ins_op[v] == OP_CALL() {
+                    if opt_inline_one_call(ir, fid, v, only_rec_sig) == 1 {
+                        found = 1
+                        did = 1
+                        break
+                    }
+                }
+                v = nxt
+            }
+            if found == 1 { break }
+        }
+        if found == 0 { break }
+        rounds += 1
+    }
+    return did
+}
+
+# ---- Pass 2: SROA (Scalar Replacement of Aggregates) ----
+pure fn sroa_resolve_field(ir: SSA, rec_v_in: int, fidx: int) int {
+    cur = ssa_resolve(ir, rec_v_in)
+    guard = 0
+    for cur >= 0 and guard < 64 {
+        op = ir.ins_op[cur]
+        if op == OP_REC_NEW() {
+            base = ir.ins_a[cur]
+            nf = ir.ins_b[cur]
+            if fidx >= 0 and fidx < nf {
+                return ssa_resolve(ir, ir.arg_pool[base + fidx])
+            }
+            return -1
+        }
+        if op == OP_REC_SET() {
+            if ir.ins_imm[cur] == fidx {
+                return ssa_resolve(ir, ir.ins_b[cur])
+            }
+            cur = ssa_resolve(ir, ir.ins_a[cur])
+            guard += 1
+            continue
+        }
+        return -1
+    }
+    return -1
+}
+
+pure fn opt_sroa_fn(ir: SSA, fid: int) int {
+    changed = 0
+    # Step 2a: Split record-typed OP_PHI nodes into scalar per-field OP_PHIs!
+    iters = 0
+    for iters < 512 and ir.meta[9] == 0 {
+        did_phi = 0
+        nblks = ir.meta[1]
+        for b in 0..nblks {
+            if ir.meta[9] != 0 { break }
+            if ir.blk_fn[b] != fid { continue }
+            v = ir.blk_head[b]
+            for v >= 0 and ir.meta[9] == 0 {
+                nxt = ir.ins_next[v]
+                if ir.ins_op[v] == OP_PHI() and ty_is_rec(ir.ins_ty[v]) == 1 {
+                    rid = ty_rec_id(ir.ins_ty[v])
+                    nf = ir.rec_nfields[rid]
+                    fbase = ir.rec_field_base[rid]
+                    pbase = ir.ins_a[v]
+                    pcnt = ir.ins_b[v]
+                    rnew_args = ssa_alloc_args(ir, nf)
+                    if ir.meta[9] != 0 { return changed }
+                    for fi in 0..nf {
+                        fty = ir.fld_ty[fbase + fi]
+                        fphi_base = ssa_alloc_args(ir, pcnt * 2)
+                        if ir.meta[9] != 0 { return changed }
+                        for k in 0..pcnt {
+                            pb = ir.arg_pool[pbase + (k * 2)]
+                            pv = ir.arg_pool[pbase + (k * 2) + 1]
+                            # Emit OP_REC_GET at end of predecessor block `pb`
+                            fval = ssa_append_ins(ir, pb, OP_REC_GET(), fty, pv, -1, -1, fi)
+                            if ir.meta[9] != 0 { return changed }
+                            ints_set(ir.arg_pool, fphi_base + (k * 2), pb)
+                            ints_set(ir.arg_pool, fphi_base + (k * 2) + 1, fval)
+                        }
+                        fphi = ssa_prepend_ins(ir, b, OP_PHI(), fty, fphi_base, pcnt, -1, 0)
+                        if ir.meta[9] != 0 { return changed }
+                        ints_set(ir.arg_pool, rnew_args + fi, fphi)
+                    }
+                    # Place synthetic OP_REC_NEW right after all phis in block `b`
+                    # (Wait: inserting after all phis ensures phis stay strictly at block head!)
+                    rnew = ssa_append_ins(ir, b, OP_REC_NEW(), ir.ins_ty[v], rnew_args, nf, -1, rid)
+                    if ir.meta[9] != 0 { return changed }
+                    # Relocate rnew right after the last OP_PHI in block `b`
+                    ssa_unlink(ir, rnew)
+                    last_phi = -1
+                    cur_i = ir.blk_head[b]
+                    for cur_i >= 0 and ir.ins_op[cur_i] == OP_PHI() {
+                        last_phi = cur_i
+                        cur_i = ir.ins_next[cur_i]
+                    }
+                    ints_set(ir.ins_blk, rnew, b)
+                    if last_phi < 0 {
+                        h = ir.blk_head[b]
+                        ints_set(ir.ins_prev, rnew, -1)
+                        ints_set(ir.ins_next, rnew, h)
+                        if h >= 0 { ints_set(ir.ins_prev, h, rnew) }
+                        else { ints_set(ir.blk_tail, b, rnew) }
+                        ints_set(ir.blk_head, b, rnew)
+                    } else {
+                        after = ir.ins_next[last_phi]
+                        ints_set(ir.ins_prev, rnew, last_phi)
+                        ints_set(ir.ins_next, rnew, after)
+                        ints_set(ir.ins_next, last_phi, rnew)
+                        if after >= 0 { ints_set(ir.ins_prev, after, rnew) }
+                        else { ints_set(ir.blk_tail, b, rnew) }
+                    }
+                    ssa_replace_uses_in_fn(ir, fid, v, rnew)
+                    ssa_unlink(ir, v)
+                    did_phi = 1
+                    changed = 1
+                    break
+                }
+                v = nxt
+            }
+            if did_phi == 1 { break }
+        }
+        if did_phi == 0 { break }
+        iters += 1
+    }
+
+    # Step 2b: Resolve all OP_REC_GET through OP_REC_NEW / OP_REC_SET chains!
+    rounds = 0
+    for rounds < 12 and ir.meta[9] == 0 {
+        did_get = 0
+        nblks = ir.meta[1]
+        for b in 0..nblks {
+            if ir.blk_fn[b] != fid { continue }
+            v = ir.blk_head[b]
+            for v >= 0 {
+                nxt = ir.ins_next[v]
+                if ir.ins_op[v] == OP_REC_GET() {
+                    rv = sroa_resolve_field(ir, ir.ins_a[v], ir.ins_imm[v])
+                    if rv >= 0 and rv != v {
+                        ssa_replace_uses_in_fn(ir, fid, v, rv)
+                        ssa_unlink(ir, v)
+                        did_get = 1
+                        changed = 1
+                    }
+                }
+                v = nxt
+            }
+        }
+        if did_get == 0 { break }
+        rounds += 1
+    }
+    return changed
+}
+
+# ---- Pass 3: Constant Folding, Copy/Trivial-Phi Elim, Strength Reduction & FMADD ----
+pure fn is_pow2_pos(x: int) int {
+    if x <= 0 { return -1 }
+    if (x & (x - 1)) != 0 { return -1 }
+    k = 0
+    t = x
+    for t > 1 {
+        t = t >> 1
+        k += 1
+    }
+    return k
+}
+
+pure fn opt_simplify_fn(ir: SSA, fid: int, allow_fma: int) int {
+    changed = 0
+    nblks = ir.meta[1]
+    for b in 0..nblks {
+        if ir.blk_fn[b] != fid { continue }
+        v = ir.blk_head[b]
+        for v >= 0 {
+            nxt = ir.ins_next[v]
+            op = ir.ins_op[v]
+
+            # Copy propagation
+            if op == OP_COPY() {
+                src = ssa_resolve(ir, ir.ins_a[v])
+                if src >= 0 and src != v {
+                    ssa_replace_uses_in_fn(ir, fid, v, src)
+                    ssa_unlink(ir, v)
+                    changed = 1
+                }
+                v = nxt
+                continue
+            }
+
+            # Trivial PHI elimination: phi(x, x) or phi(v, x) -> x
+            if op == OP_PHI() {
+                pbase = ir.ins_a[v]
+                pcnt = ir.ins_b[v]
+                uniq = -2
+                for k in 0..pcnt {
+                    iv = ir.arg_pool[pbase + (k * 2) + 1]
+                    if iv == v { continue }
+                    if uniq == -2 { uniq = iv }
+                    elif uniq != iv { uniq = -1; break }
+                }
+                if uniq >= 0 {
+                    ssa_replace_uses_in_fn(ir, fid, v, uniq)
+                    ssa_unlink(ir, v)
+                    changed = 1
+                }
+                v = nxt
+                continue
+            }
+
+            a = ir.ins_a[v]
+            bb = ir.ins_b[v]
+
+            # Integer & Float unary constant fold
+            if op == OP_FNEG() and a >= 0 and ir.ins_op[a] == OP_CONST_F64() {
+                bits = ir.ins_imm[a] ^ (1 << 63)
+                ints_set(ir.ins_op, v, OP_CONST_F64())
+                ints_set(ir.ins_a, v, -1)
+                ints_set(ir.ins_imm, v, bits)
+                changed = 1
+                v = nxt
+                continue
+            }
+            if (op == OP_NEG() or op == OP_BITNOT() or op == OP_NOT()) and a >= 0 and ir.ins_op[a] == OP_CONST_I64() {
+                av = ir.ins_imm[a]
+                res = 0
+                if op == OP_NEG() { res = 0 -% av }
+                elif op == OP_BITNOT() { res = ~av }
+                else {
+                    if av == 0 { res = 1 } else { res = 0 }
+                }
+                ints_set(ir.ins_op, v, OP_CONST_I64())
+                ints_set(ir.ins_a, v, -1)
+                ints_set(ir.ins_imm, v, res)
+                changed = 1
+                v = nxt
+                continue
+            }
+
+            # Wave 26G/26H: Constant-fold `OP_CONST_INTS_GET`, `OP_STR_LEN(OP_CONST_STR)`, & in-bounds `OP_STR_GET(OP_CONST_STR, const)`!
+            if op == OP_STR_LEN() and a >= 0 and ir.ins_op[a] == OP_CONST_STR() {
+                sid_l = ir.ins_imm[a]
+                if sid_l >= 0 and sid_l < ir.meta[6] {
+                    ints_set(ir.ins_op, v, OP_CONST_I64())
+                    ints_set(ir.ins_a, v, -1)
+                    ints_set(ir.ins_imm, v, ir.str_len[sid_l])
+                    changed = 1
+                    v = nxt
+                    continue
+                }
+            }
+            if op == OP_STR_GET() and a >= 0 and bb >= 0 and ir.ins_op[a] == OP_CONST_STR() and ir.ins_op[bb] == OP_CONST_I64() {
+                sid_g = ir.ins_imm[a]
+                k_sg = ir.ins_imm[bb]
+                if sid_g >= 0 and sid_g < ir.meta[6] and k_sg >= 0 and k_sg < ir.str_len[sid_g] {
+                    ints_set(ir.ins_op, v, OP_CONST_I64())
+                    ints_set(ir.ins_a, v, -1)
+                    ints_set(ir.ins_b, v, -1)
+                    ints_set(ir.ins_imm, v, bytes_get(ir.str_buf, ir.str_off[sid_g] + k_sg))
+                    changed = 1
+                    v = nxt
+                    continue
+                }
+            }
+            if op == OP_CONST_INTS_GET() and a >= 0 and ir.ins_op[a] == OP_CONST_I64() {
+                cid_f = ir.ins_imm[v]
+                if cid_f >= 0 and cid_f < ir.meta[20] {
+                    k_f = ir.ins_imm[a]
+                    if k_f >= 0 and k_f < ir.cint_len[cid_f] {
+                        ints_set(ir.ins_op, v, OP_CONST_I64())
+                        ints_set(ir.ins_a, v, -1)
+                        ints_set(ir.ins_imm, v, ir.cint_buf[ir.cint_off[cid_f] + k_f])
+                        changed = 1
+                        v = nxt
+                        continue
+                    }
+                }
+            }
+
+            # Branchless OP_SELECT algebraic identity & constant-condition folding (M2: self-ref & exact type guards!)
+            if op == OP_SELECT() and a >= 0 and bb >= 0 and ir.ins_c[v] >= 0 {
+                cc = ir.ins_c[v]
+                if bb == cc and bb != v and ir.ins_ty[bb] == ir.ins_ty[v] {
+                    ssa_replace_uses_in_fn(ir, fid, v, bb)
+                    ssa_unlink(ir, v)
+                    changed = 1
+                    v = nxt
+                    continue
+                }
+                if ir.ins_op[a] == OP_CONST_I64() {
+                    pick = cc
+                    if ir.ins_imm[a] != 0 { pick = bb }
+                    if pick != v and ir.ins_ty[pick] == ir.ins_ty[v] {
+                        ssa_replace_uses_in_fn(ir, fid, v, pick)
+                        ssa_unlink(ir, v)
+                        changed = 1
+                        v = nxt
+                        continue
+                    }
+                }
+            }
+
+            # Integer binary constant fold & algebraic identities
+            if a >= 0 and bb >= 0 {
+                a_is_c = 0
+                b_is_c = 0
+                if ir.ins_op[a] == OP_CONST_I64() { a_is_c = 1 }
+                if ir.ins_op[bb] == OP_CONST_I64() { b_is_c = 1 }
+
+                if a_is_c == 1 and b_is_c == 1 and ((op >= 10 and op <= 25) or (op >= 40 and op <= 45)) {
+                    av = ir.ins_imm[a]
+                    bv = ir.ins_imm[bb]
+                    can_fold = 1
+                    res = 0
+                    if op == OP_ADD() or op == OP_ADD_W() { res = av +% bv }
+                    elif op == OP_SUB() or op == OP_SUB_W() { res = av -% bv }
+                    elif op == OP_MUL() or op == OP_MUL_W() { res = av *% bv }
+                    elif op == OP_SDIV() {
+                        if bv != 0 and ((av != ((-9223372036854775807) - 1)) or (bv != -1)) { res = av / bv } else { can_fold = 0 }
+                    } elif op == OP_SREM() {
+                        if bv != 0 and ((av != ((-9223372036854775807) - 1)) or (bv != -1)) { res = av % bv } else { can_fold = 0 }
+                    } elif op == OP_AND() { res = av & bv }
+                    elif op == OP_OR() { res = av | bv }
+                    elif op == OP_XOR() { res = av ^ bv }
+                    elif op == OP_SHL() { res = av << (bv & 63) }
+                    elif op == OP_ASR() { res = av >> (bv & 63) }
+                    elif op == OP_EQ() { if av == bv { res = 1 } else { res = 0 } }
+                    elif op == OP_NE() { if av != bv { res = 1 } else { res = 0 } }
+                    elif op == OP_LT() { if av < bv { res = 1 } else { res = 0 } }
+                    elif op == OP_LE() { if av <= bv { res = 1 } else { res = 0 } }
+                    elif op == OP_GT() { if av > bv { res = 1 } else { res = 0 } }
+                    elif op == OP_GE() { if av >= bv { res = 1 } else { res = 0 } }
+                    else { can_fold = 0 }
+                    if can_fold == 1 {
+                        ints_set(ir.ins_op, v, OP_CONST_I64())
+                        ints_set(ir.ins_a, v, -1)
+                        ints_set(ir.ins_b, v, -1)
+                        ints_set(ir.ins_imm, v, res)
+                        changed = 1
+                        v = nxt
+                        continue
+                    }
+                }
+
+                # Canonicalize commutative ops: put constant on RHS
+                if op_is_commutative(op) == 1 and a_is_c == 1 and b_is_c == 0 {
+                    ints_set(ir.ins_a, v, bb)
+                    ints_set(ir.ins_b, v, a)
+                    tmp = a; a = bb; bb = tmp
+                    a_is_c = 0; b_is_c = 1
+                    changed = 1
+                }
+
+                # Strength reduction & identities with constant RHS
+                if b_is_c == 1 {
+                    bv = ir.ins_imm[bb]
+                    if (op == OP_ADD() or op == OP_ADD_W() or op == OP_SUB() or op == OP_SUB_W() or op == OP_OR() or op == OP_XOR() or op == OP_SHL() or op == OP_ASR() or op == OP_LSR()) and bv == 0 {
+                        ssa_replace_uses_in_fn(ir, fid, v, a)
+                        ssa_unlink(ir, v)
+                        changed = 1
+                        v = nxt
+                        continue
+                    }
+                    if (op == OP_MUL() or op == OP_MUL_W()) and bv == 1 {
+                        ssa_replace_uses_in_fn(ir, fid, v, a)
+                        ssa_unlink(ir, v)
+                        changed = 1
+                        v = nxt
+                        continue
+                    }
+                    if (op == OP_MUL() or op == OP_MUL_W() or op == OP_AND()) and bv == 0 {
+                        ints_set(ir.ins_op, v, OP_CONST_I64())
+                        ints_set(ir.ins_a, v, -1)
+                        ints_set(ir.ins_b, v, -1)
+                        ints_set(ir.ins_imm, v, 0)
+                        changed = 1
+                        v = nxt
+                        continue
+                    }
+                    if op == OP_MUL_W() or op == OP_MUL() {
+                        sh = is_pow2_pos(bv)
+                        max_sh = 62
+                        if op == OP_MUL() { max_sh = 16 }
+                        if sh > 0 and sh <= max_sh {
+                            c_sh = ssa_append_ins(ir, b, OP_CONST_I64(), TY_I64(), -1, -1, -1, sh)
+                            if ir.meta[9] != 0 { return changed }
+                            ssa_unlink(ir, c_sh)
+                            # Insert c_sh right before v
+                            pr = ir.ins_prev[v]
+                            ints_set(ir.ins_blk, c_sh, b)
+                            ints_set(ir.ins_prev, c_sh, pr)
+                            ints_set(ir.ins_next, c_sh, v)
+                            ints_set(ir.ins_prev, v, c_sh)
+                            if pr >= 0 { ints_set(ir.ins_next, pr, c_sh) }
+                            else { ints_set(ir.blk_head, b, c_sh) }
+                            ints_set(ir.ins_op, v, OP_SHL())
+                            ints_set(ir.ins_b, v, c_sh)
+                            changed = 1
+                            v = nxt
+                            continue
+                        }
+                    }
+                }
+
+                # Self-cancellation
+                if a == bb and (op == OP_SUB() or op == OP_SUB_W() or op == OP_XOR()) {
+                    ints_set(ir.ins_op, v, OP_CONST_I64())
+                    ints_set(ir.ins_a, v, -1)
+                    ints_set(ir.ins_b, v, -1)
+                    ints_set(ir.ins_imm, v, 0)
+                    changed = 1
+                    v = nxt
+                    continue
+                }
+
+                # Float64 constant fold
+                if (op >= 30 and op <= 33) and ir.ins_op[a] == OP_CONST_F64() and ir.ins_op[bb] == OP_CONST_F64() {
+                    fa = mem_bits_to_f64(ir.ins_imm[a])
+                    fb = mem_bits_to_f64(ir.ins_imm[bb])
+                    fr = 0.0
+                    if op == OP_FADD() { fr = fa + fb }
+                    elif op == OP_FSUB() { fr = fa - fb }
+                    elif op == OP_FMUL() { fr = fa * fb }
+                    else { fr = fa / fb }
+                    ints_set(ir.ins_op, v, OP_CONST_F64())
+                    ints_set(ir.ins_a, v, -1)
+                    ints_set(ir.ins_b, v, -1)
+                    ints_set(ir.ins_imm, v, mem_f64_to_bits(fr))
+                    changed = 1
+                    v = nxt
+                    continue
+                }
+
+                # FMADD fusion: ONLY after LICM (allow_fma == 1) AND only when FMUL is in the SAME block!
+                # (Prevents dragging a loop-invariant FMUL back into an inner loop!)
+                if allow_fma == 1 and op == OP_FADD() {
+                    if ir.ins_op[a] == OP_FMUL() and ir.ins_blk[a] == b {
+                        ints_set(ir.ins_op, v, OP_FMADD())
+                        ints_set(ir.ins_c, v, bb)
+                        ints_set(ir.ins_b, v, ir.ins_b[a])
+                        ints_set(ir.ins_a, v, ir.ins_a[a])
+                        changed = 1
+                        v = nxt
+                        continue
+                    }
+                    if ir.ins_op[bb] == OP_FMUL() and ir.ins_blk[bb] == b {
+                        ints_set(ir.ins_op, v, OP_FMADD())
+                        ints_set(ir.ins_c, v, a)
+                        ints_set(ir.ins_a, v, ir.ins_a[bb])
+                        ints_set(ir.ins_b, v, ir.ins_b[bb])
+                        changed = 1
+                        v = nxt
+                        continue
+                    }
+                }
+
+                # Integer MADD_W fusion: ONLY when MUL/MUL_W is in the SAME block (allow_fma == 1)
+                if allow_fma == 1 and (op == OP_ADD_W() or op == OP_ADD()) {
+                    if (ir.ins_op[a] == OP_MUL_W() or ir.ins_op[a] == OP_MUL()) and ir.ins_blk[a] == b {
+                        ints_set(ir.ins_op, v, OP_MADD_W())
+                        ints_set(ir.ins_c, v, bb)
+                        ints_set(ir.ins_b, v, ir.ins_b[a])
+                        ints_set(ir.ins_a, v, ir.ins_a[a])
+                        changed = 1
+                        v = nxt
+                        continue
+                    }
+                    if (ir.ins_op[bb] == OP_MUL_W() or ir.ins_op[bb] == OP_MUL()) and ir.ins_blk[bb] == b {
+                        ints_set(ir.ins_op, v, OP_MADD_W())
+                        ints_set(ir.ins_c, v, a)
+                        ints_set(ir.ins_a, v, ir.ins_a[bb])
+                        ints_set(ir.ins_b, v, ir.ins_b[bb])
+                        changed = 1
+                        v = nxt
+                        continue
+                    }
+                }
+
+                # Shifted-register EOR fusion: xor(x, shl/asr(y, const_sh)) -> OP_EOR_LSL / OP_EOR_ASR
+                if op == OP_XOR() {
+                    if (ir.ins_op[bb] == OP_SHL() or ir.ins_op[bb] == OP_ASR()) {
+                        shv = ir.ins_b[bb]
+                        if shv >= 0 and ir.ins_op[shv] == OP_CONST_I64() {
+                            if ir.ins_op[bb] == OP_SHL() { ints_set(ir.ins_op, v, OP_EOR_LSL()) }
+                            else { ints_set(ir.ins_op, v, OP_EOR_ASR()) }
+                            ints_set(ir.ins_imm, v, ir.ins_imm[shv] & 63)
+                            ints_set(ir.ins_b, v, ir.ins_a[bb])
+                            changed = 1
+                            v = nxt
+                            continue
+                        }
+                    }
+                    if (ir.ins_op[a] == OP_SHL() or ir.ins_op[a] == OP_ASR()) {
+                        shv = ir.ins_b[a]
+                        if shv >= 0 and ir.ins_op[shv] == OP_CONST_I64() {
+                            if ir.ins_op[a] == OP_SHL() { ints_set(ir.ins_op, v, OP_EOR_LSL()) }
+                            else { ints_set(ir.ins_op, v, OP_EOR_ASR()) }
+                            ints_set(ir.ins_imm, v, ir.ins_imm[shv] & 63)
+                            ints_set(ir.ins_a, v, bb)
+                            ints_set(ir.ins_b, v, ir.ins_a[a])
+                            changed = 1
+                            v = nxt
+                            continue
+                        }
+                    }
+                }
+            }
+
+            v = nxt
+        }
+        # Wave 26B + Red-Team C1: Constant branch folding (ONLY when `drop` has no OP_PHI so live PHIs keep exact CFG preds!)
+        if ir.blk_term_op[b] == TERM_BR() {
+            cv = ssa_resolve(ir, ir.blk_term_cond[b])
+            if cv >= 0 and ir.ins_op[cv] == OP_CONST_I64() {
+                tb_c = ir.blk_term_t[b]
+                fb_c = ir.blk_term_f[b]
+                kept = fb_c
+                drop = tb_c
+                if ir.ins_imm[cv] != 0 {
+                    kept = tb_c
+                    drop = fb_c
+                }
+                if kept >= 0 and drop >= 0 {
+                    if kept == drop or ir.blk_head[drop] < 0 or ir.ins_op[ir.blk_head[drop]] != OP_PHI() {
+                        ssa_set_term(ir, b, TERM_JMP(), -1, kept, -1)
+                        changed = 1
+                    }
+                }
+            }
+        }
+    }
+    return changed
+}
+
+# ---- Pass 4: Dominator BCE (Bounds-Check Elimination) + LICM ----
+# C1 Soundness Fix: Only return 1 when `v` is PROVABLY non-negative and non-overflowing!
+#   - Constants in [0 .. 2^50)
+#   - Buffer lengths (enforced 0 <= len < 2^50 by _rt_alloc) and u8 loads (0..255)
+#   - Canonical loop induction variable `phi(init, phi + step)` ONLY when `init` is non-negative
+#     AND `phi` is guarded by `phi < limit <= len(buf) < 2^50` AND `step` is small positive (0 <= step < 2^50),
+#     so `phi + step < 2^51 < INT64_MAX` mathematically CANNOT wrap negative!
+pure fn val_is_small_nonneg(ir: SSA, v: int, depth: int) int {
+    if v < 0 or depth > 4 { return 0 }
+    op = ir.ins_op[v]
+    if op == OP_CONST_I64() {
+        c = ir.ins_imm[v]
+        if c >= 0 and c < 1125899906842624 { return 1 }  # 2^50
+        return 0
+    }
+    if op == OP_BYTES_LEN() or op == OP_INTS_LEN() or op == OP_STR_LEN() or op == OP_LOAD_U8() or op == OP_BYTES_GET() {
+        return 1
+    }
+    if (op == OP_LSR() or op == OP_SDIV()) and ir.ins_b[v] >= 0 and ir.ins_op[ir.ins_b[v]] == OP_CONST_I64() {
+        cb_s = ir.ins_imm[ir.ins_b[v]]
+        if (op == OP_LSR() and cb_s >= 0 and cb_s <= 63) or (op == OP_SDIV() and cb_s >= 1) {
+            return val_is_small_nonneg(ir, ir.ins_a[v], depth + 1)
+        }
+    }
+    # Small bounded product: a * b where both a and b are constants or <= 2^25 (so a*b < 2^50!)
+    if op == OP_MUL() or op == OP_MUL_W() {
+        a = ir.ins_a[v]
+        bb = ir.ins_b[v]
+        if a >= 0 and bb >= 0 and ir.ins_op[a] == OP_CONST_I64() and ir.ins_op[bb] == OP_CONST_I64() {
+            av = ir.ins_imm[a]; bv = ir.ins_imm[bb]
+            if av >= 0 and av < 33554432 and bv >= 0 and bv < 33554432 { return 1 }
+        }
+        return 0
+    }
+    return 0
+}
+
+# ---- Wave 26J: Sound Dominator-Fact Range Analysis, OP_LE BCE, 2D Affine BCE & Dominated Reuse ----
+pure fn expr_is_const(ir: SSA, v: int) int {
+    if v >= 0 and ir.ins_op[v] == OP_CONST_I64() { return 1 }
+    return 0
+}
+
+pure fn expr_equiv(ir: SSA, v1: int, v2: int) int {
+    if v1 == v2 { return 1 }
+    if v1 < 0 or v2 < 0 { return 0 }
+    op1 = ir.ins_op[v1]; op2 = ir.ins_op[v2]
+    if op1 == OP_CONST_I64() and op2 == OP_CONST_I64() {
+        if ir.ins_imm[v1] == ir.ins_imm[v2] { return 1 }
+        return 0
+    }
+    if op1 == op2 {
+        if op1 == OP_BYTES_LEN() or op1 == OP_INTS_LEN() or op1 == OP_STR_LEN() {
+            if ir.ins_a[v1] == ir.ins_a[v2] { return 1 }
+            return 0
+        }
+        if (op1 == OP_SHL() or op1 == OP_LSR()) and expr_equiv(ir, ir.ins_a[v1], ir.ins_a[v2]) == 1 and expr_is_const(ir, ir.ins_b[v1]) == 1 and expr_is_const(ir, ir.ins_b[v2]) == 1 {
+            if (ir.ins_imm[ir.ins_b[v1]] & 63) == (ir.ins_imm[ir.ins_b[v2]] & 63) { return 1 }
+            return 0
+        }
+        if op1 == OP_SDIV() and expr_equiv(ir, ir.ins_a[v1], ir.ins_a[v2]) == 1 and expr_is_const(ir, ir.ins_b[v1]) == 1 and expr_is_const(ir, ir.ins_b[v2]) == 1 {
+            if ir.ins_imm[ir.ins_b[v1]] == ir.ins_imm[ir.ins_b[v2]] and ir.ins_imm[ir.ins_b[v1]] >= 1 { return 1 }
+            return 0
+        }
+        if op1 == OP_ADD() or op1 == OP_ADD_W() or op1 == OP_MUL() or op1 == OP_MUL_W() {
+            a1 = ir.ins_a[v1]; b1 = ir.ins_b[v1]; a2 = ir.ins_a[v2]; b2 = ir.ins_b[v2]
+            if (a1 == a2 and b1 == b2) or (a1 == b2 and b1 == a2) { return 1 }
+            if a1 == a2 and expr_is_const(ir, b1) == 1 and expr_is_const(ir, b2) == 1 and ir.ins_imm[b1] == ir.ins_imm[b2] { return 1 }
+            if b1 == b2 and expr_is_const(ir, a1) == 1 and expr_is_const(ir, a2) == 1 and ir.ins_imm[a1] == ir.ins_imm[a2] { return 1 }
+        }
+    }
+    return 0
+}
+
+pure fn expr_matches_prod(ir: SSA, v: int, r_v: int, s_const: int, s_v: int) int {
+    if v < 0 or r_v < 0 { return 0 }
+    op = ir.ins_op[v]
+    if op == OP_SHL() and s_const >= 1 and ir.ins_a[v] == r_v and expr_is_const(ir, ir.ins_b[v]) == 1 {
+        sh = ir.ins_imm[ir.ins_b[v]]
+        if sh >= 1 and sh <= 20 and (1 << sh) == s_const { return 1 }
+    }
+    if op == OP_MUL() or op == OP_MUL_W() {
+        a = ir.ins_a[v]; bb = ir.ins_b[v]
+        if s_const >= 1 {
+            if (a == r_v and expr_is_const(ir, bb) == 1 and ir.ins_imm[bb] == s_const) or (bb == r_v and expr_is_const(ir, a) == 1 and ir.ins_imm[a] == s_const) { return 1 }
+        }
+        if s_v >= 0 and ((a == r_v and bb == s_v) or (bb == r_v and a == s_v)) { return 1 }
+    }
+    return 0
+}
+
+# Unified comparison normalizer: returns `0` if not order-cmp, `1` for `lhs <= rhs`, `2` for `lhs < rhs`,
+# and writes `(lhs, rhs)` into `ir.work4[0..1]`? NO — pure! Pack `(mode | (lhs << 2) | (rhs << 24))` (`lhs,rhs < 2^20`)!
+pure fn norm_cmp_pack(ir: SSA, cond: int, want_true: int) int {
+    if cond < 0 { return 0 }
+    op = ir.ins_op[cond]
+    ca = ir.ins_a[cond]; cb = ir.ins_b[cond]
+    if ca < 0 or cb < 0 { return 0 }
+    m = 0; lhs = -1; rhs = -1
+    if want_true == 1 {
+        if op == OP_LT() { lhs = ca; rhs = cb; m = 2 }
+        elif op == OP_LE() { lhs = ca; rhs = cb; m = 1 }
+        elif op == OP_GT() { lhs = cb; rhs = ca; m = 2 }
+        elif op == OP_GE() { lhs = cb; rhs = ca; m = 1 }
+    } else {
+        if op == OP_LT() { lhs = cb; rhs = ca; m = 1 }
+        elif op == OP_LE() { lhs = cb; rhs = ca; m = 2 }
+        elif op == OP_GT() { lhs = ca; rhs = cb; m = 1 }
+        elif op == OP_GE() { lhs = ca; rhs = cb; m = 2 }
+    }
+    if m == 0 { return 0 }
+    return m | (lhs << 2) | (rhs << 24)
+}
+
+# Unified recursive condition-fact matcher:
+#   qkind 0: `q_a >= 0`; 1: `q_a < q_b`; 3: `q_a <= len(q_b)`; 4: `q_a < len(q_b)`;
+#   5: `prod(q_a, q_c, q_d) <= len(q_b)`; 6: returns tightest upper const `q_a <= U` (or -1);
+#   7: returns SSA bound `R` where `q_a < R` (or -1).
+pure fn fact_cond_eval(ir: SSA, cond: int, want_true: int, qkind: int, q_a: int, q_b: int, q_c: int, q_d: int, depth: int) int {
+    none_v = 0
+    if qkind >= 6 { none_v = -1 }
+    if cond < 0 or depth > 5 { return none_v }
+    op = ir.ins_op[cond]
+    if op == OP_NOT() {
+        return fact_cond_eval(ir, ir.ins_a[cond], 1 - want_true, qkind, q_a, q_b, q_c, q_d, depth + 1)
+    }
+    if (want_true == 1 and op == OP_AND()) or (want_true == 0 and op == OP_OR()) {
+        r1 = fact_cond_eval(ir, ir.ins_a[cond], want_true, qkind, q_a, q_b, q_c, q_d, depth + 1)
+        if qkind != 6 and r1 != none_v { return r1 }
+        r2 = fact_cond_eval(ir, ir.ins_b[cond], want_true, qkind, q_a, q_b, q_c, q_d, depth + 1)
+        if qkind == 6 {
+            if r1 < 0 { return r2 }
+            if r2 < 0 { return r1 }
+            if r1 < r2 { return r1 }
+            return r2
+        }
+        return r2
+    }
+    pk = norm_cmp_pack(ir, cond, want_true)
+    if pk == 0 { return none_v }
+    m = pk & 3
+    lhs = (pk >> 2) & 4194303
+    rhs = (pk >> 24) & 4194303
+    if qkind == 0 {
+        if rhs == q_a {
+            if expr_is_const(ir, lhs) == 1 {
+                cv = ir.ins_imm[lhs]
+                if (m == 1 and cv >= 0) or (m == 2 and cv >= -1) { return 1 }
+            }
+            if val_is_small_nonneg(ir, lhs, 0) == 1 { return 1 }
+        }
+        return 0
+    }
+    if qkind == 1 {
+        if m == 2 and expr_equiv(ir, lhs, q_a) == 1 and expr_equiv(ir, rhs, q_b) == 1 { return 1 }
+        return 0
+    }
+    if qkind == 3 or qkind == 4 or qkind == 5 {
+        if qkind == 4 and m != 2 { return 0 }
+        rop = ir.ins_op[rhs]
+        if (rop == OP_BYTES_LEN() or rop == OP_INTS_LEN() or rop == OP_STR_LEN()) and ir.ins_a[rhs] == q_b {
+            if qkind == 5 {
+                if expr_matches_prod(ir, lhs, q_a, q_c, q_d) == 1 { return 1 }
+            } elif expr_equiv(ir, lhs, q_a) == 1 { return 1 }
+        }
+        return 0
+    }
+    if qkind == 6 {
+        if lhs == q_a and expr_is_const(ir, rhs) == 1 {
+            c = ir.ins_imm[rhs]
+            if m == 1 and c >= 0 { return c }
+            if m == 2 and c >= 1 { return c - 1 }
+        }
+        return -1
+    }
+    # qkind == 7: strict `q_a < rhs`
+    if m == 2 and lhs == q_a { return rhs }
+    return -1
+}
+
+pure fn dom_fact_query(ir: SSA, use_blk: int, qkind: int, q_a: int, q_b: int, q_c: int, q_d: int) int {
+    best = 0
+    if qkind == 6 { best = -1 }
+    cur = use_blk
+    guard = 0
+    for cur >= 0 and guard < 256 {
+        dom = ir.blk_idom[cur]
+        if dom == cur or dom < 0 { break }
+        if ir.blk_term_op[dom] == TERM_BR() and ir.blk_pred_cnt[cur] == 1 {
+            tb = ir.blk_term_t[dom]; fb = ir.blk_term_f[dom]
+            if tb != fb {
+                wt = -1
+                if tb == cur { wt = 1 } elif fb == cur { wt = 0 }
+                if wt >= 0 {
+                    res = fact_cond_eval(ir, ir.blk_term_cond[dom], wt, qkind, q_a, q_b, q_c, q_d, 0)
+                    if qkind == 6 {
+                        if res >= 0 and (best < 0 or res < best) { best = res }
+                    } elif res == 1 { return 1 }
+                }
+            }
+        }
+        cur = dom
+        guard += 1
+    }
+    return best
+}
+
+pure fn dom_proves_upper_const(ir: SSA, use_blk: int, v: int) int {
+    if v < 0 { return -1 }
+    if expr_is_const(ir, v) == 1 {
+        if ir.ins_imm[v] >= 0 { return ir.ins_imm[v] }
+        return -1
+    }
+    return dom_fact_query(ir, use_blk, 6, v, -1, -1, -1)
+}
+
+pure fn dom_proves_ge_zero(ir: SSA, use_blk: int, v: int) int {
+    if v < 0 { return 0 }
+    if val_is_small_nonneg(ir, v, 0) == 1 or (expr_is_const(ir, v) == 1 and ir.ins_imm[v] >= 0) { return 1 }
+    return dom_fact_query(ir, use_blk, 0, v, -1, -1, -1)
+}
+
+pure fn dom_proves_lt(ir: SSA, use_blk: int, x: int, y: int) int {
+    if x < 0 or y < 0 { return 0 }
+    if expr_is_const(ir, x) == 1 and expr_is_const(ir, y) == 1 {
+        if ir.ins_imm[x] < ir.ins_imm[y] { return 1 }
+        return 0
+    }
+    return dom_fact_query(ir, use_blk, 1, x, y, -1, -1)
+}
+
+# Check if `limit_v` is proven <= len(buf_v) (strict == 0) or < len(buf_v) (strict == 1) at `use_blk`
+pure fn limit_vs_buf_len(ir: SSA, use_blk: int, limit_v: int, buf_v: int, strict: int) int {
+    if limit_v < 0 or buf_v < 0 { return 0 }
+    lop = ir.ins_op[limit_v]; bop = ir.ins_op[buf_v]
+    if strict == 0 and (lop == OP_BYTES_LEN() or lop == OP_INTS_LEN() or lop == OP_STR_LEN()) and ir.ins_a[limit_v] == buf_v { return 1 }
+    if bop == OP_CONST_STR() and lop == OP_CONST_I64() {
+        sid_b = ir.ins_imm[buf_v]
+        if sid_b >= 0 and sid_b < ir.meta[6] and ir.ins_imm[limit_v] >= 0 and ir.ins_imm[limit_v] <= (ir.str_len[sid_b] - strict) { return 1 }
+    }
+    if bop == OP_BYTES_NEW() or bop == OP_INTS_NEW() {
+        alloc_n = ir.ins_a[buf_v]
+        if strict == 0 and expr_equiv(ir, alloc_n, limit_v) == 1 { return 1 }
+        if expr_is_const(ir, alloc_n) == 1 and lop == OP_CONST_I64() and ir.ins_imm[limit_v] >= 0 and ir.ins_imm[alloc_n] >= strict and ir.ins_imm[limit_v] <= (ir.ins_imm[alloc_n] - strict) { return 1 }
+        if strict == 1 and (ir.ins_op[alloc_n] == OP_ADD() or ir.ins_op[alloc_n] == OP_ADD_W()) {
+            aa = ir.ins_a[alloc_n]; ab = ir.ins_b[alloc_n]
+            if expr_equiv(ir, aa, limit_v) == 1 and expr_is_const(ir, ab) == 1 and ir.ins_imm[ab] >= 1 and ir.ins_imm[ab] <= 1048576 { return 1 }
+            if expr_equiv(ir, ab, limit_v) == 1 and expr_is_const(ir, aa) == 1 and ir.ins_imm[aa] >= 1 and ir.ins_imm[aa] <= 1048576 { return 1 }
+        }
+    }
+    return dom_fact_query(ir, use_blk, 3 + strict, limit_v, buf_v, -1, -1)
+}
+
+# Wave 26J Red-Team C4: True iff `v` is loop-invariant at `hdr_blk` (constant or strictly dominating `hdr_blk`)
+pure fn val_inv_at_hdr(ir: SSA, v: int, hdr_blk: int) int {
+    if v < 0 or hdr_blk < 0 { return 0 }
+    vop = ir.ins_op[v]
+    if vop == OP_CONST_I64() or vop == OP_CONST_STR() { return 1 }
+    vb = ir.ins_blk[v]
+    if vb < 0 or vb == hdr_blk { return 0 }
+    return opt_dominates(ir, vb, hdr_blk)
+}
+
+# Wave 26J Red-Team C1/C2/C3: Canonical `p = const[1..2^25); p += 1` sieve IV whose backedge is dominated by `guard_blk`
+pure fn sieve_iv_ok(ir: SSA, iv: int, hdr_blk: int, guard_blk: int) int {
+    if iv < 0 or guard_blk < 0 or ir.ins_op[iv] != OP_PHI() or ir.ins_blk[iv] != hdr_blk or ir.ins_b[iv] != 2 { return 0 }
+    spb = ir.ins_a[iv]
+    pb0 = ir.arg_pool[spb]; sv0 = ir.arg_pool[spb + 1]
+    pb1 = ir.arg_pool[spb + 2]; sv1 = ir.arg_pool[spb + 3]
+    if opt_dominates(ir, hdr_blk, pb0) == 1 or opt_dominates(ir, guard_blk, pb1) == 0 { return 0 }
+    if expr_is_const(ir, sv0) == 0 or ir.ins_imm[sv0] < 1 or ir.ins_imm[sv0] >= 33554432 { return 0 }
+    if (ir.ins_op[sv1] != OP_ADD() and ir.ins_op[sv1] != OP_ADD_W()) or (ir.ins_a[sv1] != iv and ir.ins_b[sv1] != iv) { return 0 }
+    so = ir.ins_b[sv1]
+    if so == iv { so = ir.ins_a[sv1] }
+    if expr_is_const(ir, so) == 1 and ir.ins_imm[so] == 1 { return 1 }
+    return 0
+}
+
+# Check if `iv` is a canonical non-negative bounded IV guarded in `hdr_blk` with backedge strictly inside `guard_blk`
+pure fn iv_is_guarded_nonneg(ir: SSA, iv: int, hdr_blk: int, guard_blk: int, buf_v: int, depth: int) int {
+    if iv < 0 or guard_blk < 0 or depth > 3 { return 0 }
+    if val_is_small_nonneg(ir, iv, 0) == 1 { return 1 }
+    if ir.ins_op[iv] != OP_PHI() or ir.ins_blk[iv] != hdr_blk or ir.ins_b[iv] != 2 { return 0 }
+    pbase = ir.ins_a[iv]
+    pb0 = ir.arg_pool[pbase]; v0 = ir.arg_pool[pbase + 1]
+    pb1 = ir.arg_pool[pbase + 2]; v1 = ir.arg_pool[pbase + 3]
+    if opt_dominates(ir, hdr_blk, pb0) == 1 or opt_dominates(ir, guard_blk, pb1) == 0 { return 0 }
+    if not ((ir.ins_op[v1] == OP_ADD() or ir.ins_op[v1] == OP_ADD_W()) and (ir.ins_a[v1] == iv or ir.ins_b[v1] == iv)) { return 0 }
+    step = ir.ins_b[v1]
+    if step == iv { step = ir.ins_a[v1] }
+    step_ok = val_is_small_nonneg(ir, step, 0)
+    step_sq_ok = 0
+    if step_ok == 0 and buf_v >= 0 and ir.ins_op[step] == OP_PHI() {
+        sb = ir.ins_blk[step]
+        if sb >= 0 and sb != hdr_blk and ir.blk_term_op[sb] == TERM_BR() {
+            stb = ir.blk_term_t[sb]
+            if stb >= 0 and stb != ir.blk_term_f[sb] and ir.blk_pred_cnt[stb] == 1 and opt_dominates(ir, stb, hdr_blk) == 1 {
+                pk = norm_cmp_pack(ir, ir.blk_term_cond[sb], 1)
+                if pk != 0 {
+                    m = pk & 3
+                    sca = (pk >> 2) & 4194303
+                    scb = (pk >> 24) & 4194303
+                    if val_inv_at_hdr(ir, scb, sb) == 1 and val_inv_at_hdr(ir, buf_v, sb) == 1 and limit_vs_buf_len(ir, sb, scb, buf_v, 2 - m) == 1 {
+                        if sca == step {
+                            step_ok = iv_is_guarded_nonneg(ir, step, sb, stb, buf_v, depth + 1)
+                        } elif (ir.ins_op[sca] == OP_MUL() or ir.ins_op[sca] == OP_MUL_W()) and ir.ins_a[sca] == step and ir.ins_b[sca] == step {
+                            if sieve_iv_ok(ir, step, sb, stb) == 1 { step_ok = 1; step_sq_ok = 1 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if step_ok == 0 { return 0 }
+    if val_is_small_nonneg(ir, v0, 0) == 1 { return 1 }
+    if step_sq_ok == 1 and (ir.ins_op[v0] == OP_MUL() or ir.ins_op[v0] == OP_MUL_W()) and ir.ins_a[v0] == step and ir.ins_b[v0] == step { return 1 }
+    return 0
+}
+
+# Wave 26J: Sound 2D Affine / Strided BCE (`0 <= row * stride + col < R * stride <= len(buf)`)
+pure fn bce_try_2d_pair(ir: SSA, use_blk: int, buf_v: int, base_v: int, col_v: int) int {
+    if base_v < 0 { return 0 }
+    bop = ir.ins_op[base_v]
+    row_v = -1; s_const = -1; s_v = -1
+    if bop == OP_SHL() and expr_is_const(ir, ir.ins_b[base_v]) == 1 {
+        sh = ir.ins_imm[ir.ins_b[base_v]]
+        if sh >= 1 and sh <= 20 { row_v = ir.ins_a[base_v]; s_const = 1 << sh }
+    } elif bop == OP_MUL() or bop == OP_MUL_W() {
+        ma = ir.ins_a[base_v]; mb = ir.ins_b[base_v]
+        if expr_is_const(ir, mb) == 1 and ir.ins_imm[mb] >= 1 and ir.ins_imm[mb] <= 1048576 { row_v = ma; s_const = ir.ins_imm[mb]; s_v = mb }
+        elif expr_is_const(ir, ma) == 1 and ir.ins_imm[ma] >= 1 and ir.ins_imm[ma] <= 1048576 { row_v = mb; s_const = ir.ins_imm[ma]; s_v = ma }
+        else { row_v = ma; s_v = mb }
+    }
+    if row_v < 0 { return 0 }
+
+    s_hi = s_const
+    if s_hi < 0 { s_hi = dom_proves_upper_const(ir, use_blk, s_v) }
+    if s_hi < 1 or s_hi > 33554432 { return 0 }
+    if col_v >= 0 {
+        col_ok = 0
+        if s_const >= 1 {
+            cu = dom_proves_upper_const(ir, use_blk, col_v)
+            if cu >= 0 and cu < s_const {
+                if dom_proves_ge_zero(ir, use_blk, col_v) == 1 { col_ok = 1 }
+                else {
+                    cb_h = ir.ins_blk[col_v]
+                    if cb_h >= 0 and ir.blk_term_op[cb_h] == TERM_BR() {
+                        ctb = ir.blk_term_t[cb_h]; cfb = ir.blk_term_f[cb_h]
+                        c_arm = -1; cwt = -1
+                        if ctb != cfb {
+                            if ctb >= 0 and ir.blk_pred_cnt[ctb] == 1 and opt_dominates(ir, ctb, use_blk) == 1 { c_arm = ctb; cwt = 1 }
+                            elif cfb >= 0 and ir.blk_pred_cnt[cfb] == 1 and opt_dominates(ir, cfb, use_blk) == 1 { c_arm = cfb; cwt = 0 }
+                        }
+                        if c_arm >= 0 and iv_is_guarded_nonneg(ir, col_v, cb_h, c_arm, -1, 0) == 1 {
+                            cu_h = fact_cond_eval(ir, ir.blk_term_cond[cb_h], cwt, 6, col_v, -1, -1, -1, 0)
+                            if cu_h >= 0 and cu_h < s_const { col_ok = 1 }
+                        }
+                    }
+                }
+            }
+        }
+        if col_ok == 0 and s_v >= 0 and dom_proves_lt(ir, use_blk, col_v, s_v) == 1 {
+            if dom_proves_ge_zero(ir, use_blk, col_v) == 1 { col_ok = 1 }
+            else {
+                cb_h = ir.ins_blk[col_v]
+                if cb_h >= 0 and ir.blk_term_op[cb_h] == TERM_BR() and val_inv_at_hdr(ir, s_v, cb_h) == 1 {
+                    s_hi_h = dom_proves_upper_const(ir, cb_h, s_v)
+                    ctb = ir.blk_term_t[cb_h]; cfb = ir.blk_term_f[cb_h]
+                    c_arm = -1; cwt = -1
+                    if s_hi_h >= 1 and s_hi_h <= 33554432 and ctb != cfb {
+                        if ctb >= 0 and ir.blk_pred_cnt[ctb] == 1 and opt_dominates(ir, ctb, use_blk) == 1 { c_arm = ctb; cwt = 1 }
+                        elif cfb >= 0 and ir.blk_pred_cnt[cfb] == 1 and opt_dominates(ir, cfb, use_blk) == 1 { c_arm = cfb; cwt = 0 }
+                    }
+                    if c_arm >= 0 and iv_is_guarded_nonneg(ir, col_v, cb_h, c_arm, -1, 0) == 1 and fact_cond_eval(ir, ir.blk_term_cond[cb_h], cwt, 1, col_v, s_v, -1, -1, 0) == 1 { col_ok = 1 }
+                }
+            }
+        }
+        if col_ok == 0 { return 0 }
+    } elif s_const < 1 { return 0 }
+
+    cur = use_blk
+    guard = 0
+    for cur >= 0 and guard < 256 {
+        dom = ir.blk_idom[cur]
+        if dom == cur or dom < 0 { break }
+        if ir.blk_term_op[dom] == TERM_BR() and ir.blk_pred_cnt[cur] == 1 {
+            tb = ir.blk_term_t[dom]; fb = ir.blk_term_f[dom]
+            wt = -1
+            if tb != fb {
+                if tb == cur { wt = 1 } elif fb == cur { wt = 0 }
+            }
+            if wt >= 0 {
+                r_cand = fact_cond_eval(ir, ir.blk_term_cond[dom], wt, 7, row_v, -1, -1, -1, 0)
+                if r_cand >= 0 {
+                    r_hi = dom_proves_upper_const(ir, use_blk, r_cand)
+                    rop_c = ir.ins_op[r_cand]
+                    r_is_len = 0
+                    if rop_c == OP_BYTES_LEN() or rop_c == OP_INTS_LEN() or rop_c == OP_STR_LEN() { r_is_len = 1 }
+                    nowrap_ok = 0
+                    if r_hi >= 0 and r_hi <= 33554432 and s_hi <= 33554432 { nowrap_ok = 1 }
+                    elif s_const >= 1 and s_const <= 1024 and r_is_len == 1 { nowrap_ok = 1 }
+                    if nowrap_ok == 1 {
+                        row_nn = dom_proves_ge_zero(ir, use_blk, row_v)
+                        if row_nn == 0 and ir.ins_blk[row_v] == dom and val_inv_at_hdr(ir, r_cand, dom) == 1 {
+                            r_hi_d = dom_proves_upper_const(ir, dom, r_cand)
+                            if ((r_hi_d >= 0 and r_hi_d <= 33554432) or r_is_len == 1) and iv_is_guarded_nonneg(ir, row_v, dom, cur, -1, 0) == 1 {
+                                row_nn = 1
+                            }
+                        }
+                        if row_nn == 1 {
+                            len_ok = 0
+                            buf_op = ir.ins_op[buf_v]
+                            if buf_op == OP_BYTES_NEW() or buf_op == OP_INTS_NEW() {
+                                an = ir.ins_a[buf_v]
+                                if expr_matches_prod(ir, an, r_cand, s_const, s_v) == 1 { len_ok = 1 }
+                                elif expr_is_const(ir, an) == 1 and r_hi >= 0 and r_hi <= 33554432 and (r_hi * s_hi) <= ir.ins_imm[an] { len_ok = 1 }
+                            }
+                            if len_ok == 0 and dom_fact_query(ir, use_blk, 5, r_cand, buf_v, s_const, s_v) == 1 { len_ok = 1 }
+                            if len_ok == 1 { return 1 }
+                        }
+                    }
+                }
+            }
+        }
+        cur = dom
+        guard += 1
+    }
+    return 0
+}
+
+pure fn bce_has_dom_checked_access(ir: SSA, use_blk: int, cur_v: int, buf_v: int, idx_v: int, is_ints: int) int {
+    op_g = OP_BYTES_GET(); op_s = OP_BYTES_SET()
+    if is_ints == 1 { op_g = OP_INTS_GET(); op_s = OP_INTS_SET() }
+    u = ir.ins_prev[cur_v]; steps = 0
+    for u >= 0 and steps < 128 {
+        if (ir.ins_op[u] == op_g or ir.ins_op[u] == op_s) and ir.ins_a[u] == buf_v and expr_equiv(ir, ir.ins_b[u], idx_v) == 1 { return 1 }
+        u = ir.ins_prev[u]; steps += 1
+    }
+    cur = use_blk; guard = 0
+    for cur >= 0 and guard < 64 {
+        dom = ir.blk_idom[cur]
+        if dom == cur or dom < 0 { break }
+        w = ir.blk_head[dom]; wsteps = 0
+        for w >= 0 and wsteps < 128 {
+            if (ir.ins_op[w] == op_g or ir.ins_op[w] == op_s) and ir.ins_a[w] == buf_v and expr_equiv(ir, ir.ins_b[w], idx_v) == 1 { return 1 }
+            w = ir.ins_next[w]; wsteps += 1
+        }
+        cur = dom; guard += 1
+    }
+    return 0
+}
+
+# Check if accessing `buf_v[idx_v]` at block `use_blk` is statically proved in-bounds (0 <= idx < len(buf))
+pure fn bce_is_safe(ir: SSA, use_blk: int, buf_v: int, idx_v: int) int {
+    # Case 1: constant index in [0, len(buf))
+    if expr_is_const(ir, idx_v) == 1 and ir.ins_imm[idx_v] >= 0 {
+        if limit_vs_buf_len(ir, use_blk, idx_v, buf_v, 1) == 1 { return 1 }
+    }
+    # Case 2: dominated by single-pred branch proving `idx_v < lim <= len(buf)` OR `idx_v <= lim < len(buf)`
+    # OR `(idx_v * idx_v) (< or <=) lim` for canonical `p >= 1; p += 1` sieve loops!
+    cur = use_blk; guard = 0
+    for cur >= 0 and guard < 256 {
+        dom = ir.blk_idom[cur]
+        if dom == cur or dom < 0 { break }
+        if ir.blk_term_op[dom] == TERM_BR() and ir.blk_pred_cnt[cur] == 1 {
+            tb = ir.blk_term_t[dom]; fb = ir.blk_term_f[dom]
+            wt = -1
+            if tb != fb {
+                if tb == cur { wt = 1 } elif fb == cur { wt = 0 }
+            }
+            if wt >= 0 {
+                cond = ir.blk_term_cond[dom]
+                pk = norm_cmp_pack(ir, cond, wt)
+                if pk != 0 {
+                    m = pk & 3
+                    lhs = (pk >> 2) & 4194303
+                    rhs = (pk >> 24) & 4194303
+                    if lhs == idx_v and limit_vs_buf_len(ir, use_blk, rhs, buf_v, 2 - m) == 1 {
+                        if dom_proves_ge_zero(ir, use_blk, idx_v) == 1 { return 1 }
+                        if val_inv_at_hdr(ir, rhs, dom) == 1 and val_inv_at_hdr(ir, buf_v, dom) == 1 and limit_vs_buf_len(ir, dom, rhs, buf_v, 2 - m) == 1 {
+                            if iv_is_guarded_nonneg(ir, idx_v, dom, cur, buf_v, 0) == 1 { return 1 }
+                        }
+                    } elif wt == 1 and (ir.ins_op[lhs] == OP_MUL() or ir.ins_op[lhs] == OP_MUL_W()) and ir.ins_a[lhs] == idx_v and ir.ins_b[lhs] == idx_v {
+                        if val_inv_at_hdr(ir, rhs, dom) == 1 and val_inv_at_hdr(ir, buf_v, dom) == 1 and limit_vs_buf_len(ir, dom, rhs, buf_v, 2 - m) == 1 {
+                            if sieve_iv_ok(ir, idx_v, dom, cur) == 1 { return 1 }
+                        }
+                    }
+                } else {
+                    # Compound `OP_AND`/`OP_OR`: extract `idx_v < lim` with `lim <= len(buf)` and `idx_v >= 0`
+                    lim_c = fact_cond_eval(ir, cond, wt, 7, idx_v, -1, -1, -1, 0)
+                    if lim_c >= 0 and limit_vs_buf_len(ir, use_blk, lim_c, buf_v, 0) == 1 and dom_proves_ge_zero(ir, use_blk, idx_v) == 1 {
+                        return 1
+                    }
+                }
+            }
+        }
+        cur = dom; guard += 1
+    }
+    # Case 3: Sound 2D Affine / Strided Index BCE (`row * stride + col` or `(row << sh) + col`)
+    iop = ir.ins_op[idx_v]
+    if iop == OP_ADD() or iop == OP_ADD_W() {
+        if bce_try_2d_pair(ir, use_blk, buf_v, ir.ins_a[idx_v], ir.ins_b[idx_v]) == 1 { return 1 }
+        if bce_try_2d_pair(ir, use_blk, buf_v, ir.ins_b[idx_v], ir.ins_a[idx_v]) == 1 { return 1 }
+    } elif iop == OP_SHL() or iop == OP_MUL() or iop == OP_MUL_W() {
+        if bce_try_2d_pair(ir, use_blk, buf_v, idx_v, -1) == 1 { return 1 }
+    }
+    return 0
+}
+
+# Wave 26G: Check if accessing `const [int]` table of length `clen` at `idx_v` in `use_blk` is statically proved in-bounds
+pure fn bce_is_safe_cint(ir: SSA, use_blk: int, clen: int, idx_v: int) int {
+    if clen <= 0 or idx_v < 0 { return 0 }
+    iop = ir.ins_op[idx_v]
+    if iop == OP_CONST_I64() and ir.ins_imm[idx_v] >= 0 and ir.ins_imm[idx_v] < clen { return 1 }
+    if clen >= 256 and (iop == OP_LOAD_U8() or iop == OP_BYTES_GET() or iop == OP_STR_GET()) { return 1 }
+    if iop == OP_AND() {
+        ma = ir.ins_a[idx_v]; mb = ir.ins_b[idx_v]
+        if mb >= 0 and ir.ins_op[mb] == OP_CONST_I64() and ir.ins_imm[mb] >= 0 and ir.ins_imm[mb] < clen { return 1 }
+        if ma >= 0 and ir.ins_op[ma] == OP_CONST_I64() and ir.ins_imm[ma] >= 0 and ir.ins_imm[ma] < clen { return 1 }
+    }
+    cur = use_blk; guard = 0
+    for cur >= 0 and guard < 256 {
+        dom = ir.blk_idom[cur]
+        if dom == cur or dom < 0 { break }
+        if ir.blk_term_op[dom] == TERM_BR() and ir.blk_term_t[dom] == cur and ir.blk_term_f[dom] != cur and ir.blk_pred_cnt[cur] == 1 {
+            cond = ir.blk_term_cond[dom]
+            if cond >= 0 and ir.ins_op[cond] == OP_LT() and ir.ins_a[cond] == idx_v {
+                lim = ir.ins_b[cond]
+                if lim >= 0 and ir.ins_op[lim] == OP_CONST_I64() and ir.ins_imm[lim] >= 0 and ir.ins_imm[lim] <= clen {
+                    if dom_proves_ge_zero(ir, use_blk, idx_v) == 1 or iv_is_guarded_nonneg(ir, idx_v, dom, cur, -1, 0) == 1 { return 1 }
+                }
+            }
+        }
+        cur = dom; guard += 1
+    }
+    return 0
+}
+
+pure fn bce_rslice_known_n(ir: SSA, lim_v: int) int {
+    if lim_v < 0 { return -1 }
+    lop = ir.ins_op[lim_v]
+    buf = -1; nf = 1
+    if lop == OP_INTS_LEN() {
+        buf = ir.ins_a[lim_v]; nf = 1
+    } elif lop == OP_LSR() and expr_is_const(ir, ir.ins_b[lim_v]) == 1 {
+        sh = ir.ins_imm[ir.ins_b[lim_v]]
+        a0 = ir.ins_a[lim_v]
+        if sh >= 1 and sh <= 4 and a0 >= 0 and ir.ins_op[a0] == OP_INTS_LEN() {
+            buf = ir.ins_a[a0]; nf = 1 << sh
+        }
+    } elif lop == OP_SDIV() and expr_is_const(ir, ir.ins_b[lim_v]) == 1 {
+        c_nf = ir.ins_imm[ir.ins_b[lim_v]]
+        a0 = ir.ins_a[lim_v]
+        if c_nf >= 2 and c_nf <= 16 and a0 >= 0 and ir.ins_op[a0] == OP_INTS_LEN() {
+            buf = ir.ins_a[a0]; nf = c_nf
+        }
+    }
+    if buf < 0 or ir.ins_op[buf] != OP_INTS_NEW() or ty_is_rslice(ir.ins_ty[buf]) == 0 { return -1 }
+    sz = ir.ins_a[buf]
+    if sz < 0 { return -1 }
+    if ir.ins_op[sz] == OP_SELECT() and expr_is_const(ir, ir.ins_c[sz]) == 1 and ir.ins_imm[ir.ins_c[sz]] == -1 {
+        prod = ir.ins_b[sz]
+        if prod < 0 { return -1 }
+        if nf == 1 { return prod }
+        pop = ir.ins_op[prod]
+        if pop == OP_SHL() and expr_is_const(ir, ir.ins_b[prod]) == 1 {
+            psh = ir.ins_imm[ir.ins_b[prod]]
+            if psh >= 1 and psh <= 4 and (1 << psh) == nf { return ir.ins_a[prod] }
+        } elif pop == OP_MUL_W() or pop == OP_MUL() {
+            if expr_is_const(ir, ir.ins_b[prod]) == 1 and ir.ins_imm[ir.ins_b[prod]] == nf { return ir.ins_a[prod] }
+            if expr_is_const(ir, ir.ins_a[prod]) == 1 and ir.ins_imm[ir.ins_a[prod]] == nf { return ir.ins_b[prod] }
+        }
+    }
+    return -1
+}
+
+pure fn opt_is_safe_pure(ir: SSA, v: int) int {
+    op = ir.ins_op[v]
+    if op_is_pure(op) == 1 { return 1 }
+    if op == OP_SDIV() and expr_is_const(ir, ir.ins_b[v]) == 1 and ir.ins_imm[ir.ins_b[v]] >= 1 { return 1 }
+    return 0
+}
+
+pure fn bce_lim_le(ir: SSA, rhs: int, lim_v: int, strict: int) int {
+    if rhs < 0 or lim_v < 0 { return 0 }
+    if strict == 0 and expr_equiv(ir, rhs, lim_v) == 1 { return 1 }
+    if expr_is_const(ir, rhs) == 1 and expr_is_const(ir, lim_v) == 1 {
+        if ir.ins_imm[rhs] >= 0 and ir.ins_imm[lim_v] >= strict and ir.ins_imm[rhs] <= (ir.ins_imm[lim_v] - strict) { return 1 }
+    }
+    lop = ir.ins_op[lim_v]; buf_c = -1; nf_c = 1
+    if lop == OP_INTS_LEN() { buf_c = ir.ins_a[lim_v]; nf_c = 1 }
+    elif lop == OP_LSR() and expr_is_const(ir, ir.ins_b[lim_v]) == 1 and ir.ins_a[lim_v] >= 0 and ir.ins_op[ir.ins_a[lim_v]] == OP_INTS_LEN() {
+        sh_c = ir.ins_imm[ir.ins_b[lim_v]]
+        if sh_c >= 1 and sh_c <= 4 { buf_c = ir.ins_a[ir.ins_a[lim_v]]; nf_c = 1 << sh_c }
+    } elif lop == OP_SDIV() and expr_is_const(ir, ir.ins_b[lim_v]) == 1 and ir.ins_a[lim_v] >= 0 and ir.ins_op[ir.ins_a[lim_v]] == OP_INTS_LEN() {
+        d_c = ir.ins_imm[ir.ins_b[lim_v]]
+        if d_c >= 2 and d_c <= 16 { buf_c = ir.ins_a[ir.ins_a[lim_v]]; nf_c = d_c }
+    }
+    if buf_c >= 0 and ir.ins_op[buf_c] == OP_INTS_NEW() and expr_is_const(ir, ir.ins_a[buf_c]) == 1 {
+        tot_w = ir.ins_imm[ir.ins_a[buf_c]]
+        if tot_w >= 0 and (tot_w % nf_c) == 0 {
+            n_el = tot_w / nf_c
+            if expr_is_const(ir, rhs) == 1 and ir.ins_imm[rhs] >= 0 and ir.ins_imm[rhs] <= (n_el - strict) { return 1 }
+        }
+    }
+    kn = bce_rslice_known_n(ir, lim_v)
+    if kn >= 0 {
+        if strict == 0 and expr_equiv(ir, rhs, kn) == 1 { return 1 }
+        if expr_is_const(ir, rhs) == 1 and expr_is_const(ir, kn) == 1 {
+            if ir.ins_imm[rhs] >= 0 and ir.ins_imm[kn] >= strict and ir.ins_imm[rhs] <= (ir.ins_imm[kn] - strict) { return 1 }
+        }
+    }
+    return 0
+}
+
+pure fn bce_chk_idx_safe(ir: SSA, use_blk: int, cur_v: int, idx_v: int, lim_v: int) int {
+    if idx_v < 0 or lim_v < 0 { return 0 }
+    # 1. Constant index in [0, lim_v) or 2D affine BCE when lim_v is direct OP_INTS_LEN(buf)
+    if ir.ins_op[lim_v] == OP_INTS_LEN() and bce_is_safe(ir, use_blk, ir.ins_a[lim_v], idx_v) == 1 { return 1 }
+    if expr_is_const(ir, idx_v) == 1 and ir.ins_imm[idx_v] >= 0 {
+        if bce_lim_le(ir, idx_v, lim_v, 1) == 1 { return 1 }
+    }
+    # 2. Dominated identical OP_CHK_IDX(idx_v, lim_v) reuse
+    u = ir.ins_prev[cur_v]; steps = 0
+    for u >= 0 and steps < 128 {
+        if ir.ins_op[u] == OP_CHK_IDX() and expr_equiv(ir, ir.ins_a[u], idx_v) == 1 and expr_equiv(ir, ir.ins_b[u], lim_v) == 1 { return 1 }
+        u = ir.ins_prev[u]; steps += 1
+    }
+    cur_d = use_blk; gd = 0
+    for cur_d >= 0 and gd < 64 {
+        dom_d = ir.blk_idom[cur_d]
+        if dom_d == cur_d or dom_d < 0 { break }
+        w = ir.blk_head[dom_d]; wsteps = 0
+        for w >= 0 and wsteps < 128 {
+            if ir.ins_op[w] == OP_CHK_IDX() and expr_equiv(ir, ir.ins_a[w], idx_v) == 1 and expr_equiv(ir, ir.ins_b[w], lim_v) == 1 { return 1 }
+            w = ir.ins_next[w]; wsteps += 1
+        }
+        cur_d = dom_d; gd += 1
+    }
+    # 3. Dominated single-pred branch proving 0 <= idx_v < lim_v
+    if val_is_small_nonneg(ir, lim_v, 0) == 0 { return 0 }
+    cur = use_blk; guard = 0
+    for cur >= 0 and guard < 256 {
+        dom = ir.blk_idom[cur]
+        if dom == cur or dom < 0 { break }
+        if ir.blk_term_op[dom] == TERM_BR() and ir.blk_pred_cnt[cur] == 1 {
+            tb = ir.blk_term_t[dom]; fb = ir.blk_term_f[dom]
+            wt = -1
+            if tb != fb {
+                if tb == cur { wt = 1 } elif fb == cur { wt = 0 }
+            }
+            if wt >= 0 {
+                cond = ir.blk_term_cond[dom]
+                pk = norm_cmp_pack(ir, cond, wt)
+                if pk != 0 {
+                    m = pk & 3
+                    lhs = (pk >> 2) & 4194303
+                    rhs = (pk >> 24) & 4194303
+                    if lhs == idx_v and bce_lim_le(ir, rhs, lim_v, 2 - m) == 1 {
+                        if dom_proves_ge_zero(ir, use_blk, idx_v) == 1 { return 1 }
+                        if val_inv_at_hdr(ir, rhs, dom) == 1 and val_inv_at_hdr(ir, lim_v, dom) == 1 {
+                            if iv_is_guarded_nonneg(ir, idx_v, dom, cur, -1, 0) == 1 { return 1 }
+                        }
+                    }
+                } else {
+                    lim_c = fact_cond_eval(ir, cond, wt, 7, idx_v, -1, -1, -1, 0)
+                    if lim_c >= 0 and bce_lim_le(ir, lim_c, lim_v, 0) == 1 and dom_proves_ge_zero(ir, use_blk, idx_v) == 1 {
+                        return 1
+                    }
+                }
+            }
+        }
+        cur = dom; guard += 1
+    }
+    return 0
+}
+
+pure fn opt_bce_fn(ir: SSA, fid: int) int {
+    cnt = opt_compute_doms(ir, fid)
+    if cnt <= 0 { return 0 }
+    changed = 0
+    for i in 0..cnt {
+        b = ir.bwork1[i]
+        v = ir.blk_head[b]
+        for v >= 0 {
+            nxt = ir.ins_next[v]
+            op = ir.ins_op[v]
+            if op == OP_CONST_INTS_GET() {
+                idx_v = ir.ins_a[v]
+                cid_b = ir.ins_imm[v]
+                if cid_b >= 0 and cid_b < ir.meta[20] and bce_is_safe_cint(ir, b, ir.cint_len[cid_b], idx_v) == 1 {
+                    ptr_v = ssa_append_ins(ir, b, OP_CONST_INTS_PTR(), TY_PTR(), -1, -1, -1, cid_b)
+                    if ir.meta[9] != 0 { return changed }
+                    ssa_unlink(ir, ptr_v)
+                    pr = ir.ins_prev[v]
+                    ints_set(ir.ins_blk, ptr_v, b)
+                    ints_set(ir.ins_prev, ptr_v, pr)
+                    ints_set(ir.ins_next, ptr_v, v)
+                    ints_set(ir.ins_prev, v, ptr_v)
+                    if pr >= 0 { ints_set(ir.ins_next, pr, ptr_v) }
+                    else { ints_set(ir.blk_head, b, ptr_v) }
+
+                    ints_set(ir.ins_op, v, OP_LOAD_I64())
+                    ints_set(ir.ins_a, v, ptr_v)
+                    ints_set(ir.ins_b, v, idx_v)
+                    ints_set(ir.ins_c, v, -1)
+                    ints_set(ir.ins_imm, v, 0)
+                    changed = 1
+                }
+            } elif op == OP_CHK_IDX() {
+                if bce_chk_idx_safe(ir, b, v, ir.ins_a[v], ir.ins_b[v]) == 1 {
+                    ints_set(ir.ins_op, v, OP_NOP())
+                    ssa_unlink(ir, v)
+                    changed = 1
+                }
+            } elif op == OP_STR_GET() {
+                buf_v = ir.ins_a[v]
+                idx_v = ir.ins_b[v]
+                if bce_is_safe(ir, b, buf_v, idx_v) == 1 {
+                    ints_set(ir.ins_op, v, OP_LOAD_U8())
+                    ints_set(ir.ins_imm, v, 0)
+                    changed = 1
+                }
+            } elif op == OP_BYTES_GET() or op == OP_BYTES_SET() or op == OP_INTS_GET() or op == OP_INTS_SET() {
+                buf_v = ir.ins_a[v]
+                idx_v = ir.ins_b[v]
+                is_ints = 0
+                if op == OP_INTS_GET() or op == OP_INTS_SET() { is_ints = 1 }
+                safe_v = bce_is_safe(ir, b, buf_v, idx_v)
+                if safe_v == 0 {
+                    safe_v = bce_has_dom_checked_access(ir, b, v, buf_v, idx_v, is_ints)
+                }
+                if safe_v == 1 {
+                    # Emit OP_BYTES_PTR / OP_INTS_PTR right before v (LICM will hoist it out of loop!)
+                    ptr_op = OP_BYTES_PTR()
+                    if is_ints == 1 { ptr_op = OP_INTS_PTR() }
+                    ptr_v = ssa_append_ins(ir, b, ptr_op, TY_PTR(), buf_v, -1, -1, 0)
+                    if ir.meta[9] != 0 { return changed }
+                    ssa_unlink(ir, ptr_v)
+                    pr = ir.ins_prev[v]
+                    ints_set(ir.ins_blk, ptr_v, b)
+                    ints_set(ir.ins_prev, ptr_v, pr)
+                    ints_set(ir.ins_next, ptr_v, v)
+                    ints_set(ir.ins_prev, v, ptr_v)
+                    if pr >= 0 { ints_set(ir.ins_next, pr, ptr_v) }
+                    else { ints_set(ir.blk_head, b, ptr_v) }
+
+                    if op == OP_BYTES_GET() { ints_set(ir.ins_op, v, OP_LOAD_U8()) }
+                    elif op == OP_BYTES_SET() { ints_set(ir.ins_op, v, OP_STORE_U8()) }
+                    elif op == OP_INTS_GET() { ints_set(ir.ins_op, v, OP_LOAD_I64()) }
+                    else { ints_set(ir.ins_op, v, OP_STORE_I64()) }
+                    ints_set(ir.ins_a, v, ptr_v)
+                    changed = 1
+                }
+            }
+            v = nxt
+        }
+    }
+    return changed
+}
+
+# LICM: Detect natural loops, set `blk_loop_depth`, and hoist loop-invariant pure ops to preheader
+pure fn opt_licm_fn(ir: SSA, fid: int) int {
+    cnt = opt_compute_doms(ir, fid)
+    if cnt <= 0 { return 0 }
+    for i in 0..cnt {
+        ints_set(ir.blk_loop_depth, ir.bwork1[i], 0)
+    }
+    changed = 0
+
+    # Find each loop header `h` (block having >= 1 backedge pred `back` dominated by `h`) — H6 multi-backedge safe!
+    for hi in 0..cnt {
+        h = ir.bwork1[hi]
+        pbase = ir.blk_pred_base[h]
+        pcnt = ir.blk_pred_cnt[h]
+        has_back = 0
+        pre = -1
+        pre_cnt = 0
+        for k in 0..pcnt {
+            pr = ir.arg_pool[pbase + k]
+            if opt_dominates(ir, h, pr) == 1 {
+                has_back = 1
+            } else {
+                pre = pr
+                pre_cnt += 1
+            }
+        }
+        if has_back == 0 { continue }
+
+        # Mark natural loop body in work3[blk] = 1 via reverse BFS seeded with ALL backedges to `h`!
+        for j in 0..cnt { ints_set(ir.work3, ir.bwork1[j], 0) }
+        ints_set(ir.work3, h, 1)
+        q_lo = 0
+        q_hi = 0
+        for k in 0..pcnt {
+            pr = ir.arg_pool[pbase + k]
+            if opt_dominates(ir, h, pr) == 1 and pr != h and ir.work3[pr] == 0 {
+                ints_set(ir.work3, pr, 1)
+                ints_set(ir.work4, q_hi, pr)
+                q_hi += 1
+            }
+        }
+        for q_lo < q_hi {
+            cur = ir.work4[q_lo]
+            q_lo += 1
+            cpb = ir.blk_pred_base[cur]
+            cpc = ir.blk_pred_cnt[cur]
+            for k in 0..cpc {
+                pr = ir.arg_pool[cpb + k]
+                if ir.blk_rpo[pr] >= 0 and ir.work3[pr] == 0 {
+                    ints_set(ir.work3, pr, 1)
+                    ints_set(ir.work4, q_hi, pr)
+                    q_hi += 1
+                }
+            }
+        }
+        # Increment loop depth for all blocks in loop
+        for j in 0..cnt {
+            bb = ir.bwork1[j]
+            if ir.work3[bb] == 1 {
+                ints_set(ir.blk_loop_depth, bb, ir.blk_loop_depth[bb] + 1)
+            }
+        }
+
+        # Hoist loop-invariant pure ops to unique preheader `pre` (must terminate in JMP h)
+        if pre_cnt == 1 and pre >= 0 and ir.blk_term_op[pre] == TERM_JMP() and ir.blk_term_t[pre] == h {
+            hoisted = 1
+            h_iters = 0
+            for hoisted == 1 and h_iters < 8 {
+                hoisted = 0
+                h_iters += 1
+                for j in 0..cnt {
+                    bb = ir.bwork1[j]
+                    if ir.work3[bb] == 0 { continue }
+                    v = ir.blk_head[bb]
+                    for v >= 0 {
+                        nxt = ir.ins_next[v]
+                        op = ir.ins_op[v]
+                        if opt_is_safe_pure(ir, v) == 1 and op != OP_PHI() and op != OP_PARAM() and op != OP_REC_NEW() {
+                            # Check all operands are outside the loop
+                            ok = 1
+                            a = ir.ins_a[v]
+                            b2 = ir.ins_b[v]
+                            c = ir.ins_c[v]
+                            if a >= 0 and ir.ins_blk[a] >= 0 and ir.work3[ir.ins_blk[a]] == 1 { ok = 0 }
+                            if b2 >= 0 and ir.ins_blk[b2] >= 0 and ir.work3[ir.ins_blk[b2]] == 1 { ok = 0 }
+                            if c >= 0 and ir.ins_blk[c] >= 0 and ir.work3[ir.ins_blk[c]] == 1 { ok = 0 }
+                            if ok == 1 {
+                                ssa_move_to_tail(ir, v, pre)
+                                hoisted = 1
+                                changed = 1
+                            }
+                        }
+                        v = nxt
+                    }
+                }
+            }
+        }
+    }
+    return changed
+}
+
+# ---- Pass 5: GVN (Dominator-Aware Global Value Numbering) ----
+pure fn opt_gvn_fn(ir: SSA, fid: int) int {
+    cnt = opt_compute_doms(ir, fid)
+    if cnt <= 0 { return 0 }
+    changed = 0
+    # Collect pure candidate instructions in RPO order into work1[0..seen-1]
+    seen = 0
+    for i in 0..cnt {
+        b = ir.bwork1[i]
+        v = ir.blk_head[b]
+        for v >= 0 {
+            nxt = ir.ins_next[v]
+            op = ir.ins_op[v]
+            if opt_is_safe_pure(ir, v) == 1 and op != OP_PHI() and op != OP_PARAM() and op != OP_REC_NEW() {
+                a = ir.ins_a[v]
+                bb = ir.ins_b[v]
+                c = ir.ins_c[v]
+                imm = ir.ins_imm[v]
+                dup = -1
+                for k in 0..seen {
+                    cand = ir.work1[k]
+                    if ir.ins_op[cand] == op and ir.ins_a[cand] == a and ir.ins_b[cand] == bb and ir.ins_c[cand] == c and ir.ins_imm[cand] == imm and ir.ins_ty[cand] == ir.ins_ty[v] {
+                        if opt_dominates(ir, ir.ins_blk[cand], b) == 1 {
+                            dup = cand
+                            break
+                        }
+                    }
+                }
+                if dup >= 0 {
+                    ssa_replace_uses_in_fn(ir, fid, v, dup)
+                    ssa_unlink(ir, v)
+                    changed = 1
+                } else {
+                    if seen < MAX_INS() {
+                        ints_set(ir.work1, seen, v)
+                        seen += 1
+                    }
+                }
+            }
+            v = nxt
+        }
+    }
+    return changed
+}
+
+# ---- Pass 6: DCE (Mark-and-Sweep Dead Code Elimination) ----
+pure fn dce_mark(ir: SSA, v: int, q_hi: int) int {
+    if v < 0 { return q_hi }
+    if ir.work1[v] == 1 { return q_hi }
+    ints_set(ir.work1, v, 1)
+    ints_set(ir.work2, q_hi, v)
+    return q_hi + 1
+}
+
+pure fn opt_dce_fn(ir: SSA, fid: int) int {
+    nins = ir.meta[0]
+    nblks = ir.meta[1]
+    removed = 0
+
+    # Wave 26B + Red-Team C1/L1: Compute RPO reachability, prune unreachable predecessors from live OP_PHIs,
+    # and clear unreachable dead blocks (e.g., statically elided `given`/`ensure` TERM_TRAP(106) blocks!).
+    _ = opt_compute_rpo(ir, fid)
+    for b in 0..nblks {
+        if ir.blk_fn[b] != fid { continue }
+        if ir.blk_rpo[b] < 0 {
+            if ir.blk_term_op[b] != TERM_NONE() {
+                ssa_set_term(ir, b, TERM_NONE(), -1, -1, -1)
+                removed += 1
+            }
+            v_u = ir.blk_head[b]
+            for v_u >= 0 {
+                nxt_u = ir.ins_next[v_u]
+                ssa_unlink(ir, v_u)
+                removed += 1
+                v_u = nxt_u
+            }
+            continue
+        }
+        # Compact any live OP_PHI whose incoming block became unreachable after constant branch folding
+        v_p = ir.blk_head[b]
+        for v_p >= 0 and ir.ins_op[v_p] == OP_PHI() {
+            nxt_p = ir.ins_next[v_p]
+            pbase = ir.ins_a[v_p]
+            pcnt = ir.ins_b[v_p]
+            w_p = 0
+            for k in 0..pcnt {
+                pb = ir.arg_pool[pbase + (k * 2)]
+                pv = ir.arg_pool[pbase + (k * 2) + 1]
+                if pb >= 0 and pb < nblks and ir.blk_rpo[pb] >= 0 {
+                    if w_p != k {
+                        ints_set(ir.arg_pool, pbase + (w_p * 2), pb)
+                        ints_set(ir.arg_pool, pbase + (w_p * 2) + 1, pv)
+                    }
+                    w_p += 1
+                }
+            }
+            if w_p != pcnt {
+                ints_set(ir.ins_b, v_p, w_p)
+                removed += 1
+                if w_p == 1 {
+                    only_v = ir.arg_pool[pbase + 1]
+                    if only_v != v_p {
+                        ssa_replace_uses_in_fn(ir, fid, v_p, only_v)
+                        ssa_unlink(ir, v_p)
+                    }
+                }
+            }
+            v_p = nxt_p
+        }
+    }
+
+    for b in 0..nblks {
+        if ir.blk_fn[b] != fid { continue }
+        v = ir.blk_head[b]
+        for v >= 0 {
+            ints_set(ir.work1, v, 0)
+            v = ir.ins_next[v]
+        }
+    }
+
+    q_lo = 0
+    q_hi = 0
+    # Seed worklist with side-effecting ops, OP_PARAM, and terminator values
+    for b in 0..nblks {
+        if ir.blk_fn[b] != fid or ir.blk_rpo[b] < 0 { continue }
+        v = ir.blk_head[b]
+        for v >= 0 {
+            op = ir.ins_op[v]
+            if (op_has_side_effect(op) == 1 and opt_is_safe_pure(ir, v) == 0) or op == OP_PARAM() {
+                q_hi = dce_mark(ir, v, q_hi)
+            }
+            v = ir.ins_next[v]
+        }
+        top = ir.blk_term_op[b]
+        if (top == TERM_BR() or top == TERM_RET()) and ir.blk_term_cond[b] >= 0 {
+            q_hi = dce_mark(ir, ir.blk_term_cond[b], q_hi)
+        }
+    }
+
+    for q_lo < q_hi {
+        v = ir.work2[q_lo]
+        q_lo += 1
+        op = ir.ins_op[v]
+        if op == OP_PHI() {
+            pbase = ir.ins_a[v]
+            pcnt = ir.ins_b[v]
+            for k in 0..pcnt {
+                q_hi = dce_mark(ir, ir.arg_pool[pbase + (k * 2) + 1], q_hi)
+            }
+        } elif op_uses_arg_pool(op) == 1 {
+            abase = ir.ins_a[v]
+            acnt = ir.ins_b[v]
+            for k in 0..acnt {
+                q_hi = dce_mark(ir, ir.arg_pool[abase + k], q_hi)
+            }
+        } else {
+            q_hi = dce_mark(ir, ir.ins_a[v], q_hi)
+            q_hi = dce_mark(ir, ir.ins_b[v], q_hi)
+            q_hi = dce_mark(ir, ir.ins_c[v], q_hi)
+        }
+    }
+
+    # Sweep unmarked instructions
+    for b in 0..nblks {
+        if ir.blk_fn[b] != fid or ir.blk_rpo[b] < 0 { continue }
+        v = ir.blk_head[b]
+        for v >= 0 {
+            nxt = ir.ins_next[v]
+            if ir.work1[v] == 0 {
+                ssa_unlink(ir, v)
+                removed += 1
+            }
+            v = nxt
+        }
+    }
+    return removed
+}
+
+# Helper: true iff `op` is 100% pure & non-trapping (safe to speculate during store-sinking if-conversion)
+pure fn op_is_spec_safe(op: int) int {
+    if op == OP_CONST_I64() or op == OP_COPY() { return 1 }
+    if op == OP_ADD_W() or op == OP_SUB_W() or op == OP_MUL_W() or op == OP_MADD_W() { return 1 }
+    if op >= OP_AND() and op <= OP_EOR_ASR() { return 1 }
+    if op >= OP_EQ() and op <= OP_GE() { return 1 }
+    if op == OP_NOT() or op == OP_CINC() or op == OP_BITSET128() or op == OP_SELECT() { return 1 }
+    return 0
+}
+
+# ---- Pass 5a: Empty-Block Jump Threading (collapses forwarding jump chains safely) ----
+pure fn opt_jump_thread_fn(ir: SSA, fid: int) int {
+    changed = 0
+    nblks = ir.meta[1]
+    for b in 0..nblks {
+        if ir.blk_fn[b] != fid { continue }
+        top = ir.blk_term_op[b]
+        if top == TERM_JMP() {
+            t = ir.blk_term_t[b]
+            if t >= 0 and t != b and ir.blk_head[t] < 0 and ir.blk_term_op[t] == TERM_JMP() {
+                d = ir.blk_term_t[t]
+                if d >= 0 and d != t and (ir.blk_head[d] < 0 or ir.ins_op[ir.blk_head[d]] != OP_PHI()) {
+                    ints_set(ir.blk_term_t, b, d)
+                    changed = 1
+                }
+            }
+        } elif top == TERM_BR() {
+            tb = ir.blk_term_t[b]
+            if tb >= 0 and tb != b and ir.blk_head[tb] < 0 and ir.blk_term_op[tb] == TERM_JMP() {
+                d = ir.blk_term_t[tb]
+                if d >= 0 and d != tb and (ir.blk_head[d] < 0 or ir.ins_op[ir.blk_head[d]] != OP_PHI()) {
+                    ints_set(ir.blk_term_t, b, d)
+                    changed = 1
+                }
+            }
+            fb = ir.blk_term_f[b]
+            if fb >= 0 and fb != b and ir.blk_head[fb] < 0 and ir.blk_term_op[fb] == TERM_JMP() {
+                d = ir.blk_term_t[fb]
+                if d >= 0 and d != fb and (ir.blk_head[d] < 0 or ir.ins_op[ir.blk_head[d]] != OP_PHI()) {
+                    ints_set(ir.blk_term_f, b, d)
+                    changed = 1
+                }
+            }
+        }
+    }
+    # Red-Team M2 fix: prune orphaned unreachable empty forwarding blocks so blk_pred_cnt stays exact!
+    if changed == 1 {
+        _ = opt_compute_rpo(ir, fid)
+        for b in 0..nblks {
+            if ir.blk_fn[b] == fid and ir.blk_rpo[b] < 0 and ir.blk_head[b] < 0 and ir.blk_term_op[b] == TERM_JMP() {
+                d = ir.blk_term_t[b]
+                if d < 0 or ir.blk_head[d] < 0 or ir.ins_op[ir.blk_head[d]] != OP_PHI() {
+                    ssa_set_term(ir, b, TERM_NONE(), -1, -1, -1)
+                }
+            }
+        }
+    }
+    return changed
+}
+
+# ---- Pass 5b: Branchless SSA If-Conversion (OP_CINC + Store-Sinking OP_SELECT) ----
+pure fn opt_ifconv_fn(ir: SSA, fid: int) int {
+    changed_any = 0
+    for it in 0..16 {
+        jt = opt_jump_thread_fn(ir, fid)
+        ssa_rebuild_preds(ir, fid)
+        changed = jt
+        nblks = ir.meta[1]
+        for b in 0..nblks {
+            if ir.blk_fn[b] != fid { continue }
+            if ir.blk_term_op[b] != TERM_BR() { continue }
+            tb = ir.blk_term_t[b]
+            fb = ir.blk_term_f[b]
+            cond = ir.blk_term_cond[b]
+            if tb < 0 or fb < 0 or cond < 0 or tb == fb { continue }
+            if ir.blk_pred_cnt[tb] != 1 or ir.blk_pred_cnt[fb] != 1 { continue }
+            if ir.blk_term_op[tb] != TERM_JMP() or ir.blk_term_op[fb] != TERM_JMP() { continue }
+            mb = ir.blk_term_t[tb]
+            if mb < 0 or mb == b or mb == tb or mb == fb or ir.blk_term_t[fb] != mb { continue }
+
+            # Case 1: Diamond `if cond { x = x + 1 }` -> branchless OP_CINC
+            if ir.blk_pred_cnt[mb] == 2 and ir.blk_head[fb] < 0 {
+                ti = ir.blk_head[tb]
+                if ti >= 0 and ir.ins_next[ti] < 0 {
+                    top = ir.ins_op[ti]
+                    if top == OP_ADD() or top == OP_ADD_W() {
+                        base_v = ir.ins_a[ti]
+                        one_v = ir.ins_b[ti]
+                        if one_v >= 0 and ir.ins_op[one_v] == OP_CONST_I64() and ir.ins_imm[one_v] == 1 {
+                            phi = ir.blk_head[mb]
+                            if phi >= 0 and ir.ins_op[phi] == OP_PHI() and ir.ins_b[phi] == 2 {
+                                if not (ir.ins_next[phi] >= 0 and ir.ins_op[ir.ins_next[phi]] == OP_PHI()) {
+                                    pb = ir.ins_a[phi]
+                                    b0 = ir.arg_pool[pb]; v0 = ir.arg_pool[pb + 1]
+                                    b1 = ir.arg_pool[pb + 2]; v1 = ir.arg_pool[pb + 3]
+                                    if (b0 == tb and v0 == ti and b1 == fb and v1 == base_v) or (b1 == tb and v1 == ti and b0 == fb and v0 == base_v) {
+                                        cinc = ssa_append_ins(ir, b, OP_CINC(), TY_I64(), base_v, cond, -1, 0)
+                                        ssa_replace_uses_in_fn(ir, fid, phi, cinc)
+                                        ssa_unlink(ir, phi)
+                                        ssa_unlink(ir, ti)
+                                        mv = ir.blk_head[mb]
+                                        for mv >= 0 {
+                                            mn = ir.ins_next[mv]
+                                            ssa_move_to_tail(ir, mv, b)
+                                            mv = mn
+                                        }
+                                        ssa_set_term(ir, b, ir.blk_term_op[mb], ir.blk_term_cond[mb], ir.blk_term_t[mb], ir.blk_term_f[mb])
+                                        rewrite_phi_pred_blk(ir, fid, mb, b)
+                                        ssa_set_term(ir, tb, TERM_NONE(), -1, -1, -1)
+                                        ssa_set_term(ir, fb, TERM_NONE(), -1, -1, -1)
+                                        ssa_set_term(ir, mb, TERM_NONE(), -1, -1, -1)
+                                        changed = 1
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            # Case 3 (Wave 26C): Pure-Value Diamond If-Conversion (1..4 scalar PHIs):
+            #   if cond { <pure>; tv_k } else { <pure>; fv_k } -> phi_k(tv_k, fv_k)
+            #   -> <pure>; sel_k = OP_SELECT(cond, tv_k, fv_k)
+            # Collapses multi-stage SROA `T ! E` / `T?` `try`/`or`/`catch` diamonds into branchless code (all 9 backends incl. GPU SPIR-V/WGSL!)
+            if ir.blk_pred_cnt[mb] == 2 and ir.blk_head[mb] >= 0 and ir.ins_op[ir.blk_head[mb]] == OP_PHI() and (ir.ins_ty[cond] == TY_BOOL() or ir.ins_ty[cond] == TY_I64()) {
+                nphi3 = 0
+                ok3 = 1
+                p3 = ir.blk_head[mb]
+                for p3 >= 0 and ir.ins_op[p3] == OP_PHI() {
+                    if nphi3 >= 4 or ir.ins_b[p3] != 2 { ok3 = 0; break }
+                    pty3 = ir.ins_ty[p3]
+                    if pty3 != TY_I64() and pty3 != TY_BOOL() { ok3 = 0; break }
+                    pb3 = ir.ins_a[p3]
+                    b0_3 = ir.arg_pool[pb3]; v0_3 = ir.arg_pool[pb3 + 1]
+                    b1_3 = ir.arg_pool[pb3 + 2]; v1_3 = ir.arg_pool[pb3 + 3]
+                    tv3 = -1
+                    fv3 = -1
+                    if b0_3 == tb and b1_3 == fb { tv3 = v0_3; fv3 = v1_3 }
+                    elif b0_3 == fb and b1_3 == tb { fv3 = v0_3; tv3 = v1_3 }
+                    if tv3 < 0 or fv3 < 0 or tv3 == p3 or fv3 == p3 or ir.ins_blk[tv3] == mb or ir.ins_blk[fv3] == mb or ir.ins_ty[tv3] != pty3 or ir.ins_ty[fv3] != pty3 {
+                        ok3 = 0
+                        break
+                    }
+                    ints_set(ir.work3, nphi3 * 4, p3)
+                    ints_set(ir.work3, (nphi3 * 4) + 1, tv3)
+                    ints_set(ir.work3, (nphi3 * 4) + 2, fv3)
+                    ints_set(ir.work3, (nphi3 * 4) + 3, pty3)
+                    nphi3 += 1
+                    p3 = ir.ins_next[p3]
+                }
+                if ok3 == 1 and nphi3 > 0 {
+                    cnt3 = 0
+                    u3 = ir.blk_head[tb]
+                    for u3 >= 0 {
+                        if op_is_spec_safe(ir.ins_op[u3]) == 0 or cnt3 >= 16 { ok3 = 0; break }
+                        cnt3 += 1
+                        u3 = ir.ins_next[u3]
+                    }
+                    if ok3 == 1 {
+                        u3 = ir.blk_head[fb]
+                        for u3 >= 0 {
+                            if op_is_spec_safe(ir.ins_op[u3]) == 0 or cnt3 >= 32 { ok3 = 0; break }
+                            cnt3 += 1
+                            u3 = ir.ins_next[u3]
+                        }
+                    }
+                    if ok3 == 1 {
+                        u3 = ir.blk_head[tb]
+                        for u3 >= 0 {
+                            un3 = ir.ins_next[u3]
+                            ssa_move_to_tail(ir, u3, b)
+                            u3 = un3
+                        }
+                        u3 = ir.blk_head[fb]
+                        for u3 >= 0 {
+                            un3 = ir.ins_next[u3]
+                            ssa_move_to_tail(ir, u3, b)
+                            u3 = un3
+                        }
+                        for ki3 in 0..nphi3 {
+                            pk3 = ir.work3[ki3 * 4]
+                            tvk3 = ir.work3[(ki3 * 4) + 1]
+                            fvk3 = ir.work3[(ki3 * 4) + 2]
+                            ptyk3 = ir.work3[(ki3 * 4) + 3]
+                            sel3 = ssa_append_ins(ir, b, OP_SELECT(), ptyk3, cond, tvk3, fvk3, 0)
+                            if ir.meta[9] != 0 { return changed_any }
+                            ssa_replace_uses_in_fn(ir, fid, pk3, sel3)
+                            ssa_unlink(ir, pk3)
+                        }
+                        mv3 = ir.blk_head[mb]
+                        for mv3 >= 0 {
+                            mn3 = ir.ins_next[mv3]
+                            ssa_move_to_tail(ir, mv3, b)
+                            mv3 = mn3
+                        }
+                        ssa_set_term(ir, b, ir.blk_term_op[mb], ir.blk_term_cond[mb], ir.blk_term_t[mb], ir.blk_term_f[mb])
+                        rewrite_phi_pred_blk(ir, fid, mb, b)
+                        ssa_set_term(ir, tb, TERM_NONE(), -1, -1, -1)
+                        ssa_set_term(ir, fb, TERM_NONE(), -1, -1, -1)
+                        ssa_set_term(ir, mb, TERM_NONE(), -1, -1, -1)
+                        changed = 1
+                        continue
+                    }
+                }
+            }
+
+            # Case 2: Store-Sinking If-Conversion:
+            #   if cond { <pure>; STORE(ptr, idx, tv) } else { <pure>; STORE(ptr, idx, fv) }
+            #   -> <pure>; sel = OP_SELECT(cond, tv, fv); STORE(ptr, idx, sel)
+            if ir.blk_head[mb] >= 0 and ir.ins_op[ir.blk_head[mb]] == OP_PHI() { continue }
+            st_t = ir.blk_tail[tb]
+            st_f = ir.blk_tail[fb]
+            if st_t < 0 or st_f < 0 { continue }
+            sop = ir.ins_op[st_t]
+            if (sop != OP_STORE_U8() and sop != OP_STORE_I64()) or ir.ins_op[st_f] != sop { continue }
+            sptr = ir.ins_a[st_t]
+            sidx = ir.ins_b[st_t]
+            if sptr != ir.ins_a[st_f] or sidx != ir.ins_b[st_f] { continue }
+            if sptr < 0 or sidx < 0 { continue }
+            if ir.ins_blk[sptr] == tb or ir.ins_blk[sptr] == fb or ir.ins_blk[sidx] == tb or ir.ins_blk[sidx] == fb { continue }
+            # Verify all prior instructions in `tb` and `fb` are pure, non-trapping & bounded in count
+            ok_arms = 1
+            cnt_a = 0
+            u = ir.blk_head[tb]
+            for u >= 0 and u != st_t {
+                if op_is_spec_safe(ir.ins_op[u]) == 0 or cnt_a >= 24 { ok_arms = 0; break }
+                cnt_a += 1
+                u = ir.ins_next[u]
+            }
+            if ok_arms == 1 {
+                u = ir.blk_head[fb]
+                for u >= 0 and u != st_f {
+                    if op_is_spec_safe(ir.ins_op[u]) == 0 or cnt_a >= 48 { ok_arms = 0; break }
+                    cnt_a += 1
+                    u = ir.ins_next[u]
+                }
+            }
+            if ok_arms == 0 { continue }
+            tv = ir.ins_c[st_t]
+            fv = ir.ins_c[st_f]
+            if ty_is_fp(ir.ins_ty[cond]) == 1 or ty_is_fp(ir.ins_ty[tv]) == 1 or ty_is_fp(ir.ins_ty[fv]) == 1 { continue }
+            # Move pure instructions from `tb` and `fb` into `b`
+            u = ir.blk_head[tb]
+            for u >= 0 and u != st_t {
+                un = ir.ins_next[u]
+                ssa_move_to_tail(ir, u, b)
+                u = un
+            }
+            u = ir.blk_head[fb]
+            for u >= 0 and u != st_f {
+                un = ir.ins_next[u]
+                ssa_move_to_tail(ir, u, b)
+                u = un
+            }
+            sel = ssa_append_ins(ir, b, OP_SELECT(), TY_I64(), cond, tv, fv, 0)
+            _ = ssa_append_ins(ir, b, sop, TY_VOID(), sptr, sidx, sel, 0)
+            ssa_unlink(ir, st_t)
+            ssa_unlink(ir, st_f)
+            ssa_set_term(ir, tb, TERM_NONE(), -1, -1, -1)
+            ssa_set_term(ir, fb, TERM_NONE(), -1, -1, -1)
+            if ir.blk_pred_cnt[mb] == 2 {
+                # Splice `mb` into `b` when `tb`/`fb` were its only predecessors
+                mv = ir.blk_head[mb]
+                for mv >= 0 {
+                    mn = ir.ins_next[mv]
+                    ssa_move_to_tail(ir, mv, b)
+                    mv = mn
+                }
+                ssa_set_term(ir, b, ir.blk_term_op[mb], ir.blk_term_cond[mb], ir.blk_term_t[mb], ir.blk_term_f[mb])
+                rewrite_phi_pred_blk(ir, fid, mb, b)
+                ssa_set_term(ir, mb, TERM_NONE(), -1, -1, -1)
+            } else {
+                ssa_set_term(ir, b, TERM_JMP(), -1, mb, -1)
+            }
+            changed = 1
+        }
+        if changed == 0 { break }
+        changed_any = 1
+    }
+    return changed_any
+}
+
+# ---- Pass 5c: General Switch/OR-of-EQ Bitset Folding (x == k1 or x == k2 or ... -> OP_BITSET128) ----
+# Collects `x == k` leaves (with 0 <= k <= 127) from an OP_OR tree rooted at `root`.
+# Writes result into ir.work3[0..3]: [count, common_x, mask_lo, mask_hi]
+pure fn collect_eq128_or(ir: SSA, v: int, depth: int) int {
+    if v < 0 or depth > 16 { return 0 }
+    op = ir.ins_op[v]
+    if op == OP_EQ() {
+        a = ir.ins_a[v]
+        bb = ir.ins_b[v]
+        if a >= 0 and bb >= 0 and ir.ins_op[bb] == OP_CONST_I64() {
+            k = ir.ins_imm[bb]
+            if k >= 0 and k <= 127 {
+                cx = ir.work3[1]
+                if cx < 0 { ints_set(ir.work3, 1, a) }
+                elif cx != a { return 0 }
+                ints_set(ir.work3, 0, ir.work3[0] + 1)
+                if k < 64 { ints_set(ir.work3, 2, ir.work3[2] | (1 << k)) }
+                else { ints_set(ir.work3, 3, ir.work3[3] | (1 << (k - 64))) }
+                return 1
+            }
+        }
+        return 0
+    }
+    if op == OP_BITSET128() {
+        a = ir.ins_a[v]
+        blo = ir.ins_b[v]
+        bhi = ir.ins_c[v]
+        if a >= 0 and blo >= 0 and bhi >= 0 and ir.ins_op[blo] == OP_CONST_I64() and ir.ins_op[bhi] == OP_CONST_I64() {
+            cx = ir.work3[1]
+            if cx < 0 { ints_set(ir.work3, 1, a) }
+            elif cx != a { return 0 }
+            ints_set(ir.work3, 0, ir.work3[0] + 3)
+            ints_set(ir.work3, 2, ir.work3[2] | ir.ins_imm[blo])
+            ints_set(ir.work3, 3, ir.work3[3] | ir.ins_imm[bhi])
+            return 1
+        }
+        return 0
+    }
+    if op == OP_OR() {
+        if collect_eq128_or(ir, ir.ins_a[v], depth + 1) == 0 { return 0 }
+        if collect_eq128_or(ir, ir.ins_b[v], depth + 1) == 0 { return 0 }
+        return 1
+    }
+    return 0
+}
+
+pure fn opt_bitset_fn(ir: SSA, fid: int) int {
+    changed = 0
+    nblks = ir.meta[1]
+    for b in 0..nblks {
+        if ir.blk_fn[b] != fid { continue }
+        v = ir.blk_head[b]
+        for v >= 0 {
+            nxt = ir.ins_next[v]
+            if ir.ins_op[v] == OP_OR() {
+                # Only fold top-level OR (not an inner OR that is itself input to another OR in the same block)
+                is_inner = 0
+                if nxt >= 0 and ir.ins_op[nxt] == OP_OR() and (ir.ins_a[nxt] == v or ir.ins_b[nxt] == v) {
+                    is_inner = 1
+                }
+                if is_inner == 0 {
+                    ints_set(ir.work3, 0, 0)
+                    ints_set(ir.work3, 1, -1)
+                    ints_set(ir.work3, 2, 0)
+                    ints_set(ir.work3, 3, 0)
+                    if collect_eq128_or(ir, v, 0) == 1 and ir.work3[0] >= 3 {
+                        cx = ir.work3[1]
+                        mlo = ir.work3[2]
+                        mhi = ir.work3[3]
+                        # Emit mask_lo and mask_hi constants right before `v` (LICM will hoist them out of the loop!)
+                        c_lo = ssa_append_ins(ir, b, OP_CONST_I64(), TY_I64(), -1, -1, -1, mlo)
+                        ssa_unlink(ir, c_lo)
+                        pr = ir.ins_prev[v]
+                        ints_set(ir.ins_blk, c_lo, b); ints_set(ir.ins_prev, c_lo, pr); ints_set(ir.ins_next, c_lo, v); ints_set(ir.ins_prev, v, c_lo)
+                        if pr >= 0 { ints_set(ir.ins_next, pr, c_lo) } else { ints_set(ir.blk_head, b, c_lo) }
+
+                        c_hi = ssa_append_ins(ir, b, OP_CONST_I64(), TY_I64(), -1, -1, -1, mhi)
+                        ssa_unlink(ir, c_hi)
+                        pr2 = ir.ins_prev[v]
+                        ints_set(ir.ins_blk, c_hi, b); ints_set(ir.ins_prev, c_hi, pr2); ints_set(ir.ins_next, c_hi, v); ints_set(ir.ins_prev, v, c_hi)
+                        if pr2 >= 0 { ints_set(ir.ins_next, pr2, c_hi) } else { ints_set(ir.blk_head, b, c_hi) }
+
+                        ints_set(ir.ins_op, v, OP_BITSET128())
+                        ints_set(ir.ins_a, v, cx)
+                        ints_set(ir.ins_b, v, c_lo)
+                        ints_set(ir.ins_c, v, c_hi)
+                        changed = 1
+                    }
+                }
+            }
+            v = nxt
+        }
+    }
+    return changed
+}
+
+# ---- Pass 5d: Counted-Loop Bitset128 Auto-Vectorization -> OP_COUNT_BITSET128 ----
+# Matches any inner counted loop `for i in start..end` whose body counts byte matches via
+# `c = OP_LOAD_U8(ptr, i); pred = OP_BITSET128(c, mlo, mhi) [or OP_EQ(c, k)]; acc = OP_CINC/ADD_W/ADD(acc, pred)`
+# with zero side effects and zero escaping loop values other than `acc`.
+pure fn opt_val_used_outside3(ir: SSA, fid: int, target: int, b0: int, b1: int, b2: int) int {
+    nblks = ir.meta[1]
+    for b in 0..nblks {
+        if ir.blk_fn[b] != fid or b == b0 or b == b1 or b == b2 { continue }
+        if ir.blk_term_op[b] == TERM_NONE() { continue }
+        v = ir.blk_head[b]
+        for v >= 0 {
+            op = ir.ins_op[v]
+            if op == OP_PHI() {
+                pb = ir.ins_a[v]; pc = ir.ins_b[v]
+                for k in 0..pc {
+                    if ir.arg_pool[pb + (k * 2) + 1] == target { return 1 }
+                }
+            } elif op_uses_arg_pool(op) == 1 {
+                ab = ir.ins_a[v]; ac = ir.ins_b[v]
+                for k in 0..ac {
+                    if ir.arg_pool[ab + k] == target { return 1 }
+                }
+            } else {
+                if ir.ins_a[v] == target or ir.ins_b[v] == target or ir.ins_c[v] == target { return 1 }
+            }
+            v = ir.ins_next[v]
+        }
+        top = ir.blk_term_op[b]
+        if (top == TERM_BR() or top == TERM_RET()) and ir.blk_term_cond[b] == target { return 1 }
+    }
+    return 0
+}
+
+pure fn opt_vec_bitset_count_fn(ir: SSA, fid: int) int {
+    ssa_rebuild_preds(ir, fid)
+    cnt = opt_compute_rpo(ir, fid)
+    changed = 0
+    for hi in 0..cnt {
+        hdr = ir.bwork1[hi]
+        if ir.blk_fn[hdr] != fid or ir.blk_term_op[hdr] != TERM_BR() { continue }
+        cmp = ir.blk_term_cond[hdr]
+        body = ir.blk_term_t[hdr]
+        exit_b = ir.blk_term_f[hdr]
+        if cmp < 0 or body < 0 or exit_b < 0 or body == hdr or exit_b == hdr or body == exit_b { continue }
+        if ir.ins_blk[cmp] != hdr or ir.ins_op[cmp] != OP_LT() { continue }
+        if ir.blk_pred_cnt[body] != 1 { continue }
+
+        # Identify latch (`body -> latch -> hdr`, or `body -> hdr`)
+        latch = -1
+        if ir.blk_term_op[body] == TERM_JMP() {
+            t1 = ir.blk_term_t[body]
+            if t1 == hdr {
+                latch = body
+            } elif t1 >= 0 and ir.blk_pred_cnt[t1] == 1 and ir.blk_term_op[t1] == TERM_JMP() and ir.blk_term_t[t1] == hdr {
+                latch = t1
+            }
+        }
+        if latch < 0 { continue }
+
+        # Header must contain ONLY 2 OP_PHIs (`p0`, `p1`) and `cmp`
+        p0 = ir.blk_head[hdr]
+        if p0 < 0 or ir.ins_op[p0] != OP_PHI() or ir.ins_b[p0] != 2 { continue }
+        p1 = ir.ins_next[p0]
+        if p1 < 0 or ir.ins_op[p1] != OP_PHI() or ir.ins_b[p1] != 2 { continue }
+        if ir.ins_next[p1] != cmp or ir.ins_next[cmp] >= 0 { continue }
+
+        # Match `iv` (LHS of `cmp`) and `acc` (the other phi)
+        iv = ir.ins_a[cmp]
+        end_v = ir.ins_b[cmp]
+        acc = -1
+        if iv == p0 { acc = p1 }
+        elif iv == p1 { acc = p0 }
+        else { continue }
+        if end_v < 0 or ir.ins_blk[end_v] == hdr or ir.ins_blk[end_v] == body or ir.ins_blk[end_v] == latch { continue }
+
+        # Extract (start, iv_next) from `iv` phi and (acc_init, acc_next) from `acc` phi
+        pb_iv = ir.ins_a[iv]
+        start_v = -1
+        iv_next = -1
+        pre_b = -1
+        if ir.arg_pool[pb_iv] == latch {
+            iv_next = ir.arg_pool[pb_iv + 1]
+            pre_b = ir.arg_pool[pb_iv + 2]
+            start_v = ir.arg_pool[pb_iv + 3]
+        } elif ir.arg_pool[pb_iv + 2] == latch {
+            pre_b = ir.arg_pool[pb_iv]
+            start_v = ir.arg_pool[pb_iv + 1]
+            iv_next = ir.arg_pool[pb_iv + 3]
+        } else { continue }
+        if pre_b == hdr or pre_b == body or pre_b == latch or start_v < 0 or iv_next < 0 { continue }
+        if ir.ins_blk[start_v] == hdr or ir.ins_blk[start_v] == body or ir.ins_blk[start_v] == latch { continue }
+
+        pb_ac = ir.ins_a[acc]
+        acc_init = -1
+        acc_next = -1
+        if ir.arg_pool[pb_ac] == latch and ir.arg_pool[pb_ac + 2] == pre_b {
+            acc_next = ir.arg_pool[pb_ac + 1]
+            acc_init = ir.arg_pool[pb_ac + 3]
+        } elif ir.arg_pool[pb_ac + 2] == latch and ir.arg_pool[pb_ac] == pre_b {
+            acc_init = ir.arg_pool[pb_ac + 1]
+            acc_next = ir.arg_pool[pb_ac + 3]
+        } else { continue }
+        if acc_init < 0 or acc_next < 0 { continue }
+        if ir.ins_blk[acc_init] == hdr or ir.ins_blk[acc_init] == body or ir.ins_blk[acc_init] == latch { continue }
+
+        # Verify `iv_next` is `OP_ADD_W(iv, 1)` or `OP_ADD(iv, 1)` inside `latch`
+        if ir.ins_blk[iv_next] != latch { continue }
+        ivop = ir.ins_op[iv_next]
+        if ivop != OP_ADD_W() and ivop != OP_ADD() { continue }
+        if ir.ins_a[iv_next] != iv { continue }
+        c1 = ir.ins_b[iv_next]
+        if c1 < 0 or ir.ins_op[c1] != OP_CONST_I64() or ir.ins_imm[c1] != 1 { continue }
+        if latch != body and (ir.blk_head[latch] != iv_next or ir.ins_next[iv_next] >= 0) { continue }
+
+        # Verify `body` consists ONLY of: ld = OP_LOAD_U8(ptr, iv), pred = OP_BITSET128/OP_EQ, acc_next = OP_CINC/ADD_W/ADD(acc, pred) (+ iv_next if latch==body)
+        ld = ir.blk_head[body]
+        if ld < 0 or ir.ins_op[ld] != OP_LOAD_U8() or ir.ins_b[ld] != iv { continue }
+        ptr = ir.ins_a[ld]
+        if ptr < 0 or ir.ins_blk[ptr] == hdr or ir.ins_blk[ptr] == body or ir.ins_blk[ptr] == latch { continue }
+
+        pred = ir.ins_next[ld]
+        if pred < 0 { continue }
+        mlo = -1
+        mhi = -1
+        eq_const_k = -1
+        if ir.ins_op[pred] == OP_BITSET128() and ir.ins_a[pred] == ld {
+            mlo = ir.ins_b[pred]
+            mhi = ir.ins_c[pred]
+            if mlo < 0 or mhi < 0 { continue }
+            if ir.ins_blk[mlo] == hdr or ir.ins_blk[mlo] == body or ir.ins_blk[mlo] == latch { continue }
+            if ir.ins_blk[mhi] == hdr or ir.ins_blk[mhi] == body or ir.ins_blk[mhi] == latch { continue }
+        } elif ir.ins_op[pred] == OP_EQ() and ir.ins_a[pred] == ld {
+            kv = ir.ins_b[pred]
+            if kv >= 0 and ir.ins_op[kv] == OP_CONST_I64() and ir.ins_imm[kv] >= 0 and ir.ins_imm[kv] <= 127 {
+                eq_const_k = ir.ins_imm[kv]
+            } else { continue }
+        } else { continue }
+
+        an = ir.ins_next[pred]
+        if an != acc_next { continue }
+        anop = ir.ins_op[an]
+        if anop != OP_CINC() and anop != OP_ADD_W() and anop != OP_ADD() { continue }
+        if ir.ins_a[an] != acc or ir.ins_b[an] != pred { continue }
+        after_an = ir.ins_next[an]
+        if latch == body {
+            if after_an != iv_next or ir.ins_next[iv_next] >= 0 { continue }
+        } else {
+            if after_an >= 0 { continue }
+        }
+
+        # Escape check: NO loop-internal value other than `acc` may escape!
+        if opt_val_used_outside3(ir, fid, iv, hdr, body, latch) == 1 { continue }
+        if opt_val_used_outside3(ir, fid, cmp, hdr, body, latch) == 1 { continue }
+        if opt_val_used_outside3(ir, fid, ld, hdr, body, latch) == 1 { continue }
+        if opt_val_used_outside3(ir, fid, pred, hdr, body, latch) == 1 { continue }
+        if opt_val_used_outside3(ir, fid, iv_next, hdr, body, latch) == 1 { continue }
+        if opt_val_used_outside3(ir, fid, acc_next, hdr, body, latch) == 1 { continue }
+
+        # Rewrite loop into `cnt = OP_COUNT_BITSET128([ptr, start_v, end_v, mlo, mhi]); res = ADD_W/ADD(acc_init, cnt)`!
+        # Allocate arg_pool BEFORE mutating hdr (Red-Team L5 fix: check sticky ir.meta[9]!)
+        abase = ssa_alloc_args(ir, 5)
+        if ir.meta[9] != 0 { return changed }
+        if eq_const_k >= 0 {
+            lo_val = 0
+            hi_val = 0
+            if eq_const_k < 64 { lo_val = 1 << eq_const_k }
+            else { hi_val = 1 << (eq_const_k - 64) }
+            mlo = ssa_append_ins(ir, hdr, OP_CONST_I64(), TY_I64(), -1, -1, -1, lo_val)
+            mhi = ssa_append_ins(ir, hdr, OP_CONST_I64(), TY_I64(), -1, -1, -1, hi_val)
+        }
+        ints_set(ir.arg_pool, abase, ptr)
+        ints_set(ir.arg_pool, abase + 1, start_v)
+        ints_set(ir.arg_pool, abase + 2, end_v)
+        ints_set(ir.arg_pool, abase + 3, mlo)
+        ints_set(ir.arg_pool, abase + 4, mhi)
+        cnt_v = ssa_append_ins(ir, hdr, OP_COUNT_BITSET128(), TY_I64(), abase, 5, -1, 0)
+        add_op = OP_ADD_W()
+        if anop == OP_ADD() { add_op = OP_ADD() }
+        res_v = ssa_append_ins(ir, hdr, add_op, TY_I64(), acc_init, cnt_v, -1, 0)
+
+        ssa_replace_uses_in_fn(ir, fid, acc, res_v)
+        ssa_unlink(ir, p0)
+        ssa_unlink(ir, p1)
+        ssa_unlink(ir, cmp)
+        ssa_unlink(ir, ld)
+        ssa_unlink(ir, pred)
+        ssa_unlink(ir, an)
+        ssa_unlink(ir, iv_next)
+        ssa_set_term(ir, hdr, TERM_JMP(), -1, exit_b, -1)
+        ssa_set_term(ir, body, TERM_NONE(), -1, -1, -1)
+        if latch != body { ssa_set_term(ir, latch, TERM_NONE(), -1, -1, -1) }
+        ints_set(ir.meta, 17, 1)
+        changed = 1
+    }
+    return changed
+}
+
+# ---- Wave 26M: Counted-Loop Vectorization / Unrolling (`OP_AXPY_I64`, `OP_AXPY_F64`, `OP_DOT_I64`) ----
+pure fn vec_is_in_loop3(ir: SSA, v: int, hdr: int, body: int, latch: int) int {
+    if v < 0 { return 0 }
+    vb = ir.ins_blk[v]
+    if vb == hdr or vb == body or vb == latch { return 1 }
+    return 0
+}
+
+pure fn vec_extract_base(ir: SSA, idx_v: int, iv: int, hdr: int, body: int, latch: int) int {
+    if idx_v == iv { return -1 }
+    if idx_v < 0 { return -2 }
+    iop = ir.ins_op[idx_v]
+    if iop == OP_ADD() or iop == OP_ADD_W() {
+        a = ir.ins_a[idx_v]; b = ir.ins_b[idx_v]
+        if b == iv and a >= 0 and vec_is_in_loop3(ir, a, hdr, body, latch) == 0 { return a }
+        if a == iv and b >= 0 and vec_is_in_loop3(ir, b, hdr, body, latch) == 0 { return b }
+    }
+    return -2
+}
+
+pure fn vec_is_int_mul(ir: SSA, v: int) int {
+    if v >= 0 and (ir.ins_op[v] == OP_MUL() or ir.ins_op[v] == OP_MUL_W()) { return 1 }
+    return 0
+}
+
+pure fn vec_is_int_add(ir: SSA, v: int) int {
+    if v >= 0 and (ir.ins_op[v] == OP_ADD() or ir.ins_op[v] == OP_ADD_W()) { return 1 }
+    return 0
+}
+
+pure fn vec_loop_has_external_use(ir: SSA, fid: int, hdr: int, body: int, latch: int, allow_v: int) int {
+    for b_i in 0..3 {
+        blk = hdr
+        if b_i == 1 { blk = body }
+        elif b_i == 2 {
+            if latch == body { break }
+            blk = latch
+        }
+        v = ir.blk_head[blk]
+        for v >= 0 {
+            if v != allow_v and opt_val_used_outside3(ir, fid, v, hdr, body, latch) == 1 { return 1 }
+            v = ir.ins_next[v]
+        }
+    }
+    return 0
+}
+
+pure fn vec_unlink_loop_blks(ir: SSA, hdr: int, body: int, latch: int, keep_until: int) {
+    v = ir.blk_head[hdr]
+    for v >= 0 and v != keep_until {
+        nxt = ir.ins_next[v]
+        ssa_unlink(ir, v)
+        v = nxt
+    }
+    v = ir.blk_head[body]
+    for v >= 0 {
+        nxt = ir.ins_next[v]
+        ssa_unlink(ir, v)
+        v = nxt
+    }
+    if latch != body {
+        v = ir.blk_head[latch]
+        for v >= 0 {
+            nxt = ir.ins_next[v]
+            ssa_unlink(ir, v)
+            v = nxt
+        }
+    }
+}
+
+pure fn opt_vec_loop_fn(ir: SSA, fid: int) int {
+    cnt = opt_compute_rpo(ir, fid)
+    if cnt <= 0 { return 0 }
+    changed = 0
+    for bi in 0..cnt {
+        hdr = ir.bwork1[bi]
+        if ir.blk_term_op[hdr] != TERM_BR() { continue }
+        body = ir.blk_term_t[hdr]
+        exit_b = ir.blk_term_f[hdr]
+        if body < 0 or exit_b < 0 or body == hdr or body == exit_b { continue }
+        if ir.blk_pred_cnt[body] != 1 { continue }
+        latch = -1
+        if ir.blk_term_op[body] == TERM_JMP() {
+            bt = ir.blk_term_t[body]
+            if bt == hdr { latch = body }
+            elif bt >= 0 and bt != hdr and ir.blk_pred_cnt[bt] == 1 and ir.blk_term_op[bt] == TERM_JMP() and ir.blk_term_t[bt] == hdr {
+                latch = bt
+            }
+        }
+        if latch < 0 { continue }
+
+        p0 = ir.blk_head[hdr]
+        if p0 < 0 or ir.ins_op[p0] != OP_PHI() or ir.ins_b[p0] != 2 { continue }
+        p1 = ir.ins_next[p0]
+        if p1 < 0 { continue }
+        has_acc = 0
+        cmp = -1
+        if ir.ins_op[p1] == OP_PHI() {
+            if ir.ins_b[p1] != 2 { continue }
+            has_acc = 1
+            cmp = ir.ins_next[p1]
+        } else {
+            cmp = p1
+            p1 = -1
+        }
+        if cmp < 0 or cmp != ir.blk_term_cond[hdr] or ir.ins_next[cmp] >= 0 { continue }
+        if ir.ins_op[cmp] != OP_LT() { continue }
+
+        iv = ir.ins_a[cmp]
+        count_v = ir.ins_b[cmp]
+        if count_v < 0 or vec_is_in_loop3(ir, count_v, hdr, body, latch) == 1 { continue }
+        acc = -1
+        if iv == p0 {
+            if has_acc == 1 { acc = p1 }
+        } elif has_acc == 1 and iv == p1 {
+            acc = p0
+        } else { continue }
+
+        iv_pb = ir.ins_a[iv]
+        iv_init = -1; iv_next = -1
+        if ir.arg_pool[iv_pb + 2] == latch {
+            iv_init = ir.arg_pool[iv_pb + 1]; iv_next = ir.arg_pool[iv_pb + 3]
+        } elif ir.arg_pool[iv_pb] == latch {
+            iv_init = ir.arg_pool[iv_pb + 3]; iv_next = ir.arg_pool[iv_pb + 1]
+        } else { continue }
+        if iv_init < 0 or ir.ins_op[iv_init] != OP_CONST_I64() or ir.ins_imm[iv_init] != 0 { continue }
+        if iv_next < 0 or ir.ins_blk[iv_next] != latch or vec_is_int_add(ir, iv_next) == 0 { continue }
+        step_ok = 0
+        if ir.ins_a[iv_next] == iv and expr_is_const(ir, ir.ins_b[iv_next]) == 1 and ir.ins_imm[ir.ins_b[iv_next]] == 1 { step_ok = 1 }
+        if ir.ins_b[iv_next] == iv and expr_is_const(ir, ir.ins_a[iv_next]) == 1 and ir.ins_imm[ir.ins_a[iv_next]] == 1 { step_ok = 1 }
+        if step_ok == 0 { continue }
+        if latch != body {
+            if ir.blk_head[latch] != iv_next or ir.ins_next[iv_next] >= 0 { continue }
+        }
+
+        n_stores = 0; st_v = -1; bad_se = 0
+        vb = ir.blk_head[body]
+        for vb >= 0 {
+            vop = ir.ins_op[vb]
+            if vop == OP_STORE_I64() {
+                n_stores += 1; st_v = vb
+            } elif op_has_side_effect(vop) == 1 {
+                bad_se = 1; break
+            }
+            vb = ir.ins_next[vb]
+        }
+        if bad_se == 1 { continue }
+
+        if has_acc == 0 and n_stores == 1 {
+            c_ptr = ir.ins_a[st_v]
+            c_idx = ir.ins_b[st_v]
+            val_v = ir.ins_c[st_v]
+            if c_ptr < 0 or vec_is_in_loop3(ir, c_ptr, hdr, body, latch) == 1 { continue }
+            c_base = vec_extract_base(ir, c_idx, iv, hdr, body, latch)
+            if c_base == -2 { continue }
+
+            kind = 0
+            b_ptr = -1; b_base = -2; scale_v = -1
+            if val_v >= 0 and ir.ins_blk[val_v] == body {
+                vop = ir.ins_op[val_v]
+                if vop == OP_MADD_W() {
+                    m_a = ir.ins_a[val_v]; m_b = ir.ins_b[val_v]; m_c = ir.ins_c[val_v]
+                    if m_c >= 0 and ir.ins_op[m_c] == OP_LOAD_I64() and ir.ins_a[m_c] == c_ptr and expr_equiv(ir, ir.ins_b[m_c], c_idx) == 1 {
+                        if m_b >= 0 and ir.ins_op[m_b] == OP_LOAD_I64() and m_a >= 0 and vec_is_in_loop3(ir, m_a, hdr, body, latch) == 0 {
+                            b_ptr = ir.ins_a[m_b]; b_base = vec_extract_base(ir, ir.ins_b[m_b], iv, hdr, body, latch); scale_v = m_a; kind = 1
+                        } elif m_a >= 0 and ir.ins_op[m_a] == OP_LOAD_I64() and m_b >= 0 and vec_is_in_loop3(ir, m_b, hdr, body, latch) == 0 {
+                            b_ptr = ir.ins_a[m_a]; b_base = vec_extract_base(ir, ir.ins_b[m_a], iv, hdr, body, latch); scale_v = m_b; kind = 1
+                        }
+                    }
+                } elif vec_is_int_add(ir, val_v) == 1 {
+                    aa = ir.ins_a[val_v]; ab = ir.ins_b[val_v]
+                    cv_c = -1; mul_c = -1
+                    if aa >= 0 and ir.ins_op[aa] == OP_LOAD_I64() and ir.ins_a[aa] == c_ptr and expr_equiv(ir, ir.ins_b[aa], c_idx) == 1 and vec_is_int_mul(ir, ab) == 1 {
+                        cv_c = aa; mul_c = ab
+                    } elif ab >= 0 and ir.ins_op[ab] == OP_LOAD_I64() and ir.ins_a[ab] == c_ptr and expr_equiv(ir, ir.ins_b[ab], c_idx) == 1 and vec_is_int_mul(ir, aa) == 1 {
+                        cv_c = ab; mul_c = aa
+                    }
+                    if mul_c >= 0 {
+                        m_a = ir.ins_a[mul_c]; m_b = ir.ins_b[mul_c]
+                        if m_b >= 0 and ir.ins_op[m_b] == OP_LOAD_I64() and m_a >= 0 and vec_is_in_loop3(ir, m_a, hdr, body, latch) == 0 {
+                            b_ptr = ir.ins_a[m_b]; b_base = vec_extract_base(ir, ir.ins_b[m_b], iv, hdr, body, latch); scale_v = m_a; kind = 1
+                        } elif m_a >= 0 and ir.ins_op[m_a] == OP_LOAD_I64() and m_b >= 0 and vec_is_in_loop3(ir, m_b, hdr, body, latch) == 0 {
+                            b_ptr = ir.ins_a[m_a]; b_base = vec_extract_base(ir, ir.ins_b[m_a], iv, hdr, body, latch); scale_v = m_b; kind = 1
+                        }
+                    }
+                } elif vop == OP_F2BITS() {
+                    fv = ir.ins_a[val_v]
+                    if fv >= 0 and ir.ins_blk[fv] == body {
+                        fop = ir.ins_op[fv]
+                        fa = -1; fb = -1; fc = -1
+                        if fop == OP_FMADD() {
+                            fa = ir.ins_a[fv]; fb = ir.ins_b[fv]; fc = ir.ins_c[fv]
+                        } elif fop == OP_FADD() {
+                            t1 = ir.ins_a[fv]; t2 = ir.ins_b[fv]
+                            if t1 >= 0 and ir.ins_op[t1] == OP_BITS2F() and t2 >= 0 and ir.ins_op[t2] == OP_FMUL() {
+                                fc = t1; fa = ir.ins_a[t2]; fb = ir.ins_b[t2]
+                            } elif t2 >= 0 and ir.ins_op[t2] == OP_BITS2F() and t1 >= 0 and ir.ins_op[t1] == OP_FMUL() {
+                                fc = t2; fa = ir.ins_a[t1]; fb = ir.ins_b[t1]
+                            }
+                        }
+                        if fc >= 0 and ir.ins_op[fc] == OP_BITS2F() {
+                            cl = ir.ins_a[fc]
+                            if cl >= 0 and ir.ins_op[cl] == OP_LOAD_I64() and ir.ins_a[cl] == c_ptr and expr_equiv(ir, ir.ins_b[cl], c_idx) == 1 {
+                                if fb >= 0 and ir.ins_op[fb] == OP_BITS2F() and fa >= 0 and vec_is_in_loop3(ir, fa, hdr, body, latch) == 0 {
+                                    bl = ir.ins_a[fb]
+                                    if bl >= 0 and ir.ins_op[bl] == OP_LOAD_I64() {
+                                        b_ptr = ir.ins_a[bl]; b_base = vec_extract_base(ir, ir.ins_b[bl], iv, hdr, body, latch); scale_v = fa; kind = 2
+                                    }
+                                } elif fa >= 0 and ir.ins_op[fa] == OP_BITS2F() and fb >= 0 and vec_is_in_loop3(ir, fb, hdr, body, latch) == 0 {
+                                    bl = ir.ins_a[fa]
+                                    if bl >= 0 and ir.ins_op[bl] == OP_LOAD_I64() {
+                                        b_ptr = ir.ins_a[bl]; b_base = vec_extract_base(ir, ir.ins_b[bl], iv, hdr, body, latch); scale_v = fb; kind = 2
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if kind == 0 or b_ptr < 0 or b_base == -2 or scale_v < 0 { continue }
+            if vec_is_in_loop3(ir, b_ptr, hdr, body, latch) == 1 { continue }
+            if vec_loop_has_external_use(ir, fid, hdr, body, latch, -1) == 1 { continue }
+
+            abase = ssa_alloc_args(ir, 6)
+            if ir.meta[9] != 0 { return changed }
+            cb_arg = c_base
+            if cb_arg == -1 { cb_arg = ssa_append_ins(ir, hdr, OP_CONST_I64(), TY_I64(), -1, -1, -1, 0) }
+            bb_arg = b_base
+            if bb_arg == -1 { bb_arg = ssa_append_ins(ir, hdr, OP_CONST_I64(), TY_I64(), -1, -1, -1, 0) }
+            if ir.meta[9] != 0 { return changed }
+            ints_set(ir.arg_pool, abase, c_ptr)
+            ints_set(ir.arg_pool, abase + 1, cb_arg)
+            ints_set(ir.arg_pool, abase + 2, b_ptr)
+            ints_set(ir.arg_pool, abase + 3, bb_arg)
+            ints_set(ir.arg_pool, abase + 4, scale_v)
+            ints_set(ir.arg_pool, abase + 5, count_v)
+            vop_emit = OP_AXPY_I64()
+            if kind == 2 { vop_emit = OP_AXPY_F64() }
+            first_new = cb_arg
+            if c_base >= 0 {
+                if b_base == -1 { first_new = bb_arg }
+                else { first_new = -1 }
+            }
+            ax_v = ssa_append_ins(ir, hdr, vop_emit, TY_VOID(), abase, 6, -1, 0)
+            if ir.meta[9] != 0 { return changed }
+            if first_new < 0 { first_new = ax_v }
+            vec_unlink_loop_blks(ir, hdr, body, latch, first_new)
+            ssa_set_term(ir, hdr, TERM_JMP(), -1, exit_b, -1)
+            ssa_set_term(ir, body, TERM_NONE(), -1, -1, -1)
+            if latch != body { ssa_set_term(ir, latch, TERM_NONE(), -1, -1, -1) }
+            ints_set(ir.meta, 24, ir.meta[24] | kind)
+            changed = 1
+        } elif has_acc == 1 and n_stores == 0 and ir.ins_ty[acc] == TY_I64() {
+            acc_pb = ir.ins_a[acc]
+            acc_init = -1; acc_next = -1
+            if ir.arg_pool[acc_pb + 2] == latch {
+                acc_init = ir.arg_pool[acc_pb + 1]; acc_next = ir.arg_pool[acc_pb + 3]
+            } elif ir.arg_pool[acc_pb] == latch {
+                acc_init = ir.arg_pool[acc_pb + 3]; acc_next = ir.arg_pool[acc_pb + 1]
+            } else { continue }
+            if acc_init < 0 or acc_next < 0 or ir.ins_blk[acc_next] != body { continue }
+            la = -1; lb = -1
+            anop = ir.ins_op[acc_next]
+            if anop == OP_MADD_W() and ir.ins_c[acc_next] == acc {
+                la = ir.ins_a[acc_next]; lb = ir.ins_b[acc_next]
+            } elif vec_is_int_add(ir, acc_next) == 1 {
+                mc = -1
+                if ir.ins_a[acc_next] == acc and vec_is_int_mul(ir, ir.ins_b[acc_next]) == 1 { mc = ir.ins_b[acc_next] }
+                elif ir.ins_b[acc_next] == acc and vec_is_int_mul(ir, ir.ins_a[acc_next]) == 1 { mc = ir.ins_a[acc_next] }
+                if mc >= 0 { la = ir.ins_a[mc]; lb = ir.ins_b[mc] }
+            }
+            if la < 0 or lb < 0 or ir.ins_op[la] != OP_LOAD_I64() or ir.ins_op[lb] != OP_LOAD_I64() { continue }
+            a_ptr = ir.ins_a[la]; b_ptr = ir.ins_a[lb]
+            if a_ptr < 0 or b_ptr < 0 or vec_is_in_loop3(ir, a_ptr, hdr, body, latch) == 1 or vec_is_in_loop3(ir, b_ptr, hdr, body, latch) == 1 { continue }
+            a_base = vec_extract_base(ir, ir.ins_b[la], iv, hdr, body, latch)
+            b_base = vec_extract_base(ir, ir.ins_b[lb], iv, hdr, body, latch)
+            if a_base == -2 or b_base == -2 { continue }
+            if vec_loop_has_external_use(ir, fid, hdr, body, latch, acc) == 1 { continue }
+
+            abase = ssa_alloc_args(ir, 5)
+            if ir.meta[9] != 0 { return changed }
+            ab_arg = a_base
+            if ab_arg == -1 { ab_arg = ssa_append_ins(ir, hdr, OP_CONST_I64(), TY_I64(), -1, -1, -1, 0) }
+            bb_arg = b_base
+            if bb_arg == -1 { bb_arg = ssa_append_ins(ir, hdr, OP_CONST_I64(), TY_I64(), -1, -1, -1, 0) }
+            if ir.meta[9] != 0 { return changed }
+            ints_set(ir.arg_pool, abase, a_ptr)
+            ints_set(ir.arg_pool, abase + 1, ab_arg)
+            ints_set(ir.arg_pool, abase + 2, b_ptr)
+            ints_set(ir.arg_pool, abase + 3, bb_arg)
+            ints_set(ir.arg_pool, abase + 4, count_v)
+            first_new = ab_arg
+            if a_base >= 0 {
+                if b_base == -1 { first_new = bb_arg }
+                else { first_new = -1 }
+            }
+            dot_v = ssa_append_ins(ir, hdr, OP_DOT_I64(), TY_I64(), abase, 5, -1, 0)
+            res_v = ssa_append_ins(ir, hdr, OP_ADD_W(), TY_I64(), acc_init, dot_v, -1, 0)
+            if ir.meta[9] != 0 { return changed }
+            if first_new < 0 { first_new = dot_v }
+            ssa_replace_uses_in_fn(ir, fid, acc, res_v)
+            vec_unlink_loop_blks(ir, hdr, body, latch, first_new)
+            ssa_set_term(ir, hdr, TERM_JMP(), -1, exit_b, -1)
+            ssa_set_term(ir, body, TERM_NONE(), -1, -1, -1)
+            if latch != body { ssa_set_term(ir, latch, TERM_NONE(), -1, -1, -1) }
+            ints_set(ir.meta, 24, ir.meta[24] | 4)
+            changed = 1
+        }
+    }
+    return changed
+}
+
+# ---- Critical-Edge Splitting (C2 Fix: guarantees TERM_BR NEVER targets a block with OP_PHI!) ----
+pure fn opt_split_critical_edges_fn(ir: SSA, fid: int) {
+    nblks = ir.meta[1]
+    for b in 0..nblks {
+        if ir.blk_fn[b] != fid { continue }
+        if ir.blk_term_op[b] != TERM_BR() { continue }
+        tb = ir.blk_term_t[b]
+        fb = ir.blk_term_f[b]
+        if tb >= 0 and ir.blk_head[tb] >= 0 and ir.ins_op[ir.blk_head[tb]] == OP_PHI() {
+            tramp = ssa_new_blk(ir, fid)
+            ssa_set_term(ir, tramp, TERM_JMP(), -1, tb, -1)
+            ints_set(ir.blk_term_t, b, tramp)
+            # Rewrite incoming pred `b` -> `tramp` in `tb`'s phis
+            pv = ir.blk_head[tb]
+            for pv >= 0 and ir.ins_op[pv] == OP_PHI() {
+                pb = ir.ins_a[pv]; pc = ir.ins_b[pv]
+                for k in 0..pc {
+                    if ir.arg_pool[pb + (k * 2)] == b {
+                        ints_set(ir.arg_pool, pb + (k * 2), tramp)
+                    }
+                }
+                pv = ir.ins_next[pv]
+            }
+        }
+        if fb >= 0 and ir.blk_head[fb] >= 0 and ir.ins_op[ir.blk_head[fb]] == OP_PHI() {
+            tramp = ssa_new_blk(ir, fid)
+            ssa_set_term(ir, tramp, TERM_JMP(), -1, fb, -1)
+            ints_set(ir.blk_term_f, b, tramp)
+            pv = ir.blk_head[fb]
+            for pv >= 0 and ir.ins_op[pv] == OP_PHI() {
+                pb = ir.ins_a[pv]; pc = ir.ins_b[pv]
+                for k in 0..pc {
+                    if ir.arg_pool[pb + (k * 2)] == b {
+                        ints_set(ir.arg_pool, pb + (k * 2), tramp)
+                    }
+                }
+                pv = ir.ins_next[pv]
+            }
+        }
+    }
+}
+
+# Wave 26G/26H: Lower any remaining un-elided `OP_CONST_INTS_GET` & `OP_STR_GET` into guarded `TERM_TRAP(102)` + runtime-checked load (`ins_imm = 1`)
+pure fn opt_lower_cint_gets_fn(ir: SSA, fid: int) {
+    _ = opt_compute_rpo(ir, fid)
+    b = 0
+    for b < ir.meta[1] {
+        if ir.blk_fn[b] != fid or ir.blk_rpo[b] < 0 { b += 1; continue }
+        v = ir.blk_head[b]
+        for v >= 0 {
+            vop = ir.ins_op[v]
+            if vop == OP_CONST_INTS_GET() or vop == OP_STR_GET() {
+                ok_b = ssa_new_blk(ir, fid)
+                trap_b = ssa_new_blk(ir, fid)
+                if ir.meta[9] != 0 { return }
+                ints_set(ir.blk_rpo, ok_b, 0)
+                ssa_set_term(ir, trap_b, TERM_TRAP(), 102, -1, ir.ins_flags[v] >> 8)
+                ints_set(ir.meta, 14, 1)
+
+                # Detach suffix starting at `v` from block `b`
+                pr = ir.ins_prev[v]
+                old_tail = ir.blk_tail[b]
+                if pr >= 0 { ints_set(ir.ins_next, pr, -1) }
+                else { ints_set(ir.blk_head, b, -1) }
+                ints_set(ir.blk_tail, b, pr)
+
+                # Move old terminator of `b` to `ok_b` and rewrite successor PHI pred `b` -> `ok_b`
+                old_top = ir.blk_term_op[b]
+                old_tc = ir.blk_term_cond[b]
+                old_tt = ir.blk_term_t[b]
+                old_tf = ir.blk_term_f[b]
+                ssa_set_term(ir, ok_b, old_top, old_tc, old_tt, old_tf)
+                if old_top == TERM_JMP() or old_top == TERM_BR() {
+                    for s_i in 0..2 {
+                        sb = old_tt
+                        if s_i == 1 {
+                            if old_top != TERM_BR() or old_tf == old_tt { break }
+                            sb = old_tf
+                        }
+                        if sb >= 0 {
+                            pv = ir.blk_head[sb]
+                            for pv >= 0 and ir.ins_op[pv] == OP_PHI() {
+                                pb = ir.ins_a[pv]; pc = ir.ins_b[pv]
+                                for k in 0..pc {
+                                    if ir.arg_pool[pb + (k * 2)] == b {
+                                        ints_set(ir.arg_pool, pb + (k * 2), ok_b)
+                                    }
+                                }
+                                pv = ir.ins_next[pv]
+                            }
+                        }
+                    }
+                }
+
+                if vop == OP_STR_GET() {
+                    sv = ir.ins_a[v]
+                    idx_s = ir.ins_b[v]
+                    zv_s = ssa_append_ins(ir, b, OP_CONST_I64(), TY_I64(), -1, -1, -1, 0)
+                    nv_s = ssa_append_ins(ir, b, OP_STR_LEN(), TY_I64(), sv, -1, -1, 0)
+                    c0_s = ssa_append_ins(ir, b, OP_GE(), TY_BOOL(), idx_s, zv_s, -1, 0)
+                    c1_s = ssa_append_ins(ir, b, OP_LT(), TY_BOOL(), idx_s, nv_s, -1, 0)
+                    cok_s = ssa_append_ins(ir, b, OP_AND(), TY_BOOL(), c0_s, c1_s, -1, 0)
+                    if ir.meta[9] != 0 { return }
+                    ssa_set_term(ir, b, TERM_BR(), cok_s, ok_b, trap_b)
+                    ints_set(ir.ins_op, v, OP_LOAD_U8())
+                    ints_set(ir.ins_a, v, sv)
+                    ints_set(ir.ins_b, v, idx_s)
+                    ints_set(ir.ins_c, v, -1)
+                    ints_set(ir.ins_imm, v, 1)
+                    ints_set(ir.ins_prev, v, -1)
+                    ints_set(ir.blk_head, ok_b, v)
+                    ints_set(ir.blk_tail, ok_b, old_tail)
+                    cur_ms = v
+                    for cur_ms >= 0 {
+                        ints_set(ir.ins_blk, cur_ms, ok_b)
+                        cur_ms = ir.ins_next[cur_ms]
+                    }
+                    break
+                }
+
+                idx_v = ir.ins_a[v]
+                cid = ir.ins_imm[v]
+                if cid < 0 or cid >= ir.meta[20] { ints_set(ir.meta, 9, 9015); return }
+                clen = ir.cint_len[cid]
+
+                # Red-Team C2 + H1: Empty `const [int]` (`clen <= 0`) uses identical SSA-preserving block split
+                # with constant-false `TERM_BR(0, ok_b, trap_b)` and `v -> OP_CONST_I64(0)` (0 .rodata bytes, 0 PHI corruption!)
+                if clen <= 0 {
+                    zf = ssa_append_ins(ir, b, OP_CONST_I64(), TY_BOOL(), -1, -1, -1, 0)
+                    if ir.meta[9] != 0 { return }
+                    ssa_set_term(ir, b, TERM_BR(), zf, ok_b, trap_b)
+                    ints_set(ir.ins_op, v, OP_CONST_I64())
+                    ints_set(ir.ins_a, v, -1)
+                    ints_set(ir.ins_b, v, -1)
+                    ints_set(ir.ins_c, v, -1)
+                    ints_set(ir.ins_imm, v, 0)
+                    ints_set(ir.ins_prev, v, -1)
+                    ints_set(ir.blk_head, ok_b, v)
+                    ints_set(ir.blk_tail, ok_b, old_tail)
+                    cur_m0 = v
+                    for cur_m0 >= 0 {
+                        ints_set(ir.ins_blk, cur_m0, ok_b)
+                        cur_m0 = ir.ins_next[cur_m0]
+                    }
+                    break
+                }
+
+                # Emit `0 <= idx_v < clen` check at tail of `b`
+                zv = ssa_append_ins(ir, b, OP_CONST_I64(), TY_I64(), -1, -1, -1, 0)
+                nv = ssa_append_ins(ir, b, OP_CONST_I64(), TY_I64(), -1, -1, -1, clen)
+                c0 = ssa_append_ins(ir, b, OP_GE(), TY_BOOL(), idx_v, zv, -1, 0)
+                c1 = ssa_append_ins(ir, b, OP_LT(), TY_BOOL(), idx_v, nv, -1, 0)
+                cok = ssa_append_ins(ir, b, OP_AND(), TY_BOOL(), c0, c1, -1, 0)
+                if ir.meta[9] != 0 { return }
+                ssa_set_term(ir, b, TERM_BR(), cok, ok_b, trap_b)
+
+                # In `ok_b`: emit `ptr = OP_CONST_INTS_PTR(cid)`, rewrite `v` -> runtime-checked `OP_LOAD_I64(ptr, idx_v)` (`ins_imm = 1` for C1!)
+                ptr_v = ssa_append_ins(ir, ok_b, OP_CONST_INTS_PTR(), TY_PTR(), -1, -1, -1, cid)
+                if ir.meta[9] != 0 { return }
+                ints_set(ir.ins_op, v, OP_LOAD_I64())
+                ints_set(ir.ins_a, v, ptr_v)
+                ints_set(ir.ins_b, v, idx_v)
+                ints_set(ir.ins_c, v, -1)
+                ints_set(ir.ins_imm, v, 1)
+                ints_set(ir.ins_prev, v, ptr_v)
+                ints_set(ir.ins_next, ptr_v, v)
+                ints_set(ir.blk_tail, ok_b, old_tail)
+                cur_m = v
+                for cur_m >= 0 {
+                    ints_set(ir.ins_blk, cur_m, ok_b)
+                    cur_m = ir.ins_next[cur_m]
+                }
+                break
+            }
+            v = ir.ins_next[v]
+        }
+        b += 1
+    }
+}
+
+# Wave 26I: Transitive call-graph reachability from `main_fid` before optimization/lowering.
+# Marks `ir.fn_code_off[fid] = 1` for reachable functions and `0` for dead functions (native targets only when `ir.meta[22] == 1`).
+pure fn opt_mark_live_fns(ir: SSA) {
+    nfns = ir.meta[2]
+    main_fid = ir.meta[8]
+    if ir.meta[22] != 1 or main_fid < 0 or main_fid >= nfns {
+        for fid in 0..nfns { ints_set(ir.fn_code_off, fid, 1) }
+        return
+    }
+    for fid in 0..nfns { ints_set(ir.fn_code_off, fid, 0) }
+    ints_set(ir.fn_code_off, main_fid, 1)
+    nblks = ir.meta[1]
+    changed = 1
+    for changed == 1 {
+        changed = 0
+        for b in 0..nblks {
+            bf = ir.blk_fn[b]
+            if bf < 0 or bf >= nfns or ir.fn_code_off[bf] != 1 { continue }
+            v = ir.blk_head[b]
+            for v >= 0 {
+                if ir.ins_op[v] == OP_CALL() {
+                    cf = ir.ins_imm[v]
+                    if cf >= 0 and cf < nfns and ir.fn_code_off[cf] == 0 {
+                        ints_set(ir.fn_code_off, cf, 1)
+                        changed = 1
+                    }
+                }
+                v = ir.ins_next[v]
+            }
+        }
+    }
+}
+
+# Mandatory sound lowering even under --no-opt (inline record-returning helpers + SROA + const-array bounds + critical-edge splitting)
+pure fn s2_lower_mandatory(ir: SSA) {
+    opt_mark_live_fns(ir)
+    nfns = ir.meta[2]
+    for fid in 0..nfns {
+        if ir.fn_code_off[fid] == 0 { continue }
+        if ir.meta[9] != 0 { return }
+        opt_inline_fn(ir, fid, 1)
+    }
+    for fid in 0..nfns {
+        if ir.fn_code_off[fid] == 0 { continue }
+        if ir.meta[9] != 0 { return }
+        opt_sroa_fn(ir, fid)
+        if ir.meta[9] != 0 { return }
+        opt_lower_cint_gets_fn(ir, fid)
+        if ir.meta[9] != 0 { return }
+        opt_split_critical_edges_fn(ir, fid)
+    }
+}
+
+# ---- Wave 26M: General Direct & Accumulator Tail-Call Optimization (`opt_tco_fn`) ----
+pure fn tco_no_se_after(ir: SSA, v: int) int {
+    u = ir.ins_next[v]
+    for u >= 0 {
+        if op_has_side_effect(ir.ins_op[u]) == 1 { return 0 }
+        u = ir.ins_next[u]
+    }
+    return 1
+}
+
+pure fn tco_is_ac_op(op: int) int {
+    if op == OP_ADD() or op == OP_ADD_W() or op == OP_MUL() or op == OP_MUL_W() { return 1 }
+    if op == OP_XOR() or op == OP_OR() or op == OP_AND() { return 1 }
+    return 0
+}
+
+pure fn tco_acc_id(op: int) int {
+    if op == OP_MUL() or op == OP_MUL_W() { return 1 }
+    if op == OP_AND() { return -1 }
+    return 0
+}
+
+pure fn tco_v_before(ir: SSA, a: int, b: int) int {
+    u = ir.ins_next[a]
+    for u >= 0 {
+        if u == b { return 1 }
+        u = ir.ins_next[u]
+    }
+    return 0
+}
+
+pure fn tco_use_count(ir: SSA, cnt: int, target: int) int {
+    uc = 0
+    for bi in 0..cnt {
+        blk = ir.bwork1[bi]
+        v = ir.blk_head[blk]
+        for v >= 0 {
+            op = ir.ins_op[v]
+            if op == OP_PHI() {
+                pb = ir.ins_a[v]; pc = ir.ins_b[v]
+                for k in 0..pc {
+                    if ir.arg_pool[pb + (k * 2) + 1] == target { uc += 1 }
+                }
+            } elif op_uses_arg_pool(op) == 1 {
+                ab = ir.ins_a[v]; ac = ir.ins_b[v]
+                for k in 0..ac {
+                    if ir.arg_pool[ab + k] == target { uc += 1 }
+                }
+            } else {
+                if ir.ins_a[v] == target { uc += 1 }
+                if ir.ins_b[v] == target { uc += 1 }
+                if ir.ins_c[v] == target { uc += 1 }
+            }
+            v = ir.ins_next[v]
+        }
+        top = ir.blk_term_op[blk]
+        if (top == TERM_BR() or top == TERM_RET()) and ir.blk_term_cond[blk] == target { uc += 1 }
+    }
+    return uc
+}
+
+pure fn tco_replace_uses_except_blk(ir: SSA, cnt: int, skip_blk: int, old_v: int, new_v: int) {
+    for bi in 0..cnt {
+        blk = ir.bwork1[bi]
+        if blk == skip_blk { continue }
+        v = ir.blk_head[blk]
+        for v >= 0 {
+            op = ir.ins_op[v]
+            if op == OP_PHI() {
+                pb = ir.ins_a[v]; pc = ir.ins_b[v]
+                for k in 0..pc {
+                    if ir.arg_pool[pb + (k * 2)] != skip_blk and ir.arg_pool[pb + (k * 2) + 1] == old_v {
+                        ints_set(ir.arg_pool, pb + (k * 2) + 1, new_v)
+                    }
+                }
+            } elif v != new_v {
+                if op_uses_arg_pool(op) == 1 {
+                    ab = ir.ins_a[v]; ac = ir.ins_b[v]
+                    for k in 0..ac {
+                        if ir.arg_pool[ab + k] == old_v { ints_set(ir.arg_pool, ab + k, new_v) }
+                    }
+                } else {
+                    if ir.ins_a[v] == old_v { ints_set(ir.ins_a, v, new_v) }
+                    if ir.ins_b[v] == old_v { ints_set(ir.ins_b, v, new_v) }
+                    if ir.ins_c[v] == old_v { ints_set(ir.ins_c, v, new_v) }
+                }
+            }
+            v = ir.ins_next[v]
+        }
+        top = ir.blk_term_op[blk]
+        if (top == TERM_BR() or top == TERM_RET()) and ir.blk_term_cond[blk] == old_v {
+            ints_set(ir.blk_term_cond, blk, new_v)
+        }
+    }
+}
+
+pure fn opt_tco_fn(ir: SSA, fid: int) int {
+    if fid == ir.meta[8] { return 0 }
+    np = ir.fn_nparams[fid]
+    rty = ir.fn_ret_ty[fid]
+    if np < 0 or np > 8 or ty_is_rec(rty) == 1 { return 0 }
+    pb_f = ir.fn_param_base[fid]
+    for k in 0..np {
+        if ty_is_rec(ir.param_ty[pb_f + k]) == 1 { return 0 }
+    }
+    cnt = opt_compute_rpo(ir, fid)
+    if cnt <= 0 or cnt > 128 { return 0 }
+    old_entry = ir.fn_entry_blk[fid]
+    if old_entry < 0 { return 0 }
+    # Never transform if entry already has PHIs or incoming CFG edges, or function uses scoped arenas
+    if ir.blk_head[old_entry] >= 0 and ir.ins_op[ir.blk_head[old_entry]] == OP_PHI() { return 0 }
+    for bi in 0..cnt {
+        bb_e = ir.bwork1[bi]
+        top_e = ir.blk_term_op[bb_e]
+        if top_e == TERM_JMP() and ir.blk_term_t[bb_e] == old_entry { return 0 }
+        if top_e == TERM_BR() and (ir.blk_term_t[bb_e] == old_entry or ir.blk_term_f[bb_e] == old_entry) { return 0 }
+        v = ir.blk_head[bb_e]
+        for v >= 0 {
+            op_s = ir.ins_op[v]
+            if op_s == OP_ARENA_ENTER() or op_s == OP_ARENA_EXIT() { return 0 }
+            v = ir.ins_next[v]
+        }
+    }
+
+    # Collect OP_PARAM instructions in old_entry into work3[0..7]
+    for k in 0..8 { ints_set(ir.work3, k, -1) }
+    vp = ir.blk_head[old_entry]
+    for vp >= 0 {
+        if ir.ins_op[vp] == OP_PARAM() {
+            pi = ir.ins_imm[vp]
+            if pi >= 0 and pi < np { ints_set(ir.work3, pi, vp) }
+        }
+        vp = ir.ins_next[vp]
+    }
+    for k in 0..np {
+        if ir.work3[k] < 0 { return 0 }
+    }
+
+    # Classify tail-return blocks into work3[16 + t*4 .. +3]: [blk, call_v, rv_or_-1, term_v_or_-1]
+    n_tail = 0
+    acc_op = -1
+    has_non_tail_ret = 0
+    for bi in 0..cnt {
+        b = ir.bwork1[bi]
+        if ir.blk_term_op[b] != TERM_RET() { continue }
+        rv = ir.blk_term_cond[b]
+        matched = 0
+        if rv >= 0 and ir.ins_blk[rv] == b and ir.ins_op[rv] == OP_CALL() and ir.ins_imm[rv] == fid and ir.ins_b[rv] == np and tco_no_se_after(ir, rv) == 1 {
+            if n_tail < 16 and tco_use_count(ir, cnt, rv) == 1 {
+                if acc_op == -1 or acc_op == 0 {
+                    acc_op = 0
+                    tb = 16 + (n_tail * 4)
+                    ints_set(ir.work3, tb, b)
+                    ints_set(ir.work3, tb + 1, rv)
+                    ints_set(ir.work3, tb + 2, -1)
+                    ints_set(ir.work3, tb + 3, -1)
+                    n_tail += 1
+                    matched = 1
+                }
+            }
+        } elif rv >= 0 and rty == TY_I64() and ir.ins_blk[rv] == b and tco_is_ac_op(ir.ins_op[rv]) == 1 and tco_no_se_after(ir, rv) == 1 {
+            rop = ir.ins_op[rv]
+            a_v = ir.ins_a[rv]; b_v = ir.ins_b[rv]
+            c_a = 0; c_b = 0
+            if a_v >= 0 and ir.ins_blk[a_v] == b and ir.ins_op[a_v] == OP_CALL() and ir.ins_imm[a_v] == fid and ir.ins_b[a_v] == np and tco_no_se_after(ir, a_v) == 1 and tco_use_count(ir, cnt, a_v) == 1 { c_a = 1 }
+            if b_v >= 0 and ir.ins_blk[b_v] == b and ir.ins_op[b_v] == OP_CALL() and ir.ins_imm[b_v] == fid and ir.ins_b[b_v] == np and tco_no_se_after(ir, b_v) == 1 and tco_use_count(ir, cnt, b_v) == 1 { c_b = 1 }
+            cand_call = -1; cand_term = -1
+            if c_a == 1 and c_b == 1 {
+                if tco_v_before(ir, a_v, b_v) == 1 { cand_call = b_v; cand_term = a_v }
+                else { cand_call = a_v; cand_term = b_v }
+            } elif c_b == 1 and (a_v < 0 or ir.ins_blk[a_v] != b or tco_v_before(ir, a_v, b_v) == 1) {
+                cand_call = b_v; cand_term = a_v
+            } elif c_a == 1 and (b_v < 0 or ir.ins_blk[b_v] != b or tco_v_before(ir, b_v, a_v) == 1) {
+                cand_call = a_v; cand_term = b_v
+            }
+            if cand_call >= 0 and cand_term >= 0 and cand_term != cand_call and n_tail < 16 and tco_use_count(ir, cnt, rv) == 1 {
+                if acc_op == -1 or acc_op == rop {
+                    acc_op = rop
+                    tb = 16 + (n_tail * 4)
+                    ints_set(ir.work3, tb, b)
+                    ints_set(ir.work3, tb + 1, cand_call)
+                    ints_set(ir.work3, tb + 2, rv)
+                    ints_set(ir.work3, tb + 3, cand_term)
+                    n_tail += 1
+                    matched = 1
+                }
+            }
+        }
+        if matched == 0 { has_non_tail_ret = 1 }
+    }
+    if n_tail == 0 or has_non_tail_ret == 0 { return 0 }
+    # For accumulator mode, every non-tail return must have a valid TY_I64 rv
+    if acc_op > 0 {
+        for bi in 0..cnt {
+            b = ir.bwork1[bi]
+            if ir.blk_term_op[b] != TERM_RET() { continue }
+            is_t = 0
+            for ti in 0..n_tail { if ir.work3[16 + (ti * 4)] == b { is_t = 1 } }
+            if is_t == 0 and ir.blk_term_cond[b] < 0 { return 0 }
+        }
+    }
+
+    # Create preheader `pre_b` and hoist OP_PARAMs into it
+    pre_b = ssa_new_blk(ir, fid)
+    if ir.meta[9] != 0 { return 0 }
+    for k in 0..np {
+        ssa_move_to_tail(ir, ir.work3[k], pre_b)
+    }
+    acc_id_v = -1
+    if acc_op > 0 {
+        acc_id_v = ssa_append_ins(ir, pre_b, OP_CONST_I64(), TY_I64(), -1, -1, -1, tco_acc_id(acc_op))
+        if ir.meta[9] != 0 { return 0 }
+    }
+    ints_set(ir.fn_entry_blk, fid, pre_b)
+    ssa_set_term(ir, pre_b, TERM_JMP(), -1, old_entry, -1)
+
+    # Prepend header OP_PHIs at old_entry: one per param + optional acc_phi
+    n_in = n_tail + 1
+    acc_phi = -1
+    if acc_op > 0 {
+        apb = ssa_alloc_args(ir, n_in * 2)
+        if ir.meta[9] != 0 { return 0 }
+        ints_set(ir.arg_pool, apb, pre_b)
+        ints_set(ir.arg_pool, apb + 1, acc_id_v)
+        acc_phi = ssa_prepend_ins(ir, old_entry, OP_PHI(), TY_I64(), apb, n_in, -1, 0)
+        if ir.meta[9] != 0 { return 0 }
+    }
+    for k in 0..np {
+        ppb = ssa_alloc_args(ir, n_in * 2)
+        if ir.meta[9] != 0 { return 0 }
+        pv = ir.work3[k]
+        ints_set(ir.arg_pool, ppb, pre_b)
+        ints_set(ir.arg_pool, ppb + 1, pv)
+        for ti in 0..n_tail {
+            tb = 16 + (ti * 4)
+            tail_b = ir.work3[tb]
+            call_v = ir.work3[tb + 1]
+            c_ab = ir.ins_a[call_v]
+            ints_set(ir.arg_pool, ppb + ((ti + 1) * 2), tail_b)
+            ints_set(ir.arg_pool, ppb + ((ti + 1) * 2) + 1, ir.arg_pool[c_ab + k])
+        }
+        pphi = ssa_prepend_ins(ir, old_entry, OP_PHI(), ir.ins_ty[pv], ppb, n_in, -1, 0)
+        if ir.meta[9] != 0 { return 0 }
+        ints_set(ir.work3, 8 + k, pphi)
+    }
+
+    # Rewrite each tail-call block to update acc_phi (if any) and jump to old_entry
+    for ti in 0..n_tail {
+        tb = 16 + (ti * 4)
+        tail_b = ir.work3[tb]
+        call_v = ir.work3[tb + 1]
+        rv_v = ir.work3[tb + 2]
+        term_v = ir.work3[tb + 3]
+        ssa_unlink(ir, call_v)
+        if acc_op > 0 {
+            ssa_unlink(ir, rv_v)
+            acc_nxt = ssa_append_ins(ir, tail_b, acc_op, TY_I64(), acc_phi, term_v, -1, 0)
+            if ir.meta[9] != 0 { return 0 }
+            apb = ir.ins_a[acc_phi]
+            ints_set(ir.arg_pool, apb + ((ti + 1) * 2), tail_b)
+            ints_set(ir.arg_pool, apb + ((ti + 1) * 2) + 1, acc_nxt)
+        }
+        ssa_set_term(ir, tail_b, TERM_JMP(), -1, old_entry, -1)
+    }
+
+    # In accumulator mode, fold `acc_phi` into every remaining non-tail TERM_RET
+    if acc_op > 0 {
+        for bi in 0..cnt {
+            b = ir.bwork1[bi]
+            if ir.blk_term_op[b] == TERM_RET() {
+                brv = ir.blk_term_cond[b]
+                comb = ssa_append_ins(ir, b, acc_op, TY_I64(), acc_phi, brv, -1, 0)
+                if ir.meta[9] != 0 { return 0 }
+                ints_set(ir.blk_term_cond, b, comb)
+            }
+        }
+    }
+
+    # Replace all uses of hoisted OP_PARAMs outside pre_b (including new acc_nxt / comb / tail PHI edges!)
+    for k in 0..np {
+        tco_replace_uses_except_blk(ir, cnt, pre_b, ir.work3[k], ir.work3[8 + k])
+    }
+    return 1
+}
+
+# ---- Full Optimization Pipeline ----
+pure fn s2_optimize_all(ir: SSA) {
+    opt_mark_live_fns(ir)
+    nfns = ir.meta[2]
+    # Phase A0: Mandatory inlining of record-returning helpers BEFORE non-record callees can bloat them!
+    for fid in 0..nfns {
+        if ir.fn_code_off[fid] == 0 { continue }
+        if ir.meta[9] != 0 { return }
+        opt_inline_fn(ir, fid, 1)
+    }
+    # Phase A1: Performance inlining of remaining eligible functions BEFORE late target fusion
+    for fid in 0..nfns {
+        if ir.fn_code_off[fid] == 0 { continue }
+        if ir.meta[9] != 0 { return }
+        opt_inline_fn(ir, fid, 0)
+    }
+    # Re-prune after inlining: callees fully inlined into every call site no longer need Phase B/C!
+    opt_mark_live_fns(ir)
+    # Phase A2 (Wave 26M): Direct & Accumulator Self-Tail-Call Elimination (all 7 CPU + Wasm32 targets!)
+    for fid in 0..nfns {
+        if ir.fn_code_off[fid] == 0 { continue }
+        if ir.meta[9] != 0 { return }
+        _ = opt_tco_fn(ir, fid)
+    }
+    # Phase B: Core machine-independent SSA passes per function
+    for fid in 0..nfns {
+        if ir.fn_code_off[fid] == 0 { continue }
+        if ir.meta[9] != 0 { return }
+        for round in 0..4 {
+            if ir.meta[9] != 0 { return }
+            c = 0
+            c += opt_sroa_fn(ir, fid)
+            if ir.meta[9] != 0 { return }
+            c += opt_simplify_fn(ir, fid, 0)
+            c += opt_bitset_fn(ir, fid)
+            c += opt_bce_fn(ir, fid)
+            c += opt_licm_fn(ir, fid)
+            c += opt_gvn_fn(ir, fid)
+            c += opt_ifconv_fn(ir, fid)
+            c += opt_dce_fn(ir, fid)
+            if c == 0 { break }
+        }
+    }
+    # Phase C: Lower any remaining dynamic OP_CONST_INTS_GET + SIMD + late fusion + final DCE, critical-edge split & loop depth refresh
+    for fid in 0..nfns {
+        if ir.fn_code_off[fid] == 0 { continue }
+        if ir.meta[9] != 0 { return }
+        opt_lower_cint_gets_fn(ir, fid)
+        if ir.meta[9] != 0 { return }
+        _ = opt_vec_bitset_count_fn(ir, fid)
+        opt_simplify_fn(ir, fid, 1)
+        _ = opt_vec_loop_fn(ir, fid)
+        opt_dce_fn(ir, fid)
+        opt_split_critical_edges_fn(ir, fid)
+        opt_licm_fn(ir, fid)
+    }
+}
