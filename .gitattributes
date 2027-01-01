@@ -1,0 +1,11 @@
+# Exclude retired Stage-0 C archive, cross-language benchmark baselines, and
+# auxiliary test/build harnesses from GitHub language statistics until `.spar`
+# is registered upstream in github-linguist/linguist.
+stage0/** linguist-vendored
+benchmarks/** linguist-vendored
+tests/**/*.py linguist-vendored
+stage2_proto/**/*.py linguist-vendored
+scripts/** linguist-vendored
+playground/** linguist-vendored
+editors/** linguist-vendored
+Makefile linguist-vendored
